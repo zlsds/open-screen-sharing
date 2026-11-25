@@ -48,7 +48,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     var bands: Int { quality == .localNetwork ? 4 : 1 }
 
-    var schedulesPresentation: Bool { quality == .localNetwork }
+    var schedulesPresentation: Bool { true }
 
     var bandwidthMbps: Int {
         min(max(internetBandwidthMbps, Self.bandwidthRangeMbps.lowerBound), Self.bandwidthRangeMbps.upperBound)

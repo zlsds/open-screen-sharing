@@ -29,9 +29,14 @@ const (
 	// Tuned for Wi-Fi with off-channel jitter (e.g. AWDL 65-95ms hops): keep a 110ms
 	// floor so whole-link pauses do not falsely trigger loss, while bounding
 	// tail-loss recovery to 220ms and keeping the RTP clock reset threshold at 500ms.
-	minReorderWait      = 110 * time.Millisecond
-	maxReorderWait      = 220 * time.Millisecond
-	clockResetThreshold = 500 * time.Millisecond
+	// On single-band internet/Tailscale streams, once a strictly newer frame timestamp
+	// arrives while an older packet is still missing, the link is actively delivering
+	// packets rather than stalled, so recover faster (55-160ms) to cut loss freezes.
+	minReorderWait             = 110 * time.Millisecond
+	maxReorderWait             = 220 * time.Millisecond
+	newerSingleBandReorderWait = 55 * time.Millisecond
+	maxSingleBandReorderWait   = 160 * time.Millisecond
+	clockResetThreshold        = 500 * time.Millisecond
 	displayAllowance     = time.Second / 60
 	playoutClockWindow   = 2 * time.Second
 	playoutPeakWindow    = 10 * time.Second
@@ -222,6 +227,10 @@ func (a *videoAssembler) tick(now int64) {
 func (a *videoAssembler) giveUpAt(timestamp uint32, since int64, newer bool) int64 {
 	floor := since + int64(minReorderWait)
 	limit := since + int64(maxReorderWait)
+	if a.bands == 1 && newer {
+		floor = since + int64(newerSingleBandReorderWait)
+		limit = since + int64(maxSingleBandReorderWait)
+	}
 	switch {
 	case a.anchored:
 		return min(max(a.due(timestamp)+int64(displayAllowance), floor), limit)
@@ -579,7 +588,13 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 			a.offsets = append(a.offsets, offset)
 			if a.now-a.windowSince >= int64(playoutClockWindow) && len(a.offsets) >= playoutMinSamples {
 				slices.Sort(a.offsets)
+				prevBase := a.baseOffset
 				a.baseOffset = a.offsets[int(float64(len(a.offsets)-1)*playoutBaseQuantile)]
+				if a.baseOffset > prevBase {
+					shift := a.baseOffset - prevBase
+					a.currentPeakJitter = max(a.currentPeakJitter-shift, 0)
+					a.previousPeakJitter = max(a.previousPeakJitter-shift, 0)
+				}
 				a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
 			}
 		}

@@ -575,7 +575,7 @@ final class SessionController: Identifiable {
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
         pipeline.setExpectsVideo(usesHighPerformance)
-        pipeline.setSchedulesPresentation(networkConfiguration.schedulesPresentation)
+        pipeline.setSchedulesPresentation(networkConfiguration.schedulesPresentation, quality: networkConfiguration.quality)
         let configuration = SessionConfiguration(
             address: activeAddress,
             remoteProtocol: route.remoteProtocol,

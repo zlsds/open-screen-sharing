@@ -58,12 +58,30 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var height = 0
     }
 
+    private struct PresentationProfile {
+        var maxJitterBuffer: TimeInterval
+        var maxFrameHold: TimeInterval
+        var maxLateSkip: TimeInterval
+        var maxScheduled: Int
+
+        static let localNetwork = PresentationProfile(
+            maxJitterBuffer: 0.065,
+            maxFrameHold: 0.080,
+            maxLateSkip: 0.045,
+            maxScheduled: 8
+        )
+
+        static let internet = PresentationProfile(
+            maxJitterBuffer: 0.085,
+            maxFrameHold: 0.110,
+            maxLateSkip: 0.060,
+            maxScheduled: 10
+        )
+    }
+
     private static let presentationWindow: CFTimeInterval = 2
     private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.002
-    private static let maxJitterBuffer: TimeInterval = 0.065
-    private static let maxFrameHold: TimeInterval = 0.080
-    private static let maxLateSkip: TimeInterval = 0.045
     private static let jitterPeakWindow: CFTimeInterval = 10
     private static let attackSlewRate = 0.20
     private static let maxAttackStep: TimeInterval = 0.020
@@ -71,7 +89,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let maxDecayStep: TimeInterval = 0.012
     private static let minWarmupSamples = 8
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let maxScheduled = 8
 
     private let lock = NSLock()
     private let copyLock = NSLock()
@@ -100,6 +117,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var shown = Shown()
     private var shownHandler: (@Sendable () -> Void)?
     private var schedulesPresentation = false
+    private var presentationProfile = PresentationProfile.localNetwork
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
     private var presentationLatency: TimeInterval?
@@ -208,9 +226,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return isVideo && schedulesPresentation
     }
 
-    func setSchedulesPresentation(_ schedules: Bool) {
+    func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork) {
         lock.lock()
         schedulesPresentation = schedules
+        presentationProfile = quality == .localNetwork ? .localNetwork : .internet
         resetPresentation()
         lock.unlock()
     }
@@ -250,8 +269,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             if windowEnded && hasEnoughSamples {
                 latencySamples.sort()
                 let lastIndex = Double(latencySamples.count - 1)
+                let previousBase = base
                 base = latencySamples[Int(lastIndex * Self.baselineQuantile)]
                 baselineOffset = base
+                if base > previousBase {
+                    let shift = base - previousBase
+                    currentPeakJitter = max(currentPeakJitter - shift, 0)
+                    previousPeakJitter = max(previousPeakJitter - shift, 0)
+                }
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
             }
@@ -260,7 +285,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 currentPeakJitter = 0
                 jitterPeakWindowSince = now
             }
-            let excess = min(max(offset - base, 0), Self.maxJitterBuffer)
+            let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
             if excess > currentPeakJitter {
                 currentPeakJitter = excess
             }
@@ -289,7 +314,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             jitterPeakWindowSince = now
         }
         let scheduledDue = capture + (presentationLatency ?? offset)
-        return min(scheduledDue, now + Self.maxFrameHold)
+        return min(scheduledDue, now + presentationProfile.maxFrameHold)
     }
 
     private func resetPresentation() {
@@ -306,13 +331,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func dueCount(upTo time: CFTimeInterval) -> Int {
-        let overflow = scheduled.count - Self.maxScheduled
+        let overflow = scheduled.count - presentationProfile.maxScheduled
         if !schedulesPresentation {
             return max(scheduled.prefix { $0.due <= time }.count, overflow)
         }
         let due = scheduled.prefix { $0.due <= time }.count
         guard due > 0 || overflow > 0 else { return 0 }
-        let stale = scheduled.prefix { time - $0.due > Self.maxLateSkip }.count
+        let stale = scheduled.prefix { time - $0.due > presentationProfile.maxLateSkip }.count
         let paced = due > 0 ? min(stale + 1, due) : 0
         return max(paced, overflow)
     }
