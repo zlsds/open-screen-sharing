@@ -322,6 +322,9 @@ func (o *Offer) requests60FPS() bool {
 	if o.options.MaximumFrameRate == 30 {
 		return false
 	}
+	if o.options.DecoderMaxPixelRate <= 0 {
+		return true
+	}
 	dimensions := o.decoderDimensions.Load()
 	return Supports60FPS(o.options.DecoderMaxPixelRate, int(dimensions>>32), int(dimensions&0xffffffff))
 }
