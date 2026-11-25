@@ -21,6 +21,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var inFlight: [UInt64: Submission] = [:]
     private var pending: [PendingFrame] = []
     private var base: [CVPixelBuffer?] = []
+    private var incompleteBaseSince: CFTimeInterval?
     private var lastSubmittedFrameID: Int64?
     private var lastSubmissionEnded = true
     private var rejections = 0
@@ -30,9 +31,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private let failure: @Sendable () -> Void
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
 
-    private static let maxInFlight = 8
+    private static let maxInFlight = 16
     private static let maxPendingFrames = 4
     private static let rejectionLimit = 10
+    private static let partialRefreshTimeout: CFTimeInterval = 0.25
 
     private struct Submission {
         var frameID: Int64
@@ -122,13 +124,13 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     func decode(_ unit: VideoAccessUnit) {
-        queue.sync { submit(unit) }
+        queue.async { [weak self] in self?.submit(unit) }
     }
 
     private func submit(_ unit: VideoAccessUnit) {
         guard !suspended else { return }
         if unit.discontinuity {
-            invalidateSession()
+            resetForDiscontinuity()
         }
         if waitingForSync {
             guard unit.isSync else {
@@ -209,6 +211,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         if waitingForSync {
             waitingForSync = false
             base = Array(repeating: nil, count: bands)
+            incompleteBaseSince = bands > 1 ? CACurrentMediaTime() : nil
         }
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) {
             [weak self, completions, queue] status, _, imageBuffer, _, _ in
@@ -258,6 +261,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             pending.removeFirst()
             let strips = base.compactMap { $0 }
             if strips.count == bands {
+                incompleteBaseSince = nil
                 let width = CVPixelBufferGetWidth(strips[0])
                 let height = CVPixelBufferGetHeight(strips[0])
                 guard width > 0, height > 0,
@@ -272,6 +276,12 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     canvasHeight: canvasHeight,
                     timing: FrameTiming(arrival: first.arrival, capture: first.capture, composed: first.composed))
                 output(frame)
+            } else if let since = incompleteBaseSince {
+                let now = CACurrentMediaTime()
+                if now - since >= Self.partialRefreshTimeout {
+                    incompleteBaseSince = now
+                    failure()
+                }
             }
         }
     }
@@ -296,15 +306,32 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         unsupported(isHDR, error)
     }
 
-    private func invalidateSession() {
+    private func resetPipelineState() {
         generation &+= 1
         pending = []
         base = []
+        incompleteBaseSince = nil
         lastSubmittedFrameID = nil
         lastSubmissionEnded = true
         inFlight = [:]
         completions.withLock { $0.removeAll(keepingCapacity: true) }
         waitingForSync = true
+    }
+
+    private func resetForDiscontinuity() {
+        let hadInFlight = !inFlight.isEmpty
+        resetPipelineState()
+        guard let session, hadInFlight else { return }
+        let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
+        completions.withLock { $0.removeAll(keepingCapacity: true) }
+        if status != noErr {
+            VTDecompressionSessionInvalidate(session)
+            self.session = nil
+        }
+    }
+
+    private func invalidateSession() {
+        resetPipelineState()
         if let session {
             VTDecompressionSessionInvalidate(session)
         }
