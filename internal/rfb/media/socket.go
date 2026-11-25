@@ -31,6 +31,9 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int) (*net.U
 				if optionErr == nil {
 					optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
 				}
+				if optionErr == nil {
+					configureMediaSocket(fd)
+				}
 			})
 			return E.Errors(err, optionErr)
 		},

@@ -32,11 +32,15 @@ const (
 	minReorderWait      = 110 * time.Millisecond
 	maxReorderWait      = 220 * time.Millisecond
 	clockResetThreshold = 500 * time.Millisecond
-	displayAllowance    = time.Second / 60
-	playoutClockWindow  = 2 * time.Second
-	playoutSlewDivisor  = 100
-	playoutQuantile     = 0.95
-	playoutAllowance    = 4 * time.Millisecond
+	displayAllowance     = time.Second / 60
+	playoutClockWindow   = 2 * time.Second
+	playoutPeakWindow    = 15 * time.Second
+	maxPlayoutJitter     = 115 * time.Millisecond
+	playoutAttackDivisor = 5
+	playoutDecayDivisor  = 50
+	playoutBaseQuantile  = 0.10
+	playoutMinSamples    = 8
+	playoutAllowance     = 4 * time.Millisecond
 )
 
 type videoAssembler struct {
@@ -81,15 +85,20 @@ type videoAssembler struct {
 	acknowledgment         uint16
 	acknowledgmentPending  bool
 
-	anchored        bool
-	anchorAt        int64
-	anchorTimestamp int64
-	targetAnchorAt  int64
-	clockTimestamp  int64
-	outbox          []videoOutput
-	playoutDelay    int64
-	offsets         []int64
-	windowSince     int64
+	anchored           bool
+	anchorAt           int64
+	anchorTimestamp    int64
+	targetAnchorAt     int64
+	clockTimestamp     int64
+	outbox             []videoOutput
+	playoutDelay       int64
+	offsets            []int64
+	windowSince        int64
+	baseOffset         int64
+	hasBaseOffset      bool
+	currentPeakJitter  int64
+	previousPeakJitter int64
+	peakWindowSince    int64
 
 	now      int64
 	received uint64
@@ -523,37 +532,72 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 	restarted := !a.anchored || timestamp < a.clockTimestamp && rtpDuration(a.clockTimestamp-timestamp) > int64(clockResetThreshold)
 	if restarted {
 		a.anchored = true
-		a.anchorAt = a.now
+		a.anchorAt = a.now + int64(playoutAllowance)
 		a.anchorTimestamp = timestamp
-		a.targetAnchorAt = a.now
+		a.targetAnchorAt = a.anchorAt
 		a.clockTimestamp = timestamp
+		a.baseOffset = a.now
+		a.hasBaseOffset = true
+		a.currentPeakJitter = 0
+		a.previousPeakJitter = 0
+		a.peakWindowSince = a.now
+		a.windowSince, a.offsets = 0, a.offsets[:0]
 	} else if timestamp > a.clockTimestamp {
-		limit := rtpDuration(timestamp-a.clockTimestamp) / playoutSlewDivisor
-		a.anchorAt += max(-limit, min(a.targetAnchorAt-a.anchorAt, limit))
+		step := rtpDuration(timestamp - a.clockTimestamp)
+		delta := a.targetAnchorAt - a.anchorAt
+		if delta >= 0 {
+			a.anchorAt += min(delta, step/playoutAttackDivisor)
+		} else {
+			a.anchorAt += max(delta, -step/playoutDecayDivisor)
+		}
 		a.clockTimestamp = timestamp
 	}
 	due := a.anchorAt + rtpDuration(timestamp-a.anchorTimestamp)
 	if due-a.now > int64(clockResetThreshold) {
-		a.anchorAt = a.now
+		a.anchorAt = a.now + int64(playoutAllowance)
 		a.anchorTimestamp = timestamp
-		a.targetAnchorAt = a.now
+		a.targetAnchorAt = a.anchorAt
 		a.clockTimestamp = timestamp
-		due = a.now
+		a.baseOffset = a.now
+		a.hasBaseOffset = true
+		a.currentPeakJitter = 0
+		a.previousPeakJitter = 0
+		a.peakWindowSince = a.now
+		a.windowSince, a.offsets = 0, a.offsets[:0]
+		due = a.anchorAt
 		restarted = true
 	}
-	offset := a.now - rtpDuration(timestamp-a.anchorTimestamp)
-	switch {
-	case restarted:
-		a.windowSince, a.offsets = 0, a.offsets[:0]
-	case a.windowSince == 0:
-		a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
-	default:
-		a.offsets = append(a.offsets, offset)
-		if a.now-a.windowSince >= int64(playoutClockWindow) {
-			slices.Sort(a.offsets)
-			a.targetAnchorAt = a.offsets[int(float64(len(a.offsets)-1)*playoutQuantile)] + int64(playoutAllowance)
-			a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
+	if !restarted {
+		offset := a.now - rtpDuration(timestamp-a.anchorTimestamp)
+		if !a.hasBaseOffset || offset < a.baseOffset {
+			a.baseOffset = offset
+			a.hasBaseOffset = true
 		}
+		if a.windowSince == 0 {
+			a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
+		} else {
+			a.offsets = append(a.offsets, offset)
+			if a.now-a.windowSince >= int64(playoutClockWindow) && len(a.offsets) >= playoutMinSamples {
+				slices.Sort(a.offsets)
+				a.baseOffset = a.offsets[int(float64(len(a.offsets)-1)*playoutBaseQuantile)]
+				a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
+			}
+		}
+		if a.now-a.peakWindowSince >= int64(playoutPeakWindow) {
+			if a.now-a.peakWindowSince >= int64(playoutPeakWindow)*2 {
+				a.previousPeakJitter = 0
+			} else {
+				a.previousPeakJitter = a.currentPeakJitter
+			}
+			a.currentPeakJitter = 0
+			a.peakWindowSince = a.now
+		}
+		excess := min(max(offset-a.baseOffset, 0), int64(maxPlayoutJitter))
+		if excess > a.currentPeakJitter {
+			a.currentPeakJitter = excess
+		}
+		peakJitter := max(a.currentPeakJitter, a.previousPeakJitter)
+		a.targetAnchorAt = a.baseOffset + peakJitter + int64(playoutAllowance)
 	}
 	if a.immediate {
 		due = a.now

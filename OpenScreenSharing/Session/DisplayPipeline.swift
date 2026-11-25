@@ -59,17 +59,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private static let presentationWindow: CFTimeInterval = 2
-    private static let presentationQuantile = 0.95
     private static let baselineQuantile = 0.1
-    private static let presentationAllowance: TimeInterval = 0.001
-    private static let maxJitterBuffer: TimeInterval = 0.095
-    private static let maxFrameHold: TimeInterval = 0.105
-    private static let maxLateSkip: TimeInterval = 0.045
-    private static let maxSlewRate = 0.05
-    private static let maxSlewStep: TimeInterval = 0.035
+    private static let presentationAllowance: TimeInterval = 0.002
+    private static let maxJitterBuffer: TimeInterval = 0.115
+    private static let maxFrameHold: TimeInterval = 0.135
+    private static let maxLateSkip: TimeInterval = 0.050
+    private static let jitterPeakWindow: CFTimeInterval = 15
+    private static let attackSlewRate = 0.20
+    private static let maxAttackStep: TimeInterval = 0.025
+    private static let decaySlewRate = 0.02
+    private static let maxDecayStep: TimeInterval = 0.010
     private static let minWarmupSamples = 8
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let maxScheduled = 6
+    private static let maxScheduled = 10
 
     private let lock = NSLock()
     private let copyLock = NSLock()
@@ -101,11 +103,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
     private var presentationLatency: TimeInterval?
+    private var baselineOffset: TimeInterval?
     private var targetPresentationLatency: TimeInterval?
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
-    private var latencyWarmingUp = false
+    private var currentPeakJitter: TimeInterval = 0
+    private var previousPeakJitter: TimeInterval = 0
+    private var jitterPeakWindowSince: CFTimeInterval = 0
 
     func setWakeHandler(_ handler: (@Sendable () -> Void)?) {
         lock.lock()
@@ -234,36 +239,54 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func presentationDue(capture: CFTimeInterval, at now: CFTimeInterval) -> CFTimeInterval {
         let offset = now - capture
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
+            var base = baselineOffset ?? offset
+            if offset < base {
+                base = offset
+                baselineOffset = base
+            }
             latencySamples.append(offset)
             let hasEnoughSamples = latencySamples.count >= Self.minWarmupSamples
             let windowEnded = now - latencyWindowSince >= Self.presentationWindow
-            if hasEnoughSamples && (windowEnded || latencyWarmingUp) {
+            if windowEnded && hasEnoughSamples {
                 latencySamples.sort()
                 let lastIndex = Double(latencySamples.count - 1)
-                let baseOffset = latencySamples[Int(lastIndex * Self.baselineQuantile)]
-                let quantileOffset = latencySamples[Int(lastIndex * Self.presentationQuantile)]
-                targetPresentationLatency =
-                    min(quantileOffset, baseOffset + Self.maxJitterBuffer) + Self.presentationAllowance
-            }
-            if windowEnded && hasEnoughSamples {
+                base = latencySamples[Int(lastIndex * Self.baselineQuantile)]
+                baselineOffset = base
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
-                latencyWarmingUp = false
             }
-            if let target = targetPresentationLatency {
-                let elapsed = max(now - lastPresentationUpdate, 0)
-                let maxStep = elapsed > 0 ? min(elapsed * Self.maxSlewRate, Self.maxSlewStep) : 0
-                let delta = target - latency
+            if now - jitterPeakWindowSince >= Self.jitterPeakWindow {
+                previousPeakJitter = now - jitterPeakWindowSince >= Self.jitterPeakWindow * 2 ? 0 : currentPeakJitter
+                currentPeakJitter = 0
+                jitterPeakWindowSince = now
+            }
+            let excess = min(max(offset - base, 0), Self.maxJitterBuffer)
+            if excess > currentPeakJitter {
+                currentPeakJitter = excess
+            }
+            let peakJitter = max(currentPeakJitter, previousPeakJitter)
+            let target = base + peakJitter + Self.presentationAllowance
+            targetPresentationLatency = target
+
+            let elapsed = max(now - lastPresentationUpdate, 0)
+            let delta = target - latency
+            if elapsed > 0 {
+                let maxStep = delta >= 0
+                    ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
+                    : min(elapsed * Self.decaySlewRate, Self.maxDecayStep)
                 presentationLatency = latency + min(max(delta, -maxStep), maxStep)
             }
             lastPresentationUpdate = now
         } else {
-            presentationLatency = offset
-            targetPresentationLatency = offset
+            presentationLatency = offset + Self.presentationAllowance
+            baselineOffset = offset
+            targetPresentationLatency = offset + Self.presentationAllowance
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
-            latencyWarmingUp = true
+            currentPeakJitter = 0
+            previousPeakJitter = 0
+            jitterPeakWindowSince = now
         }
         let scheduledDue = capture + (presentationLatency ?? offset)
         return min(scheduledDue, now + Self.maxFrameHold)
@@ -272,11 +295,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func resetPresentation() {
         scheduled.removeAll()
         presentationLatency = nil
+        baselineOffset = nil
         targetPresentationLatency = nil
         lastPresentationUpdate = 0
         latencySamples.removeAll()
         latencyWindowSince = 0
-        latencyWarmingUp = false
+        currentPeakJitter = 0
+        previousPeakJitter = 0
+        jitterPeakWindowSince = 0
     }
 
     private func dueCount(upTo time: CFTimeInterval) -> Int {
