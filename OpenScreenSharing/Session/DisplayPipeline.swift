@@ -61,17 +61,17 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let presentationWindow: CFTimeInterval = 2
     private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.002
-    private static let maxJitterBuffer: TimeInterval = 0.115
-    private static let maxFrameHold: TimeInterval = 0.135
-    private static let maxLateSkip: TimeInterval = 0.050
-    private static let jitterPeakWindow: CFTimeInterval = 15
+    private static let maxJitterBuffer: TimeInterval = 0.065
+    private static let maxFrameHold: TimeInterval = 0.080
+    private static let maxLateSkip: TimeInterval = 0.045
+    private static let jitterPeakWindow: CFTimeInterval = 10
     private static let attackSlewRate = 0.20
-    private static let maxAttackStep: TimeInterval = 0.025
-    private static let decaySlewRate = 0.02
-    private static let maxDecayStep: TimeInterval = 0.010
+    private static let maxAttackStep: TimeInterval = 0.020
+    private static let decaySlewRate = 0.04
+    private static let maxDecayStep: TimeInterval = 0.012
     private static let minWarmupSamples = 8
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let maxScheduled = 10
+    private static let maxScheduled = 8
 
     private let lock = NSLock()
     private let copyLock = NSLock()

@@ -34,10 +34,10 @@ const (
 	clockResetThreshold = 500 * time.Millisecond
 	displayAllowance     = time.Second / 60
 	playoutClockWindow   = 2 * time.Second
-	playoutPeakWindow    = 15 * time.Second
-	maxPlayoutJitter     = 115 * time.Millisecond
+	playoutPeakWindow    = 10 * time.Second
+	maxPlayoutJitter     = 80 * time.Millisecond
 	playoutAttackDivisor = 5
-	playoutDecayDivisor  = 50
+	playoutDecayDivisor  = 25
 	playoutBaseQuantile  = 0.10
 	playoutMinSamples    = 8
 	playoutAllowance     = 4 * time.Millisecond
