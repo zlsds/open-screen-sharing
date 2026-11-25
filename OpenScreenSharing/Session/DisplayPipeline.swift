@@ -59,10 +59,16 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private static let presentationWindow: CFTimeInterval = 2
-    private static let presentationQuantile = 0.9
+    private static let presentationQuantile = 0.85
+    private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.001
+    private static let maxJitterBuffer: TimeInterval = 0.035
+    private static let maxFrameHold: TimeInterval = 0.05
+    private static let maxSlewRate = 0.05
+    private static let maxSlewStep: TimeInterval = 0.035
+    private static let minWarmupSamples = 8
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let maxScheduled = 4
+    private static let maxScheduled = 6
 
     private let lock = NSLock()
     private let copyLock = NSLock()
@@ -94,6 +100,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
     private var presentationLatency: TimeInterval?
+    private var targetPresentationLatency: TimeInterval?
+    private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
     private var latencyWarmingUp = false
@@ -202,13 +210,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     func setVideoFrame(_ frame: DecodedVideoFrame, ready: @escaping @Sendable (_ picture: Int) -> Void) {
-        let now = CACurrentMediaTime()
         lock.lock()
         guard isVideo else {
             lock.unlock()
             return
         }
-        let due = schedulesPresentation ? presentationDue(capture: frame.timing.capture, at: now) : now
+        let now = CACurrentMediaTime()
+        let candidateDue = schedulesPresentation ? presentationDue(capture: frame.timing.capture, at: now) : now
+        let due = max(candidateDue, scheduled.last?.due ?? candidateDue)
         scheduled.append(Scheduled(frame: frame, due: due, ready: ready))
         let handler = wakeHandler
         let horizon = max(now, consumedThrough)
@@ -222,30 +231,48 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let offset = now - capture
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
             latencySamples.append(offset)
+            let hasEnoughSamples = latencySamples.count >= Self.minWarmupSamples
             let windowEnded = now - latencyWindowSince >= Self.presentationWindow
-            if windowEnded || latencyWarmingUp {
+            if hasEnoughSamples && (windowEnded || latencyWarmingUp) {
                 latencySamples.sort()
-                presentationLatency =
-                    latencySamples[Int(Double(latencySamples.count - 1) * Self.presentationQuantile)] + Self.presentationAllowance
+                let lastIndex = Double(latencySamples.count - 1)
+                let baseOffset = latencySamples[Int(lastIndex * Self.baselineQuantile)]
+                let quantileOffset = latencySamples[Int(lastIndex * Self.presentationQuantile)]
+                targetPresentationLatency =
+                    min(quantileOffset, baseOffset + Self.maxJitterBuffer) + Self.presentationAllowance
             }
-            if windowEnded {
+            if windowEnded && hasEnoughSamples {
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
                 latencyWarmingUp = false
             }
+            if let target = targetPresentationLatency {
+                let elapsed = max(now - lastPresentationUpdate, 0)
+                let maxStep = elapsed > 0 ? min(elapsed * Self.maxSlewRate, Self.maxSlewStep) : 0
+                let delta = target - latency
+                presentationLatency = latency + min(max(delta, -maxStep), maxStep)
+            }
+            lastPresentationUpdate = now
         } else {
             presentationLatency = offset
+            targetPresentationLatency = offset
+            lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
             latencyWarmingUp = true
         }
-        return capture + (presentationLatency ?? offset)
+        let scheduledDue = capture + (presentationLatency ?? offset)
+        return min(scheduledDue, now + Self.maxFrameHold)
     }
 
     private func resetPresentation() {
         scheduled.removeAll()
         presentationLatency = nil
+        targetPresentationLatency = nil
+        lastPresentationUpdate = 0
         latencySamples.removeAll()
+        latencyWindowSince = 0
+        latencyWarmingUp = false
     }
 
     private func dueCount(upTo time: CFTimeInterval) -> Int {
