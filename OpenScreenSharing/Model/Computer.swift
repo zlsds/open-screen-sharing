@@ -203,6 +203,18 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
     }
 }
 
+nonisolated enum RemoteProtocol: String, Codable, Sendable {
+    case vnc
+    case rdp
+
+    var defaultPort: Int {
+        switch self {
+        case .vnc: 5900
+        case .rdp: 3389
+        }
+    }
+}
+
 nonisolated enum SessionQuality: String, Codable, CaseIterable, Identifiable, Sendable {
     case adaptive
     case full

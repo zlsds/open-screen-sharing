@@ -46,8 +46,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         }
     }
 
-    func effectiveConfiguration(for address: ComputerAddress, localSubnets: () -> [IPv4Subnet]? = IPv4Subnet.active) -> Self {
-        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = localSubnets(),
+    func effectiveConfiguration(for address: ComputerAddress) -> Self {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active(),
             !subnets.contains(where: { $0.contains(target) })
         else { return self }
         return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
@@ -71,8 +71,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     var chroma: ChromaSampling { usesCoreDevice ? .yuv420 : .yuv444 }
 }
 
-nonisolated struct IPv4Subnet {
-    // These values are in host byte order, like ComputerAddress.privateIPv4Address.
+private nonisolated struct IPv4Subnet {
     let address: UInt32
     let netmask: UInt32
 
@@ -98,14 +97,14 @@ nonisolated struct IPv4Subnet {
         return subnets
     }
 
-    static func isPhysicalInterface(_ name: String, flags: UInt32) -> Bool {
+    private static func isPhysicalInterface(_ name: String, flags: UInt32) -> Bool {
         let required = UInt32(IFF_UP | IFF_RUNNING)
         let excluded = UInt32(IFF_LOOPBACK | IFF_POINTOPOINT)
         return flags & required == required && flags & excluded == 0
-            && !["utun", "ipsec", "ppp", "ap", "bridge", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
+            && !["ap", "bridge", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
     }
 
-    static func ipv4Value(_ address: UnsafePointer<sockaddr>?, allowsCompactMask: Bool = false) -> UInt32? {
+    private static func ipv4Value(_ address: UnsafePointer<sockaddr>?, allowsCompactMask: Bool = false) -> UInt32? {
         guard let address, address.pointee.sa_family == sa_family_t(AF_INET),
             let offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)
         else { return nil }

@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import Network
 
@@ -99,19 +98,18 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
         if literal.hasPrefix("["), literal.hasSuffix("]") {
             literal = String(literal.dropFirst().dropLast())
         }
-        var ipv4 = in_addr()
-        if inet_pton(AF_INET, literal, &ipv4) != 1 {
-            var ipv6 = in6_addr()
-            guard inet_pton(AF_INET6, literal, &ipv6) == 1 else { return nil }
-            return withUnsafeBytes(of: ipv6) { bytes in
-                guard bytes[..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff,
-                    AddressKind.isPrivateIPv4(bytes[12], bytes[13])
-                else { return nil }
-                return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
-            }
+        let bytes: [UInt8]
+        if let ipv4 = IPv4Address(literal) {
+            bytes = Array(ipv4.rawValue)
+        } else if let ipv6 = IPv6Address(literal) {
+            let raw = Array(ipv6.rawValue)
+            guard raw.count == 16, raw[..<10].allSatisfy({ $0 == 0 }), raw[10] == 0xff, raw[11] == 0xff else { return nil }
+            bytes = Array(raw[12..<16])
+        } else {
+            return nil
         }
-        let address = UInt32(bigEndian: ipv4.s_addr)
-        return AddressKind.isPrivateIPv4(UInt8(address >> 24), UInt8(truncatingIfNeeded: address >> 16)) ? address : nil
+        guard bytes.count == 4, AddressKind.isPrivateIPv4(bytes[0], bytes[1]) else { return nil }
+        return bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
     }
 
     var description: String {
@@ -164,18 +162,6 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
         return labels.allSatisfy { label in
             !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
                 && label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-        }
-    }
-}
-
-nonisolated enum RemoteProtocol: String, Codable, Sendable {
-    case vnc
-    case rdp
-
-    var defaultPort: Int {
-        switch self {
-        case .vnc: 5900
-        case .rdp: 3389
         }
     }
 }

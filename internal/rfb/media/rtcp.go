@@ -3,7 +3,6 @@ package media
 import (
 	"encoding/binary"
 	"math"
-	"math/bits"
 	"slices"
 	"time"
 )
@@ -15,7 +14,7 @@ const (
 	rtcpApplication      = 204
 	maxReportBlocks      = 8
 	senderClockWindow    = 30 * time.Second
-	rateLossWindowSize   = 64
+	maxRateLossGaps      = 64
 	rateLossReorderGrace = 20 * time.Millisecond
 )
 
@@ -194,67 +193,72 @@ type rateFeedback struct {
 	sampleReceived  uint32
 	received        uint32
 	delay           owrdEstimator
-	evictedBurst    uint32
 	sequences       map[uint32]*rateLossWindow
 	videoArrived    bool
 }
 
+type rateLossGap struct {
+	start uint16
+	count uint32
+	at    time.Duration
+}
+
 type rateLossWindow struct {
-	highest    uint16
-	missing    uint64 // Bit n represents highest minus n.
-	gapArrival [rateLossWindowSize]time.Duration
-	evictedRun uint32 // Consecutive missing packets immediately before the window.
+	highest  uint16
+	gaps     []rateLossGap
+	overflow uint32
 }
 
-func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) (evictedBurst uint32) {
-	if !sequenceNewer(sequence, w.highest) {
-		w.missing &^= uint64(1) << (w.highest - sequence)
-		return 0
-	}
-
-	step := int(sequence - w.highest)
-	for offset := rateLossWindowSize - 1; offset >= rateLossWindowSize-min(step, rateLossWindowSize); offset-- {
-		if w.missing&(uint64(1)<<offset) == 0 {
-			w.evictedRun = 0
-		} else {
-			w.evictedRun++
-			evictedBurst = max(evictedBurst, w.evictedRun)
+func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) {
+	if sequenceNewer(sequence, w.highest) {
+		if missed := uint32(sequence-w.highest) - 1; missed > 0 {
+			if len(w.gaps) >= maxRateLossGaps {
+				w.overflow = max(w.overflow, w.gaps[0].count)
+				w.gaps = w.gaps[1:]
+			}
+			w.gaps = append(w.gaps, rateLossGap{start: w.highest + 1, count: missed, at: arrival})
 		}
+		w.highest = sequence
+		return
 	}
-	if step > rateLossWindowSize {
-		// The jump itself may contain missing packets older than the new window.
-		w.evictedRun = uint32(step - rateLossWindowSize)
-		evictedBurst = max(evictedBurst, w.evictedRun)
-	}
-	w.highest = sequence
-	w.missing <<= step
-	for offset := 1; offset < min(step, rateLossWindowSize); offset++ {
-		w.missing |= uint64(1) << offset
-		w.gapArrival[(sequence-uint16(offset))%rateLossWindowSize] = arrival
-	}
-	return evictedBurst
-}
-
-func (w *rateLossWindow) takeBurst(now time.Duration) (burst uint32) {
-	run, previous := w.evictedRun, rateLossWindowSize
-	for pending := w.missing; pending != 0; {
-		offset := rateLossWindowSize - 1 - bits.LeadingZeros64(pending)
-		bit := uint64(1) << offset
-		pending &^= bit
-		if now-w.gapArrival[(w.highest-uint16(offset))%rateLossWindowSize] < rateLossReorderGrace {
+	for i, gap := range w.gaps {
+		offset := uint32(sequence - gap.start)
+		if offset >= gap.count {
 			continue
 		}
-		w.missing &^= bit
-		if offset != previous-1 {
-			run = 0
+		switch {
+		case gap.count == 1:
+			w.gaps = slices.Delete(w.gaps, i, i+1)
+		case offset == 0:
+			w.gaps[i] = rateLossGap{start: gap.start + 1, count: gap.count - 1, at: gap.at}
+		case offset == gap.count-1:
+			w.gaps[i].count--
+		default:
+			w.gaps[i].count = offset
+			if len(w.gaps) < maxRateLossGaps {
+				w.gaps = append(w.gaps, rateLossGap{
+					start: sequence + 1,
+					count: gap.count - offset - 1,
+					at:    gap.at,
+				})
+			}
 		}
-		run++
-		burst = max(burst, run)
-		previous = offset
+		return
 	}
-	if w.missing>>(rateLossWindowSize-1) == 0 {
-		w.evictedRun = 0
+}
+
+func (w *rateLossWindow) takeBurst(now time.Duration) uint32 {
+	burst := w.overflow
+	w.overflow = 0
+	kept := w.gaps[:0]
+	for _, gap := range w.gaps {
+		if now-gap.at < rateLossReorderGrace {
+			kept = append(kept, gap)
+			continue
+		}
+		burst = max(burst, gap.count)
 	}
+	w.gaps = kept
 	return burst
 }
 
@@ -270,7 +274,7 @@ func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, ar
 		}
 		f.sequences[ssrc] = &rateLossWindow{highest: sequence}
 	} else {
-		f.evictedBurst = max(f.evictedBurst, window.record(sequence, elapsed))
+		window.record(sequence, elapsed)
 	}
 	if !f.haveSample || f.sampleTimestamp-timestamp > 0x7ffffffe {
 		f.haveSample = true
@@ -317,8 +321,7 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	clock := int64(now.Sub(f.epoch).Seconds() * 1024)
 	binary.BigEndian.PutUint16(report[24:], uint16(clock))
 	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
-	burstLoss := f.evictedBurst
-	f.evictedBurst = 0
+	var burstLoss uint32
 	for _, window := range f.sequences {
 		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch)))
 	}

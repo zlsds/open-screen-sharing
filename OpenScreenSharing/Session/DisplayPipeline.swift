@@ -122,7 +122,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var consumedThrough: CFTimeInterval = 0
     private var presentationLatency: TimeInterval?
     private var baselineOffset: TimeInterval?
-    private var targetPresentationLatency: TimeInterval?
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
@@ -291,7 +290,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             }
             let peakJitter = max(currentPeakJitter, previousPeakJitter)
             let target = base + peakJitter + Self.presentationAllowance
-            targetPresentationLatency = target
 
             let elapsed = max(now - lastPresentationUpdate, 0)
             let delta = target - latency
@@ -305,7 +303,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         } else {
             presentationLatency = offset + Self.presentationAllowance
             baselineOffset = offset
-            targetPresentationLatency = offset + Self.presentationAllowance
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
@@ -322,7 +319,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         consumedThrough = 0
         presentationLatency = nil
         baselineOffset = nil
-        targetPresentationLatency = nil
         lastPresentationUpdate = 0
         latencySamples.removeAll()
         latencyWindowSince = 0

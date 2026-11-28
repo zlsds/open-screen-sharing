@@ -32,9 +32,8 @@ const (
 	// (26A434 AVConference, _VideoPacketBuffer_GetNextFrame
 	// 0x1c0f30b0c..0x1c0f30b70, __VideoReceiver_DecoderRequestKeyFrame
 	// 0x1c0f51200).
-	keyframeInterval      = 250 * time.Millisecond
-	keyframeMergeInterval = 100 * time.Millisecond
-	receiveTick           = 10 * time.Millisecond
+	keyframeInterval = 250 * time.Millisecond
+	receiveTick      = 10 * time.Millisecond
 	maxDatagram           = 65536
 	readBatchSize         = 16
 
@@ -399,11 +398,14 @@ func (s *Stream) receiveVideo(video *leg) {
 		for index := range max(len(datagrams), 1) {
 			select {
 			case <-s.keyframe:
-				s.requestDecoderKeyframe(video, assembler)
+				if assembler != nil {
+					assembler.requestSync()
+				}
+				s.requestKeyframe(video, true)
 			default:
 			}
 			if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
-				s.requestKeyframe(video, keyframeInterval)
+				s.requestKeyframe(video, false)
 			}
 			if index < len(datagrams) && !datagrams[index].IsEmpty() {
 				s.handleVideoDatagram(video, &assembler, datagrams[index].Bytes(), now)
@@ -419,7 +421,7 @@ func (s *Stream) receiveVideo(video *leg) {
 					s.send(video, s.receiveRTCP)
 				}
 				if assembler.wantsKeyframe() {
-					s.requestKeyframe(video, keyframeInterval)
+					s.requestKeyframe(video, false)
 				}
 				s.access.Lock()
 				if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
@@ -427,7 +429,6 @@ func (s *Stream) receiveVideo(video *leg) {
 				}
 				if !assembler.awaitingSync {
 					s.firstKeyframeRequest = time.Time{}
-					s.lastKeyframeRequest = time.Time{}
 				}
 				s.stats.VideoAccessUnitsReceived = assembler.received
 				s.stats.VideoAccessUnits = assembler.units
@@ -496,7 +497,7 @@ func (s *Stream) applyVideoAnswer(assembler *videoAssembler, applied **Answer, u
 func (s *Stream) handleVideoDatagram(video *leg, assembler **videoAssembler, datagram []byte, now time.Time) {
 	if isRTCP(datagram) {
 		if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
-			s.requestKeyframe(video, keyframeInterval)
+			s.requestKeyframe(video, false)
 		}
 		return
 	}
@@ -550,7 +551,7 @@ func (s *Stream) handleVideoDatagram(video *leg, assembler **videoAssembler, dat
 			}
 		}
 		*assembler = newVideoAssembler(codec, bands, s.config.Offer.options.ImmediatePlayout, s.config.Sink, &video.clock, func() {
-			s.requestKeyframe(video, keyframeInterval)
+			s.requestKeyframe(video, false)
 		})
 		if answer != nil && answer.SSRC != 0 {
 			(*assembler).expectAnswer(answer)
@@ -559,22 +560,12 @@ func (s *Stream) handleVideoDatagram(video *leg, assembler **videoAssembler, dat
 	(*assembler).push(packet, datagram[:len(datagram)-authTagLength], now.UnixNano())
 }
 
-func (s *Stream) requestDecoderKeyframe(video *leg, assembler *videoAssembler) {
-	interval := time.Duration(0)
-	if assembler != nil && assembler.awaitingSync {
-		interval = keyframeMergeInterval
-	}
-	if s.requestKeyframe(video, interval) && assembler != nil {
-		assembler.requestSync()
-	}
-}
-
-func (s *Stream) requestKeyframe(video *leg, interval time.Duration) bool {
+func (s *Stream) requestKeyframe(video *leg, immediate bool) {
 	s.access.Lock()
 	now := time.Now()
-	if interval > 0 && !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < interval {
+	if !immediate && !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < keyframeInterval {
 		s.access.Unlock()
-		return false
+		return
 	}
 	if s.firstKeyframeRequest.IsZero() {
 		s.firstKeyframeRequest = now
@@ -584,7 +575,6 @@ func (s *Stream) requestKeyframe(video *leg, interval time.Duration) bool {
 	s.receiveRTCP = appendKeyframeRequest(s.receiveRTCP[:0], video.localSSRC, video.sources, now)
 	s.access.Unlock()
 	s.send(video, s.receiveRTCP)
-	return true
 }
 
 func (s *Stream) handleReports(target *leg, datagram []byte, now time.Time) bool {
