@@ -122,6 +122,7 @@ final class SessionController: Identifiable {
     private(set) var usesHighPerformance: Bool
     private(set) var quality: SessionQuality = .adaptive
     private var networkConfiguration = NetworkConfiguration()
+    private var sessionNetworkConfiguration: NetworkConfiguration?
     private(set) var clipboardSharing = true
     fileprivate(set) var info: SessionInfo
     @PerceptionIgnored private var keyboardSources: [MacInputSource] = []
@@ -571,11 +572,13 @@ final class SessionController: Identifiable {
     ) {
         activeAddress = endpoint.address
         networkConfiguration = endpoint.networkConfiguration
+        let effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress)
+        sessionNetworkConfiguration = effectiveNetwork
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
         pipeline.setExpectsVideo(usesHighPerformance)
-        pipeline.setSchedulesPresentation(networkConfiguration.schedulesPresentation, quality: networkConfiguration.quality)
+        pipeline.setSchedulesPresentation(effectiveNetwork.schedulesPresentation, quality: effectiveNetwork.quality)
         let configuration = SessionConfiguration(
             address: activeAddress,
             remoteProtocol: route.remoteProtocol,
@@ -592,7 +595,7 @@ final class SessionController: Identifiable {
             sendsAudio: sendsAudio,
             updateRate: screenRefreshRate,
             awaitsVirtualDisplay: wantsVirtualDisplay,
-            networkConfiguration: networkConfiguration,
+            networkConfiguration: effectiveNetwork,
             keepsAlive: keepsAlive,
             disablesUDP: disablesUDP,
             cacheName: computerID?.uuidString ?? ""
@@ -692,6 +695,7 @@ final class SessionController: Identifiable {
         pipeline.holdPicture()
         session?.abort()
         session = nil
+        sessionNetworkConfiguration = nil
         sink = nil
         virtualDisplayRequests.reset(sender: nil)
         awaitsVirtualDisplay = false
@@ -1469,7 +1473,8 @@ final class SessionController: Identifiable {
     }
 
     var networkSupportsHDR: Bool {
-        networkConfiguration.chroma.pixelFormats(available: DecoderCapabilities.current.pixelFormats) & (1 << 5) != 0
+        let network = sessionNetworkConfiguration ?? networkConfiguration
+        return network.chroma.pixelFormats(available: DecoderCapabilities.current.pixelFormats) & (1 << 5) != 0
     }
 
     var canUseHDR: Bool {

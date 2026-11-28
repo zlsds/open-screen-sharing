@@ -1,3 +1,5 @@
+import Darwin
+
 nonisolated enum NetworkQuality: String, Codable, Sendable {
     case localNetwork
     /// The mode-5 reply sets 6 Mbit/s maximum and 0.333 minimum (observed on iPad17,1, iPadOS 27.2 24B5099f).
@@ -44,6 +46,13 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         }
     }
 
+    func effectiveConfiguration(for address: ComputerAddress, localSubnets: () -> [IPv4Subnet]? = IPv4Subnet.active) -> Self {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = localSubnets(),
+            !subnets.contains(where: { $0.contains(target) })
+        else { return self }
+        return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
+    }
+
     var usesCoreDevice: Bool { quality == .internet && !internetHighDefinition }
 
     var bands: Int { quality == .localNetwork ? 4 : 1 }
@@ -60,4 +69,52 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     /// Mode 5 negotiated 4:2:0 (observed on iPad17,1, iPadOS 27.2 24B5099f).
     var chroma: ChromaSampling { usesCoreDevice ? .yuv420 : .yuv444 }
+}
+
+nonisolated struct IPv4Subnet {
+    // These values are in host byte order, like ComputerAddress.privateIPv4Address.
+    let address: UInt32
+    let netmask: UInt32
+
+    func contains(_ target: UInt32) -> Bool {
+        address & netmask == target & netmask
+    }
+
+    static func active() -> [Self]? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return nil }
+        defer { freeifaddrs(head) }
+
+        var subnets: [Self] = []
+        var current = head
+        while let entry = current?.pointee {
+            current = entry.ifa_next
+            guard let name = entry.ifa_name, isPhysicalInterface(String(cString: name), flags: entry.ifa_flags),
+                let address = ipv4Value(entry.ifa_addr), let netmask = ipv4Value(entry.ifa_netmask, allowsCompactMask: true),
+                netmask != 0
+            else { continue }
+            subnets.append(Self(address: address, netmask: netmask))
+        }
+        return subnets
+    }
+
+    static func isPhysicalInterface(_ name: String, flags: UInt32) -> Bool {
+        let required = UInt32(IFF_UP | IFF_RUNNING)
+        let excluded = UInt32(IFF_LOOPBACK | IFF_POINTOPOINT)
+        return flags & required == required && flags & excluded == 0
+            && !["utun", "ipsec", "ppp", "ap", "bridge", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
+    }
+
+    static func ipv4Value(_ address: UnsafePointer<sockaddr>?, allowsCompactMask: Bool = false) -> UInt32? {
+        guard let address, address.pointee.sa_family == sa_family_t(AF_INET),
+            let offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)
+        else { return nil }
+        // Darwin can omit the trailing zero bytes of a netmask from sa_len.
+        let width = MemoryLayout<in_addr>.size
+        let count = min(Int(address.pointee.sa_len) - offset, width)
+        guard count > 0, allowsCompactMask || count == width else { return nil }
+        let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(address).advanced(by: offset), count: count)
+        let value = bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return value << ((width - count) * 8)
+    }
 }

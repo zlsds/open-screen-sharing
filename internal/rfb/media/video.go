@@ -140,6 +140,10 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 		clear(a.depacketizers)
 		clear(a.lastSeen)
 		a.timestamps = timestampExtender{}
+		a.frameID = 0
+		a.frameTimestamp = 0
+		a.frameSteps = a.frameSteps[:0]
+		a.framePeriod = 0
 		a.formatPending = true
 		a.flush(math.MaxInt64)
 		a.anchored = false
@@ -232,7 +236,7 @@ func (a *videoAssembler) giveUpAt(timestamp uint32, since int64, newer bool) int
 		limit = since + int64(maxSingleBandReorderWait)
 	}
 	switch {
-	case a.anchored:
+	case a.anchored && !a.immediate:
 		return min(max(a.due(timestamp)+int64(displayAllowance), floor), limit)
 	case newer:
 		return floor

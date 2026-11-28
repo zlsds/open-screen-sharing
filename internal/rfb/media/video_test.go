@@ -23,6 +23,29 @@ func TestGiveUpAtSingleBandVsMultiBand(t *testing.T) {
 	if got, want := single.giveUpAt(0, since, false), since+int64(maxReorderWait); got != want {
 		t.Fatalf("1-band stalled giveUpAt = %v, want %v", time.Duration(got-since), maxReorderWait)
 	}
+
+	// Under immediate playout, a stale high anchor must not delay single-band loss recovery.
+	single.anchored = true
+	single.anchorAt = since + int64(80*time.Millisecond)
+	single.anchorTimestamp = 0
+	if got, want := single.giveUpAt(0, since, true), since+int64(newerSingleBandReorderWait); got != want {
+		t.Fatalf("1-band immediate anchored giveUpAt = %v, want %v", time.Duration(got-since), newerSingleBandReorderWait)
+	}
+}
+
+func TestExpectAnswerResetsFramePeriodState(t *testing.T) {
+	a := newVideoAssembler(CodecHEVC, 1, true, nil, &senderClock{}, func() {})
+	a.expectAnswer(&Answer{SSRC: 100, Width: 1920, Height: 1080})
+	a.frameID = 42
+	a.frameTimestamp = 90000
+	a.frameSteps = []int64{400, 400}
+	a.framePeriod = 400
+
+	a.expectAnswer(&Answer{SSRC: 200, Width: 2560, Height: 1440})
+	if a.frameID != 0 || a.frameTimestamp != 0 || len(a.frameSteps) != 0 || a.framePeriod != 0 {
+		t.Fatalf("expected frame cadence state reset, got id=%d ts=%d steps=%v period=%d",
+			a.frameID, a.frameTimestamp, a.frameSteps, a.framePeriod)
+	}
 }
 
 func TestBaselineShiftDecontaminatesPeakJitter(t *testing.T) {

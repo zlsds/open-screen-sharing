@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 
@@ -64,15 +65,17 @@ nonisolated enum AddressKind: String, Codable, Hashable, Sendable {
         if bytes[0] == 100, (bytes[1] & 0xc0) == 64 {
             return .tailscale
         }
-        if bytes[0] == 10
-            || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16)
-            || (bytes[0] == 192 && bytes[1] == 168)
+        if isPrivateIPv4(bytes[0], bytes[1])
             || bytes[0] == 127
             || (bytes[0] == 169 && bytes[1] == 254)
         {
             return .privateNetwork
         }
         return .publicNetwork
+    }
+
+    fileprivate static func isPrivateIPv4(_ first: UInt8, _ second: UInt8) -> Bool {
+        first == 10 || (first == 172 && (second & 0xf0) == 16) || (first == 192 && second == 168)
     }
 }
 
@@ -89,6 +92,26 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
 
     var kind: AddressKind {
         AddressKind(host: host)
+    }
+
+    var privateIPv4Address: UInt32? {
+        var literal = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if literal.hasPrefix("["), literal.hasSuffix("]") {
+            literal = String(literal.dropFirst().dropLast())
+        }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, literal, &ipv4) != 1 {
+            var ipv6 = in6_addr()
+            guard inet_pton(AF_INET6, literal, &ipv6) == 1 else { return nil }
+            return withUnsafeBytes(of: ipv6) { bytes in
+                guard bytes[..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff,
+                    AddressKind.isPrivateIPv4(bytes[12], bytes[13])
+                else { return nil }
+                return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
+            }
+        }
+        let address = UInt32(bigEndian: ipv4.s_addr)
+        return AddressKind.isPrivateIPv4(UInt8(address >> 24), UInt8(truncatingIfNeeded: address >> 16)) ? address : nil
     }
 
     var description: String {
@@ -141,6 +164,18 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
         return labels.allSatisfy { label in
             !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
                 && label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        }
+    }
+}
+
+nonisolated enum RemoteProtocol: String, Codable, Sendable {
+    case vnc
+    case rdp
+
+    var defaultPort: Int {
+        switch self {
+        case .vnc: 5900
+        case .rdp: 3389
         }
     }
 }

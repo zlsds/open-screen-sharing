@@ -319,6 +319,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     private func resetPresentation() {
         scheduled.removeAll()
+        consumedThrough = 0
         presentationLatency = nil
         baselineOffset = nil
         targetPresentationLatency = nil
@@ -348,13 +349,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let pending = dueCount(upTo: time)
         lock.unlock()
         guard pending > 0 else { return false }
-        var promoted: [(Scheduled, Int)] = []
+        var promoted: [(Scheduled, Int, Int)] = []
         update {
             let count = dueCount(upTo: time)
             guard count > 0 else { return }
             for item in scheduled.prefix(count) {
                 pictureGeneration &+= 1
-                promoted.append((item, pictureGeneration))
+                promoted.append((item, pictureGeneration, presentationEpoch))
             }
             let frame = scheduled[count - 1].frame
             scheduled.removeFirst(count)
@@ -362,7 +363,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             strips = frame.strips.map { Optional($0) }
             canvasHeight = frame.canvasHeight
         }
-        for (item, picture) in promoted {
+        for (item, picture, epoch) in promoted {
+            guard isCurrentPresentation(epoch: epoch) else { break }
             item.ready(picture)
         }
         return !promoted.isEmpty
