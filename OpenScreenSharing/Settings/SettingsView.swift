@@ -86,12 +86,31 @@ private struct ControlSettingsView: View {
                     }
                 }
                 #if os(iOS)
-                Section("Behavior") {
+                Section {
                     Toggle(isOn: Binding(get: { settings.pinchZooms }, set: { settings.pinchZooms = $0 })) {
                         Label("Pinch to Zoom", systemImage: "arrow.up.left.and.down.right.magnifyingglass")
                     }
+                    Toggle(isOn: Binding(get: { settings.autoShowKeyboard }, set: { settings.autoShowKeyboard = $0 })) {
+                        Label("Auto-Show Keyboard", systemImage: "keyboard")
+                    }
+                } header: {
+                    Text("Behavior")
+                } footer: {
+                    Text("Automatically opens the on-screen keyboard when tapping a text field.")
                 }
                 #endif
+                if BiometricUnlock.canAuthenticate {
+                    let biometry = BiometricUnlock.biometryKind
+                    Section {
+                        Toggle(isOn: Binding(get: { settings.biometricUnlock }, set: { settings.biometricUnlock = $0 })) {
+                            Label(String(localized: biometry.settingTitle), systemImage: biometry.systemImage)
+                        }
+                    } header: {
+                        Text("Unlock")
+                    } footer: {
+                        Text("Shows an unlock prompt on the Mac lock screen.")
+                    }
+                }
             }
             #if os(macOS)
             .formStyle(.grouped)

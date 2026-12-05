@@ -65,6 +65,7 @@ final class KeyInputProxy: UIView, UITextInput {
         accessibilityLabel = String(localized: "Keyboard Input for Mac")
         accessibilityTraits = .allowsDirectInteraction
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(hardwareKeyboardDidConnect), name: .GCKeyboardDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(hardwareKeyboardDidDisconnect), name: .GCKeyboardDidDisconnect, object: nil)
     }
 
@@ -125,6 +126,11 @@ final class KeyInputProxy: UIView, UITextInput {
             updateKeyboardType()
         }
         isOnScreenKeyboardUp = isUp
+    }
+
+    @objc private func hardwareKeyboardDidConnect() {
+        controller?.setUsesHardwareKeyboard(true)
+        updateKeyboardType()
     }
 
     @objc private func hardwareKeyboardDidDisconnect() {

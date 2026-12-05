@@ -5,6 +5,7 @@ import ImageIO
 import Perception
 import SwiftUI
 #if os(iOS)
+import GameController
 import UIKit
 #else
 import AppKit
@@ -127,7 +128,8 @@ final class SessionController: Identifiable {
     fileprivate(set) var info: SessionInfo
     @PerceptionIgnored private var keyboardSources: [MacInputSource] = []
     @PerceptionIgnored private var keyboardSourceID: String?
-    @PerceptionIgnored private var secureInput = false
+    private(set) var secureInput = false
+    private(set) var currentCursorKind: StandardCursor?
     private(set) var imageSize: CGSize = .zero
     private(set) var picture = ScreenPicture.none
     private(set) var isVideo = false
@@ -156,7 +158,11 @@ final class SessionController: Identifiable {
     }
     var isSystemPointerOverPicture = false
     private(set) var isKeyboardVisible = false
+    #if os(iOS)
+    private(set) var usesHardwareKeyboard = GCKeyboard.coalesced != nil
+    #else
     private(set) var usesHardwareKeyboard = false
+    #endif
     var stickyModifiers: Set<ModifierKey> = []
     private(set) var lockedModifiers: Set<ModifierKey> = []
     private(set) var pressedModifiers: Set<ModifierKey> = []
@@ -168,6 +174,14 @@ final class SessionController: Identifiable {
     var isShowingResolution = false
     var isCustomizingToolbar = false
     var isEditingQuickInputs = false
+    var isPromptingUnlockPassword = false
+    private(set) var isUnlockingWithBiometrics = false
+    private var hasKeychainUnlockPassword = false
+    private var hasStoredAccountPassword = false
+    private var isUnlockBannerDismissed = false
+    private var connectedRecently = false
+    private var detectedLockScreenOnConnect = false
+    @PerceptionIgnored private var connectBannerWindowTask: Task<Void, Never>?
     let debugInfo = DebugInfoMonitor()
     @PerceptionIgnored private var transfers: [FileTransfer] = [] {
         didSet { updateTransferTask() }
@@ -177,7 +191,16 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var syncedClipboardChangeCount = ClipboardAccess.changeCount
     @PerceptionIgnored private var reportedClipboardNotRestored = false
     @PerceptionIgnored private var readingClipboard = false
+    @PerceptionIgnored private var isWritingClipboard = false
     @PerceptionIgnored private var decidedClipboardSharing = false
+    #if os(iOS)
+    @PerceptionIgnored nonisolated(unsafe) private var pasteboardObserver: (any NSObjectProtocol)?
+    @PerceptionIgnored private var pasteboardSyncTask: Task<Void, Never>?
+    @PerceptionIgnored private var autoKeyboardWindowTask: Task<Void, Never>?
+    @PerceptionIgnored private var autoKeyboardPendingTapPoint: CGPoint?
+    @PerceptionIgnored private var lastTapViewPoint: CGPoint?
+    @PerceptionIgnored private var keyboardManualDismiss: (time: TimeInterval, point: CGPoint?)?
+    #endif
 
     let pipeline = DisplayPipeline()
     #if os(iOS)
@@ -226,6 +249,8 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var keyboardType = MacKeyboardType.ansi
     @PerceptionIgnored private(set) var pointerPosition = CGPoint.zero
     @PerceptionIgnored private(set) var pointerButtons: PointerButtons = []
+    @PerceptionIgnored private var pendingInput: PendingInput?
+    @PerceptionIgnored private var inputFlushWorkItem: DispatchWorkItem?
     @PerceptionIgnored private var clickCount = 0
     @PerceptionIgnored private var lastPress: (buttons: PointerButtons, position: CGPoint, time: TimeInterval)?
     @PerceptionIgnored private var pointerModifiers: Set<ModifierKey> = []
@@ -293,7 +318,15 @@ final class SessionController: Identifiable {
         usesHighPerformance = route.remoteProtocol == .vnc && route.usesHighPerformance
         windowSize = route.computerID.flatMap { store.stored($0) }?.memory.windowSize
         virtualDisplayRequests.onIdle = { [weak self] in self?.virtualDisplayDidSettle() }
-        #if os(macOS)
+        #if os(iOS)
+        pasteboardObserver = NotificationCenter.default.addObserver(
+            forName: UIPasteboard.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pasteboardDidChange()
+            }
+        }
+        #else
         let workspace = NSWorkspace.shared.notificationCenter
         for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
             screenSleepObservers.append(
@@ -315,6 +348,9 @@ final class SessionController: Identifiable {
     }
 
     deinit {
+        #if os(iOS)
+        if let pasteboardObserver { NotificationCenter.default.removeObserver(pasteboardObserver) }
+        #endif
         for observer in screenSleepObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -334,6 +370,7 @@ final class SessionController: Identifiable {
             decidedClipboardSharing = true
             clipboardSharing = clipboardSharing && ClipboardAccess.shared.allowsReading
         }
+        refreshUnlockPasswordState()
         networkConfiguration = stored?.networkConfiguration ?? NetworkConfiguration()
         let username = route.username ?? stored?.username ?? ""
         let savedPassword = stored.flatMap { $0.username == username ? $0.password : nil }
@@ -508,6 +545,7 @@ final class SessionController: Identifiable {
             passwordUpdate = .keep
         }
         saveKeyboardSources()
+        refreshUnlockPasswordState()
     }
 
     private func save(_ body: (ComputerStore) throws -> Void) {
@@ -680,6 +718,7 @@ final class SessionController: Identifiable {
     }
 
     private func teardown() {
+        flushPendingInput()
         captureThumbnail()
         assistCursorShown = false
         isScrollGliding = false
@@ -687,6 +726,20 @@ final class SessionController: Identifiable {
         reconnectTask = nil
         probeTask?.cancel()
         probeTask = nil
+        connectBannerWindowTask?.cancel()
+        connectBannerWindowTask = nil
+        connectedRecently = false
+        detectedLockScreenOnConnect = false
+        isUnlockBannerDismissed = false
+        secureInput = false
+        currentCursorKind = nil
+        #if os(iOS)
+        pasteboardSyncTask?.cancel()
+        pasteboardSyncTask = nil
+        autoKeyboardWindowTask?.cancel()
+        autoKeyboardWindowTask = nil
+        autoKeyboardPendingTapPoint = nil
+        #endif
         restartsHighPerformanceOnReturn = false
         microphoneFormat = nil
         updateMicrophone()
@@ -725,6 +778,11 @@ final class SessionController: Identifiable {
         sink?.setSceneInBackground(true)
         updateRemoteWakefulness()
         #if os(iOS)
+        pasteboardSyncTask?.cancel()
+        pasteboardSyncTask = nil
+        autoKeyboardWindowTask?.cancel()
+        autoKeyboardWindowTask = nil
+        autoKeyboardPendingTapPoint = nil
         screen?.backgroundStateDidChange()
         #endif
         if phase == .connected {
@@ -734,6 +792,7 @@ final class SessionController: Identifiable {
     }
 
     func sceneDidBecomeActive() {
+        BiometricUnlock.refreshCapabilities()
         guard sceneInBackground else {
             sendChangedClipboard()
             return
@@ -886,6 +945,7 @@ final class SessionController: Identifiable {
             if !sendsClipboard {
                 session?.setClipboardSharing(clipboardSharing)
             }
+            startConnectLockScreenWindow()
             if hdrEnabled {
                 session?.setHDR(true)
             }
@@ -991,6 +1051,7 @@ final class SessionController: Identifiable {
     }
 
     fileprivate func handle(mode: SessionMode) {
+        flushPendingInput()
         self.mode = mode
         if mode == .observe {
             releaseAllKeys()
@@ -1033,17 +1094,31 @@ final class SessionController: Identifiable {
     }
 
     fileprivate func handle(clipboard content: ClipboardContent) {
-        guard content != lastRemoteClipboard else { return }
-        lastRemoteClipboard = content
         guard !content.isEmpty else { return }
+        if content == lastRemoteClipboard, ClipboardAccess.changeCount == syncedClipboardChangeCount {
+            return
+        }
+        lastRemoteClipboard = content
+        isWritingClipboard = true
         ClipboardAccess.shared.write(content)
         syncedClipboardChangeCount = ClipboardAccess.changeCount
+        isWritingClipboard = false
+    }
+
+    fileprivate func handle(cursorKind kind: StandardCursor?) {
+        let previous = currentCursorKind
+        currentCursorKind = kind
+        #if os(iOS)
+        if (kind == .iBeam || kind == .verticalIBeam), previous != kind, let tapPoint = autoKeyboardPendingTapPoint {
+            triggerAutoKeyboardIfAllowed(at: tapPoint)
+        }
+        #endif
     }
 
     fileprivate func handle(cursorMovedTo point: CGPoint) {
         if isControlling, CACurrentMediaTime() - lastPointerMoveTime < 0.3 { return }
         pointerPosition = point
-        pipeline.setCursorPosition(pointerPosition, visible: remotePointerVisible)
+        updateCursorAfterMotion()
     }
 
     fileprivate func handle(keyboardSource source: String?, secureInput: Bool) {
@@ -1052,7 +1127,21 @@ final class SessionController: Identifiable {
             previousKeyboardSource = current
         }
         keyboardSourceID = source
+        let wasSecureInput = self.secureInput
         self.secureInput = secureInput
+        if secureInput {
+            if connectedRecently {
+                detectedLockScreenOnConnect = true
+            }
+        } else {
+            isUnlockBannerDismissed = false
+            detectedLockScreenOnConnect = false
+        }
+        #if os(iOS)
+        if secureInput, !wasSecureInput, let tapPoint = autoKeyboardPendingTapPoint {
+            triggerAutoKeyboardIfAllowed(at: tapPoint)
+        }
+        #endif
         rememberKeyboardSource(source)
         guard let source, let request = keyboardSourceRequest else { return }
         switch request.step {
@@ -1137,6 +1226,7 @@ final class SessionController: Identifiable {
 
     func dropEntered(names: [String]) {
         guard canTransferFiles else { return }
+        flushPendingInput()
         if capabilities.contains(.dragToRemote), isControlling, let id = try? session?.startDrop(names: names) {
             dragID = id
             dropTarget = .pointer
@@ -1156,6 +1246,7 @@ final class SessionController: Identifiable {
     func dropExited() {
         dropTarget = nil
         guard let dragID else { return }
+        flushPendingInput()
         self.dragID = nil
         session?.cancelDrag(dragID)
         release(.primary)
@@ -1293,8 +1384,9 @@ final class SessionController: Identifiable {
         // UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3, sub_100012544 0x100012644..0x10001266c,
         // sub_100022378 0x100022434..0x100022448).
         if !remoteDragActive, holdsPointer {
+            flushPendingInput()
             holdsPointer = false
-            if isControlling { sendPointer(buttons: pointerButtons) }
+            if isControlling { sendPointer(at: pointerPosition, buttons: pointerButtons) }
         }
         guard remoteDragActive, capabilities.contains(.dragFromRemote), isControlling, pointerButtons.contains(.primary) else {
             remoteDragOffer = nil
@@ -1314,6 +1406,7 @@ final class SessionController: Identifiable {
     // (ScreensharingAgent 756.36.5.2, macOS 27.0.1 26A434, UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3,
     // sub_100022890 0x100022924..0x100022b94); a button released before that drops the items where the pointer is.
     func cancelRemoteDrag() {
+        flushPendingInput()
         guard remoteDragActive, let session else {
             release(.primary)
             return
@@ -1459,6 +1552,7 @@ final class SessionController: Identifiable {
     }
 
     func selectDisplay(_ selection: DisplaySelection) {
+        flushPendingInput()
         displaySelection = selection
         chosenDisplay = selection
         session?.selectDisplay(selection)
@@ -1683,18 +1777,8 @@ final class SessionController: Identifiable {
     }
 
     func sendClipboardToMac() {
-        let content = ClipboardAccess.readClipboard().content
-        guard !content.isEmpty else { return }
-        sendClipboard(content)
-    }
-
-    @discardableResult
-    func sendChangedClipboard(completion: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        guard !readingClipboard else { return }
         let changeCount = ClipboardAccess.changeCount
-        guard clipboardSharing, phase == .connected, capabilities.contains(.clipboard), !readingClipboard,
-            changeCount != syncedClipboardChangeCount
-        else { return false }
-        syncedClipboardChangeCount = changeCount
         readingClipboard = true
         Task {
             let (content, explanation) = await ClipboardAccess.shared.read()
@@ -1702,17 +1786,73 @@ final class SessionController: Identifiable {
             if let explanation {
                 alert = explanation
             }
-            completion(!content.isEmpty && phase == .connected && sendClipboard(content, changeCount: changeCount))
+            guard !content.isEmpty, phase == .connected else { return }
+            sendClipboard(content, changeCount: changeCount)
+        }
+    }
+
+    #if os(iOS)
+    private func pasteboardDidChange() {
+        guard !isWritingClipboard, !sceneInBackground, phase == .connected, clipboardSharing, capabilities.contains(.clipboard) else { return }
+        guard ClipboardAccess.changeCount != syncedClipboardChangeCount else { return }
+        pasteboardSyncTask?.cancel()
+        pasteboardSyncTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 0.15)
+            guard !Task.isCancelled, let self, !self.sceneInBackground, self.phase == .connected, self.clipboardSharing else { return }
+            self.sendChangedClipboard()
+        }
+    }
+    #endif
+
+    @discardableResult
+    func sendChangedClipboard(completion: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        let changeCount = ClipboardAccess.changeCount
+        guard clipboardSharing, phase == .connected, capabilities.contains(.clipboard), !readingClipboard,
+            changeCount != syncedClipboardChangeCount
+        else { return false }
+        readingClipboard = true
+        Task {
+            let (content, explanation) = await ClipboardAccess.shared.read()
+            readingClipboard = false
+            if let explanation {
+                alert = explanation
+            }
+            let sent = !content.isEmpty && phase == .connected && sendClipboard(content, changeCount: changeCount)
+            completion(sent)
+            if sent, ClipboardAccess.changeCount != syncedClipboardChangeCount {
+                sendChangedClipboard()
+            }
         }
         return true
     }
 
     func pasteFromDevice() {
         guard isControlling else { return }
+        flushPendingInput()
         commandTapPending = false
-        let content = ClipboardAccess.readClipboard().content
-        guard !content.isEmpty, sendClipboard(content, pasting: true) else { return }
+        let changeCount = ClipboardAccess.changeCount
+        let content = ClipboardAccess.shared.readDirect()
+        guard !content.isEmpty, sendClipboard(content, changeCount: changeCount, pasting: true) else { return }
         textCursorMayHaveMoved()
+    }
+
+    func pasteFromDeviceAsync() {
+        guard isControlling, !readingClipboard else { return }
+        let changeCount = ClipboardAccess.changeCount
+        readingClipboard = true
+        Task {
+            let (content, explanation) = await ClipboardAccess.shared.read()
+            readingClipboard = false
+            if let explanation {
+                alert = explanation
+            }
+            guard isControlling, !content.isEmpty else { return }
+            flushPendingInput()
+            commandTapPending = false
+            if sendClipboard(content, changeCount: changeCount, pasting: true) {
+                textCursorMayHaveMoved()
+            }
+        }
     }
 
     @discardableResult
@@ -1761,6 +1901,17 @@ final class SessionController: Identifiable {
 
     func setKeyboardVisible(_ visible: Bool) {
         #if os(iOS)
+        if !visible {
+            autoKeyboardWindowTask?.cancel()
+            autoKeyboardWindowTask = nil
+            autoKeyboardPendingTapPoint = nil
+            if isKeyboardVisible {
+                let point = touchesNatively
+                    ? (lastTapViewPoint ?? screen?.viewPoint(for: pointerPosition))
+                    : (screen?.viewPoint(for: pointerPosition) ?? lastTapViewPoint)
+                keyboardManualDismiss = (ProcessInfo.processInfo.systemUptime, point)
+            }
+        }
         screen?.setKeyboardVisible(visible)
         #endif
     }
@@ -1770,7 +1921,193 @@ final class SessionController: Identifiable {
     }
 
     func keyboardVisibilityDidChange(_ visible: Bool) {
+        #if os(iOS)
+        if !visible, isKeyboardVisible {
+            let now = ProcessInfo.processInfo.systemUptime
+            if keyboardManualDismiss == nil || now - (keyboardManualDismiss?.time ?? 0) > 0.2 {
+                let point = touchesNatively
+                    ? (lastTapViewPoint ?? screen?.viewPoint(for: pointerPosition))
+                    : (screen?.viewPoint(for: pointerPosition) ?? lastTapViewPoint)
+                keyboardManualDismiss = (now, point)
+            }
+        } else if visible {
+            keyboardManualDismiss = nil
+            autoKeyboardWindowTask?.cancel()
+            autoKeyboardWindowTask = nil
+            autoKeyboardPendingTapPoint = nil
+        }
+        #endif
         isKeyboardVisible = visible
+    }
+
+    #if os(iOS)
+    func handleTrackpadPrimaryTap(at viewPoint: CGPoint) {
+        lastTapViewPoint = viewPoint
+        guard canAutoShowKeyboard(at: viewPoint) else { return }
+        if currentCursorKind == .iBeam || currentCursorKind == .verticalIBeam {
+            setKeyboardVisible(true)
+        } else {
+            beginAutoKeyboardObservationWindow(at: viewPoint)
+        }
+    }
+
+    func handleNativeTouchTap(at viewPoint: CGPoint) {
+        lastTapViewPoint = viewPoint
+        guard canAutoShowKeyboard(at: viewPoint) else { return }
+        if currentCursorKind == .iBeam || currentCursorKind == .verticalIBeam {
+            setKeyboardVisible(true)
+        } else {
+            beginAutoKeyboardObservationWindow(at: viewPoint)
+        }
+    }
+
+    private func canAutoShowKeyboard(at viewPoint: CGPoint) -> Bool {
+        guard AppSettings.shared.autoShowKeyboard,
+            isControlling,
+            !usesHardwareKeyboard,
+            !isKeyboardVisible,
+            !sceneInBackground
+        else { return false }
+        if let dismiss = keyboardManualDismiss {
+            let elapsed = ProcessInfo.processInfo.systemUptime - dismiss.time
+            if elapsed < 1.5 {
+                if let dismissPoint = dismiss.point {
+                    if hypot(viewPoint.x - dismissPoint.x, viewPoint.y - dismissPoint.y) <= 36 {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                keyboardManualDismiss = nil
+            }
+        }
+        return true
+    }
+
+    private func beginAutoKeyboardObservationWindow(at viewPoint: CGPoint) {
+        autoKeyboardWindowTask?.cancel()
+        autoKeyboardPendingTapPoint = viewPoint
+        autoKeyboardWindowTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 0.22)
+            guard !Task.isCancelled, let self else { return }
+            self.autoKeyboardPendingTapPoint = nil
+            self.autoKeyboardWindowTask = nil
+        }
+    }
+
+    private func triggerAutoKeyboardIfAllowed(at viewPoint: CGPoint) {
+        autoKeyboardWindowTask?.cancel()
+        autoKeyboardWindowTask = nil
+        autoKeyboardPendingTapPoint = nil
+        guard canAutoShowKeyboard(at: viewPoint) else { return }
+        setKeyboardVisible(true)
+    }
+    #endif
+
+    var hasUnlockPassword: Bool {
+        if let account = credentials?.account, !account.password.isEmpty {
+            return true
+        }
+        return hasStoredAccountPassword || hasKeychainUnlockPassword
+    }
+
+    var canUnlockWithBiometrics: Bool {
+        phase == .connected && isControlling && info.platform == .mac && secureInput && BiometricUnlock.canAuthenticate
+    }
+
+    var showsBiometricUnlockBanner: Bool {
+        AppSettings.shared.biometricUnlock
+            && canUnlockWithBiometrics
+            && !isUnlockBannerDismissed
+            && (connectedRecently || detectedLockScreenOnConnect)
+    }
+
+    func dismissUnlockBanner() {
+        isUnlockBannerDismissed = true
+    }
+
+    private func refreshUnlockPasswordState() {
+        hasStoredAccountPassword = computerID.flatMap { store.stored($0)?.password }.map { !$0.isEmpty } ?? false
+        hasKeychainUnlockPassword = computerID.map { BiometricUnlock.hasSavedUnlockPassword(for: $0) } ?? false
+    }
+
+    private func startConnectLockScreenWindow() {
+        connectBannerWindowTask?.cancel()
+        isUnlockBannerDismissed = false
+        connectedRecently = true
+        detectedLockScreenOnConnect = secureInput
+        connectBannerWindowTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 5)
+            guard !Task.isCancelled, let self else { return }
+            self.connectedRecently = false
+            self.connectBannerWindowTask = nil
+        }
+    }
+
+    private func resolvedUnlockPassword() -> String? {
+        if let account = credentials?.account, !account.password.isEmpty {
+            return account.password
+        }
+        if let computerID, let stored = store.stored(computerID), let password = stored.password, !password.isEmpty {
+            return password
+        }
+        if let computerID, let password = BiometricUnlock.savedUnlockPassword(for: computerID), !password.isEmpty {
+            return password
+        }
+        return nil
+    }
+
+    func unlockMacWithBiometrics() {
+        guard canUnlockWithBiometrics, !isUnlockingWithBiometrics else { return }
+        guard hasUnlockPassword else {
+            isPromptingUnlockPassword = true
+            return
+        }
+        isUnlockingWithBiometrics = true
+        let targetSession = session
+        let reason = String(localized: "Unlock “\(title)”")
+        Task {
+            defer { isUnlockingWithBiometrics = false }
+            let authenticated = await BiometricUnlock.authenticate(reason: reason)
+            guard authenticated, let password = resolvedUnlockPassword() else { return }
+            sendUnlockPassword(password, expectedSession: targetSession)
+        }
+    }
+
+    func submitUnlockPassword(_ password: String, remember: Bool) {
+        isPromptingUnlockPassword = false
+        guard !password.isEmpty else { return }
+        if remember, let computerID {
+            do {
+                try BiometricUnlock.saveUnlockPassword(password, for: computerID)
+                hasKeychainUnlockPassword = true
+            } catch {
+                alert = AlertState(String(localized: "Save Failed"), error: error)
+            }
+        }
+        sendUnlockPassword(password, expectedSession: session)
+    }
+
+    private func sendUnlockPassword(_ password: String, expectedSession: (any RemoteSession)?) {
+        guard phase == .connected, isControlling, secureInput, let session else { return }
+        if let expectedSession, (session as AnyObject) !== (expectedSession as AnyObject) {
+            return
+        }
+        guard !password.contains("\r"), !password.contains("\n"), password.unicodeScalars.allSatisfy(\.isASCII) else {
+            showSecureInputNotice()
+            return
+        }
+        flushPendingInput()
+        releaseAllKeys()
+        stickyModifiers = []
+        textCursorMayHaveMoved()
+        do {
+            try session.sendText(password)
+            tap(.returnKey, modifiers: [])
+        } catch {
+            alert = AlertState(String(localized: "Unlock Failed"), error: error)
+        }
     }
 
     func setUsesHardwareKeyboard(_ uses: Bool) {
@@ -1872,12 +2209,56 @@ final class SessionController: Identifiable {
         pointerPosition = clamped
         lastPointerMoveTime = CACurrentMediaTime()
         remotePointerVisible = true
-        pipeline.setCursorPosition(clamped, visible: true)
+        updateCursorAfterMotion()
         guard isControlling else {
             updateAssistCursor()
             return
         }
-        sendPointer(buttons: pointerButtons)
+        guard !holdsPointer else { return }
+        if case .scroll = pendingInput { flushPendingInput() }
+        if pendingInput == nil && inputFlushWorkItem == nil {
+            sendPointer(at: clamped, buttons: pointerButtons)
+            scheduleInputFlush()
+            return
+        }
+        pendingInput = .pointer(clamped)
+        scheduleInputFlush()
+    }
+
+    private func updateCursorAfterMotion() {
+        let redraw = !(screen?.canSkipCursorPositionRedraw ?? false)
+        pipeline.setCursorPosition(pointerPosition, visible: remotePointerVisible, redraw: redraw)
+    }
+
+    private enum PendingInput {
+        case pointer(CGPoint)
+        case scroll(position: CGPoint, delta: CGPoint)
+    }
+
+    private func scheduleInputFlush() {
+        guard inputFlushWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.inputFlushWorkItem = nil
+                self.flushPendingInput()
+            }
+        }
+        inputFlushWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(4), execute: workItem)
+    }
+
+    private func flushPendingInput() {
+        guard let input = pendingInput else { return }
+        inputFlushWorkItem?.cancel()
+        inputFlushWorkItem = nil
+        pendingInput = nil
+        switch input {
+        case .pointer(let position):
+            sendPointer(at: position, buttons: pointerButtons)
+        case .scroll(let position, let delta):
+            sendScrollPhase(at: position, delta: delta, phase: .changed)
+        }
     }
 
     var touchesNatively: Bool {
@@ -1892,6 +2273,7 @@ final class SessionController: Identifiable {
 
     func sendTouches(_ touches: [RemoteTouch]) {
         guard !touches.isEmpty else { return }
+        flushPendingInput()
         for touch in touches where touch.phase == .began {
             beginPointerInput()
             nativeTouchIDs.insert(touch.id)
@@ -1918,6 +2300,7 @@ final class SessionController: Identifiable {
     }
 
     func pointerLeftScreen() {
+        flushPendingInput()
         guard assistCursorShown else { return }
         assistCursorShown = false
         session?.hideAssistCursor()
@@ -1934,25 +2317,27 @@ final class SessionController: Identifiable {
     }
 
     func setButtons(_ buttons: PointerButtons) {
+        flushPendingInput()
         if !buttons.contains(.primary) { remoteDragOffer = nil }
         pointerButtons = buttons
         guard isControlling else {
             updateAssistCursor()
             return
         }
-        sendPointer(buttons: buttons)
+        sendPointer(at: pointerPosition, buttons: buttons)
     }
 
-    private func sendPointer(buttons: PointerButtons) {
+    private func sendPointer(at position: CGPoint, buttons: PointerButtons) {
         guard !holdsPointer else { return }
         session?.sendPointer(
-            x: Int(pointerPosition.x.rounded(.down)), y: Int(pointerPosition.y.rounded(.down)), buttons: buttons, clickCount: clickCount)
+            x: Int(position.x.rounded(.down)), y: Int(position.y.rounded(.down)), buttons: buttons, clickCount: clickCount)
     }
 
     private static let multiClickInterval: TimeInterval = 0.5
     private static let multiClickDistance: CGFloat = 4
 
     func press(_ button: PointerButtons, clickCount count: Int? = nil) {
+        flushPendingInput()
         let now = CACurrentMediaTime()
         if let count {
             clickCount = count
@@ -2014,26 +2399,46 @@ final class SessionController: Identifiable {
     }
 
     func magnify(by magnification: Double, phase: GesturePhase) {
+        flushPendingInput()
         guard sendsGesturesToMac else { return }
         session?.sendMagnify(x: Int(pointerPosition.x), y: Int(pointerPosition.y), magnification: magnification, phase: phase)
     }
 
     func rotate(degrees: Double, phase: GesturePhase) {
+        flushPendingInput()
         guard sendsGesturesToMac else { return }
         session?.sendRotate(x: Int(pointerPosition.x), y: Int(pointerPosition.y), degrees: degrees, phase: phase)
     }
 
     func scroll(byPixels delta: CGPoint, phase: GesturePhase) {
+        if phase != .changed { flushPendingInput() }
         guard sendsGesturesToMac else { return }
         isScrollGliding = false
-        let direction: Double = reversesScrolling ? -1 : 1
+        let direction: CGFloat = reversesScrolling ? -1 : 1
+        let directed = CGPoint(x: delta.x * direction, y: delta.y * direction)
+        let position = pointerPosition
+        guard phase == .changed else {
+            sendScrollPhase(at: position, delta: directed, phase: phase)
+            return
+        }
+        // Keep the order of moves and scrolls, and the target of each scroll.
+        if case .scroll(let previousPosition, let accumulated) = pendingInput, previousPosition == position {
+            pendingInput = .scroll(position: position, delta: CGPoint(x: accumulated.x + directed.x, y: accumulated.y + directed.y))
+        } else {
+            flushPendingInput()
+            pendingInput = .scroll(position: position, delta: directed)
+        }
+        scheduleInputFlush()
+    }
+
+    private func sendScrollPhase(at position: CGPoint, delta: CGPoint, phase: GesturePhase) {
         session?.sendScrollPhase(
-            x: Int(pointerPosition.x), y: Int(pointerPosition.y), deltaX: Double(delta.x) * direction, deltaY: Double(delta.y) * direction,
-            phase: phase)
+            x: Int(position.x), y: Int(position.y), deltaX: Double(delta.x), deltaY: Double(delta.y), phase: phase)
     }
 
     func startScrollMomentum(pixelsPerSecond velocity: CGPoint) {
         guard sendsGesturesToMac, hypot(velocity.x, velocity.y) > 50 else { return }
+        flushPendingInput()
         isScrollGliding = true
         let direction: Double = reversesScrolling ? -1 : 1
         session?.startScrollMomentum(
@@ -2043,6 +2448,7 @@ final class SessionController: Identifiable {
 
     func stopScrollMomentum() {
         guard isScrollGliding else { return }
+        flushPendingInput()
         isScrollGliding = false
         session?.stopScrollMomentum()
     }
@@ -2053,6 +2459,7 @@ final class SessionController: Identifiable {
 
     func perform(_ command: SystemCommand) {
         guard isControlling else { return }
+        flushPendingInput()
         textCursorMayHaveMoved()
         if capabilities.contains(command.capability) {
             session?.sendSystemCommand(command)
@@ -2063,6 +2470,7 @@ final class SessionController: Identifiable {
 
     func scroll(byPixels delta: CGPoint) {
         guard isControlling else { return }
+        flushPendingInput()
         let direction: Double = reversesScrolling ? -1 : 1
         session?.sendScroll(
             x: Int(pointerPosition.x), y: Int(pointerPosition.y), deltaX: Double(delta.x) * direction, deltaY: Double(delta.y) * direction)
@@ -2077,6 +2485,7 @@ final class SessionController: Identifiable {
 
     #if os(iOS)
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
+        flushPendingInput()
         if down { setUsesHardwareKeyboard(true) }
         let usage = key.keyCode
         if usage == .keyboardCapsLock {
@@ -2103,6 +2512,7 @@ final class SessionController: Identifiable {
     }
     #else
     func handleKeyEvent(_ event: NSEvent) -> Bool {
+        flushPendingInput()
         let id = Int(event.keyCode)
         switch event.type {
         case .flagsChanged:
@@ -2322,6 +2732,7 @@ final class SessionController: Identifiable {
 
     private func typeText(_ text: String) -> Bool {
         guard !text.isEmpty else { return true }
+        flushPendingInput()
         if secureInput {
             let typed = text.filter(\.isASCII)
             if !typed.isEmpty { try? session?.sendText(typed) }
@@ -2635,6 +3046,7 @@ final class SessionController: Identifiable {
     }
 
     func releaseAllKeys() {
+        flushPendingInput()
         stopRepeat()
         let keys = pressedKeys.values.sorted { lhs, rhs in !lhs.isModifier && rhs.isModifier }
         pressedKeys.removeAll()
@@ -2758,6 +3170,7 @@ final class SessionController: Identifiable {
     }
 
     private func send(_ key: MacKey, down: Bool) {
+        flushPendingInput()
         session?.sendKey(key, keyboardType: keyboardType, down: down)
     }
 
@@ -2804,6 +3217,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     private var audioPlayer: AudioPlayer?
     private var isVideo = false
     private var sceneInBackground = false
+    private var lastCursorKind: StandardCursor?
     weak var session: (any RemoteSession)?
 
     @MainActor
@@ -2859,7 +3273,14 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     private func pictureReady(_ picture: Int, arrival: CFTimeInterval, capture: CFTimeInterval?, composed: CFTimeInterval?) {
         guard debugInfo.isRunning.load(ordering: .relaxed) else { return }
-        onMain { $0.debugInfo.pictureReady(picture, arrival: arrival, capture: capture, composed: composed) }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard !isDetached, let controller else { return }
+                controller.debugInfo.pictureReady(picture, arrival: arrival, capture: capture, composed: composed)
+            }
+        } else {
+            onMain { $0.debugInfo.pictureReady(picture, arrival: arrival, capture: capture, composed: composed) }
+        }
     }
 
     func sessionPhaseChanged(_ phase: SessionPhase) {
@@ -2974,6 +3395,14 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionCursorChanged(_ cursor: CursorShape?) {
         pipeline.setCursor(cursor)
+        let kind = cursor?.kind
+        lock.lock()
+        let changed = kind != lastCursorKind
+        if changed { lastCursorKind = kind }
+        lock.unlock()
+        if changed {
+            onMain { $0.handle(cursorKind: kind) }
+        }
     }
 
     func sessionModeChanged(_ mode: SessionMode) {

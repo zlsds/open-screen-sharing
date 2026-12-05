@@ -36,6 +36,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private var holdTask: Task<Void, Never>?
     private var nativeTouches: [UITouch: Int64] = [:]
     private var nextNativeTouchID: Int64 = 0
+    private var nativeTap: (touch: UITouch, start: CGPoint, time: TimeInterval, travel: CGFloat)?
 
     private var pointerTouches: Set<UITouch> = []
     private var lockedButtons: PointerButtons = []
@@ -188,6 +189,11 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                     guard view.imageRect.insetBy(dx: -Self.touchMargin, dy: -Self.touchMargin).contains(touch.location(in: view)) else { break }
                     nextNativeTouchID += 1
                     nativeTouches[touch] = nextNativeTouchID
+                    if nativeTouches.count == 1 {
+                        nativeTap = (touch, touch.location(in: view), touch.timestamp, 0)
+                    } else {
+                        nativeTap = nil
+                    }
                     began.append(nativeTouch(touch, phase: .began))
                 } else {
                     fingerBegan(touch)
@@ -201,6 +207,14 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         zoomTouchesMoved(touches)
+        for touch in touches where nativeTouches[touch] != nil {
+            if let tap = nativeTap, tap.touch === touch {
+                let location = touch.location(in: view)
+                nativeTap?.travel = max(tap.travel, hypot(location.x - tap.start.x, location.y - tap.start.y))
+            } else {
+                nativeTap = nil
+            }
+        }
         controller.sendTouches(touches.filter { nativeTouches[$0] != nil }.map { nativeTouch($0, phase: .moved) })
         for touch in touches where zoomTouches[touch] == nil && nativeTouches[touch] == nil {
             switch touch.type {
@@ -267,7 +281,21 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     private func liftNativeTouches(_ touches: Set<UITouch>, phase: TouchPhase) {
         controller.sendTouches(touches.map { nativeTouch($0, phase: phase) })
-        for touch in touches { nativeTouches[touch] = nil }
+        var completedTapLocation: CGPoint?
+        for touch in touches {
+            if phase == .ended, let tap = nativeTap, tap.touch === touch {
+                nativeTap = nil
+                if tap.travel <= Self.tapSlop && touch.timestamp - tap.time <= Self.tapDuration {
+                    completedTapLocation = touch.location(in: view)
+                }
+            } else if nativeTap?.touch === touch || phase == .cancelled {
+                nativeTap = nil
+            }
+            nativeTouches[touch] = nil
+        }
+        if let completedTapLocation, nativeTouches.isEmpty {
+            controller.handleNativeTouchTap(at: completedTapLocation)
+        }
     }
 
 
@@ -418,6 +446,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             guard let time, finger.isTap(endedAt: time), controller.isControlling else { break }
             controller.movePointer(to: finger.startPointer)
             controller.click(.primary)
+            controller.handleTrackpadPrimaryTap(at: view.viewPoint(for: finger.startPointer))
         case .pointing:
             break
         case .dragging:
@@ -805,6 +834,11 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         }
         return pointerCursor != nil && systemPointerOverPicture && !isPointerLocked && controller.isControlling
             && !controller.isZoomModeOn
+    }
+
+    var canSkipCursorPositionRedraw: Bool {
+        pointerCursor != nil && systemPointerOverPicture && !isPointerLocked && controller.isControlling
+            && !controller.isZoomModeOn && AppSettings.shared.cursorStyle == .system
     }
 
     func localPointer(for shape: CursorShape?, scale: CGFloat) -> CursorShape? {

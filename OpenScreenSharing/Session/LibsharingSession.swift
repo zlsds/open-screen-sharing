@@ -484,7 +484,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     private var info: SessionInfo
     private var capabilities: SessionCapabilities = []
     private var clipboardForwarded = true
-    private var clipboardForced = false
+    private var clipboardForcedUntil: TimeInterval = 0
     private var screenPointsPerPixel = 0.5
     var onConnected: (@Sendable (Bool) -> Void)?
     var onMediaStopped: (@Sendable () -> Void)?
@@ -511,8 +511,8 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     }
 
     var forceNextClipboard: Bool {
-        get { locked { clipboardForced } }
-        set { locked { clipboardForced = newValue } }
+        get { locked { clipboardForcedUntil > ProcessInfo.processInfo.systemUptime } }
+        set { locked { clipboardForcedUntil = newValue ? ProcessInfo.processInfo.systemUptime + 5 : 0 } }
     }
 
     var pointsPerPixel: Double {
@@ -725,8 +725,9 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
             delegate?.sessionCursorChanged(nil)
             return
         }
-        let fingerprint = StandardCursor.fingerprint(
+        let identified = StandardCursor.identify(
             width: Int(cursor.width), height: Int(cursor.height), hotspotX: Int(cursor.hotspotX), hotspotY: Int(cursor.hotspotY), pixels: pixels)
+        let fingerprint = identified.fingerprint
         var inversion: CGImage?
         if let mask = cursor.invert, mask.count == Int(cursor.width) * Int(cursor.height), let provider = CGDataProvider(data: mask as CFData) {
             inversion = CGImage(
@@ -737,7 +738,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
         }
         var shape = CursorShape(
             image: image, hotspot: CGPoint(x: Int(cursor.hotspotX), y: Int(cursor.hotspotY)),
-            kind: fingerprint.flatMap(StandardCursor.init(fingerprint:)), inversion: inversion)
+            kind: identified.kind, inversion: inversion)
         if let fingerprint, let sharp = cursorAssets?.image(for: fingerprint) {
             shape.image = sharp
             shape.scale = MacCursorAssets.scale
@@ -751,23 +752,41 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
 
     func onClipboard(_ clipboard: LibsharingClipboard?) {
         guard let clipboard else { return }
-        let forwarded = locked {
-            let forwarded = clipboardForwarded || clipboardForced
-            clipboardForced = false
-            return forwarded
+        let now = ProcessInfo.processInfo.systemUptime
+        let (forwarded, hadForced) = locked {
+            let forced = clipboardForcedUntil > now
+            if !forced && clipboardForcedUntil != 0 {
+                clipboardForcedUntil = 0
+            }
+            return (clipboardForwarded || forced, forced)
         }
         guard forwarded else { return }
         var content: ClipboardContent = []
+        var sawPromise = false
         for index in 0..<clipboard.len() {
             guard let item = clipboard.get(index) else { continue }
             var flavors: [String: Data] = [:]
             for flavorIndex in 0..<item.len() {
-                guard let flavor = item.get(flavorIndex), !flavor.promise, let data = flavor.data else { continue }
+                guard let flavor = item.get(flavorIndex) else { continue }
+                if flavor.promise {
+                    sawPromise = true
+                    continue
+                }
+                guard let data = flavor.data else { continue }
                 flavors[flavor.type] = data
             }
             if !flavors.isEmpty {
                 content.append(flavors)
             }
+        }
+        if content.isEmpty {
+            if !sawPromise, hadForced {
+                locked { clipboardForcedUntil = 0 }
+            }
+            return
+        }
+        if hadForced {
+            locked { clipboardForcedUntil = 0 }
         }
         delegate?.sessionClipboardReceived(content)
     }
@@ -841,22 +860,27 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
         updateInfo { $0.videoCodec = hdr ? "\(codec) \(chroma) HDR" : "\(codec) \(chroma)" }
     }
 
-    func onVideoAccessUnit(_ unit: LibsharingVideoAccessUnit?) {
-        guard let unit, let data = unit.data else { return }
+    func onVideoAccessUnit(
+        _ data: Data?, timestamp: Int64, clockRate: Int32, flags: Int32, band: Int32, bands: Int32, changedBands: Int32,
+        frameID: Int64, holdNanoseconds: Int64, composeNanoseconds: Int64
+    ) {
         let now = CACurrentMediaTime()
-        delegate?.sessionReceivedVideo(
+        guard let data, let delegate else { return }
+        // gomobile borrows the Go slice only for the duration of this callback.
+        let ownedData = data.withUnsafeBytes { Data($0) }
+        delegate.sessionReceivedVideo(
             VideoAccessUnit(
-                data: data,
-                isSync: unit.sync,
-                presentationTime: CMTime(value: unit.timestamp, timescale: max(1, unit.clockRate)),
-                band: Int(unit.band),
-                bands: Int(unit.bands),
-                frameID: unit.frameID,
-                frameEnd: unit.frameEnd,
-                changedBands: Int(unit.changedBands),
-                discontinuity: unit.discontinuity,
-                arrival: now - Double(max(unit.holdNanoseconds, 0)) / 1_000_000_000,
-                composed: unit.composed ? now - Double(unit.composeNanoseconds) / 1_000_000_000 : nil
+                data: ownedData,
+                isSync: flags & LibsharingVideoFlagSync != 0,
+                presentationTime: CMTime(value: timestamp, timescale: max(1, clockRate)),
+                band: Int(band),
+                bands: Int(bands),
+                frameID: frameID,
+                frameEnd: flags & LibsharingVideoFlagFrameEnd != 0,
+                changedBands: Int(changedBands),
+                discontinuity: flags & LibsharingVideoFlagDiscontinuity != 0,
+                arrival: now - Double(max(holdNanoseconds, 0)) / 1_000_000_000,
+                composed: flags & LibsharingVideoFlagComposed != 0 ? now - Double(composeNanoseconds) / 1_000_000_000 : nil
             ))
     }
 
@@ -865,9 +889,10 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
         delegate?.sessionAudioFormatChanged(AudioFormat(format))
     }
 
-    func onAudioPacket(_ packet: LibsharingAudioPacket?) {
-        guard let packet, let data = packet.data else { return }
-        delegate?.sessionReceivedAudio(AudioAccessUnit(data: data, timestamp: packet.timestamp, lost: Int(packet.lost)))
+    func onAudioAccessUnit(_ data: Data?, timestamp: Int64, lost: Int32) {
+        guard let data, let delegate else { return }
+        let ownedData = data.withUnsafeBytes { Data($0) }
+        delegate.sessionReceivedAudio(AudioAccessUnit(data: ownedData, timestamp: timestamp, lost: Int(lost)))
     }
 
     func onMicrophone(_ format: LibsharingAudioFormat?) {

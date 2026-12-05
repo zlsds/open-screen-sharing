@@ -14,6 +14,8 @@ final class AppSettings {
         static let showsDebugInfo = "showsDebugInfo"
         static let cursorStyle = "cursorStyle"
         static let pinchZooms = "pinchZooms"
+        static let autoShowKeyboard = "autoShowKeyboard"
+        static let biometricUnlock = "biometricUnlock"
         static let pictureFillsScreen = "pictureFillsScreen"
         static let followsDeviceOrientation = "followsDeviceOrientation"
         static let usesTabBar = "usesTabBar"
@@ -47,6 +49,10 @@ final class AppSettings {
         didSet { store.set(pinchZooms, for: Key.pinchZooms) }
     }
 
+    var autoShowKeyboard: Bool {
+        didSet { store.set(autoShowKeyboard, for: Key.autoShowKeyboard) }
+    }
+
     var followsDeviceOrientation: Bool {
         didSet { store.set(followsDeviceOrientation, for: Key.followsDeviceOrientation) }
     }
@@ -78,6 +84,10 @@ final class AppSettings {
     }
     #endif
 
+    var biometricUnlock: Bool {
+        didSet { store.set(biometricUnlock, for: Key.biometricUnlock) }
+    }
+
     var computerLayout: ComputerLayout {
         didSet { store.set(computerLayout, for: Key.computerLayout) }
     }
@@ -98,12 +108,14 @@ final class AppSettings {
         pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
         #if os(iOS)
         pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone)
+        autoShowKeyboard = store.value(Bool.self, for: Key.autoShowKeyboard) ?? true
         followsDeviceOrientation = store.value(Bool.self, for: Key.followsDeviceOrientation) ?? false
         usesTabBar = store.value(Bool.self, for: Key.usesTabBar) ?? false
         floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
         #else
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
+        biometricUnlock = store.value(Bool.self, for: Key.biometricUnlock) ?? true
         computerLayout = store.value(ComputerLayout.self, for: Key.computerLayout) ?? .grid
         computerOrder = store.value([UUID].self, for: Key.computerOrder) ?? []
         seenTutorials = store.value(Set<SessionTutorial>.self, for: Key.seenTutorials) ?? []

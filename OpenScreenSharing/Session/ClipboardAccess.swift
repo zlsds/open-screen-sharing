@@ -15,10 +15,11 @@ final class ClipboardAccess {
     static let shared = ClipboardAccess()
 
     #if os(iOS)
-    private(set) var setting = PreferenceStore.shared.value(Setting.self, for: Key.setting)
+    private(set) var setting: Setting? = PreferenceStore.shared.value(Setting.self, for: Key.setting)
 
     private var reading = false
     private var systemAsked = false
+    private var inFlightRead: Task<(content: ClipboardContent, found: Setting?), Never>?
     #endif
     private let store = PreferenceStore.shared
 
@@ -64,6 +65,9 @@ final class ClipboardAccess {
                         converted[type] = data
                     }
                 }
+                if !(converted[UTType.utf8PlainText.identifier] is String), let text = Self.extractPlainText(from: item) {
+                    converted[UTType.utf8PlainText.identifier] = text
+                }
                 return converted
             })
         #else
@@ -89,6 +93,17 @@ final class ClipboardAccess {
         }
     }
 
+    func resetAskState() {
+        if setting == .ask {
+            setting = nil
+            store.set(nil as Setting?, for: Key.setting)
+        }
+    }
+
+    func readDirect() -> ClipboardContent {
+        Self.readClipboard().content
+    }
+
     func read() async -> (content: ClipboardContent, explanation: AlertState?) {
         let (content, found) = await readAndRecord()
         guard found == .ask, !explained else { return (content, nil) }
@@ -105,21 +120,29 @@ final class ClipboardAccess {
     }
 
     private func readAndRecord() async -> (content: ClipboardContent, found: Setting?) {
-        let own = UIPasteboard.general.changeCount == store.value(Int.self, for: Key.ownChangeCount)
-        reading = true
-        systemAsked = false
-        let (content, readable) = await Task.detached { Self.readClipboard() }.value
-        reading = false
-        var found: Setting?
-        if systemAsked {
-            found = .ask
-        } else if readable, !own {
-            found = .allow
+        if let inFlightRead {
+            return await inFlightRead.value
         }
-        if let found {
-            record(found)
+        let task = Task<(content: ClipboardContent, found: Setting?), Never> {
+            let own = UIPasteboard.general.changeCount == store.value(Int.self, for: Key.ownChangeCount)
+            reading = true
+            systemAsked = false
+            let (content, readable) = await Task.detached { Self.readClipboard() }.value
+            reading = false
+            var found: Setting?
+            if systemAsked {
+                found = .ask
+                record(.ask)
+            } else if readable, !own {
+                found = .allow
+                record(.allow)
+            }
+            return (content, found)
         }
-        return (content, found)
+        inFlightRead = task
+        let result = await task.value
+        inFlightRead = nil
+        return result
     }
 
     private func record(_ setting: Setting) {
@@ -145,6 +168,10 @@ final class ClipboardAccess {
 
     var allowsReading: Bool { setting == .allow }
 
+    func readDirect() -> ClipboardContent {
+        Self.readClipboard().content
+    }
+
     func read() async -> (content: ClipboardContent, explanation: AlertState?) {
         let content = await Task.detached { Self.readClipboard().content }.value
         return (content, await check())
@@ -165,6 +192,7 @@ final class ClipboardAccess {
                 localized: "The system asks for confirmation every time this app reads it. To turn it on, set Paste from Other Apps to Allow in Settings."),
             actions: [
                 AlertState.Action(label: String(localized: "Open Settings"), role: nil) {
+                    self.resetAskState()
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
@@ -191,24 +219,119 @@ final class ClipboardAccess {
         #endif
     }
 
+    private nonisolated static let maxNonTextFlavorBytesWhenTextPresent = 2 * 1024 * 1024
+    private nonisolated static let maxFlavorBytes = 10 * 1024 * 1024
+    private nonisolated static let maxItemBytes = 16 * 1024 * 1024
+    private nonisolated static let textFlavorIdentifiers: Set<String> = [
+        UTType.utf8PlainText.identifier,
+        UTType.plainText.identifier,
+        UTType.text.identifier,
+        UTType.utf16PlainText.identifier,
+        UTType.utf16ExternalPlainText.identifier,
+        UTType.url.identifier,
+        UTType.html.identifier,
+        UTType.rtf.identifier,
+    ]
+
+    private nonisolated static func decodeUTF16(_ data: Data, requireBOM: Bool = false) -> String? {
+        guard !data.isEmpty else { return nil }
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if b0 == 0xFE && b1 == 0xFF {
+                return String(data: data.dropFirst(2), encoding: .utf16BigEndian)
+            }
+            if b0 == 0xFF && b1 == 0xFE {
+                return String(data: data.dropFirst(2), encoding: .utf16LittleEndian)
+            }
+        }
+        guard !requireBOM else { return nil }
+        return String(data: data, encoding: .utf16LittleEndian) ?? String(data: data, encoding: .utf16)
+    }
+
+    private nonisolated static func extractPlainText(from item: [String: Data]) -> String? {
+        if let data = item[UTType.utf8PlainText.identifier], let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        if let data = item[UTType.utf16PlainText.identifier], let text = decodeUTF16(data) {
+            return text
+        }
+        if let data = item[UTType.utf16ExternalPlainText.identifier], let text = decodeUTF16(data) {
+            return text
+        }
+        if let data = item[UTType.plainText.identifier],
+            let text = String(data: data, encoding: .utf8) ?? decodeUTF16(data, requireBOM: true) ?? String(data: data, encoding: .macOSRoman)
+        {
+            return text
+        }
+        if let data = item["NSStringPboardType"],
+            let text = String(data: data, encoding: .utf8) ?? decodeUTF16(data, requireBOM: true) ?? String(data: data, encoding: .macOSRoman)
+        {
+            return text
+        }
+        if let data = item[UTType.text.identifier],
+            let text = String(data: data, encoding: .utf8) ?? decodeUTF16(data, requireBOM: true) ?? String(data: data, encoding: .macOSRoman)
+        {
+            return text
+        }
+        return nil
+    }
+
     nonisolated static func readClipboard() -> (content: ClipboardContent, readable: Bool) {
         #if os(iOS)
         let items = UIPasteboard.general.items
         let content: ClipboardContent = items.compactMap { item in
+            let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
             var flavors: [String: Data] = [:]
             for (type, value) in item {
+                guard !type.hasPrefix("dyn.") else { continue }
+                if type == UTType.tiff.identifier, hasCompressedImage { continue }
                 switch value {
                 case let data as Data: flavors[type] = data
                 case let text as String: flavors[type] = Data(text.utf8)
                 case let url as URL: flavors[type] = Data(url.absoluteString.utf8)
-                case let image as UIImage: flavors[type] = image.pngData()
+                case let image as UIImage:
+                    if type == UTType.jpeg.identifier {
+                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                            flavors[UTType.jpeg.identifier] = jpeg
+                        }
+                    } else if flavors[UTType.png.identifier] == nil, let png = image.pngData() {
+                        if png.count <= maxFlavorBytes {
+                            flavors[UTType.png.identifier] = png
+                        } else if flavors[UTType.jpeg.identifier] == nil,
+                            let jpeg = image.jpegData(compressionQuality: 0.85), jpeg.count <= maxFlavorBytes
+                        {
+                            flavors[UTType.jpeg.identifier] = jpeg
+                        }
+                    }
                 default: break
                 }
             }
-            if flavors[UTType.utf8PlainText.identifier] == nil, let text = item[UTType.plainText.identifier] as? String ?? item[UTType.text.identifier] as? String {
-                flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+            if flavors[UTType.utf8PlainText.identifier] == nil {
+                if let text = item[UTType.plainText.identifier] as? String ?? item[UTType.text.identifier] as? String {
+                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+                } else if let text = extractPlainText(from: flavors) {
+                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+                }
             }
-            return flavors.isEmpty ? nil : flavors
+            let hasPlainText = flavors[UTType.utf8PlainText.identifier] != nil
+            var bounded: [String: Data] = [:]
+            var totalBytes = 0
+            let sortedKeys = flavors.keys.sorted { lhs, rhs in
+                let lhsText = textFlavorIdentifiers.contains(lhs)
+                let rhsText = textFlavorIdentifiers.contains(rhs)
+                if lhsText != rhsText { return lhsText }
+                return (flavors[lhs]?.count ?? 0) < (flavors[rhs]?.count ?? 0)
+            }
+            for key in sortedKeys {
+                guard let data = flavors[key] else { continue }
+                let isText = textFlavorIdentifiers.contains(key)
+                let limit = (hasPlainText && !isText) ? maxNonTextFlavorBytesWhenTextPresent : maxFlavorBytes
+                guard data.count <= limit, totalBytes + data.count <= maxItemBytes else { continue }
+                bounded[key] = data
+                totalBytes += data.count
+            }
+            return bounded.isEmpty ? nil : bounded
         }
         return (content, items.contains { !$0.isEmpty })
         #else

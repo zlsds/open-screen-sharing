@@ -149,8 +149,16 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         controller.sceneInBackground
     }
 
+    private var lastCursorShownBySystem = false
+
+    var canSkipCursorPositionRedraw: Bool {
+        lastCursorShownBySystem && input.canSkipCursorPositionRedraw && !windowTracker.fillsScreen
+            && pressIndicator.layer.opacity == 0 && pressIndicator.layer.animation(forKey: "opacity") == nil
+    }
+
     func drawnCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) -> (shape: CursorShape, shownBySystem: Bool)? {
         let shownBySystem = input.showsCursorAsPointer(shape, visible: visible, scale: scale)
+        lastCursorShownBySystem = shownBySystem
         guard let cursor = input.localPointer(for: shape, scale: scale) ?? shape else { return nil }
         return (cursor, shownBySystem)
     }
@@ -571,7 +579,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(paste(_:)) {
-            return controller.clipboardSharing && controller.isControlling && UIPasteboard.general.hasStrings
+            return controller.isControlling && UIPasteboard.general.numberOfItems > 0
         }
         return false
     }

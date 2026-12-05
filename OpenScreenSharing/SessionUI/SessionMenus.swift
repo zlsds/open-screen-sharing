@@ -152,11 +152,13 @@ struct ClipboardMenuItems: View {
         WithPerceptionTracking {
             Toggle(isOn: Binding(get: { controller.clipboardSharing }, set: { controller.setClipboardSharing($0) })) { Label("Sync Clipboard", systemImage: "arrow.up.arrow.down") }
             Section {
+                if controller.isControlling {
+                    Button { controller.pasteFromDeviceAsync() } label: { Label("Paste", systemImage: "doc.on.clipboard.fill") }
+                }
                 Button { controller.getClipboardFromMac() } label: { Label("Receive Clipboard", systemImage: "doc.on.clipboard") }
                     .disabled(!controller.capabilities.contains(.clipboardRequest))
                 Button { controller.sendClipboardToMac() } label: { Label("Send Clipboard", systemImage: "arrow.up.doc.on.clipboard") }
             }
-            .disabled(controller.clipboardSharing)
         }
     }
 }
@@ -256,14 +258,15 @@ struct SessionMoreMenuContent: View {
                     Menu {
                         if category == .control {
                             let local: [SessionCommand] = [.observe, .pointerLock, .nativeTouch, .keyboard]
+                            let actions: [SessionCommand] = [.quickInput, .unlockWithBiometrics]
                             Section {
                                 items(commands.filter { local.contains($0) })
                             }
                             Section {
-                                items(commands.filter { $0 == .quickInput })
+                                items(commands.filter { actions.contains($0) })
                             }
                             Section {
-                                items(commands.filter { !local.contains($0) && $0 != .quickInput })
+                                items(commands.filter { !local.contains($0) && !actions.contains($0) })
                             }
                         } else {
                             items(commands)

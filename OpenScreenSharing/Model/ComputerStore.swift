@@ -116,6 +116,7 @@ final class ComputerStore {
 
     func delete(_ id: UUID) throws {
         _ = try database.write { try Computer.deleteOne($0, key: id) }
+        BiometricUnlock.deleteUnlockPassword(for: id)
     }
 
     func record(_ connection: ConnectionRecord) throws -> UUID {

@@ -39,6 +39,8 @@
 		<string>_device-info._tcp</string>
 		<string>_dosvc._tcp</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Authenticate with Face ID to unlock your Mac.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

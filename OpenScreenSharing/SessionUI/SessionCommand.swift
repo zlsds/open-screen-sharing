@@ -6,7 +6,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
-    case pointerLock, keyboard, quickInput
+    case pointerLock, keyboard, quickInput, unlockWithBiometrics
     case missionControl, appWindows, showDesktop, launchpad
     case clipboard
     case debugInfo
@@ -28,6 +28,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "Native Touch"
         case .keyboard: "Keyboard"
         case .quickInput: "Quick Input"
+        case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
         case .clipboard: "Clipboard"
         case .debugInfo: "Debug Panel"
@@ -49,6 +50,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "hand.tap"
         case .keyboard: "keyboard"
         case .quickInput: "text.insert"
+        case .unlockWithBiometrics: BiometricUnlock.biometryKind.systemImage
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.systemImage
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
         case .debugInfo: if #available(iOS 17, *) { "gauge.with.dots.needle.67percent" } else { "gauge" }
@@ -59,7 +61,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         switch self {
         case .zoomMode, .scale, .displays, .quality, .resolution, .hdr: .view
         case .audio, .sendAudio: .sound
-        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad: .control
+        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard: .clipboard
         case .debugInfo: .debug
         }
@@ -77,7 +79,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     func applies(to platform: RemotePlatform) -> Bool {
         switch self {
-        case .missionControl, .appWindows, .showDesktop, .launchpad: platform == .mac
+        case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
         case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
             .debugInfo:
             true
@@ -109,6 +111,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
                 && controller.networkSupportsHDR
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
+        case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
         case .nativeTouch: return capabilities.contains(.touch)
         #if os(iOS)
         case .pointerLock: return offers(.control) && PointerLock.hasMouse
@@ -132,6 +135,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .pointerLock: return controller.canLockPointer
         case .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad:
             return controller.isControlling
+        case .unlockWithBiometrics:
+            return controller.canUnlockWithBiometrics
         }
     }
 }
@@ -251,6 +256,10 @@ struct SessionCommandView: View {
             } label: { label }
         case .quickInput:
             Menu { QuickInputItems(controller: controller) } label: { label }
+        case .unlockWithBiometrics:
+            Button {
+                controller.unlockMacWithBiometrics()
+            } label: { label }
         case .clipboard:
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }
         case .debugInfo:

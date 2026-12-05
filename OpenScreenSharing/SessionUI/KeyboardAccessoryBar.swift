@@ -1,6 +1,8 @@
 #if os(iOS)
 import Perception
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct KeyboardAccessoryBar: View {
     let controller: SessionController
@@ -30,6 +32,18 @@ struct KeyboardAccessoryBar: View {
                         group {
                             menu("Function Keys", systemImage: "fn") { FunctionKeyItems(controller: controller) }
                             menu("Quick Input", systemImage: "text.insert") { QuickInputItems(controller: controller) }
+                            if controller.isControlling {
+                                if #available(iOS 16, *) {
+                                    AccessoryPasteControl {
+                                        controller.pasteFromDevice()
+                                    }
+                                    .frame(width: 44, height: 44)
+                                } else {
+                                    key("Paste", systemImage: "doc.on.clipboard") {
+                                        controller.pasteFromDevice()
+                                    }
+                                }
+                            }
                         }
                         if UIDevice.current.userInterfaceIdiom == .phone {
                             group {
@@ -96,6 +110,61 @@ struct KeyboardAccessoryBar: View {
         .contentShape(.hoverEffect, Circle())
         .hoverEffect()
         .accessibilityShowsLargeContentViewer()
+    }
+}
+
+@available(iOS 16, *)
+private struct AccessoryPasteControl: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeUIView(context: Context) -> PasteControlContainer {
+        PasteControlContainer(action: action)
+    }
+
+    func updateUIView(_ view: PasteControlContainer, context: Context) {
+        view.action = action
+    }
+
+    final class PasteControlContainer: UIView {
+        var action: () -> Void
+        private let control: UIPasteControl
+
+        init(action: @escaping () -> Void) {
+            self.action = action
+            let configuration = UIPasteControl.Configuration()
+            configuration.displayMode = .iconOnly
+            configuration.cornerStyle = .capsule
+            configuration.baseBackgroundColor = .tertiarySystemBackground
+            configuration.baseForegroundColor = .label
+            control = UIPasteControl(configuration: configuration)
+            super.init(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+            pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.item.identifier])
+            control.target = self
+            control.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(control)
+            NSLayoutConstraint.activate([
+                control.centerXAnchor.constraint(equalTo: centerXAnchor),
+                control.centerYAnchor.constraint(equalTo: centerYAnchor),
+                control.widthAnchor.constraint(equalToConstant: 36),
+                control.heightAnchor.constraint(equalToConstant: 36),
+            ])
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError()
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: 44, height: 44)
+        }
+
+        override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+            !itemProviders.isEmpty
+        }
+
+        override func paste(itemProviders: [NSItemProvider]) {
+            action()
+        }
     }
 }
 
