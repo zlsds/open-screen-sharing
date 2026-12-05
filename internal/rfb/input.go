@@ -33,8 +33,13 @@ const (
 )
 
 func (c *Client) sendInput(message []byte, motion bool) error {
-	c.lastInput.Store(time.Now().UnixNano())
 	c.access.Lock()
+	defer c.access.Unlock()
+	return c.sendInputLocked(message, motion)
+}
+
+func (c *Client) sendInputLocked(message []byte, motion bool) error {
+	c.lastInput.Store(time.Now().UnixNano())
 	if !c.inputReady {
 		if motion && c.heldMotion {
 			c.heldInput[len(c.heldInput)-1] = message
@@ -42,10 +47,8 @@ func (c *Client) sendInput(message []byte, motion bool) error {
 			c.heldInput = append(c.heldInput, message)
 		}
 		c.heldMotion = motion
-		c.access.Unlock()
 		return nil
 	}
-	c.access.Unlock()
 	return c.outbox.Push(message, motion)
 }
 
@@ -66,22 +69,21 @@ func (c *Client) releaseInput() error {
 
 func (c *Client) SendPointer(x, y int, buttons uint8, clickCount int) error {
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.mode == ModeObserve {
-		c.access.Unlock()
 		return E.New("rfb: pointer events are not sent while observing")
 	}
 	motion := buttons == c.buttons
 	c.buttons = buttons
 	wireX, wireY := c.wirePositionLocked(x, y)
-	c.access.Unlock()
 	if !motion && c.info.Accepts(0x10) {
 		message, err := encryptedPointerMessage(c.wrapKey, c.wireButtons(buttons), clickCount, wireX, wireY)
 		if err != nil {
 			return err
 		}
-		return c.sendInput(message, false)
+		return c.sendInputLocked(message, false)
 	}
-	return c.sendInput(pointerEventMessage(c.wireButtons(buttons), wireX, wireY), motion)
+	return c.sendInputLocked(pointerEventMessage(c.wireButtons(buttons), wireX, wireY), motion)
 }
 
 // screensharingd sends a drag's messages only to the viewer that sent the last encrypted or V2

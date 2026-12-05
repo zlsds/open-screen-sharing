@@ -73,8 +73,8 @@ type Handler interface {
 }
 
 type Update struct {
-	Dirty      Rectangle
-	Rectangles []Rectangle
+	Dirty   Rectangle
+	Largest Rectangle
 }
 
 type Client struct {
@@ -675,8 +675,8 @@ func (c *Client) afterUpdate() error {
 func (c *Client) receiveRectangles(count int) (Update, error) {
 	var update Update
 	for i := 0; i < count; i++ {
-		var header [12]byte
-		err := c.stream.readFull(header[:])
+		header := c.stream.scratch[:12]
+		err := c.stream.readFull(header)
 		if err != nil {
 			return update, err
 		}
@@ -698,7 +698,9 @@ func (c *Client) receiveRectangles(count int) (Update, error) {
 			bounds := image.Rect(rectangle.X, rectangle.Y, rectangle.X+rectangle.Width, rectangle.Y+rectangle.Height).Intersect(c.framebuffer.Bounds())
 			clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
 			update.Dirty = update.Dirty.Union(clipped)
-			update.Rectangles = append(update.Rectangles, clipped)
+			if clipped.Width*clipped.Height > update.Largest.Width*update.Largest.Height {
+				update.Largest = clipped
+			}
 		}
 	}
 	return update, nil

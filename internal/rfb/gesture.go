@@ -152,9 +152,9 @@ func (c *Client) gestureTargetLocked(x, y int) (int, int, error) {
 
 func (c *Client) sendSeriesGesture(kind uint8, subtype uint16, amount float64, x, y int, phase GesturePhase, mask uint64) error {
 	c.access.Lock()
+	defer c.access.Unlock()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	if err != nil {
-		c.access.Unlock()
 		return err
 	}
 	var messages []byte
@@ -171,8 +171,7 @@ func (c *Client) sendSeriesGesture(kind uint8, subtype uint16, amount float64, x
 			messages = append(messages, gestureBoundaryMessage(eventGestureEnd, 0, wireX, wireY)...)
 		}
 	}
-	c.access.Unlock()
-	return c.sendInput(messages, false)
+	return c.sendInputLocked(messages, false)
 }
 
 func (c *Client) SetKeepsAwake(enabled bool) {
@@ -204,9 +203,9 @@ func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase Gesture
 		c.StopScrollMomentum()
 	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	if err != nil {
-		c.access.Unlock()
 		return err
 	}
 	if phase == PhaseMayBegin || phase == PhaseBegan {
@@ -216,10 +215,9 @@ func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase Gesture
 	pointsY := math.Round(deltaY + c.gestures.scrollRemainderY)
 	c.gestures.scrollRemainderX += deltaX - pointsX
 	c.gestures.scrollRemainderY += deltaY - pointsY
-	c.access.Unlock()
 	message := scrollWheelMessage(wireX, wireY, pointsX, pointsY, scrollEvent{phase: phase, continuous: true})
 	message = append(message, gestureScrollMessage(deltaX, deltaY, phase, wireX, wireY)...)
-	return c.sendInput(message, false)
+	return c.sendInputLocked(message, false)
 }
 
 const (

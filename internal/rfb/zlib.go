@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -44,9 +45,10 @@ func (z *zlibStream) inflate(compressed []byte, limit int) ([]byte, error) {
 	z.output = z.output[:0]
 	for {
 		if len(z.output) == cap(z.output) {
-			z.output = append(z.output, make([]byte, max(64*1024, len(z.output)))...)[:len(z.output)]
+			growth := min(limit+1-len(z.output), max(64*1024, len(z.output)))
+			z.output = slices.Grow(z.output, growth)
 		}
-		n, err := z.inflater.Read(z.output[len(z.output):cap(z.output)])
+		n, err := z.inflater.Read(z.output[len(z.output):min(cap(z.output), limit+1)])
 		z.output = z.output[:len(z.output)+n]
 		if len(z.output) > limit {
 			return nil, E.New("rfb: rectangle inflates past ", limit, " bytes")

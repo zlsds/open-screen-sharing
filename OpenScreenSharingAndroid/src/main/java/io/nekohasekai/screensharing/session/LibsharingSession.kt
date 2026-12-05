@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.util.Log
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import io.nekohasekai.libsharing.AudioPacket
 import io.nekohasekai.libsharing.CursorImage
 import io.nekohasekai.libsharing.DisplayList
 import io.nekohasekai.libsharing.FileTransfer
@@ -32,7 +31,6 @@ import kotlin.math.floor
 import kotlin.math.max
 import io.nekohasekai.libsharing.AudioFormat as LibsharingAudioFormat
 import io.nekohasekai.libsharing.Clipboard as LibsharingClipboard
-import io.nekohasekai.libsharing.VideoAccessUnit as LibsharingVideoAccessUnit
 import io.nekohasekai.libsharing.VideoFormat as LibsharingVideoFormat
 
 class LibsharingRemoteSession(private val configuration: SessionConfiguration, delegate: SessionEventSink) : RemoteSession {
@@ -831,25 +829,34 @@ private class LibsharingHandler(
         updateInfo { it.copy(videoCodec = if (hdr) "$codec $chroma HDR" else "$codec $chroma") }
     }
 
-    override fun onVideoAccessUnit(unit: LibsharingVideoAccessUnit?) {
-        unit ?: return
-        val data = unit.data ?: return
+    override fun onVideoAccessUnit(
+        data: ByteArray?,
+        timestamp: Long,
+        clockRate: Int,
+        flags: Int,
+        band: Int,
+        bands: Int,
+        changedBands: Int,
+        frameID: Long,
+        holdNanoseconds: Long,
+        composeNanoseconds: Long,
+    ) {
+        data ?: return
         val now = System.nanoTime()
-        val clockRate = max(1, unit.clockRate).toLong()
-        val timestamp = unit.timestamp
+        val timescale = max(1, clockRate).toLong()
         sink?.sessionReceivedVideo(
             VideoAccessUnit(
                 data = data,
-                isSync = unit.sync,
-                presentationTimeNanos = timestamp / clockRate * 1_000_000_000L + timestamp % clockRate * 1_000_000_000L / clockRate,
-                band = unit.band,
-                bands = unit.bands,
-                frameID = unit.frameID,
-                frameEnd = unit.frameEnd,
-                changedBands = unit.changedBands,
-                discontinuity = unit.discontinuity,
-                arrivalNanos = now - max(unit.holdNanoseconds, 0L),
-                composedNanos = if (unit.composed) now - unit.composeNanoseconds else null,
+                isSync = (flags and Libsharing.VideoFlagSync) != 0,
+                presentationTimeNanos = timestamp / timescale * 1_000_000_000L + timestamp % timescale * 1_000_000_000L / timescale,
+                band = band,
+                bands = bands,
+                frameID = frameID,
+                frameEnd = (flags and Libsharing.VideoFlagFrameEnd) != 0,
+                changedBands = changedBands,
+                discontinuity = (flags and Libsharing.VideoFlagDiscontinuity) != 0,
+                arrivalNanos = now - max(holdNanoseconds, 0L),
+                composedNanos = if ((flags and Libsharing.VideoFlagComposed) != 0) now - composeNanoseconds else null,
             ),
         )
     }
@@ -859,10 +866,9 @@ private class LibsharingHandler(
         sink?.sessionAudioFormatChanged(audioFormat(format))
     }
 
-    override fun onAudioPacket(packet: AudioPacket?) {
-        packet ?: return
-        val data = packet.data ?: return
-        sink?.sessionReceivedAudio(AudioAccessUnit(data, packet.timestamp, packet.lost))
+    override fun onAudioAccessUnit(data: ByteArray?, timestamp: Long, lost: Int) {
+        data ?: return
+        sink?.sessionReceivedAudio(AudioAccessUnit(data, timestamp, lost))
     }
 
     override fun onMicrophone(format: LibsharingAudioFormat?) {

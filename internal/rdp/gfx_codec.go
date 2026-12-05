@@ -78,6 +78,9 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 	if rect.Empty() && !avc {
 		return E.New("empty bitmap destination ", rect, " for codec 0x", strconv.FormatUint(uint64(codecID), 16))
 	}
+	if !avc {
+		p.syncSurface(s)
+	}
 	target := s.image.SubImage(rect)
 	single := [1]image.Rectangle{rect}
 	updates := single[:]
@@ -85,6 +88,7 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 		codec  encoding
 		origin image.Point
 		opaque bool
+		direct bool
 	)
 	opaqueSource := format == gfxXRGB || s.format == gfxXRGB
 	switch codecID {
@@ -145,14 +149,12 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 		switch codecID {
 		case gfxCodecAVC420:
 			codec = encodingAVC420
-			updates, err = s.h264.DecodeAVC420(data, s.image)
 		case gfxCodecAVC444:
 			codec = encodingAVC444
-			updates, err = s.h264.DecodeAVC444(data, false, s.image)
 		default:
 			codec = encodingAVC444v2
-			updates, err = s.h264.DecodeAVC444(data, true, s.image)
 		}
+		updates, direct, err = p.decodeAVC(s, codecID, data)
 	case gfxCodecAlpha:
 		codec, opaque = encodingAlpha, s.format == gfxXRGB
 		err = alpha.Decode(data, rect.Dx(), rect.Dy(), target)
@@ -165,7 +167,33 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 	}
 	p.g.encoding.Store(uint32(codec))
 	for _, update := range updates {
-		p.updated(s, update.Add(origin), opaque)
+		if direct {
+			p.g.updated(update)
+		} else {
+			p.updated(s, update.Add(origin), opaque)
+		}
 	}
 	return nil
+}
+
+func (p *rdpgfx) decodeAVC(s *gfxSurface, codecID uint16, data []byte) (updates []image.Rectangle, direct bool, err error) {
+	g := p.g
+	g.framebufferAccess.Lock()
+	defer g.framebufferAccess.Unlock()
+	dst := s.image
+	direct = g.framebufferSurface == s
+	if direct {
+		dst = g.framebuffer
+	}
+	if codecID == gfxCodecAVC420 {
+		updates, err = s.h264.DecodeAVC420(data, dst)
+	} else {
+		updates, err = s.h264.DecodeAVC444(data, codecID == gfxCodecAVC444v2, dst)
+	}
+	if direct {
+		for _, rect := range updates {
+			g.surfaceDirty = g.surfaceDirty.Union(rect)
+		}
+	}
+	return
 }

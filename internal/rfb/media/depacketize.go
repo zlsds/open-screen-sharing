@@ -115,7 +115,9 @@ type ssrcDepacketizer struct {
 	late         uint64
 	spare        [][]byte
 
-	unit          *accessUnit
+	unit          accessUnit
+	haveUnit      bool
+	haveParams    bool
 	damaged       bool
 	nalUnits      []byte
 	count         int
@@ -123,16 +125,15 @@ type ssrcDepacketizer struct {
 	inFragment    bool
 	avcC          [][]byte
 
-	emit func(unit *accessUnit, damaged bool)
+	emit func(unit accessUnit, damaged bool)
 }
 
 type heldPacket struct {
-	raw       []byte
-	timestamp uint32
-	arrival   int64
+	packet  rtpPacket
+	arrival int64
 }
 
-func newSSRCDepacketizer(codec Codec, decodeOrders bool, ssrc uint32, emit func(*accessUnit, bool)) *ssrcDepacketizer {
+func newSSRCDepacketizer(codec Codec, decodeOrders bool, ssrc uint32, emit func(accessUnit, bool)) *ssrcDepacketizer {
 	return &ssrcDepacketizer{
 		codec:        codec,
 		decodeOrders: decodeOrders,
@@ -142,7 +143,7 @@ func newSSRCDepacketizer(codec Codec, decodeOrders bool, ssrc uint32, emit func(
 	}
 }
 
-func (d *ssrcDepacketizer) push(packet rtpPacket, raw []byte, now int64) {
+func (d *ssrcDepacketizer) push(packet rtpPacket, now int64) {
 	if !d.started {
 		d.started = true
 		d.nextSequence = packet.sequence
@@ -161,7 +162,8 @@ func (d *ssrcDepacketizer) push(packet rtpPacket, raw []byte, now int64) {
 		} else if timestampNewer(packet.timestamp, d.newestHeld) {
 			d.newestHeld = packet.timestamp
 		}
-		d.held[packet.sequence] = heldPacket{raw: d.keep(raw), timestamp: packet.timestamp, arrival: now}
+		packet.payload = d.keep(packet.payload)
+		d.held[packet.sequence] = heldPacket{packet: packet, arrival: now}
 		if len(d.held) > maxHeldPackets {
 			d.skipGap(now)
 		}
@@ -172,26 +174,26 @@ func (d *ssrcDepacketizer) push(packet rtpPacket, raw []byte, now int64) {
 	d.drainHeld(now)
 }
 
-func (d *ssrcDepacketizer) keep(raw []byte) []byte {
+func (d *ssrcDepacketizer) keep(payload []byte) []byte {
 	var buffer []byte
-	if last := len(d.spare) - 1; last >= 0 && cap(d.spare[last]) >= len(raw) {
+	if last := len(d.spare) - 1; last >= 0 {
 		buffer = d.spare[last]
 		d.spare[last] = nil
 		d.spare = d.spare[:last]
 	}
-	return append(buffer[:0], raw...)
+	return append(buffer[:0], payload...)
 }
 
-func (d *ssrcDepacketizer) recycle(raw []byte) {
+func (d *ssrcDepacketizer) recycle(payload []byte) {
 	if len(d.spare) < maxSparePackets {
-		d.spare = append(d.spare, raw)
+		d.spare = append(d.spare, payload)
 	}
 }
 
 func (d *ssrcDepacketizer) stalled() (timestamp uint32, since int64, newer bool, ok bool) {
 	switch {
 	case len(d.held) > 0:
-		if d.unit != nil {
+		if d.haveUnit {
 			timestamp = d.unit.timestamp
 		} else {
 			first := true
@@ -202,10 +204,10 @@ func (d *ssrcDepacketizer) stalled() (timestamp uint32, since int64, newer bool,
 					first = false
 				}
 			}
-			timestamp = d.held[lowest].timestamp
+			timestamp = d.held[lowest].packet.timestamp
 		}
 		return timestamp, d.gapSince, timestampNewer(d.newestHeld, timestamp), true
-	case d.unit != nil:
+	case d.haveUnit:
 		return d.unit.timestamp, d.lastPacketAt, false, true
 	}
 	return 0, 0, false, false
@@ -216,7 +218,7 @@ func (d *ssrcDepacketizer) giveUp(now int64) {
 		d.skipGap(now)
 		return
 	}
-	if d.unit != nil {
+	if d.haveUnit {
 		d.damaged = true
 		d.finish()
 	}
@@ -245,14 +247,8 @@ func (d *ssrcDepacketizer) drainHeld(now int64) {
 			return
 		}
 		delete(d.held, d.nextSequence)
-		packet, err := parseRTPHeader(held.raw)
-		if err == nil {
-			packet, err = parseRTPPayload(held.raw, packet)
-		}
-		if err == nil {
-			d.process(packet, held.arrival)
-		}
-		d.recycle(held.raw)
+		d.process(held.packet, held.arrival)
+		d.recycle(held.packet.payload)
 		d.nextSequence++
 	}
 }
@@ -261,11 +257,12 @@ func (d *ssrcDepacketizer) reset() {
 	d.started = false
 	d.nextSequence = 0
 	for _, held := range d.held {
-		d.recycle(held.raw)
+		d.recycle(held.packet.payload)
 	}
 	clear(d.held)
 	d.gapSince = 0
-	d.unit = nil
+	d.haveUnit = false
+	d.haveParams = false
 	d.damaged = false
 	d.inFragment = false
 	d.nalUnits = d.nalUnits[:0]
@@ -274,11 +271,12 @@ func (d *ssrcDepacketizer) reset() {
 
 func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
 	d.lastPacketAt = max(d.lastPacketAt, arrival)
-	if d.unit != nil && d.unit.timestamp != packet.timestamp {
+	if d.haveUnit && d.unit.timestamp != packet.timestamp {
 		d.finish()
 	}
-	if d.unit == nil {
-		d.unit = &accessUnit{
+	if !d.haveUnit {
+		d.haveUnit = true
+		d.unit = accessUnit{
 			ssrc:        d.ssrc,
 			timestamp:   packet.timestamp,
 			decodeOrder: decodeOrderAbsent,
@@ -303,23 +301,29 @@ func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
 
 func (d *ssrcDepacketizer) finish() {
 	unit := d.unit
+	haveUnit := d.haveUnit
 	damaged := d.damaged || d.inFragment
 	empty := d.count == 0
-	if unit != nil && !damaged && !empty {
-		d.copyNALUnits(unit)
+	if haveUnit && !damaged && !empty {
+		d.copyNALUnits(&unit)
 	}
-	d.unit = nil
+	d.haveUnit = false
+	d.haveParams = false
 	d.damaged = false
 	d.inFragment = false
 	d.nalUnits = d.nalUnits[:0]
 	d.count = 0
-	if unit == nil || (empty && !damaged) {
+	if !haveUnit || (empty && !damaged) {
 		return
 	}
 	d.emit(unit, damaged)
 }
 
 func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
+	if !d.haveParams {
+		unit.data = bytes.Clone(d.nalUnits)
+		return
+	}
 	size := 0
 	for rest := d.nalUnits; len(rest) > 0; {
 		var nal []byte
@@ -329,10 +333,6 @@ func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
 		} else {
 			size += 4 + len(nal)
 		}
-	}
-	if len(unit.parameterSets) == 0 {
-		unit.data = bytes.Clone(d.nalUnits)
-		return
 	}
 	if size == 0 {
 		return
@@ -359,10 +359,12 @@ func (d *ssrcDepacketizer) appendNAL(header []byte, body []byte) bool {
 	if length == 0 || d.count >= maxNALUnitsPerUnit {
 		return false
 	}
+	start := len(d.nalUnits)
 	d.nalUnits = binary.BigEndian.AppendUint32(d.nalUnits, uint32(length))
 	d.nalUnits = append(d.nalUnits, header...)
 	d.nalUnits = append(d.nalUnits, body...)
 	d.count++
+	d.haveParams = d.haveParams || isParameterSet(d.codec, d.nalUnits[start+4:])
 	return true
 }
 
@@ -391,6 +393,7 @@ func (d *ssrcDepacketizer) continueFragment(body []byte, end bool) bool {
 	}
 	binary.BigEndian.PutUint32(d.nalUnits[d.fragmentStart:], uint32(length))
 	d.count++
+	d.haveParams = d.haveParams || isParameterSet(d.codec, d.nalUnits[d.fragmentStart+4:])
 	return true
 }
 

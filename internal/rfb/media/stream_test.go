@@ -91,3 +91,24 @@ func TestStreamSilenceRecoveryAndStop(t *testing.T) {
 		}
 	})
 }
+
+func TestVideoAssemblerReorderFloors(t *testing.T) {
+	since := int64(time.Second)
+
+	fourBand := newVideoAssembler(CodecHEVC, 4, true, nil, nil, func() {
+		t.Error("unexpected loss callback during 4-band AWDL delay window")
+	})
+	fourBandDeadline := fourBand.giveUpAt(2400, since, true)
+	if wait := time.Duration(fourBandDeadline - since); wait < 80*time.Millisecond || wait != minReorderWait {
+		t.Fatalf("4-band newer reorder wait = %v, want %v (>= 80ms AWDL retry tolerance)", wait, minReorderWait)
+	}
+	if fourBand.losses != 0 || fourBand.wantsKeyframe() {
+		t.Fatalf("4-band triggered loss/keyframe unexpectedly: losses=%d wantsKeyframe=%v", fourBand.losses, fourBand.wantsKeyframe())
+	}
+
+	singleBand := newVideoAssembler(CodecHEVC, 1, true, nil, nil, nil)
+	singleBandDeadline := singleBand.giveUpAt(2400, since, true)
+	if wait := time.Duration(singleBandDeadline - since); wait != newerSingleBandReorderWait {
+		t.Fatalf("1-band newer reorder wait = %v, want %v", wait, newerSingleBandReorderWait)
+	}
+}

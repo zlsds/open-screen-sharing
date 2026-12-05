@@ -124,6 +124,11 @@ type graphics struct {
 
 	framebufferAccess sync.RWMutex
 	framebuffer       *bgra.Image
+	// A full-size mapped surface can decode AVC into the framebuffer while
+	// both images represent the same output. Its owned backing is kept for
+	// remaps and for operations that need the surface independent of output.
+	framebufferSurface *gfxSurface
+	surfaceDirty       image.Rectangle
 
 	bulk         *bulk.Decompressor
 	client       *Client
@@ -167,6 +172,19 @@ func setOpaque(img *bgra.Image) {
 	}
 }
 
+// restoreFramebufferSurface is called with framebufferAccess held before
+// another writer changes the output or the application replaces its storage.
+func (g *graphics) restoreFramebufferSurface() {
+	if g.framebufferSurface == nil {
+		return
+	}
+	if !g.surfaceDirty.Empty() {
+		g.framebufferSurface.image.Copy(g.surfaceDirty.Min, g.framebuffer, g.surfaceDirty)
+	}
+	g.framebufferSurface = nil
+	g.surfaceDirty = image.Rectangle{}
+}
+
 func (g *graphics) resize(width, height int) error {
 	if !validDesktopSize(width, height) {
 		return E.New("rdp: invalid desktop size ", width, "x", height)
@@ -178,6 +196,7 @@ func (g *graphics) resize(width, height int) error {
 		return nil
 	}
 	g.framebufferAccess.Lock()
+	g.restoreFramebufferSurface()
 	g.framebuffer = nil
 	g.framebufferAccess.Unlock()
 	g.width.Store(int32(width))
@@ -191,6 +210,7 @@ func (g *graphics) resize(width, height int) error {
 		return E.New("rdp: the application supplied an invalid framebuffer for the ", width, "x", height, " desktop")
 	}
 	g.framebufferAccess.Lock()
+	g.restoreFramebufferSurface()
 	g.framebuffer = framebuffer
 	g.framebufferAccess.Unlock()
 	g.dirty = image.Rectangle{}
@@ -203,6 +223,7 @@ func (g *graphics) attach(framebuffer *bgra.Image) error {
 		return E.New("rdp: framebuffer does not match the ", g.width.Load(), "x", g.height.Load(), " desktop")
 	}
 	g.framebufferAccess.Lock()
+	g.restoreFramebufferSurface()
 	g.framebuffer = framebuffer
 	g.framebufferAccess.Unlock()
 	return nil
@@ -210,6 +231,7 @@ func (g *graphics) attach(framebuffer *bgra.Image) error {
 
 func (g *graphics) close() {
 	g.framebufferAccess.Lock()
+	g.restoreFramebufferSurface()
 	g.framebuffer = nil
 	g.framebufferAccess.Unlock()
 	g.fragment = nil
@@ -253,17 +275,18 @@ func (g *graphics) drawBitmap(codec encoding, rect image.Rectangle, width, heigh
 	if rect.Empty() || rect.Dx() > width || rect.Dy() > height || width > maxWidth || height > maxHeight {
 		return E.New("rdp: invalid ", width, "x", height, " bitmap for destination ", rect)
 	}
-	g.framebufferAccess.RLock()
+	g.framebufferAccess.Lock()
 	if g.framebuffer == nil {
-		g.framebufferAccess.RUnlock()
+		g.framebufferAccess.Unlock()
 		return nil
 	}
+	g.restoreFramebufferSurface()
 	dst := g.framebuffer.SubImage(rect)
 	err := decode(dst)
 	if err == nil && opaque {
 		setOpaque(dst)
 	}
-	g.framebufferAccess.RUnlock()
+	g.framebufferAccess.Unlock()
 	if err != nil {
 		g.dropUpdate(E.Cause(err, "decode ", encodingNames[codec]))
 		return nil
@@ -531,13 +554,14 @@ func (g *graphics) processSurfaceBits(r *reader) error {
 			return g.nsc.Decode(payload, width, height, true, dst)
 		})
 	case codecIDRemoteFX:
-		g.framebufferAccess.RLock()
+		g.framebufferAccess.Lock()
 		if g.framebuffer == nil {
-			g.framebufferAccess.RUnlock()
+			g.framebufferAccess.Unlock()
 			return nil
 		}
+		g.restoreFramebufferSurface()
 		updates, err := g.rfx.Decode(payload, g.framebuffer.SubImage(image.Rectangle{Min: rect.Min, Max: g.framebuffer.Bounds().Max}))
-		g.framebufferAccess.RUnlock()
+		g.framebufferAccess.Unlock()
 		if err != nil {
 			g.dropUpdate(E.Cause(err, "decode ", encodingNames[encodingRemoteFX]))
 			return nil

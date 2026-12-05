@@ -22,6 +22,14 @@ const (
 	DecoderCodecH264 int32 = 1 << 1
 )
 
+// Flags passed to SessionHandler.OnVideoAccessUnit.
+const (
+	VideoFlagSync          int32 = 1 << 0
+	VideoFlagFrameEnd      int32 = 1 << 1
+	VideoFlagDiscontinuity int32 = 1 << 2
+	VideoFlagComposed      int32 = 1 << 3
+)
+
 const (
 	MediaErrorNone int32 = 0
 
@@ -108,27 +116,6 @@ func (f *VideoFormat) Len() int32 {
 
 func (f *VideoFormat) Get(index int32) []byte {
 	return f.parameterSets[index]
-}
-
-type VideoAccessUnit struct {
-	Data []byte
-
-	Timestamp int64
-	ClockRate int32
-
-	Sync  bool
-	Band  int32
-	Bands int32
-
-	FrameID int64
-
-	FrameEnd      bool
-	ChangedBands  int32
-	Discontinuity bool
-
-	HoldNanoseconds    int64
-	Composed           bool
-	ComposeNanoseconds int64
 }
 
 type AudioFormat struct {
@@ -452,29 +439,30 @@ func (e *mediaEvents) VideoFormat(format media.VideoFormat) {
 }
 
 func (e *mediaEvents) VideoAccessUnit(unit media.VideoAccessUnit) {
+	var flags int32
+	if unit.Sync {
+		flags |= VideoFlagSync
+	}
+	if unit.FrameEnd {
+		flags |= VideoFlagFrameEnd
+	}
+	if unit.Discontinuity {
+		flags |= VideoFlagDiscontinuity
+	}
 	var hold time.Duration
 	if !unit.CompletedAt.IsZero() {
 		hold = max(time.Since(unit.CompletedAt), 0)
 	}
 	var composed time.Duration
 	if !unit.ComposedAt.IsZero() {
+		flags |= VideoFlagComposed
 		composed = time.Since(unit.ComposedAt)
 	}
-	e.session.handler.OnVideoAccessUnit(&VideoAccessUnit{
-		Data:               unit.Data,
-		Timestamp:          unit.Timestamp,
-		ClockRate:          int32(unit.ClockRate),
-		Sync:               unit.Sync,
-		Band:               int32(unit.Band),
-		Bands:              int32(unit.Bands),
-		FrameID:            unit.FrameID,
-		FrameEnd:           unit.FrameEnd,
-		ChangedBands:       int32(unit.ChangedBands),
-		Discontinuity:      unit.Discontinuity,
-		HoldNanoseconds:    int64(hold),
-		Composed:           !unit.ComposedAt.IsZero(),
-		ComposeNanoseconds: int64(composed),
-	})
+	e.session.handler.OnVideoAccessUnit(
+		unit.Data, unit.Timestamp, int32(unit.ClockRate), flags,
+		int32(unit.Band), int32(unit.Bands), int32(unit.ChangedBands), unit.FrameID,
+		hold.Nanoseconds(), composed.Nanoseconds(),
+	)
 }
 
 func (e *mediaEvents) AudioFormat(format media.AudioFormat) {
@@ -482,7 +470,7 @@ func (e *mediaEvents) AudioFormat(format media.AudioFormat) {
 }
 
 func (e *mediaEvents) AudioPacket(packet media.AudioPacket) {
-	e.session.handler.OnAudioPacket(&AudioPacket{Data: packet.Data, Timestamp: packet.Timestamp, Lost: int32(packet.Lost)})
+	e.session.handler.OnAudioAccessUnit(packet.Data, packet.Timestamp, int32(packet.Lost))
 }
 
 func (e *mediaEvents) StreamStopped(err error) {

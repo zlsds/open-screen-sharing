@@ -43,9 +43,15 @@ type SessionHandler interface {
 	OnPrompt(prompt *Prompt)
 
 	OnVideoFormat(format *VideoFormat)
-	OnVideoAccessUnit(unit *VideoAccessUnit)
+	// The handler must copy data if it needs to keep the bytes after returning.
+	OnVideoAccessUnit(
+		data []byte, timestamp int64, clockRate int32, flags int32,
+		band int32, bands int32, changedBands int32, frameID int64,
+		holdNanoseconds int64, composeNanoseconds int64,
+	)
 	OnAudioFormat(format *AudioFormat)
-	OnAudioPacket(packet *AudioPacket)
+	// The handler must copy data if it needs to keep the bytes after returning.
+	OnAudioAccessUnit(data []byte, timestamp int64, lost int32)
 	OnMicrophone(format *AudioFormat)
 
 	OnMediaStopped(errorCode int32, message string)
@@ -60,9 +66,16 @@ type SessionHandler interface {
 	OnDeviceInfo(model string, deviceColor string, enclosureColor string)
 }
 
+type sessionHandler struct{ SessionHandler }
+
+// RDP still delivers PCM as an AudioPacket inside Go.
+func (h sessionHandler) OnAudioPacket(packet *AudioPacket) {
+	h.OnAudioAccessUnit(packet.Data, packet.Timestamp, packet.Lost)
+}
+
 type Session struct {
 	options SessionOptions
-	handler SessionHandler
+	handler sessionHandler
 
 	access          sync.Mutex
 	remote          remote
@@ -108,7 +121,7 @@ func NewSession(options *SessionOptions, handler SessionHandler) (*Session, erro
 	}
 	return &Session{
 		options:          *options,
-		handler:          handler,
+		handler:          sessionHandler{handler},
 		prompts:          make(map[int64]chan int32),
 		done:             make(chan struct{}),
 		displayRequested: make(chan struct{}),
@@ -914,10 +927,8 @@ func (s *Session) resizeFramebuffer(width, height int) (*bgra.Image, error) {
 }
 
 func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
-	largest := common.MaxBy(update.Rectangles, func(rectangle rfb.Rectangle) int {
-		return rectangle.Width * rectangle.Height
-	})
-	if largest.Width*largest.Height > 0 {
+	largest := update.Largest
+	if !largest.Empty() {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty

@@ -12,8 +12,12 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/nekohasekai/open-screen-sharing/internal/udpbatch"
+
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -30,8 +34,11 @@ const (
 	headerLength  = 8
 	synDataLength = 8
 
-	mtu    = 1232
-	window = 256
+	mtu               = 1232
+	window            = 256
+	socketReadBuffer  = 4 << 20
+	receiveBatchSize  = 16
+	receivePacketSize = 2 * mtu
 
 	initialRTO       = time.Second
 	minimumRTO       = 300 * time.Millisecond
@@ -117,6 +124,8 @@ type Conn struct {
 	nextDelivery   uint64
 	reorder        map[uint64][]byte
 	readQueue      [][]byte
+	readHead       int
+	readOffset     int
 	unacknowledged int
 	ackEvery       int
 	ackTimeout     time.Duration
@@ -130,16 +139,20 @@ type Conn struct {
 }
 
 func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logger) (*Conn, error) {
-	var dialer net.Dialer
+	dialer := net.Dialer{Control: func(network, address string, raw syscall.RawConn) error {
+		return raw.Control(configureSocket)
+	}}
 	conn, err := dialer.DialContext(ctx, "udp", address)
 	if err != nil {
 		return nil, err
 	}
+	socket := conn.(*net.UDPConn)
+	_ = socket.SetReadBuffer(socketReadBuffer)
 	var isn [4]byte
 	_, _ = rand.Read(isn[:])
 	now := time.Now()
 	c := &Conn{
-		socket:           conn.(*net.UDPConn),
+		socket:           socket,
 		logger:           logger,
 		established:      make(chan struct{}),
 		done:             make(chan struct{}),
@@ -192,18 +205,24 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 func (c *Conn) Read(b []byte) (int, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
-	for len(c.readQueue) == 0 {
+	for c.readHead == len(c.readQueue) {
 		if c.err != nil {
 			return 0, c.err
 		}
 		c.readable.Wait()
 	}
-	n := copy(b, c.readQueue[0])
-	if n == len(c.readQueue[0]) {
-		c.readQueue[0] = nil
-		c.readQueue = c.readQueue[1:]
-	} else {
-		c.readQueue[0] = c.readQueue[0][n:]
+	packet := c.readQueue[c.readHead]
+	n := copy(b, packet[c.readOffset:])
+	c.readOffset += n
+	if c.readOffset == len(packet) {
+		_ = buf.Put(packet)
+		c.readQueue[c.readHead] = nil
+		c.readHead++
+		c.readOffset = 0
+		if c.readHead == len(c.readQueue) {
+			c.readHead = 0
+			c.readQueue = c.readQueue[:0]
+		}
 	}
 	return n, nil
 }
@@ -269,6 +288,12 @@ func (c *Conn) fail(err error) {
 	c.err = err
 	close(c.done)
 	c.timer.Stop()
+	for _, packet := range c.reorder {
+		if len(packet) > 0 {
+			_ = buf.Put(packet)
+		}
+	}
+	clear(c.reorder)
 	_ = c.socket.Close()
 	c.readable.Broadcast()
 	c.logger.Debug("close the UDP transport", "error", err, "version", c.version, "sent", c.sentPackets, "retransmitted", c.retransmits, "received", c.receivedPackets, "rtt", c.srtt)
@@ -282,35 +307,88 @@ func (c *Conn) write(datagram []byte) {
 }
 
 func (c *Conn) receive() {
-	buffer := make([]byte, 2*mtu)
+	batch, ok := udpbatch.New(c.socket, receivePacketSize, receiveBatchSize)
+	if !ok {
+		c.receiveSingle()
+		return
+	}
+	defer batch.Release()
+	for {
+		datagrams, err := batch.Read()
+		now := time.Now()
+		c.access.Lock()
+		received, flushPending := false, false
+		for _, datagram := range datagrams {
+			if c.err != nil {
+				break
+			}
+			if c.receiveOne(datagram, now) {
+				received, flushPending = true, true
+				// Honor the negotiated ACK count and prompt loss feedback even
+				// when the kernel returns several datagrams at once.
+				if c.ackNow || c.unacknowledged > 0 && c.unacknowledged >= c.ackEvery {
+					c.flush(now)
+					flushPending = false
+				}
+			}
+		}
+		if err != nil {
+			c.fail(err)
+		}
+		if received && c.err == nil {
+			if flushPending {
+				c.flush(now)
+			}
+			c.arm(time.Now())
+		}
+		closed := c.err != nil
+		c.access.Unlock()
+		batch.Release()
+		if closed {
+			return
+		}
+	}
+}
+
+func (c *Conn) receiveSingle() {
+	buffer := make([]byte, receivePacketSize)
 	for {
 		n, err := c.socket.Read(buffer)
 		now := time.Now()
 		c.access.Lock()
 		if err != nil {
 			c.fail(err)
-			c.access.Unlock()
-			return
 		}
-		if c.err == nil && n >= headerLength {
-			c.idleAt = now.Add(idleTimeout)
-			switch {
-			case !c.connected:
-				c.receiveSynAck(buffer[:n], now)
-			case c.synAckRepeated(buffer[:n]):
-				if c.version != version3 {
-					c.write(c.handshake)
-				}
-			case c.version == version3:
-				c.receivePacket(buffer[:n], now)
-			case binary.BigEndian.Uint16(buffer[6:])&flagSYN == 0:
-				c.receiveDatagram(buffer[:n], now)
-			}
+		if c.err == nil && c.receiveOne(buffer[:n], now) {
 			c.flush(now)
 			c.arm(now)
 		}
+		closed := c.err != nil
 		c.access.Unlock()
+		if closed {
+			return
+		}
 	}
+}
+
+func (c *Conn) receiveOne(datagram []byte, now time.Time) bool {
+	if len(datagram) < headerLength {
+		return false
+	}
+	c.idleAt = now.Add(idleTimeout)
+	switch {
+	case !c.connected:
+		c.receiveSynAck(datagram, now)
+	case c.synAckRepeated(datagram):
+		if c.version != version3 {
+			c.write(c.handshake)
+		}
+	case c.version == version3:
+		c.receivePacket(datagram, now)
+	case binary.BigEndian.Uint16(datagram[6:])&flagSYN == 0:
+		c.receiveDatagram(datagram, now)
+	}
+	return true
 }
 
 func (c *Conn) receiveSynAck(datagram []byte, now time.Time) {
@@ -452,19 +530,46 @@ func (c *Conn) deliver(seq uint64, payload []byte) {
 	if seq < c.nextDelivery {
 		return
 	}
-	c.reorder[seq] = slices.Clone(payload)
+	packet, queued := c.reorder[seq]
+	if len(payload) == 0 {
+		if len(packet) > 0 {
+			_ = buf.Put(packet)
+		}
+		packet = nil
+	} else {
+		if cap(packet) < len(payload) {
+			if len(packet) > 0 {
+				_ = buf.Put(packet)
+			}
+			packet = buf.Get(len(payload))
+		}
+		packet = packet[:len(payload)]
+		copy(packet, payload)
+	}
+	if seq != c.nextDelivery {
+		c.reorder[seq] = packet
+		return
+	}
+	if queued {
+		delete(c.reorder, seq)
+	}
 	delivered := false
 	for {
-		data, found := c.reorder[c.nextDelivery]
+		c.nextDelivery = c.following(c.nextDelivery)
+		if len(packet) > 0 {
+			if c.readHead > 0 && len(c.readQueue) == cap(c.readQueue) {
+				c.readQueue = slices.Delete(c.readQueue, 0, c.readHead)
+				c.readHead = 0
+			}
+			c.readQueue = append(c.readQueue, packet)
+			delivered = true
+		}
+		var found bool
+		packet, found = c.reorder[c.nextDelivery]
 		if !found {
 			break
 		}
 		delete(c.reorder, c.nextDelivery)
-		c.nextDelivery = c.following(c.nextDelivery)
-		if len(data) > 0 {
-			c.readQueue = append(c.readQueue, data)
-			delivered = true
-		}
 	}
 	if delivered {
 		c.readable.Broadcast()

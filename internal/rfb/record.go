@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"io"
+	"slices"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -43,6 +44,8 @@ type recordDecoder struct {
 	mode     cipher.BlockMode
 	hash     hash.Hash
 	sequence uint32
+	counter  [4]byte
+	checksum [recordChecksumSize]byte
 }
 
 func (d *recordDecoder) rekey(keys recordKeys) error {
@@ -59,6 +62,7 @@ type recordEncoder struct {
 	mode     cipher.BlockMode
 	hash     hash.Hash
 	sequence uint32
+	counter  [4]byte
 	data     []byte
 }
 
@@ -73,11 +77,16 @@ func (e *recordEncoder) rekey(keys recordKeys) error {
 }
 
 func (e *recordEncoder) encode(wire []byte, messages [][]byte) []byte {
-	e.data = e.data[:0]
-	for _, message := range messages {
-		e.data = append(e.data, message...)
+	var data []byte
+	if len(messages) == 1 {
+		data = messages[0]
+	} else {
+		e.data = e.data[:0]
+		for _, message := range messages {
+			e.data = append(e.data, message...)
+		}
+		data = e.data
 	}
-	data := e.data
 	for len(data) > 0 {
 		chunk := min(len(data), recordMaximumBody)
 		wire = e.seal(wire, data[:chunk])
@@ -89,18 +98,18 @@ func (e *recordEncoder) encode(wire []byte, messages [][]byte) []byte {
 func (e *recordEncoder) seal(output []byte, body []byte) []byte {
 	size := (2 + len(body) + recordChecksumSize + 15) &^ 15
 	start := len(output)
-	output = append(output, make([]byte, 2+size)...)
+	output = slices.Grow(output, 2+size)[:start+2+size]
 	record := output[start:]
 	binary.BigEndian.PutUint16(record, uint16(size))
 	plaintext := record[2:]
 	binary.BigEndian.PutUint16(plaintext, uint16(len(body)))
 	copy(plaintext[2:], body)
 	checksumOffset := size - recordChecksumSize
+	clear(plaintext[2+len(body) : checksumOffset])
 	hash := e.hash
 	hash.Reset()
-	var sequence [4]byte
-	binary.BigEndian.PutUint32(sequence[:], e.sequence)
-	hash.Write(sequence[:])
+	binary.BigEndian.PutUint32(e.counter[:], e.sequence)
+	hash.Write(e.counter[:])
 	hash.Write(plaintext[:checksumOffset])
 	hash.Sum(plaintext[checksumOffset:checksumOffset])
 	e.mode.CryptBlocks(plaintext, plaintext)
@@ -110,6 +119,7 @@ func (e *recordEncoder) seal(output []byte, body []byte) []byte {
 
 type recordReader struct {
 	source    *bufio.Reader
+	header    [2]byte
 	decoder   recordDecoder
 	buffer    []byte
 	plaintext []byte
@@ -128,12 +138,11 @@ func (r *recordReader) Read(data []byte) (int, error) {
 }
 
 func (r *recordReader) next() error {
-	var header [2]byte
-	_, err := io.ReadFull(r.source, header[:])
+	_, err := io.ReadFull(r.source, r.header[:])
 	if err != nil {
 		return err
 	}
-	size := int(binary.BigEndian.Uint16(header[:]))
+	size := int(binary.BigEndian.Uint16(r.header[:]))
 	if size < 32 || size%16 != 0 {
 		return E.New("rfb: record of ", size, " bytes, want at least 32 and a multiple of 16")
 	}
@@ -149,13 +158,11 @@ func (r *recordReader) next() error {
 	checksumOffset := size - recordChecksumSize
 	hash := r.decoder.hash
 	hash.Reset()
-	var sequence [4]byte
-	binary.BigEndian.PutUint32(sequence[:], r.decoder.sequence)
-	hash.Write(sequence[:])
+	binary.BigEndian.PutUint32(r.decoder.counter[:], r.decoder.sequence)
+	hash.Write(r.decoder.counter[:])
 	hash.Write(ciphertext[:checksumOffset])
-	var checksum [recordChecksumSize]byte
-	hash.Sum(checksum[:0])
-	if subtle.ConstantTimeCompare(checksum[:], ciphertext[checksumOffset:size]) != 1 {
+	checksum := hash.Sum(r.decoder.checksum[:0])
+	if subtle.ConstantTimeCompare(checksum, ciphertext[checksumOffset:size]) != 1 {
 		return E.New("rfb: checksum mismatch in record ", r.decoder.sequence, " of ", size, " bytes")
 	}
 	bodySize := int(binary.BigEndian.Uint16(ciphertext))

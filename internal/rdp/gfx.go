@@ -151,6 +151,7 @@ func gfxCapabilities() []byte {
 }
 
 func (p *rdpgfx) OnClose() {
+	p.discardSurfaceOutput(nil)
 	p.saveCache()
 	if p.imports != nil {
 		p.imports.close()
@@ -242,6 +243,7 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 			return err
 		}
 		p.memory.limit = gfxMemoryLimit(width, height)
+		p.discardSurfaceOutput(nil)
 		// FreeRDP fills every surface with 0xFF bytes when the graphics are reset.
 		for _, surface := range p.surfaces {
 			surface.image.Fill(surface.image.Bounds(), gfxResetFill)
@@ -276,6 +278,7 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 			return r.err
 		}
 		if s := p.surfaces[id]; s != nil {
+			p.discardSurfaceOutput(s)
 			s.close()
 			p.memory.release(s.reserved)
 			delete(p.surfaces, id)
@@ -294,6 +297,7 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 		if x > maxGraphicsDimension || y > maxGraphicsDimension {
 			return E.New("invalid output origin ", x, ",", y, " for surface ", id)
 		}
+		p.syncSurface(s)
 		s.origin, s.mapped = image.Pt(x, y), true
 		p.updated(s, s.image.Bounds(), false)
 	case gfxWireToSurface1, gfxWireToSurface2:
@@ -384,6 +388,25 @@ func (p *rdpgfx) reserve(s *gfxSurface, bytes int) error {
 	return nil
 }
 
+func (p *rdpgfx) syncSurface(s *gfxSurface) {
+	g := p.g
+	g.framebufferAccess.Lock()
+	if g.framebufferSurface == s {
+		g.restoreFramebufferSurface()
+	}
+	g.framebufferAccess.Unlock()
+}
+
+func (p *rdpgfx) discardSurfaceOutput(s *gfxSurface) {
+	g := p.g
+	g.framebufferAccess.Lock()
+	if s == nil || g.framebufferSurface == s {
+		g.framebufferSurface = nil
+		g.surfaceDirty = image.Rectangle{}
+	}
+	g.framebufferAccess.Unlock()
+}
+
 func (p *rdpgfx) updated(s *gfxSurface, rect image.Rectangle, opaque bool) {
 	rect = rect.Intersect(s.image.Bounds())
 	if rect.Empty() {
@@ -396,20 +419,28 @@ func (p *rdpgfx) updated(s *gfxSurface, rect image.Rectangle, opaque bool) {
 		return
 	}
 	g := p.g
-	g.framebufferAccess.RLock()
+	g.framebufferAccess.Lock()
 	if g.framebuffer == nil {
-		g.framebufferAccess.RUnlock()
+		g.framebufferAccess.Unlock()
 		return
 	}
-	target := rect.Add(s.origin).Intersect(g.framebuffer.Bounds())
-	g.framebuffer.Copy(target.Min, s.image, target.Sub(s.origin))
-	g.framebufferAccess.RUnlock()
-	if !target.Empty() {
-		g.updated(target)
+	bounds := g.framebuffer.Bounds()
+	target := rect.Add(s.origin).Intersect(bounds)
+	if target.Empty() {
+		g.framebufferAccess.Unlock()
+		return
 	}
+	g.restoreFramebufferSurface()
+	g.framebuffer.Copy(target.Min, s.image, target.Sub(s.origin))
+	if target == bounds && s.origin == (image.Point{}) && s.image.Bounds() == bounds && s.image.Stride == g.framebuffer.Stride {
+		g.framebufferSurface = s
+	}
+	g.framebufferAccess.Unlock()
+	g.updated(target)
 }
 
 func (p *rdpgfx) blit(dst *gfxSurface, at image.Point, src *bgra.Image, format byte, rect image.Rectangle) {
+	p.syncSurface(dst)
 	dst.image.Copy(at, src, rect)
 	p.updated(dst, rect.Sub(rect.Min).Add(at), format == gfxARGB && dst.format == gfxXRGB)
 }
@@ -431,6 +462,7 @@ func (p *rdpgfx) solidFill(r *reader) error {
 	}
 	// FreeRDP and IronRDP fill with an opaque color and ignore the XA byte.
 	color := uint32(blue) | uint32(green)<<8 | uint32(red)<<16 | opaqueAlpha
+	p.syncSurface(s)
 	for range count {
 		rect := gfxReadRect(r)
 		if r.err != nil {
@@ -463,6 +495,7 @@ func (p *rdpgfx) surfaceToSurface(r *reader) error {
 	if !rect.In(src.image.Bounds()) {
 		return E.New("copy rectangle ", rect, " outside source surface ", src.image.Bounds())
 	}
+	p.syncSurface(src)
 	for range count {
 		p.blit(dst, image.Pt(int(r.u16()), int(r.u16())), src.image, src.format, rect)
 	}
@@ -484,6 +517,7 @@ func (p *rdpgfx) surfaceToCache(r *reader) error {
 	if rect.Empty() || !rect.In(s.image.Bounds()) || slot == 0 || slot > gfxMaxCacheEntries {
 		return E.New("invalid cache source rectangle ", rect, " or slot ", slot)
 	}
+	p.syncSurface(s)
 	cached := bgra.New(rect.Dx(), rect.Dy())
 	cached.Copy(image.Point{}, s.image, rect)
 	p.cacheChanged = true

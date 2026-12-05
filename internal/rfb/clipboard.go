@@ -5,7 +5,9 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"io"
+	"slices"
 	"strconv"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/sagernet/sing/common"
@@ -74,19 +76,19 @@ func parsePasteboardArchive(archive []byte) (*Clipboard, error) {
 		if length == nil {
 			return nil
 		}
-		size := int(binary.BigEndian.Uint32(length))
-		if size > limit {
+		size := binary.BigEndian.Uint32(length)
+		if size > uint32(limit) {
 			reader.err = E.New("rfb: pasteboard field of ", size, " bytes is over the ", limit, "-byte limit")
 			return nil
 		}
-		return reader.take(size)
+		return reader.take(int(size))
 	}
-	number := func() int {
+	number := func() uint32 {
 		value := reader.take(4)
 		if value == nil {
 			return 0
 		}
-		return int(binary.BigEndian.Uint32(value))
+		return binary.BigEndian.Uint32(value)
 	}
 	clipboard := &Clipboard{}
 	for len(reader.data) > 0 && reader.err == nil {
@@ -95,7 +97,10 @@ func parsePasteboardArchive(archive []byte) (*Clipboard, error) {
 			return nil, E.New("rfb: pasteboard item with ", flavorCount, " flavors, over the limit of 1024")
 		}
 		var item ClipboardItem
-		for i := 0; i < flavorCount && reader.err == nil; i++ {
+		if flavorCount > 0 && reader.err == nil {
+			item.Flavors = make([]ClipboardFlavor, 0, min(int(flavorCount), len(reader.data)/16))
+		}
+		for i := 0; i < int(flavorCount) && reader.err == nil; i++ {
 			var flavor ClipboardFlavor
 			flavor.Type = string(counted(4096))
 			number()
@@ -103,15 +108,21 @@ func parsePasteboardArchive(archive []byte) (*Clipboard, error) {
 			if tagCount > 256 {
 				return nil, E.New("rfb: pasteboard flavor with ", tagCount, " tags, over the limit of 256")
 			}
-			for j := 0; j < tagCount && reader.err == nil; j++ {
+			if tagCount > 0 && reader.err == nil {
+				flavor.Tags = make([]ClipboardTag, 0, min(int(tagCount), len(reader.data)/8))
+			}
+			for j := 0; j < int(tagCount) && reader.err == nil; j++ {
 				key := string(counted(4096))
 				value := string(counted(4096))
 				flavor.Tags = append(flavor.Tags, ClipboardTag{Key: key, Value: value})
 			}
-			flavor.Data = bytes.Clone(counted(maximumPasteboard))
-			flavor.Promise = len(flavor.Data) == 0
-			if flavor.Type == typeUTF16PlainText && len(flavor.Data)%2 == 0 {
-				flavor.Data = swapUTF16Order(flavor.Data)
+			data := counted(maximumPasteboard)
+			flavor.Promise = len(data) == 0
+			if len(data) > 0 && flavor.Type == typeUTF16PlainText && len(data)%2 == 0 {
+				flavor.Data = make([]byte, len(data))
+				copyUTF16Order(flavor.Data, data)
+			} else {
+				flavor.Data = bytes.Clone(data)
 			}
 			item.Flavors = append(item.Flavors, flavor)
 		}
@@ -123,30 +134,51 @@ func parsePasteboardArchive(archive []byte) (*Clipboard, error) {
 	return clipboard, nil
 }
 
-func buildPasteboardArchive(clipboard *Clipboard) []byte {
-	var archive []byte
+func pasteboardArchiveSize(clipboard *Clipboard) uint64 {
+	if len(clipboard.Items) == 0 {
+		return 4
+	}
+	var size uint64
+	for _, item := range clipboard.Items {
+		size += 4
+		for _, flavor := range item.Flavors {
+			size += 16 + uint64(len(flavor.Type)) + uint64(len(flavor.Data))
+			for _, tag := range flavor.Tags {
+				size += 8 + uint64(len(tag.Key)) + uint64(len(tag.Value))
+			}
+		}
+	}
+	return size
+}
+
+func buildPasteboardArchive(archive []byte, clipboard *Clipboard, size int) []byte {
+	archive = slices.Grow(archive[:0], size)
 	if len(clipboard.Items) == 0 {
 		return binary.BigEndian.AppendUint32(archive, 0)
 	}
-	appendCounted := func(value []byte) {
+	appendString := func(value string) {
 		archive = binary.BigEndian.AppendUint32(archive, uint32(len(value)))
 		archive = append(archive, value...)
 	}
 	for _, item := range clipboard.Items {
 		archive = binary.BigEndian.AppendUint32(archive, uint32(len(item.Flavors)))
 		for _, flavor := range item.Flavors {
-			appendCounted([]byte(flavor.Type))
+			appendString(flavor.Type)
 			archive = binary.BigEndian.AppendUint32(archive, 0)
 			archive = binary.BigEndian.AppendUint32(archive, uint32(len(flavor.Tags)))
 			for _, tag := range flavor.Tags {
-				appendCounted([]byte(tag.Key))
-				appendCounted([]byte(tag.Value))
+				appendString(tag.Key)
+				appendString(tag.Value)
 			}
 			data := flavor.Data
+			archive = binary.BigEndian.AppendUint32(archive, uint32(len(data)))
 			if flavor.Type == typeUTF16PlainText && len(data)%2 == 0 {
-				data = swapUTF16Order(data)
+				start := len(archive)
+				archive = archive[:start+len(data)]
+				copyUTF16Order(archive[start:], data)
+			} else {
+				archive = append(archive, data...)
 			}
-			appendCounted(data)
 		}
 	}
 	return archive
@@ -155,60 +187,139 @@ func buildPasteboardArchive(clipboard *Clipboard) []byte {
 // ScreenSharing passes each flavor through CoreEndianFlipData('aevt', its OSType), which turns
 // 'utxt' into big-endian UTF-16 on the wire (ScreenSharing 776.27, macOS 27.0.1 26A434,
 // _CopyPasteboardEntries 0x1cc179428..0x1cc179454, _UnpackScrapDataWithFilter 0x1cc165b94..0x1cc165bb8).
-func swapUTF16Order(data []byte) []byte {
-	swapped := make([]byte, len(data))
-	for i := 0; i < len(data); i += 2 {
-		binary.NativeEndian.PutUint16(swapped[i:], binary.BigEndian.Uint16(data[i:]))
+func copyUTF16Order(dst, src []byte) {
+	if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+		copy(dst, src)
+		return
 	}
-	return swapped
+	const lowBytes = 0x00ff00ff00ff00ff
+	for len(src) >= 8 {
+		word := binary.LittleEndian.Uint64(src)
+		binary.LittleEndian.PutUint64(dst, (word&lowBytes)<<8|(word>>8)&lowBytes)
+		dst, src = dst[8:], src[8:]
+	}
+	for len(src) >= 2 {
+		binary.NativeEndian.PutUint16(dst, binary.BigEndian.Uint16(src))
+		dst, src = dst[2:], src[2:]
+	}
 }
+
+type pasteboardInflater struct {
+	input  bytes.Reader
+	reader io.ReadCloser
+}
+
+var pasteboardInflaters = sync.Pool{New: func() any { return new(pasteboardInflater) }}
 
 func inflatePasteboard(compressed []byte, size uint32) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	reader, err := zlib.NewReader(bytes.NewReader(compressed))
+	inflater := pasteboardInflaters.Get().(*pasteboardInflater)
+	defer func() {
+		inflater.input.Reset(nil)
+		pasteboardInflaters.Put(inflater)
+	}()
+	inflater.input.Reset(compressed)
+	var err error
+	if inflater.reader == nil {
+		inflater.reader, err = zlib.NewReader(&inflater.input)
+	} else {
+		err = inflater.reader.(zlib.Resetter).Reset(&inflater.input, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
-	archive, err := io.ReadAll(io.LimitReader(reader, int64(size)))
-	if err == nil && len(archive) != int(size) {
-		err = io.ErrUnexpectedEOF
+	defer inflater.reader.Close()
+	// Grow as needed so a small message claiming a large output cannot force
+	// the full allocation before producing any data.
+	capacity := min(int(size), max(64<<10, len(compressed)*8))
+	archive := make([]byte, capacity)
+	for read := 0; read < int(size); {
+		if read == len(archive) {
+			growth := min(len(archive), int(size)-read)
+			archive = slices.Grow(archive, growth)[:read+growth]
+		}
+		n, err := inflater.reader.Read(archive[read:])
+		read += n
+		if err != nil {
+			if err == io.EOF {
+				if read == int(size) {
+					return archive, nil
+				}
+				err = io.ErrUnexpectedEOF
+			}
+			return archive[:read], err
+		}
 	}
-	return archive, err
+	return archive, nil
 }
 
-func compressPasteboard(archive []byte) ([]byte, error) {
-	var compressed bytes.Buffer
-	writer, err := zlib.NewWriterLevel(&compressed, zlib.BestCompression)
-	if err != nil {
-		return nil, err
+type pasteboardCompressor struct {
+	archive []byte
+	output  bytes.Buffer
+	writer  *zlib.Writer
+}
+
+var pasteboardCompressors = sync.Pool{New: func() any {
+	compressor := new(pasteboardCompressor)
+	compressor.writer, _ = zlib.NewWriterLevel(&compressor.output, zlib.BestSpeed)
+	return compressor
+}}
+
+func appendCompressedPasteboard(message []byte, clipboard *Clipboard, archiveSize, limit int) ([]byte, int, error) {
+	compressor := pasteboardCompressors.Get().(*pasteboardCompressor)
+	defer func() {
+		if cap(compressor.archive) > 4<<20 {
+			compressor.archive = nil
+		}
+		if compressor.output.Cap() > 1<<20 {
+			compressor.output = bytes.Buffer{}
+		}
+		pasteboardCompressors.Put(compressor)
+	}()
+	compressor.archive = buildPasteboardArchive(compressor.archive, clipboard, archiveSize)
+	output := &compressor.output
+	output.Reset()
+	compressor.writer.Reset(output)
+	writer := compressor.writer
+	for {
+		if _, err := writer.Write(compressor.archive); err != nil {
+			return nil, 0, err
+		}
+		// Apple pasteboard messages carry a sync-flushed zlib stream.
+		if err := writer.Flush(); err != nil {
+			return nil, 0, err
+		}
+		if output.Len() <= limit {
+			return append(message, output.Bytes()...), output.Len(), nil
+		}
+		if writer != compressor.writer {
+			return nil, output.Len(), nil
+		}
+		// Keep payloads that fit the wire limit with stronger compression usable.
+		output.Reset()
+		writer, _ = zlib.NewWriterLevel(output, zlib.BestCompression)
 	}
-	writer.Write(archive)
-	err = writer.Flush()
-	if err != nil {
-		return nil, err
-	}
-	return compressed.Bytes(), nil
 }
 
 func pasteboardMessage(clipboard *Clipboard, echo uint32) ([]byte, error) {
-	archive := buildPasteboardArchive(clipboard)
-	if len(archive) > maximumPasteboard {
-		return nil, E.New("rfb: pasteboard of ", len(archive), " bytes is over the 100 MiB limit")
+	size := pasteboardArchiveSize(clipboard)
+	if size > maximumPasteboard {
+		return nil, E.New("rfb: pasteboard of ", size, " bytes is over the 100 MiB limit")
 	}
-	compressed, err := compressPasteboard(archive)
+	header := [16]byte{0x1f, 0, boolByte(clipboard.Promise), 0}
+	binary.BigEndian.PutUint32(header[4:], echo)
+	binary.BigEndian.PutUint32(header[8:], uint32(size))
+	message, compressedSize, err := appendCompressedPasteboard(header[:], clipboard, int(size), maximumPasteboard)
 	if err != nil {
 		return nil, err
 	}
-	if len(compressed) > maximumPasteboard {
-		return nil, E.New("rfb: pasteboard of ", len(compressed), " compressed bytes is over the 100 MiB limit")
+	if compressedSize > maximumPasteboard {
+		return nil, E.New("rfb: pasteboard of ", compressedSize, " compressed bytes is over the 100 MiB limit")
 	}
-	message := []byte{0x1f, 0, boolByte(clipboard.Promise), 0}
-	message = binary.BigEndian.AppendUint32(message, echo)
-	message = binary.BigEndian.AppendUint32(message, uint32(len(archive)))
-	message = binary.BigEndian.AppendUint32(message, uint32(len(compressed)))
-	return append(message, compressed...), nil
+	binary.BigEndian.PutUint32(message[12:], uint32(compressedSize))
+	return message, nil
 }
 
 func (c *Client) receivePasteboard() error {

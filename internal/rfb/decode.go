@@ -118,26 +118,52 @@ func (d *decoders) decode(input *stream, framebuffer *bgra.Image, rectangle Rect
 }
 
 func decodeRaw(input *stream, framebuffer *bgra.Image, x, y, width, height int) error {
-	if image.Rect(x, y, x+width, y+height).In(framebuffer.Bounds()) {
-		for line := 0; line < height; line++ {
-			offset := (y+line)*framebuffer.Stride + x*4
-			row := framebuffer.Pix[offset : offset+width*4]
-			err := input.readFull(row)
-			if err != nil {
-				return err
-			}
-			for i := 3; i < len(row); i += 4 {
-				row[i] = 0xff
-			}
+	rect := image.Rect(x, y, x+width, y+height)
+	clipped := rect.Intersect(framebuffer.Bounds())
+	rowBytes := width * 4
+	if clipped.Empty() {
+		return input.discard(rowBytes * height)
+	}
+	if clipped == rect && x == 0 && framebuffer.Stride == rowBytes {
+		offset := y * framebuffer.Stride
+		pixels := framebuffer.Pix[offset : offset+rowBytes*height]
+		if err := input.readFull(pixels); err != nil {
+			return err
 		}
+		setOpaque(pixels)
 		return nil
 	}
-	data, err := input.bytes(width * height * 4)
-	if err != nil {
+	if err := input.discard((clipped.Min.Y - y) * rowBytes); err != nil {
 		return err
 	}
-	blitPixels(framebuffer, x, y, width, height, data)
-	return nil
+	prefix := (clipped.Min.X - x) * 4
+	suffix := (x + width - clipped.Max.X) * 4
+	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
+		if err := input.discard(prefix); err != nil {
+			return err
+		}
+		offset := framebuffer.Offset(clipped.Min.X, line)
+		row := framebuffer.Pix[offset : offset+clipped.Dx()*4]
+		if err := input.readFull(row); err != nil {
+			return err
+		}
+		setOpaque(row)
+		if err := input.discard(suffix); err != nil {
+			return err
+		}
+	}
+	return input.discard((y + height - clipped.Max.Y) * rowBytes)
+}
+
+func setOpaque(pixels []byte) {
+	for len(pixels) >= 16 {
+		_ = pixels[15]
+		pixels[3], pixels[7], pixels[11], pixels[15] = 0xff, 0xff, 0xff, 0xff
+		pixels = pixels[16:]
+	}
+	for i := 3; i < len(pixels); i += 4 {
+		pixels[i] = 0xff
+	}
 }
 
 func blitPixels(framebuffer *bgra.Image, x, y, width, height int, data []byte) {
@@ -149,65 +175,93 @@ func blitPixels(framebuffer *bgra.Image, x, y, width, height int, data []byte) {
 		targetOffset := (clippedY+line)*framebuffer.Stride + clippedX*4
 		target := framebuffer.Pix[targetOffset : targetOffset+clippedWidth*4]
 		copy(target, source)
-		for i := 3; i < len(target); i += 4 {
-			target[i] = 0xff
+		setOpaque(target)
+	}
+}
+
+var halftonePixels = func() [256][32]byte {
+	var table [256][32]byte
+	for value := range table {
+		for bit := range 8 {
+			pixel := 0xff000000 | uint32(value>>(7-bit)&1)*0xffffff
+			binary.LittleEndian.PutUint32(table[value][bit*4:], pixel)
 		}
 	}
-}
-
-func setPixel(framebuffer *bgra.Image, x, y int, pixel uint32) {
-	if x < 0 || y < 0 || x >= framebuffer.Width || y >= framebuffer.Height {
-		return
-	}
-	binary.LittleEndian.PutUint32(framebuffer.Pix[y*framebuffer.Stride+x*4:], pixel)
-}
-
-func grayPixel(value uint32) uint32 {
-	return 0xff000000 | value<<16 | value<<8 | value
-}
+	return table
+}()
 
 func blitHalftone(framebuffer *bgra.Image, x, y, width, height int, data []byte, rowBytes int) {
-	for line := 0; line < height; line++ {
-		row := data[line*rowBytes:]
-		for column := 0; column < width; column++ {
-			var value uint32
-			if row[column/8]&(0x80>>(column%8)) != 0 {
-				value = 0xff
-			}
-			setPixel(framebuffer, x+column, y+line, grayPixel(value))
+	clipped := image.Rect(x, y, x+width, y+height).Intersect(framebuffer.Bounds())
+	if clipped.Empty() {
+		return
+	}
+	left := clipped.Min.X - x
+	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
+		row := data[(line-y)*rowBytes+left/8:]
+		target := framebuffer.Pix[framebuffer.Offset(clipped.Min.X, line):][:clipped.Dx()*4]
+		if skip := left % 8; skip != 0 {
+			target = target[copy(target, halftonePixels[row[0]][skip*4:]):]
+			row = row[1:]
+		}
+		for len(target) >= 32 {
+			copy(target[:32], halftonePixels[row[0]][:])
+			row, target = row[1:], target[32:]
+		}
+		if len(target) > 0 {
+			copy(target, halftonePixels[row[0]][:])
 		}
 	}
 }
+
+var grayPixels = [16]uint32{
+	0xff000000, 0xff101010, 0xff202020, 0xff303030,
+	0xff404040, 0xff505050, 0xff606060, 0xff707070,
+	0xff808080, 0xff909090, 0xffa0a0a0, 0xffb0b0b0,
+	0xffc0c0c0, 0xffd0d0d0, 0xffe0e0e0, 0xffffffff,
+}
+
+var grayPixelPairs = func() [256]uint64 {
+	var table [256]uint64
+	for value := range table {
+		table[value] = uint64(grayPixels[value>>4]) | uint64(grayPixels[value&0x0f])<<32
+	}
+	return table
+}()
 
 func blitGray(framebuffer *bgra.Image, x, y, width, height int, data []byte, rowBytes int) {
-	for line := 0; line < height; line++ {
-		row := data[line*rowBytes:]
-		for column := 0; column < width; column++ {
-			nibble := uint32(row[column/2] >> 4)
-			if column%2 == 1 {
-				nibble = uint32(row[column/2] & 0x0f)
-			}
-			value := nibble * 16
-			if nibble == 15 {
-				value = 0xff
-			}
-			setPixel(framebuffer, x+column, y+line, grayPixel(value))
+	clipped := image.Rect(x, y, x+width, y+height).Intersect(framebuffer.Bounds())
+	if clipped.Empty() {
+		return
+	}
+	left := clipped.Min.X - x
+	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
+		row := data[(line-y)*rowBytes+left/2:]
+		target := framebuffer.Pix[framebuffer.Offset(clipped.Min.X, line):][:clipped.Dx()*4]
+		if left%2 != 0 {
+			binary.LittleEndian.PutUint32(target, grayPixels[row[0]&0x0f])
+			row, target = row[1:], target[4:]
+		}
+		for len(target) >= 8 {
+			binary.LittleEndian.PutUint64(target, grayPixelPairs[row[0]])
+			row, target = row[1:], target[8:]
+		}
+		if len(target) > 0 {
+			binary.LittleEndian.PutUint32(target, grayPixels[row[0]>>4])
 		}
 	}
-}
-
-func expandFive(value uint32) uint32 {
-	return value<<3 | value>>2
 }
 
 func blitThousands(framebuffer *bgra.Image, x, y, width, height int, data []byte) {
-	for line := 0; line < height; line++ {
-		for column := 0; column < width; column++ {
-			value := uint32(binary.BigEndian.Uint16(data[(line*width+column)*2:]))
-			red := expandFive(value >> 10 & 0x1f)
-			green := expandFive(value >> 5 & 0x1f)
-			blue := expandFive(value & 0x1f)
-			setPixel(framebuffer, x+column, y+line, 0xff000000|red<<16|green<<8|blue)
+	clipped := image.Rect(x, y, x+width, y+height).Intersect(framebuffer.Bounds())
+	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
+		row := data[((line-y)*width+clipped.Min.X-x)*2:][:clipped.Dx()*2]
+		target := framebuffer.Pix[framebuffer.Offset(clipped.Min.X, line):][:clipped.Dx()*4]
+		for len(row) >= 2 {
+			value := uint32(binary.BigEndian.Uint16(row))
+			channels := (value&0x7c00)<<9 | (value&0x03e0)<<6 | (value&0x001f)<<3
+			pixel := 0xff000000 | channels | (channels>>5)&0x070707
+			binary.LittleEndian.PutUint32(target, pixel)
+			row, target = row[2:], target[4:]
 		}
 	}
 }
@@ -338,13 +392,15 @@ func (d *decoders) decodeZRLE(framebuffer *bgra.Image, x, y, width, height int, 
 			pixels := d.tile[:count*4]
 			switch {
 			case !rle && paletteSize == 0:
-				for i := 0; i < count; i++ {
-					var pixel uint32
-					pixel, err = compactPixel()
-					if err != nil {
-						return err
-					}
-					binary.LittleEndian.PutUint32(pixels[i*4:], pixel)
+				raw, err := take(count * 3)
+				if err != nil {
+					return err
+				}
+				target := pixels
+				for len(raw) >= 3 {
+					_ = target[3]
+					target[0], target[1], target[2], target[3] = raw[0], raw[1], raw[2], 0xff
+					raw, target = raw[3:], target[4:]
 				}
 			case !rle:
 				if paletteSize > 16 {
@@ -364,11 +420,15 @@ func (d *decoders) decodeZRLE(framebuffer *bgra.Image, x, y, width, height int, 
 				}
 				mask := byte(1<<bitsPerIndex - 1)
 				for line := 0; line < tileHeight; line++ {
-					row := packed[line*rowBytes:]
-					for column := 0; column < tileWidth; column++ {
-						bit := column * bitsPerIndex
-						index := row[bit/8] >> (8 - bitsPerIndex - bit%8) & mask
-						binary.LittleEndian.PutUint32(pixels[(line*tileWidth+column)*4:], palette[index])
+					row := packed[line*rowBytes:][:rowBytes]
+					target := pixels[line*tileWidth*4:][:tileWidth*4]
+					for _, value := range row {
+						count := min(len(target)/4, 8/bitsPerIndex)
+						for shift := 8 - bitsPerIndex; count > 0; shift, count = shift-bitsPerIndex, count-1 {
+							index := value >> shift & mask
+							binary.LittleEndian.PutUint32(target, palette[index])
+							target = target[4:]
+						}
 					}
 				}
 			default:

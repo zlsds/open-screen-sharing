@@ -65,7 +65,7 @@ type videoAssembler struct {
 	awaitingSync  bool
 	recovering    bool
 	nextOrder     uint16
-	held          []*accessUnit
+	held          []accessUnit
 	stalledSince  int64
 	parameterSets [][]byte
 	timestamps    timestampExtender
@@ -145,7 +145,7 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 	a.height = answer.Height
 }
 
-func (a *videoAssembler) push(packet rtpPacket, raw []byte, now int64) {
+func (a *videoAssembler) push(packet rtpPacket, now int64) {
 	a.now = now
 	if a.haveExpected && packet.ssrc-a.expectedBase >= uint32(a.bands) {
 		return
@@ -160,7 +160,7 @@ func (a *videoAssembler) push(packet rtpPacket, raw []byte, now int64) {
 	}
 	a.lastSeen[packet.ssrc] = now
 	a.inDepacketize = true
-	depacketizer.push(packet, raw, now)
+	depacketizer.push(packet, now)
 	a.inDepacketize = false
 	if a.pendingReset {
 		a.applyPendingReset()
@@ -260,7 +260,7 @@ func (a *videoAssembler) flush(now int64) {
 		sent++
 	}
 	if sent > 0 {
-		a.outbox = append(a.outbox[:0], a.outbox[sent:]...)
+		a.outbox = slices.Delete(a.outbox, 0, sent)
 	}
 }
 
@@ -294,6 +294,7 @@ func (a *videoAssembler) requestSync() {
 	a.awaitingSync = true
 	a.recovering = true
 	a.stalledSince = 0
+	clear(a.held)
 	a.held = a.held[:0]
 	a.frameActive = false
 	a.frameBands = 0
@@ -322,7 +323,7 @@ func (a *videoAssembler) inGroup(ssrc uint32) bool {
 	return ssrc-a.base < uint32(a.bands)
 }
 
-func (a *videoAssembler) accept(unit *accessUnit, damaged bool) {
+func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 	if a.pendingReset {
 		return
 	}
@@ -341,7 +342,7 @@ func (a *videoAssembler) accept(unit *accessUnit, damaged bool) {
 		}
 		return
 	}
-	if a.canStartChain(unit) {
+	if a.canStartChain(&unit) {
 		a.startChain(unit)
 		return
 	}
@@ -353,7 +354,7 @@ func (a *videoAssembler) accept(unit *accessUnit, damaged bool) {
 		return
 	}
 	if !a.decodeOrders {
-		a.deliver(unit)
+		a.deliver(&unit)
 		return
 	}
 	order := uint16(unit.decodeOrder)
@@ -388,7 +389,7 @@ func (a *videoAssembler) canStartChain(unit *accessUnit) bool {
 	return false
 }
 
-func (a *videoAssembler) startChain(unit *accessUnit) {
+func (a *videoAssembler) startChain(unit accessUnit) {
 	a.frameActive = false
 	a.frameBands = 0
 	a.discontinuity = true
@@ -401,8 +402,9 @@ func (a *videoAssembler) startChain(unit *accessUnit) {
 	a.recovering = false
 	a.stalledSince = 0
 	if !a.decodeOrders {
+		clear(a.held)
 		a.held = a.held[:0]
-		a.deliver(unit)
+		a.deliver(&unit)
 		return
 	}
 	origin := uint16(unit.decodeOrder)
@@ -414,17 +416,18 @@ func (a *videoAssembler) startChain(unit *accessUnit) {
 			kept = append(kept, held)
 		}
 	}
+	clear(a.held[len(kept):])
 	a.held = kept
 	a.nextOrder = origin + 1
-	a.deliver(unit)
+	a.deliver(&unit)
 	if a.awaitingSync || a.err != nil {
 		return
 	}
 	a.release()
 }
 
-func (a *videoAssembler) hold(unit *accessUnit) {
-	if slices.ContainsFunc(a.held, func(held *accessUnit) bool {
+func (a *videoAssembler) hold(unit accessUnit) {
+	if slices.ContainsFunc(a.held, func(held accessUnit) bool {
 		return held.ssrc == unit.ssrc && held.decodeOrder == unit.decodeOrder && held.timestamp == unit.timestamp
 	}) {
 		return
@@ -435,12 +438,12 @@ func (a *videoAssembler) hold(unit *accessUnit) {
 			return
 		}
 		evict := 0
-		if idx := slices.IndexFunc(a.held, func(held *accessUnit) bool {
+		if idx := slices.IndexFunc(a.held, func(held accessUnit) bool {
 			return !held.isSync(a.codec)
 		}); idx >= 0 {
 			evict = idx
 		}
-		a.held = append(a.held[:evict], a.held[evict+1:]...)
+		a.held = slices.Delete(a.held, evict, evict+1)
 	}
 	a.held = append(a.held, unit)
 }
@@ -448,22 +451,22 @@ func (a *videoAssembler) hold(unit *accessUnit) {
 func (a *videoAssembler) release() {
 	progressed := false
 	for {
-		index := slices.IndexFunc(a.held, func(held *accessUnit) bool {
+		index := slices.IndexFunc(a.held, func(held accessUnit) bool {
 			return a.inGroup(held.ssrc) && uint16(held.decodeOrder) == a.nextOrder
 		})
 		if index < 0 {
 			break
 		}
 		unit := a.held[index]
-		a.held = append(a.held[:index], a.held[index+1:]...)
+		a.held = slices.Delete(a.held, index, index+1)
 		a.nextOrder++
 		progressed = true
-		a.deliver(unit)
+		a.deliver(&unit)
 		if a.awaitingSync || a.err != nil {
 			return
 		}
 	}
-	waiting := slices.ContainsFunc(a.held, func(held *accessUnit) bool {
+	waiting := slices.ContainsFunc(a.held, func(held accessUnit) bool {
 		return a.inGroup(held.ssrc)
 	})
 	if !waiting {

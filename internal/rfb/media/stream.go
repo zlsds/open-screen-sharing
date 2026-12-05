@@ -9,10 +9,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
+	"github.com/nekohasekai/open-screen-sharing/internal/udpbatch"
+
 	E "github.com/sagernet/sing/common/exceptions"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
@@ -34,8 +33,11 @@ const (
 	// 0x1c0f51200).
 	keyframeInterval = 250 * time.Millisecond
 	receiveTick      = 10 * time.Millisecond
-	maxDatagram           = 65536
-	readBatchSize         = 16
+	// The media negotiation supplies no maximum RTP/RTCP datagram size.
+	// Keep room for fragmented IP packets and paths with jumbo frames.
+	maxDatagram    = 65536
+	readBatchSize  = 64
+	audioBatchSize = 8
 
 	drainQuiet   = 150 * time.Millisecond
 	drainMinimum = 250 * time.Millisecond
@@ -114,7 +116,7 @@ type Stream struct {
 
 type leg struct {
 	conn              *net.UDPConn
-	reader            N.ConnectedPacketBatchReadWaiter
+	reader            udpbatch.Reader
 	localSSRC         uint32
 	srtp              *srtpReceiver
 	reports           *srtcpReceiver
@@ -193,7 +195,7 @@ func (s *Stream) handlePorts(ports *Ports) error {
 	}
 	var audio *leg
 	if ports.Audio.Enabled && ports.Audio.Port != 0 {
-		audio, err = s.openLeg(ports.Audio.Port, offer.audioSend[:], offer.audioReceive[:], offer.audioSSRC, audioReceiveBuffer, 1)
+		audio, err = s.openLeg(ports.Audio.Port, offer.audioSend[:], offer.audioReceive[:], offer.audioSSRC, audioReceiveBuffer, audioBatchSize)
 		if err != nil {
 			_ = video.conn.Close()
 			return err
@@ -217,12 +219,11 @@ func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSS
 	if err != nil {
 		return nil, E.Cause(err, "media: open UDP port ", port)
 	}
-	reader, created := bufio.CreateConnectedPacketBatchReadWaiter(bufio.NewUnbindPacketConn(conn))
+	reader, created := udpbatch.New(conn, maxDatagram, batch)
 	if !created {
 		_ = conn.Close()
 		return nil, E.New("media: batched UDP reads are unsupported on this platform")
 	}
-	reader.InitializeReadWaiter(N.ReadWaitOptions{MTU: maxDatagram, BatchSize: batch})
 	return &leg{
 		conn:        conn,
 		reader:      reader,
@@ -371,20 +372,31 @@ func (s *Stream) stop(cause error) {
 	})
 }
 
+// Keep an already scheduled earlier wakeup. Re-arm immediately when a frame
+// is due before it, or after it has expired.
+func updateReadDeadline(conn *net.UDPConn, current *time.Time, due int64) {
+	now := time.Now()
+	deadline := now.Add(receiveTick)
+	if due != 0 && due < deadline.UnixNano() {
+		deadline = time.Unix(0, due)
+	}
+	if !now.Before(*current) || deadline.Before(*current) {
+		_ = conn.SetReadDeadline(deadline)
+		*current = deadline
+	}
+}
+
 func (s *Stream) receiveVideo(video *leg) {
 	defer s.wg.Done()
 	var assembler *videoAssembler
 	var appliedAnswer *Answer
 	var unitsAtAnswer uint64
+	var deadline time.Time
+	var due int64
+	var batch [readBatchSize]receivedRTP
 	for {
-		deadline := time.Now().Add(receiveTick)
-		if assembler != nil {
-			if due := assembler.nextDue(); due != 0 && due < deadline.UnixNano() {
-				deadline = time.Unix(0, due)
-			}
-		}
-		_ = video.conn.SetReadDeadline(deadline)
-		datagrams, _, err := video.reader.WaitReadConnectedPackets()
+		updateReadDeadline(video.conn, &deadline, due)
+		datagrams, err := video.reader.Read()
 		now := time.Now()
 		if err != nil {
 			if s.isDone() {
@@ -395,54 +407,152 @@ func (s *Stream) receiveVideo(video *leg) {
 				return
 			}
 		}
-		for index := range max(len(datagrams), 1) {
-			select {
-			case <-s.keyframe:
-				if assembler != nil {
-					assembler.requestSync()
-				}
-				s.requestKeyframe(video, true)
-			default:
+		select {
+		case <-s.keyframe:
+			if assembler != nil {
+				assembler.requestSync()
 			}
-			if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
+			s.requestKeyframe(video, true)
+		default:
+		}
+		if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
+			s.requestKeyframe(video, false)
+		}
+		err = s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now)
+		video.reader.Release()
+		if err != nil {
+			s.stop(err)
+			return
+		}
+		if assembler != nil {
+			assembler.tick(now.UnixNano())
+			if assembler.err != nil {
+				s.stop(assembler.err)
+				return
+			}
+			s.sendVideoAcknowledgment(video, assembler)
+			if assembler.wantsKeyframe() {
 				s.requestKeyframe(video, false)
 			}
-			if index < len(datagrams) && !datagrams[index].IsEmpty() {
-				s.handleVideoDatagram(video, &assembler, datagrams[index].Bytes(), now)
+			s.access.Lock()
+			if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
+				s.rate.videoArrived = true
 			}
-			if assembler != nil {
-				assembler.tick(now.UnixNano())
-				if assembler.err != nil {
-					s.stop(assembler.err)
-					return
-				}
-				if order, pending := assembler.takeAcknowledgment(); pending {
-					s.receiveRTCP = appendReferenceAcknowledgment(s.receiveRTCP[:0], video.localSSRC, order)
-					s.send(video, s.receiveRTCP)
-				}
-				if assembler.wantsKeyframe() {
-					s.requestKeyframe(video, false)
-				}
-				s.access.Lock()
-				if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
-					s.rate.videoArrived = true
-				}
-				if !assembler.awaitingSync {
-					s.firstKeyframeRequest = time.Time{}
-				}
-				s.stats.VideoAccessUnitsReceived = assembler.received
-				s.stats.VideoAccessUnits = assembler.units
-				s.stats.VideoFrames = assembler.frames
-				s.stats.VideoLosses = assembler.losses
-				s.stats.VideoLatePackets = assembler.latePackets()
-				s.stats.VideoPlayoutDelay = time.Duration(assembler.playoutDelay)
-				s.access.Unlock()
+			if !assembler.awaitingSync {
+				s.firstKeyframeRequest = time.Time{}
 			}
+			s.stats.VideoAccessUnitsReceived = assembler.received
+			s.stats.VideoAccessUnits = assembler.units
+			s.stats.VideoFrames = assembler.frames
+			s.stats.VideoLosses = assembler.losses
+			s.stats.VideoLatePackets = assembler.latePackets()
+			s.stats.VideoPlayoutDelay = time.Duration(assembler.playoutDelay)
+			s.access.Unlock()
+			due = assembler.nextDue()
 		}
-		buf.ReleaseMulti(datagrams)
 		if s.checkVideoSilence(video, assembler, now) {
 			return
 		}
+	}
+}
+
+type receivedRTP struct {
+	packet rtpPacket
+	bytes  int
+}
+
+// Stop at an RTCP packet so sender reports and media are processed in wire order.
+func (l *leg) unprotectRTPRun(datagrams [][]byte, packets []receivedRTP) (int, []receivedRTP, uint64) {
+	var authFailures uint64
+	for index, datagram := range datagrams {
+		if len(datagram) == 0 {
+			continue
+		}
+		if isRTCP(datagram) {
+			return index, packets, authFailures
+		}
+		packet, err := l.srtp.unprotect(datagram)
+		if err == nil {
+			packets = append(packets, receivedRTP{packet: packet, bytes: len(datagram)})
+		} else if errors.Is(err, errAuthentication) {
+			authFailures++
+		}
+	}
+	return len(datagrams), packets, authFailures
+}
+
+func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool) {
+	if len(packets) == 0 && authFailures == 0 {
+		return
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.stats.AuthFailures += authFailures
+	if len(packets) == 0 {
+		return
+	}
+	target.heard = true
+	s.refusedAt = time.Time{}
+	if video {
+		target.lastHeardAt = now
+		s.restarts = 0
+		s.stats.VideoPackets += uint64(len(packets))
+		for _, received := range packets {
+			packet := received.packet
+			s.stats.VideoBytes += uint64(received.bytes)
+			s.stats.VideoPacketsExpected += uint64(target.source(packet.ssrc).record(packet.sequence, packet.timestamp, videoClockRate, now))
+			s.rate.record(packet.ssrc, packet.sequence, packet.timestamp, now)
+		}
+		s.stats.OneWayDelay = time.Duration(s.rate.delay.value * float64(time.Second))
+	} else {
+		for _, received := range packets {
+			packet := received.packet
+			s.stats.AudioBytes += uint64(received.bytes)
+			target.source(packet.ssrc).record(packet.sequence, packet.timestamp, audioSampleRate, now)
+		}
+	}
+}
+
+func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time) error {
+	for len(datagrams) > 0 {
+		if datagram := datagrams[0]; isRTCP(datagram) {
+			if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
+				s.requestKeyframe(video, false)
+			}
+			datagrams = datagrams[1:]
+			continue
+		}
+		count, packets, authFailures := video.unprotectRTPRun(datagrams, scratch)
+		s.recordRTPBatch(video, packets, authFailures, now, true)
+		for _, received := range packets {
+			if *assembler == nil {
+				var err error
+				*assembler, err = s.startVideoAssembler(video, received.packet, answer)
+				if err != nil {
+					clear(packets)
+					return err
+				}
+				if *assembler == nil {
+					continue
+				}
+			}
+			(*assembler).push(received.packet, now.UnixNano())
+			if (*assembler).err != nil {
+				clear(packets)
+				return (*assembler).err
+			}
+			s.sendVideoAcknowledgment(video, *assembler)
+		}
+		clear(packets)
+		datagrams = datagrams[count:]
+	}
+	return nil
+}
+
+func (s *Stream) sendVideoAcknowledgment(video *leg, assembler *videoAssembler) {
+	if order, pending := assembler.takeAcknowledgment(); pending {
+		s.receiveRTCP = appendReferenceAcknowledgment(s.receiveRTCP[:0], video.localSSRC, order)
+		s.send(video, s.receiveRTCP)
 	}
 }
 
@@ -494,70 +604,38 @@ func (s *Stream) applyVideoAnswer(assembler *videoAssembler, applied **Answer, u
 	return false
 }
 
-func (s *Stream) handleVideoDatagram(video *leg, assembler **videoAssembler, datagram []byte, now time.Time) {
-	if isRTCP(datagram) {
-		if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
-			s.requestKeyframe(video, false)
-		}
-		return
+func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answer) (*videoAssembler, error) {
+	codec := codecForPayloadType(int(packet.payloadType))
+	if codec == 0 {
+		return nil, nil
 	}
-	packet, err := video.srtp.unprotect(datagram)
-	if err != nil {
-		if errors.Is(err, errAuthentication) {
-			s.access.Lock()
-			s.stats.AuthFailures++
-			s.access.Unlock()
-		}
-		return
+	// AVConference negotiateTilesPerFrame:negotiatedSettings: selects the smaller
+	// of local tilesPerVideoFrame and remote tilesPerFrame (AVConference
+	// 2235.63.5.2, macOS 27.0.1 26A434, UUID
+	// 93D8C8C0-8B9C-3A5E-A47D-01B5FAF73E1B,
+	// -[VCMediaNegotiator negotiateTilesPerFrame:negotiatedSettings:] 0x1c12305b4..0x1c123061c;
+	// AVConference 2260.14.1, macOS 27.2 26B5101f, UUID
+	// EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
+	// -[VCMediaNegotiator negotiateTilesPerFrame:negotiatedSettings:] 0x1c08a32ec..0x1c08a3354).
+	bands := s.config.Offer.options.TilesPerFrame
+	if answer != nil && answer.TilesPerFrame >= 1 && answer.TilesPerFrame <= bands {
+		bands = answer.TilesPerFrame
 	}
-	s.access.Lock()
-	video.lastHeardAt = now
-	video.heard = true
-	s.refusedAt = time.Time{}
-	s.restarts = 0
-	s.stats.VideoPackets++
-	s.stats.VideoBytes += uint64(len(datagram))
-	s.stats.VideoPacketsExpected += uint64(video.source(packet.ssrc).record(packet.sequence, packet.timestamp, videoClockRate, now))
-	s.rate.record(packet.ssrc, packet.sequence, packet.timestamp, now)
-	s.stats.OneWayDelay = time.Duration(s.rate.delay.value * float64(time.Second))
-	s.access.Unlock()
-	if *assembler == nil {
-		codec := codecForPayloadType(int(packet.payloadType))
-		if codec == 0 {
-			return
+	if bands > 1 {
+		if answer == nil {
+			return nil, nil
 		}
-		// AVConference negotiateTilesPerFrame:negotiatedSettings: selects the smaller
-		// of local tilesPerVideoFrame and remote tilesPerFrame (AVConference
-		// 2235.63.5.2, macOS 27.0.1 26A434, UUID
-		// 93D8C8C0-8B9C-3A5E-A47D-01B5FAF73E1B,
-		// -[VCMediaNegotiator negotiateTilesPerFrame:negotiatedSettings:] 0x1c12305b4..0x1c123061c;
-		// AVConference 2260.14.1, macOS 27.2 26B5101f, UUID
-		// EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
-		// -[VCMediaNegotiator negotiateTilesPerFrame:negotiatedSettings:] 0x1c08a32ec..0x1c08a3354).
-		bands := s.config.Offer.options.TilesPerFrame
-		s.access.Lock()
-		answer := s.answer
-		s.access.Unlock()
-		if answer != nil && answer.TilesPerFrame >= 1 && answer.TilesPerFrame <= bands {
-			bands = answer.TilesPerFrame
-		}
-		if bands > 1 {
-			if answer == nil {
-				return
-			}
-			if answer.SSRC == 0 || answer.Height <= 0 {
-				s.stop(E.New("media: the answer gives no layout for ", bands, " bands (SSRC ", answer.SSRC, ", height ", answer.Height, ")"))
-				return
-			}
-		}
-		*assembler = newVideoAssembler(codec, bands, s.config.Offer.options.ImmediatePlayout, s.config.Sink, &video.clock, func() {
-			s.requestKeyframe(video, false)
-		})
-		if answer != nil && answer.SSRC != 0 {
-			(*assembler).expectAnswer(answer)
+		if answer.SSRC == 0 || answer.Height <= 0 {
+			return nil, E.New("media: the answer gives no layout for ", bands, " bands (SSRC ", answer.SSRC, ", height ", answer.Height, ")")
 		}
 	}
-	(*assembler).push(packet, datagram[:len(datagram)-authTagLength], now.UnixNano())
+	assembler := newVideoAssembler(codec, bands, s.config.Offer.options.ImmediatePlayout, s.config.Sink, &video.clock, func() {
+		s.requestKeyframe(video, false)
+	})
+	if answer != nil && answer.SSRC != 0 {
+		assembler.expectAnswer(answer)
+	}
+	return assembler, nil
 }
 
 func (s *Stream) requestKeyframe(video *leg, immediate bool) {
@@ -604,9 +682,11 @@ func (s *Stream) handleReports(target *leg, datagram []byte, now time.Time) bool
 func (s *Stream) receiveAudio(audio *leg) {
 	defer s.wg.Done()
 	receiver := &audioReceiver{sink: s.config.Sink}
+	var deadline time.Time
+	var batch [audioBatchSize]receivedRTP
 	for {
-		_ = audio.conn.SetReadDeadline(time.Now().Add(receiveTick))
-		datagrams, _, err := audio.reader.WaitReadConnectedPackets()
+		updateReadDeadline(audio.conn, &deadline, 0)
+		datagrams, err := audio.reader.Read()
 		now := time.Now()
 		if err != nil {
 			if s.isDone() {
@@ -617,24 +697,21 @@ func (s *Stream) receiveAudio(audio *leg) {
 				return
 			}
 		}
-		for _, buffer := range datagrams {
-			datagram := buffer.Bytes()
-			if isRTCP(datagram) {
+		for remaining := datagrams; len(remaining) > 0; {
+			if datagram := remaining[0]; isRTCP(datagram) {
 				s.handleReports(audio, datagram, now)
-			} else {
-				packet, unprotectErr := audio.srtp.unprotect(datagram)
-				if unprotectErr == nil {
-					s.access.Lock()
-					audio.heard = true
-					s.refusedAt = time.Time{}
-					s.stats.AudioBytes += uint64(len(datagram))
-					audio.source(packet.ssrc).record(packet.sequence, packet.timestamp, audioSampleRate, now)
-					s.access.Unlock()
-					receiver.push(packet, now)
-				}
+				remaining = remaining[1:]
+				continue
 			}
+			count, packets, _ := audio.unprotectRTPRun(remaining, batch[:0])
+			s.recordRTPBatch(audio, packets, 0, now, false)
+			for _, received := range packets {
+				receiver.push(received.packet, now)
+			}
+			clear(packets)
+			remaining = remaining[count:]
 		}
-		buf.ReleaseMulti(datagrams)
+		audio.reader.Release()
 		receiver.tick(now)
 	}
 }

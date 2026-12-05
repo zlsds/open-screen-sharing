@@ -91,11 +91,14 @@ func appendReceiverReport(out []byte, sender uint32, sources map[uint32]*recepti
 	out = append(out, make([]byte, 8)...)
 	count := 0
 	for ssrc, stats := range sources {
-		if count == maxReportBlocks || now.Sub(stats.lastPacketAt) > 5*time.Second {
+		if now.Sub(stats.lastPacketAt) > 5*time.Second {
 			continue
 		}
 		out = stats.appendBlock(out, ssrc, now)
 		count++
+		if count == maxReportBlocks {
+			break
+		}
 	}
 	report := out[start:]
 	report[0] = 0x80 | byte(count)

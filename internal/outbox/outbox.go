@@ -2,25 +2,29 @@ package outbox
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 )
 
-const writeChunk = 64 << 10
+const (
+	writeChunk          = 64 << 10
+	maxRetainedMessages = 1024
+)
 
 type Outbox struct {
 	access        sync.Mutex
 	messages      [][]byte
 	waiters       []chan error
-	pendingMotion int
+	pendingMotion bool
 	wake          chan struct{}
 	closed        bool
 	err           error
 }
 
 func New() *Outbox {
-	return &Outbox{pendingMotion: -1, wake: make(chan struct{}, 1)}
+	return &Outbox{wake: make(chan struct{}, 1)}
 }
 
 func (o *Outbox) PushWait(message []byte) error {
@@ -34,11 +38,14 @@ func (o *Outbox) PushWait(message []byte) error {
 		}
 		return err
 	}
+	wake := len(o.messages) == 0
 	o.messages = append(o.messages, message)
 	o.waiters = append(o.waiters, written)
-	o.pendingMotion = -1
+	o.pendingMotion = false
+	if wake {
+		o.signal()
+	}
 	o.access.Unlock()
-	o.signal()
 	return <-written
 }
 
@@ -52,18 +59,17 @@ func (o *Outbox) Push(message []byte, motion bool) error {
 		}
 		return err
 	}
-	if motion && o.pendingMotion >= 0 {
-		o.messages[o.pendingMotion] = message
+	wake := len(o.messages) == 0
+	if motion && o.pendingMotion {
+		o.messages[len(o.messages)-1] = message
 	} else {
 		o.messages = append(o.messages, message)
-		if motion {
-			o.pendingMotion = len(o.messages) - 1
-		} else {
-			o.pendingMotion = -1
-		}
+		o.pendingMotion = motion
+	}
+	if wake {
+		o.signal()
 	}
 	o.access.Unlock()
-	o.signal()
 	return nil
 }
 
@@ -82,6 +88,7 @@ func (o *Outbox) Abort(err error) {
 	o.closed, o.err = true, err
 	waiters := o.waiters
 	o.messages, o.waiters = nil, nil
+	o.pendingMotion = false
 	o.access.Unlock()
 	for _, waiter := range waiters {
 		waiter <- err
@@ -96,12 +103,12 @@ func (o *Outbox) signal() {
 	}
 }
 
-func (o *Outbox) take() ([][]byte, []chan error, bool) {
+func (o *Outbox) take(spareMessages [][]byte, spareWaiters []chan error) ([][]byte, []chan error, bool) {
 	o.access.Lock()
 	defer o.access.Unlock()
 	messages, waiters := o.messages, o.waiters
-	o.messages, o.waiters = nil, nil
-	o.pendingMotion = -1
+	o.messages, o.waiters = spareMessages, spareWaiters
+	o.pendingMotion = false
 	return messages, waiters, o.closed
 }
 
@@ -133,6 +140,9 @@ func (w *Writer) send(data []byte) error {
 		if err != nil {
 			return err
 		}
+		if written == 0 {
+			return io.ErrNoProgress
+		}
 	}
 	return nil
 }
@@ -141,6 +151,8 @@ func (w *Writer) Write(messages [][]byte) error {
 	w.wire = w.wire[:0]
 	if w.encode != nil {
 		w.wire = w.encode(w.wire, messages)
+	} else if len(messages) == 1 {
+		return w.send(messages[0])
 	} else {
 		for _, message := range messages {
 			w.wire = append(w.wire, message...)
@@ -155,8 +167,11 @@ func (w *Writer) Run(ctx context.Context, box *Outbox) error {
 		w.conn.Close()
 	})
 	defer stop()
+	var messages [][]byte
+	var waiters []chan error
 	for range box.wake {
-		messages, waiters, closed := box.take()
+		var closed bool
+		messages, waiters, closed = box.take(messages[:0], waiters[:0])
 		var err error
 		if ctx.Err() == nil && len(messages) > 0 {
 			err = w.Write(messages)
@@ -177,6 +192,14 @@ func (w *Writer) Run(ctx context.Context, box *Outbox) error {
 		}
 		if closed {
 			return nil
+		}
+		clear(messages)
+		clear(waiters)
+		if cap(messages) > maxRetainedMessages {
+			messages = nil
+		}
+		if cap(waiters) > maxRetainedMessages {
+			waiters = nil
 		}
 	}
 	return nil
