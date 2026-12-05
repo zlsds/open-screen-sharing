@@ -63,29 +63,33 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var maxFrameHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
+        var jitterPeakWindow: CFTimeInterval
+        var decaySlewRate: Double
 
         static let localNetwork = PresentationProfile(
             maxJitterBuffer: 0.065,
             maxFrameHold: 0.080,
             maxLateSkip: 0.045,
-            maxScheduled: 8
+            maxScheduled: 8,
+            jitterPeakWindow: 4.0,
+            decaySlewRate: 0.12
         )
 
         static let internet = PresentationProfile(
-            maxJitterBuffer: 0.085,
-            maxFrameHold: 0.110,
+            maxJitterBuffer: 0.090,
+            maxFrameHold: 0.115,
             maxLateSkip: 0.060,
-            maxScheduled: 10
+            maxScheduled: 10,
+            jitterPeakWindow: 8.0,
+            decaySlewRate: 0.06
         )
     }
 
     private static let presentationWindow: CFTimeInterval = 2
     private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.002
-    private static let jitterPeakWindow: CFTimeInterval = 10
     private static let attackSlewRate = 0.20
     private static let maxAttackStep: TimeInterval = 0.020
-    private static let decaySlewRate = 0.04
     private static let maxDecayStep: TimeInterval = 0.012
     private static let minWarmupSamples = 8
     private static let maxPresentationSkew: TimeInterval = 0.5
@@ -225,6 +229,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return isVideo && schedulesPresentation
     }
 
+    var hasPendingWork: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return dirty || !scheduled.isEmpty
+    }
+
     func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork) {
         lock.lock()
         schedulesPresentation = schedules
@@ -243,13 +253,16 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let schedules = schedulesPresentation
         let candidateDue = schedules ? presentationDue(capture: frame.timing.capture, at: now) : now
         let due = max(candidateDue, scheduled.last?.due ?? candidateDue)
+        let wasEmpty = scheduled.isEmpty
         scheduled.append(Scheduled(frame: frame, due: due, ready: ready))
-        let handler = wakeHandler
-        let horizon = max(now, consumedThrough)
-        lock.unlock()
-        if schedules {
-            handler?()
-        } else if !promote(upTo: horizon) {
+        let count = schedules
+            ? max(scheduled.count - presentationProfile.maxScheduled, 0)
+            : dueCount(upTo: max(now, consumedThrough))
+        if count > 0 {
+            promoteAndUnlock(count)
+        } else {
+            let handler = (wasEmpty && !dirty) ? wakeHandler : nil
+            lock.unlock()
             handler?()
         }
     }
@@ -279,8 +292,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
             }
-            if now - jitterPeakWindowSince >= Self.jitterPeakWindow {
-                previousPeakJitter = now - jitterPeakWindowSince >= Self.jitterPeakWindow * 2 ? 0 : currentPeakJitter
+            if now - jitterPeakWindowSince >= presentationProfile.jitterPeakWindow {
+                previousPeakJitter = now - jitterPeakWindowSince >= presentationProfile.jitterPeakWindow * 2 ? 0 : currentPeakJitter
                 currentPeakJitter = 0
                 jitterPeakWindowSince = now
             }
@@ -296,7 +309,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             if elapsed > 0 {
                 let maxStep = delta >= 0
                     ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
-                    : min(elapsed * Self.decaySlewRate, Self.maxDecayStep)
+                    : min(elapsed * presentationProfile.decaySlewRate, Self.maxDecayStep)
                 presentationLatency = latency + min(max(delta, -maxStep), maxStep)
             }
             lastPresentationUpdate = now
@@ -315,12 +328,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func resetPresentation() {
-        scheduled.removeAll()
+        scheduled.removeAll(keepingCapacity: true)
         consumedThrough = 0
         presentationLatency = nil
         baselineOffset = nil
         lastPresentationUpdate = 0
-        latencySamples.removeAll()
+        latencySamples.removeAll(keepingCapacity: true)
         latencyWindowSince = 0
         currentPeakJitter = 0
         previousPeakJitter = 0
@@ -328,42 +341,43 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func dueCount(upTo time: CFTimeInterval) -> Int {
+        guard !scheduled.isEmpty else { return 0 }
         let overflow = scheduled.count - presentationProfile.maxScheduled
         if !schedulesPresentation {
             return max(scheduled.prefix { $0.due <= time }.count, overflow)
         }
-        let due = scheduled.prefix { $0.due <= time }.count
-        guard due > 0 || overflow > 0 else { return 0 }
-        let stale = scheduled.prefix { time - $0.due > presentationProfile.maxLateSkip }.count
-        let paced = due > 0 ? min(stale + 1, due) : 0
-        return max(paced, overflow)
+        // Walk the ordered queue once, retaining the same late-frame and overflow policy.
+        var due = 0
+        var stale = 0
+        for item in scheduled {
+            guard item.due <= time else { break }
+            due += 1
+            if time - item.due > presentationProfile.maxLateSkip {
+                stale += 1
+            }
+        }
+        return max(min(stale + 1, due), overflow)
     }
 
-    @discardableResult
-    private func promote(upTo time: CFTimeInterval) -> Bool {
-        lock.lock()
-        let pending = dueCount(upTo: time)
-        lock.unlock()
-        guard pending > 0 else { return false }
-        var promoted: [(Scheduled, Int, Int)] = []
-        update {
-            let count = dueCount(upTo: time)
-            guard count > 0 else { return }
-            for item in scheduled.prefix(count) {
-                pictureGeneration &+= 1
-                promoted.append((item, pictureGeneration, presentationEpoch))
-            }
-            let frame = scheduled[count - 1].frame
-            scheduled.removeFirst(count)
-            videoFrame = frame.pixelBuffer
-            strips = frame.strips.map { Optional($0) }
-            canvasHeight = frame.canvasHeight
-        }
-        for (item, picture, epoch) in promoted {
+    // Called with lock held, like finishUpdateAndUnlock. Ready callbacks may reenter the pipeline.
+    private func promoteAndUnlock(_ count: Int) {
+        let first = scheduled[0]
+        let rest = count > 1 ? Array(scheduled[1..<count]) : []
+        let firstPicture = pictureGeneration &+ 1
+        let epoch = presentationEpoch
+        let frame = scheduled[count - 1].frame
+        scheduled.removeFirst(count)
+        pictureGeneration &+= count
+        videoFrame = frame.pixelBuffer
+        strips = frame.strips.map { Optional($0) }
+        canvasHeight = frame.canvasHeight
+        finishUpdateAndUnlock()
+        guard isCurrentPresentation(epoch: epoch) else { return }
+        first.ready(firstPicture)
+        for (offset, item) in rest.enumerated() {
             guard isCurrentPresentation(epoch: epoch) else { break }
-            item.ready(picture)
+            item.ready(firstPicture &+ (offset + 1))
         }
-        return !promoted.isEmpty
     }
 
     func updateFramebuffer(_ dirty: CGRect) throws -> Int? {
@@ -380,7 +394,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         if let free = copies.indices.first(where: { isKnownUniquelyReferenced(&copies[$0].framebuffer) }) {
             target = free
         } else {
-            copies.append(Copy(framebuffer: try Framebuffer(width: framebuffer.width, height: framebuffer.height), stale: framebuffer.bounds))
+            copies.append(Copy(framebuffer: try Framebuffer(copying: framebuffer), stale: .null))
             target = copies.endIndex - 1
         }
         let picture = copies[target].framebuffer
@@ -432,16 +446,28 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         update { self.cursor = cursor }
     }
 
-    func setCursorPosition(_ position: CGPoint, visible: Bool) {
-        update {
-            cursorPosition = position
-            cursorVisible = visible
+    func setCursorPosition(_ position: CGPoint, visible: Bool, redraw: Bool = true) {
+        lock.lock()
+        let visibilityChanged = cursorVisible != visible
+        cursorPosition = position
+        cursorVisible = visible
+        guard redraw || visibilityChanged else {
+            lock.unlock()
+            return
         }
+        dirty = true
+        let handler = wakeHandler
+        lock.unlock()
+        handler?()
     }
 
     func consume(through time: CFTimeInterval) -> Snapshot? {
-        promote(upTo: time)
         lock.lock()
+        let count = dueCount(upTo: time)
+        if count > 0 {
+            promoteAndUnlock(count)
+            lock.lock()
+        }
         defer { lock.unlock() }
         consumedThrough = max(consumedThrough, time)
         guard dirty else { return nil }
@@ -472,7 +498,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var hasPicture: Bool {
         guard !waitsForDisplay else { return false }
         return isVideo
-            ? !holdsVideo && (videoFrame != nil || !strips.isEmpty && strips.allSatisfy { $0 != nil }) : framebufferHasPicture
+            ? !holdsVideo && (videoFrame != nil || !strips.isEmpty) : framebufferHasPicture
     }
 
     private func hold(_ change: PictureChange) {
@@ -493,10 +519,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private static func stripHeight(_ strips: [CVPixelBuffer?]) -> Int {
-        strips.compactMap { $0 }.first.map { CVPixelBufferGetHeight($0) } ?? 0
+        strips.first.flatMap { $0 }.map(CVPixelBufferGetHeight) ?? 0
     }
 
     private func snapshotLocked() -> Snapshot {
+        let hasPicture = hasPicture
         if !hasPicture, let held {
             return Snapshot(
                 pixelBuffer: held.pixelBuffer,
@@ -530,13 +557,17 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func update(_ body: () -> Void) {
         lock.lock()
         body()
-        if hasPicture {
+        finishUpdateAndUnlock()
+    }
+
+    private func finishUpdateAndUnlock() {
+        let newShown = shownLocked()
+        if newShown.picture == .current {
             held = nil
         }
         let wasDirty = dirty
         dirty = true
         let handler = wakeHandler
-        let newShown = shownLocked()
         let shownChanged = newShown != shown
         shown = newShown
         let shownHandler = self.shownHandler

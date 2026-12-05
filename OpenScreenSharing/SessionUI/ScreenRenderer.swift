@@ -1,3 +1,4 @@
+import Atomics
 import CoreGraphics
 import CoreVideo
 import Metal
@@ -21,23 +22,84 @@ final class ScreenRenderer {
             return pow((0.8359375 + 18.8515625 * scaled) / (1 + 18.6875 * scaled), 78.84375);
         }
 
+        static float3 pqToLinear(float3 pq) {
+            float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+            return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578125);
+        }
+
+        static float3 linearToPQ(float3 linear) {
+            float3 scaled = pow(max(linear, 0.0), 0.1593017578125);
+            return pow((0.8359375 + 18.8515625 * scaled) / (1.0 + 18.6875 * scaled), 78.84375);
+        }
+
+        static float3 hlgToLinear10000(float3 hlg, float3 lumaWeights) {
+            float3 e = saturate(hlg);
+            float3 scene = select((exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0, (e * e) / 3.0, e <= 0.5);
+            float ys = max(dot(scene, lumaWeights), 1e-6);
+            return scene * pow(ys, 0.2) * 0.1;
+        }
+
         """
 
     private static let shaderSource =
         commonShaderSource + """
 
-        vertex QuadVertex quadVertex(
-            uint vertexID [[vertex_id]], constant float4 &rect [[buffer(0)]], constant float4 &textureRect [[buffer(1)]]
-        ) {
+        struct QuadUniforms {
+            float4 rect;
+            float4 textureRect;
+        };
+
+        struct YCbCrUniforms {
+            float4 col0;
+            float4 col1;
+            float4 col2;
+            uint4 flags;
+        };
+
+        vertex QuadVertex quadVertex(uint vertexID [[vertex_id]], constant QuadUniforms &quad [[buffer(0)]]) {
             float2 corner = float2(vertexID & 1, vertexID >> 1);
             QuadVertex out;
-            out.position = float4(mix(rect.xy, rect.zw, corner), 0, 1);
-            out.textureCoordinate = mix(textureRect.xy, textureRect.zw, corner);
+            out.position = float4(mix(quad.rect.xy, quad.rect.zw, corner), 0, 1);
+            out.textureCoordinate = mix(quad.textureRect.xy, quad.textureRect.zw, corner);
             return out;
         }
 
         fragment float4 screenFragment(QuadVertex in [[stage_in]], texture2d<float> texture [[texture(0)]], sampler textureSampler [[sampler(0)]]) {
             return float4(texture.sample(textureSampler, in.textureCoordinate).rgb, 1);
+        }
+
+        fragment float4 screenFragmentYCbCr(
+            QuadVertex in [[stage_in]],
+            texture2d<float> lumaTexture [[texture(0)]],
+            texture2d<float> chromaTexture [[texture(1)]],
+            sampler lumaSampler [[sampler(0)]],
+            sampler chromaSampler [[sampler(1)]],
+            constant YCbCrUniforms &params [[buffer(0)]]
+        ) {
+            float y = lumaTexture.sample(lumaSampler, in.textureCoordinate).r - params.col0.w;
+            float2 cbcr = chromaTexture.sample(chromaSampler, in.textureCoordinate).rg - float2(params.col1.w, params.col2.w);
+            float3 rgb = params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y;
+            if (params.flags.x == 1u) {
+                float3 linear2020 = pqToLinear(saturate(rgb));
+                float3x3 bt2020ToDisplayP3 = float3x3(
+                    float3(1.34357825, -0.06529745, 0.00282179),
+                    float3(-0.28217967, 1.07578792, -0.01959849),
+                    float3(-0.06139858, -0.01049046, 1.01677671));
+                rgb = linearToPQ(max(bt2020ToDisplayP3 * linear2020, 0.0));
+            } else if (params.flags.x == 2u) {
+                float3 linear2020 = hlgToLinear10000(rgb, float3(0.2627, 0.6780, 0.0593));
+                float3x3 bt2020ToDisplayP3 = float3x3(
+                    float3(1.34357825, -0.06529745, 0.00282179),
+                    float3(-0.28217967, 1.07578792, -0.01959849),
+                    float3(-0.06139858, -0.01049046, 1.01677671));
+                rgb = linearToPQ(max(bt2020ToDisplayP3 * linear2020, 0.0));
+            } else if (params.flags.x == 3u) {
+                float3 linearP3 = hlgToLinear10000(rgb, float3(0.22897456, 0.69173852, 0.07928691));
+                rgb = linearToPQ(max(linearP3, 0.0));
+            } else {
+                rgb = saturate(rgb);
+            }
+            return float4(rgb, 1.0);
         }
 
         fragment float4 blackFragment(QuadVertex in [[stage_in]]) {
@@ -120,6 +182,7 @@ final class ScreenRenderer {
 
     private struct Pipelines {
         var screen: MTLRenderPipelineState
+        var screenYCbCr: MTLRenderPipelineState
         var black: MTLRenderPipelineState
         var cursor: MTLRenderPipelineState
         var maskedCursor: MTLRenderPipelineState?
@@ -128,16 +191,52 @@ final class ScreenRenderer {
         var pointerReadsBackdrop: Bool
     }
 
+    private struct QuadUniforms {
+        var rect: SIMD4<Float>
+        var textureRect: SIMD4<Float>
+    }
+
+    private nonisolated struct YCbCrUniforms: Equatable, Sendable {
+        var col0: SIMD4<Float>
+        var col1: SIMD4<Float>
+        var col2: SIMD4<Float>
+        var flags: SIMD4<UInt32>
+    }
+
+    private nonisolated struct ImageTexture: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        let lumaReference: CVMetalTexture
+        let lumaTexture: MTLTexture
+        let chromaReference: CVMetalTexture?
+        let chromaTexture: MTLTexture?
+        let ycbcr: YCbCrUniforms?
+        let isSubsampledChroma: Bool
+    }
+
+    private static let textureCacheFlushInterval = 60
+    private static let fullTexture = SIMD4<Float>(0, 0, 1, 1)
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let displayP3PQ = CGColorSpace(name: CGColorSpace.displayP3_PQ)
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let standardPipelines: Pipelines
     private let hdrPipelines: Pipelines
     private var isHDR = false
     private var colorSpaceName: CFString?
+    private var colorSpaceBuffer: CVPixelBuffer?
+    private var didConfigureColorSpace = false
     private let linearSampler: MTLSamplerState
     private let nearestSampler: MTLSamplerState
     private let mipmappedSampler: MTLSamplerState
+    private let renderPass = MTLRenderPassDescriptor()
     private var textureCache: CVMetalTextureCache?
+    private var textureCacheCreates = 0
+    private var lastTextureFormat: OSType = 0
+    private var lastTextureWidth = 0
+    private var lastTextureHeight = 0
+    private var screenTexture: ImageTexture?
+    private var stripTextures: [ImageTexture] = []
+    private var pointerUniforms: (material: CursorMaterial, lightBody: Bool, bytes: [SIMD4<Float>])?
     private var cursorTextures: [(image: CGImage, texture: MTLTexture)] = []
 
     init(layer: CAMetalLayer) throws {
@@ -159,6 +258,8 @@ final class ScreenRenderer {
             descriptor.fragmentFunction = library.makeFunction(name: "screenFragment")
             descriptor.colorAttachments[0].pixelFormat = pixelFormat
             let screen = try device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = library.makeFunction(name: "screenFragmentYCbCr")
+            let screenYCbCr = try device.makeRenderPipelineState(descriptor: descriptor)
             descriptor.fragmentFunction = library.makeFunction(name: "blackFragment")
             let black = try device.makeRenderPipelineState(descriptor: descriptor)
             var backdropPointer: MTLRenderPipelineState?
@@ -182,7 +283,7 @@ final class ScreenRenderer {
                 pointer = try device.makeRenderPipelineState(descriptor: descriptor)
             }
             var pipelines = Pipelines(
-                screen: screen, black: black, cursor: cursor, pointer: pointer, pointerReadsBackdrop: backdropPointer != nil)
+                screen: screen, screenYCbCr: screenYCbCr, black: black, cursor: cursor, pointer: pointer, pointerReadsBackdrop: backdropPointer != nil)
             guard invertsCursor else { return pipelines }
             descriptor.fragmentFunction = library.makeFunction(name: "maskedCursorFragment")
             pipelines.maskedCursor = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -210,6 +311,9 @@ final class ScreenRenderer {
         samplerDescriptor.magFilter = .linear
         samplerDescriptor.mipFilter = .linear
         mipmappedSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
+        renderPass.colorAttachments[0].loadAction = .clear
+        renderPass.colorAttachments[0].storeAction = .store
+        renderPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         let status = CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
         guard status == kCVReturnSuccess else { throw MessageError("CVMetalTextureCacheCreate", status: status) }
     }
@@ -233,34 +337,15 @@ final class ScreenRenderer {
 
     func render(
         _ frame: Frame, in layer: CAMetalLayer,
-        presented: @escaping @Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void,
+        presented: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?,
         failed: @escaping @Sendable () -> Void
     ) -> Bool {
-        var retained: [CVMetalTexture] = []
-        var images: [(texture: MTLTexture, rect: CGRect, textureRect: SIMD4<Float>)] = []
-        if let pixelBuffer = frame.pixelBuffer {
-            guard let texture = makeTexture(pixelBuffer, retained: &retained) else { return false }
-            images.append((texture, frame.imageRect, SIMD4<Float>(0, 0, 1, 1)))
-        } else if !frame.strips.isEmpty {
-            guard frame.stripHeight > 0, frame.canvasHeight > 0,
-                frame.canvasHeight <= frame.stripHeight * frame.strips.count
-            else { return false }
-            let canvasHeight = CGFloat(frame.canvasHeight)
-            for (band, strip) in frame.strips.enumerated() {
-                guard let strip, let texture = makeTexture(strip, retained: &retained) else { return false }
-                let top = CGFloat(band * frame.stripHeight)
-                let visible = min(CGFloat(frame.stripHeight), canvasHeight - top)
-                guard visible > 0 else { continue }
-                let rect = CGRect(
-                    x: frame.imageRect.minX,
-                    y: frame.imageRect.minY + frame.imageRect.height * top / canvasHeight,
-                    width: frame.imageRect.width,
-                    height: frame.imageRect.height * visible / canvasHeight
-                )
-                images.append((texture, rect, SIMD4<Float>(0, 0, 1, Float(visible / CGFloat(frame.stripHeight)))))
-            }
-        }
-        var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: [SIMD4<Float>]?)?
+        guard updateImageTextures(for: frame) else { return false }
+        let screenTexture = self.screenTexture
+        let stripTextures = self.stripTextures
+        configure(layer, for: screenTexture?.buffer ?? stripTextures.first?.buffer)
+        let pipelines = isHDR ? hdrPipelines : standardPipelines
+        var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: CursorMaterial?)?
         if let cursor = frame.cursor, let cursorRect = frame.cursorRect, !frame.cursorShownBySystem || frame.loupe != nil {
             let mipmapped = cursor.scale > 1
             guard let texture = texture(for: cursor.image, mipmapped: mipmapped) else { return false }
@@ -269,34 +354,55 @@ final class ScreenRenderer {
                 guard let texture = self.texture(for: image, mipmapped: false) else { return false }
                 inversion = texture
             }
-            let material = cursor.material.map {
-                $0.matrix(lightPointer: frame.cursorOverDarkBackdrop ?? $0.isDarkInterface) + $0.matrix(lightPointer: $0.isDarkInterface)
-            }
             drawnCursor = (
-                texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), material
+                texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), cursor.material
             )
         }
-        configure(layer, for: frame.pixelBuffer ?? frame.strips.compactMap { $0 }.first)
-        let pipelines = isHDR ? hdrPipelines : standardPipelines
-        guard let drawable = layer.nextDrawable(), let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        guard let commandBuffer = commandQueue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return false }
+        let attachment = renderPass.colorAttachments[0]!
+        attachment.texture = drawable.texture
+        let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPass)
+        attachment.texture = nil
+        guard let encoder = renderEncoder else { return false }
         let sampler = self.sampler(pixelsPerTexel: frame.pixelsPerImagePixel)
-        func setQuad(_ rect: CGRect) {
-            var position = ndc(rect, in: frame.viewSize)
-            var textureRect = SIMD4<Float>(0, 0, 1, 1)
-            encoder.setVertexBytes(&position, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-            encoder.setVertexBytes(&textureRect, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
+        func setQuad(_ rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
+            var quad = QuadUniforms(rect: ndc(rect, in: frame.viewSize), textureRect: textureRect)
+            encoder.setVertexBytes(&quad, length: MemoryLayout<QuadUniforms>.size, index: 0)
+        }
+        func drawImage(_ image: ImageTexture, rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
+            setQuad(rect, textureRect: textureRect)
+            if let chromaTexture = image.chromaTexture, var ycbcr = image.ycbcr {
+                encoder.setRenderPipelineState(pipelines.screenYCbCr)
+                encoder.setFragmentTexture(image.lumaTexture, index: 0)
+                encoder.setFragmentTexture(chromaTexture, index: 1)
+                encoder.setFragmentSamplerState(sampler, index: 0)
+                encoder.setFragmentSamplerState(image.isSubsampledChroma ? linearSampler : sampler, index: 1)
+                encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.size, index: 0)
+            } else {
+                encoder.setRenderPipelineState(pipelines.screen)
+                encoder.setFragmentTexture(image.lumaTexture, index: 0)
+                encoder.setFragmentSamplerState(sampler, index: 0)
+            }
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         func drawContent(dx: CGFloat, dy: CGFloat, drawsCursor: Bool) {
-            for image in images {
-                draw(
-                    image.texture, in: image.rect.offsetBy(dx: dx, dy: dy), textureRect: image.textureRect, viewSize: frame.viewSize,
-                    sampler: sampler, pipeline: pipelines.screen, encoder: encoder)
+            if let screenTexture {
+                drawImage(screenTexture, rect: frame.imageRect.offsetBy(dx: dx, dy: dy))
+            } else if !stripTextures.isEmpty {
+                let canvasHeight = CGFloat(frame.canvasHeight)
+                let stripHeight = CGFloat(frame.stripHeight)
+                for (band, strip) in stripTextures.enumerated() {
+                    let top = CGFloat(band) * stripHeight
+                    let visible = min(stripHeight, canvasHeight - top)
+                    guard visible > 0 else { break }
+                    let rect = CGRect(
+                        x: frame.imageRect.minX + dx,
+                        y: frame.imageRect.minY + frame.imageRect.height * top / canvasHeight + dy,
+                        width: frame.imageRect.width,
+                        height: frame.imageRect.height * visible / canvasHeight
+                    )
+                    drawImage(strip, rect: rect, textureRect: SIMD4<Float>(0, 0, 1, Float(visible / stripHeight)))
+                }
             }
             guard drawsCursor, let drawnCursor else { return }
             setQuad(drawnCursor.rect.offsetBy(dx: dx, dy: dy))
@@ -305,7 +411,15 @@ final class ScreenRenderer {
             if let material = drawnCursor.material {
                 encoder.setRenderPipelineState(pipelines.pointer)
                 if pipelines.pointerReadsBackdrop {
-                    material.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0) }
+                    let lightBody = frame.cursorOverDarkBackdrop ?? material.isDarkInterface
+                    if pointerUniforms?.material != material || pointerUniforms?.lightBody != lightBody {
+                        let body = material.matrix(lightPointer: lightBody)
+                        let accessory = material.matrix(lightPointer: material.isDarkInterface)
+                        pointerUniforms = (material, lightBody, body + accessory)
+                    }
+                    pointerUniforms?.bytes.withUnsafeBytes {
+                        encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
+                    }
                 }
             } else if let inversion = drawnCursor.inversion, let maskedCursor = pipelines.maskedCursor,
                 let cursorInversion = pipelines.cursorInversion
@@ -332,40 +446,42 @@ final class ScreenRenderer {
             drawContent(dx: loupe.frame.minX - loupe.source.minX, dy: loupe.frame.minY - loupe.source.minY, drawsCursor: true)
         }
         encoder.endEncoding()
-        let containsImage = !images.isEmpty
-        let box = TextureRetainer(textures: retained, framebuffer: frame.framebuffer)
-        commandBuffer.addCompletedHandler { buffer in
-            withExtendedLifetime(box) {}
+        let containsImage = screenTexture != nil || !stripTextures.isEmpty
+        commandBuffer.addCompletedHandler { [screenTexture, stripTextures, framebuffer = frame.framebuffer] buffer in
+            // CoreVideo textures and the framebuffer pool's read lease must survive GPU completion.
+            withExtendedLifetime((screenTexture, stripTextures, framebuffer)) {}
             if buffer.status == .error {
                 failed()
                 return
             }
             #if targetEnvironment(simulator)
-            if containsImage {
+            if containsImage, let presented {
                 presented(CACurrentMediaTime(), false)
             }
             #endif
         }
         #if !targetEnvironment(simulator)
-        drawable.addPresentedHandler { drawable in
-            let time = drawable.presentedTime
-            #if os(macOS)
-            // On a virtual display presentedTime stays 0, and the handler runs about 2 ms after the vsync at
-            // which WindowServer composites the drawable; the composite is displayed at the following vsync
-            // (observed on Mac14,3, macOS 27.0.1 26A434, against ScreenCaptureKit display times).
-            if time == 0 {
-                if containsImage {
-                    presented(CACurrentMediaTime(), true)
+        if let presented {
+            drawable.addPresentedHandler { drawable in
+                let time = drawable.presentedTime
+                #if os(macOS)
+                // On a virtual display presentedTime stays 0, and the handler runs about 2 ms after the vsync at
+                // which WindowServer composites the drawable; the composite is displayed at the following vsync
+                // (observed on Mac14,3, macOS 27.0.1 26A434, against ScreenCaptureKit display times).
+                if time == 0 {
+                    if containsImage {
+                        presented(CACurrentMediaTime(), true)
+                    }
+                    return
                 }
-                return
-            }
-            #endif
-            guard time.isFinite, time > 0 else {
-                failed()
-                return
-            }
-            if containsImage {
-                presented(time, false)
+                #endif
+                guard time.isFinite, time > 0 else {
+                    failed()
+                    return
+                }
+                if containsImage {
+                    presented(time, false)
+                }
             }
         }
         #endif
@@ -374,8 +490,29 @@ final class ScreenRenderer {
         return true
     }
 
+    private static func copyAttachmentString(_ pixelBuffer: CVPixelBuffer, key: CFString) -> CFString? {
+        guard let value = CVBufferCopyAttachment(pixelBuffer, key, nil),
+            CFGetTypeID(value) == CFStringGetTypeID()
+        else { return nil }
+        return unsafeDowncast(value, to: CFString.self)
+    }
+
+    private static func isHDRPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_64RGBAHalf {
+            return true
+        }
+        guard let transfer = copyAttachmentString(pixelBuffer, key: kCVImageBufferTransferFunctionKey) else {
+            return false
+        }
+        return CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+            || CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+    }
+
     private func configure(_ layer: CAMetalLayer, for pixelBuffer: CVPixelBuffer?) {
-        let hdr = pixelBuffer.map { CVPixelBufferGetPixelFormatType($0) == kCVPixelFormatType_64RGBAHalf } ?? false
+        guard !didConfigureColorSpace || colorSpaceBuffer !== pixelBuffer else { return }
+        didConfigureColorSpace = true
+        colorSpaceBuffer = pixelBuffer
+        let hdr = pixelBuffer.map(Self.isHDRPixelBuffer) ?? false
         if hdr != isHDR {
             isHDR = hdr
             layer.pixelFormat = hdr ? .rgba16Float : .bgra8Unorm
@@ -386,7 +523,7 @@ final class ScreenRenderer {
         }
         let colorSpace: CGColorSpace?
         if hdr {
-            colorSpace = CGColorSpace(name: CGColorSpace.displayP3_PQ)
+            colorSpace = Self.displayP3PQ
         } else if let pixelBuffer, let attached = CVImageBufferGetColorSpace(pixelBuffer)?.takeUnretainedValue() {
             colorSpace = attached
         } else if let pixelBuffer, let attachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate),
@@ -394,26 +531,49 @@ final class ScreenRenderer {
         {
             colorSpace = derived
         } else {
-            colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+            colorSpace = Self.sRGB
         }
         let name = colorSpace?.name
-        guard name != colorSpaceName || name == nil else { return }
+        if let name, name == colorSpaceName { return }
+        if name == nil, layer.colorspace == colorSpace { return }
         colorSpaceName = name
         layer.colorspace = colorSpace
     }
 
-    private func draw(
-        _ texture: MTLTexture, in rect: CGRect, textureRect: SIMD4<Float>, viewSize: CGSize, sampler: MTLSamplerState,
-        pipeline: MTLRenderPipelineState, encoder: MTLRenderCommandEncoder
-    ) {
-        encoder.setRenderPipelineState(pipeline)
-        var position = ndc(rect, in: viewSize)
-        var coordinates = textureRect
-        encoder.setVertexBytes(&position, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-        encoder.setVertexBytes(&coordinates, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
-        encoder.setFragmentTexture(texture, index: 0)
-        encoder.setFragmentSamplerState(sampler, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    private func updateImageTextures(for frame: Frame) -> Bool {
+        if let pixelBuffer = frame.pixelBuffer {
+            if screenTexture?.buffer !== pixelBuffer {
+                guard let texture = makeTexture(pixelBuffer) else { return false }
+                screenTexture = texture
+            }
+            if !stripTextures.isEmpty { stripTextures.removeAll() }
+            return true
+        }
+
+        screenTexture = nil
+        if frame.strips.isEmpty {
+            if !stripTextures.isEmpty { stripTextures.removeAll() }
+            return true
+        }
+        guard frame.stripHeight > 0, frame.canvasHeight > 0,
+            frame.canvasHeight <= frame.stripHeight * frame.strips.count
+        else { return false }
+        if stripTextures.count > frame.strips.count {
+            stripTextures.removeLast(stripTextures.count - frame.strips.count)
+        }
+        for (band, buffer) in frame.strips.enumerated() {
+            guard let buffer else { return false }
+            if band < stripTextures.count {
+                if stripTextures[band].buffer !== buffer {
+                    guard let texture = makeTexture(buffer) else { return false }
+                    stripTextures[band] = texture
+                }
+            } else {
+                guard let texture = makeTexture(buffer) else { return false }
+                stripTextures.append(texture)
+            }
+        }
+        return true
     }
 
     private func sampler(pixelsPerTexel: CGFloat) -> MTLSamplerState {
@@ -429,22 +589,181 @@ final class ScreenRenderer {
         )
     }
 
-    private func makeTexture(_ pixelBuffer: CVPixelBuffer, retained: inout [CVMetalTexture]) -> MTLTexture? {
+    private struct BiPlanarFormat {
+        var lumaFormat: MTLPixelFormat
+        var chromaFormat: MTLPixelFormat
+        var is10Bit: Bool
+        var isFullRange: Bool
+    }
+
+    private static func biPlanarFormat(for pixelFormat: OSType) -> BiPlanarFormat? {
+        switch pixelFormat {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+            return BiPlanarFormat(lumaFormat: .r8Unorm, chromaFormat: .rg8Unorm, is10Bit: false, isFullRange: false)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_422YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+            return BiPlanarFormat(lumaFormat: .r8Unorm, chromaFormat: .rg8Unorm, is10Bit: false, isFullRange: true)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+            return BiPlanarFormat(lumaFormat: .r16Unorm, chromaFormat: .rg16Unorm, is10Bit: true, isFullRange: false)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+            kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            return BiPlanarFormat(lumaFormat: .r16Unorm, chromaFormat: .rg16Unorm, is10Bit: true, isFullRange: true)
+        default:
+            return nil
+        }
+    }
+
+    private static func makeYCbCrUniforms(for pixelBuffer: CVPixelBuffer, format: BiPlanarFormat) -> YCbCrUniforms {
+        let yOffset: Float
+        let yScale: Float
+        let cOffset: Float
+        let cScale: Float
+        if format.is10Bit {
+            cOffset = 32768.0 / 65535.0
+            if format.isFullRange {
+                yOffset = 0.0
+                yScale = 65535.0 / 65472.0
+                cScale = 65535.0 / 65472.0
+            } else {
+                yOffset = 4096.0 / 65535.0
+                yScale = 65535.0 / 56064.0
+                cScale = 65535.0 / 57344.0
+            }
+        } else {
+            cOffset = 128.0 / 255.0
+            if format.isFullRange {
+                yOffset = 0.0
+                yScale = 1.0
+                cScale = 1.0
+            } else {
+                yOffset = 16.0 / 255.0
+                yScale = 255.0 / 219.0
+                cScale = 255.0 / 224.0
+            }
+        }
+
+        let rCr: Float
+        let gCb: Float
+        let gCr: Float
+        let bCb: Float
+        if let matrix = copyAttachmentString(pixelBuffer, key: kCVImageBufferYCbCrMatrixKey) {
+            if CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020) {
+                rCr = 1.4746
+                gCb = -0.16455313
+                gCr = -0.57135313
+                bCb = 1.8814
+            } else if CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
+                rCr = 1.402
+                gCb = -0.34413629
+                gCr = -0.71413629
+                bCb = 1.772
+            } else if CFEqual(matrix, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995) {
+                rCr = 1.576
+                gCb = -0.22668188
+                gCr = -0.47664479
+                bCb = 1.826
+            } else {
+                // ITU-R BT.709 (default)
+                rCr = 1.5748
+                gCb = -0.18732427
+                gCr = -0.46812427
+                bCb = 1.8556
+            }
+        } else {
+            rCr = 1.5748
+            gCb = -0.18732427
+            gCr = -0.46812427
+            bCb = 1.8556
+        }
+
+        var transferMode: UInt32 = 0
+        if let transfer = copyAttachmentString(pixelBuffer, key: kCVImageBufferTransferFunctionKey) {
+            let primaries = copyAttachmentString(pixelBuffer, key: kCVImageBufferColorPrimariesKey)
+            let isBT2020 = primaries.map { CFEqual($0, kCVImageBufferColorPrimaries_ITU_R_2020) } ?? false
+            if CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) {
+                transferMode = isBT2020 ? 1 : 0
+            } else if CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG) {
+                transferMode = isBT2020 ? 2 : 3
+            }
+        }
+
+        return YCbCrUniforms(
+            col0: SIMD4<Float>(yScale, yScale, yScale, yOffset),
+            col1: SIMD4<Float>(0, gCb * cScale, bCb * cScale, cOffset),
+            col2: SIMD4<Float>(rCr * cScale, gCr * cScale, 0, cOffset),
+            flags: SIMD4<UInt32>(transferMode, 0, 0, 0)
+        )
+    }
+
+    private func makeTexture(_ pixelBuffer: CVPixelBuffer) -> ImageTexture? {
         guard let textureCache else { return nil }
+        let pixelFormatType = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        textureCacheCreates += 1
+        if pixelFormatType != lastTextureFormat || width != lastTextureWidth || height != lastTextureHeight
+            || textureCacheCreates >= Self.textureCacheFlushInterval
+        {
+            CVMetalTextureCacheFlush(textureCache, 0)
+            textureCacheCreates = 0
+            lastTextureFormat = pixelFormatType
+            lastTextureWidth = width
+            lastTextureHeight = height
+        }
+
+        if CVPixelBufferGetPlaneCount(pixelBuffer) == 2, let format = Self.biPlanarFormat(for: pixelFormatType) {
+            let lumaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            let lumaHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            let chromaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+            let chromaHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+            var lumaRef: CVMetalTexture?
+            var chromaRef: CVMetalTexture?
+            let lumaStatus = CVMetalTextureCacheCreateTextureFromImage(
+                nil, textureCache, pixelBuffer, nil, format.lumaFormat, lumaWidth, lumaHeight, 0, &lumaRef
+            )
+            guard lumaStatus == kCVReturnSuccess, let lumaRef, let lumaTexture = CVMetalTextureGetTexture(lumaRef) else { return nil }
+            let chromaStatus = CVMetalTextureCacheCreateTextureFromImage(
+                nil, textureCache, pixelBuffer, nil, format.chromaFormat, chromaWidth, chromaHeight, 1, &chromaRef
+            )
+            guard chromaStatus == kCVReturnSuccess, let chromaRef, let chromaTexture = CVMetalTextureGetTexture(chromaRef) else { return nil }
+            let uniforms = Self.makeYCbCrUniforms(for: pixelBuffer, format: format)
+            return ImageTexture(
+                buffer: pixelBuffer,
+                lumaReference: lumaRef,
+                lumaTexture: lumaTexture,
+                chromaReference: chromaRef,
+                chromaTexture: chromaTexture,
+                ycbcr: uniforms,
+                isSubsampledChroma: chromaWidth < lumaWidth || chromaHeight < lumaHeight
+            )
+        }
+
         let pixelFormat: MTLPixelFormat
-        switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+        switch pixelFormatType {
         case kCVPixelFormatType_32BGRA: pixelFormat = .bgra8Unorm
         case kCVPixelFormatType_64RGBAHalf: pixelFormat = .rgba16Float
         default: return nil
         }
         var cvTexture: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
-            nil, textureCache, pixelBuffer, nil, pixelFormat,
-            CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), 0, &cvTexture
+            nil, textureCache, pixelBuffer, nil, pixelFormat, width, height, 0, &cvTexture
         )
         guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return nil }
-        retained.append(cvTexture)
-        return texture
+        return ImageTexture(
+            buffer: pixelBuffer,
+            lumaReference: cvTexture,
+            lumaTexture: texture,
+            chromaReference: nil,
+            chromaTexture: nil,
+            ycbcr: nil,
+            isSubsampledChroma: false
+        )
     }
 
     private func texture(for image: CGImage, mipmapped: Bool) -> MTLTexture? {
@@ -459,7 +778,7 @@ final class ScreenRenderer {
             guard
                 let context = CGContext(
                     data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    space: Self.sRGB,
                     bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
                 )
             else { return false }
@@ -477,18 +796,9 @@ final class ScreenRenderer {
             blit.endEncoding()
             commandBuffer.commit()
         }
-        cursorTextures = cursorTextures.suffix(1) + [(image, texture)]
+        if cursorTextures.count == 2 { cursorTextures.removeFirst() }
+        cursorTextures.append((image, texture))
         return texture
-    }
-}
-
-private nonisolated final class TextureRetainer: @unchecked Sendable {
-    let textures: [CVMetalTexture]
-    let framebuffer: Framebuffer?
-
-    init(textures: [CVMetalTexture], framebuffer: Framebuffer?) {
-        self.textures = textures
-        self.framebuffer = framebuffer
     }
 }
 
@@ -506,6 +816,7 @@ protocol RemoteScreen: AnyObject {
 
 final class ScreenPresenter {
     private static let backdropSampleSize: CGFloat = 19
+    private static let presentationProbeInterval = 60
 
     private unowned let screen: any RemoteScreen
     private unowned let controller: SessionController
@@ -518,6 +829,8 @@ final class ScreenPresenter {
     private var needsRender = true
     private var renderedThisFrame = false
     private var commits = 0
+    private var commitsSinceWake = 0
+    private var lastCommitTime: CFTimeInterval = 0
     private var drainedThrough = 0
     private var presentationDepth = 1
     private var excessDepth = 0
@@ -527,6 +840,9 @@ final class ScreenPresenter {
     private var lastSnapshot: DisplayPipeline.Snapshot?
     private var refreshRate = 0
     private var cursorOverDarkBackdrop: Bool?
+    private nonisolated let displayLinkRunning = ManagedAtomic<Bool>(false)
+    private nonisolated let wakePending = ManagedAtomic<Bool>(false)
+    private nonisolated let pausedForOcclusion = ManagedAtomic<Bool>(false)
 
     init(screen: any RemoteScreen, controller: SessionController, layer: CAMetalLayer) {
         self.screen = screen
@@ -538,7 +854,14 @@ final class ScreenPresenter {
         } catch {
             DispatchQueue.main.async { [controller] in controller.drawingFailed(error) }
         }
+        let displayLinkRunning = self.displayLinkRunning
+        let wakePending = self.wakePending
+        let pausedForOcclusion = self.pausedForOcclusion
         pipeline.setWakeHandler { [weak self] in
+            guard !displayLinkRunning.load(ordering: .sequentiallyConsistent),
+                !pausedForOcclusion.load(ordering: .acquiring)
+            else { return }
+            guard wakePending.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
             DispatchQueue.main.async { self?.contentChanged() }
         }
     }
@@ -546,6 +869,7 @@ final class ScreenPresenter {
     deinit {
         MainActor.assumeIsolated {
             displayLink?.invalidate()
+            displayLinkRunning.store(false, ordering: .releasing)
             presentationTimer?.cancel()
             pipeline.setWakeHandler(nil)
         }
@@ -555,12 +879,16 @@ final class ScreenPresenter {
         let link = makeLink(DisplayLinkTarget(self), #selector(DisplayLinkTarget.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
+        pausedForOcclusion.store(false, ordering: .releasing)
+        displayLinkRunning.store(true, ordering: .releasing)
+        commitsSinceWake = 0
         refreshRate = 0
     }
 
     func stop() {
         displayLink?.invalidate()
         displayLink = nil
+        displayLinkRunning.store(false, ordering: .releasing)
         presentationTimer?.cancel()
         presentationTimer = nil
     }
@@ -575,6 +903,8 @@ final class ScreenPresenter {
 
     func pause() {
         displayLink?.isPaused = true
+        pausedForOcclusion.store(true, ordering: .releasing)
+        displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
     }
 
     func setNeedsRender() {
@@ -585,7 +915,7 @@ final class ScreenPresenter {
     fileprivate func tick() {
         renderedThisFrame = false
         guard !screen.isOccluded else {
-            displayLink?.isPaused = true
+            pause()
             return
         }
         if let displayLink, pipeline.isSchedulingPresentation {
@@ -608,7 +938,7 @@ final class ScreenPresenter {
         }
         guard snapshot != nil || needsRender else {
             idleFrames += 1
-            if idleFrames > 30 { displayLink?.isPaused = true }
+            if idleFrames > 30 { pauseIfIdle() }
             return
         }
         idleFrames = 0
@@ -617,14 +947,17 @@ final class ScreenPresenter {
     }
 
     private func presentScheduledFrames() {
-        guard !screen.isOccluded else { return }
+        guard !screen.isOccluded else {
+            pause()
+            return
+        }
         let snapshot = pipeline.consume(through: presentationTick)
         if let snapshot {
             lastSnapshot = snapshot
         }
         guard snapshot != nil || needsRender else {
             idleFrames += 1
-            if idleFrames > 30 { displayLink?.isPaused = true }
+            if idleFrames > 30 { pauseIfIdle() }
             return
         }
         idleFrames = 0
@@ -632,8 +965,22 @@ final class ScreenPresenter {
         needsRender = !render()
     }
 
+    private func pauseIfIdle() {
+        displayLink?.isPaused = true
+        displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
+        if pipeline.hasPendingWork {
+            wake()
+        }
+    }
+
     private func contentChanged() {
         wake()
+        wakePending.store(false, ordering: .sequentiallyConsistent)
+        if !displayLinkRunning.load(ordering: .relaxed), !pausedForOcclusion.load(ordering: .relaxed),
+            displayLink != nil, !screen.isOccluded, pipeline.hasPendingWork
+        {
+            wake()
+        }
         guard !pipeline.isSchedulingPresentation, !renderedThisFrame, !screen.isOccluded,
             let snapshot = pipeline.consume(through: CACurrentMediaTime())
         else { return }
@@ -643,9 +990,19 @@ final class ScreenPresenter {
     }
 
     private func wake() {
-        guard !screen.isOccluded else { return }
+        guard !screen.isOccluded else {
+            pausedForOcclusion.store(true, ordering: .releasing)
+            return
+        }
+        pausedForOcclusion.store(false, ordering: .releasing)
         idleFrames = 0
-        displayLink?.isPaused = false
+        if let displayLink {
+            if displayLink.isPaused {
+                commitsSinceWake = 0
+            }
+            displayLink.isPaused = false
+            displayLinkRunning.store(true, ordering: .releasing)
+        }
     }
 
     // Core Animation shows the drawables presented to a CAMetalLayer one per refresh, oldest first, so a second
@@ -695,11 +1052,12 @@ final class ScreenPresenter {
         let cursorScale = max(
             scale * controller.info.framebufferPixelsPerCursorPixel, 1 / (controller.info.cursorPixelsPerPoint * resolutionScale))
         let cursor = screen.drawnCursor(snapshot.cursor, visible: snapshot.cursorVisible, scale: cursorScale)
+        let cursorPosition = controller.pointerPosition
         var cursorRect: CGRect?
         if let cursor = cursor?.shape, snapshot.cursorVisible, controller.phase == .connected {
             let origin = CGPoint(
-                x: imageRect.minX + snapshot.cursorPosition.x * scale - cursor.hotspot.x * cursorScale,
-                y: imageRect.minY + snapshot.cursorPosition.y * scale - cursor.hotspot.y * cursorScale
+                x: imageRect.minX + cursorPosition.x * scale - cursor.hotspot.x * cursorScale,
+                y: imageRect.minY + cursorPosition.y * scale - cursor.hotspot.y * cursorScale
             )
             cursorRect = CGRect(
                 origin: origin,
@@ -720,7 +1078,7 @@ final class ScreenPresenter {
         // UUID 2F6224C2-91DC-30A3-A132-806F887DD1D8, CA::OGL::MetalContext::calculate_average_luma block
         // 0x18460876c..0x1846087b8).
         if let cursor, cursor.shape.material != nil, !cursor.shownBySystem || loupe != nil,
-            let brightness = Self.brightness(of: snapshot, around: snapshot.cursorPosition, radius: Self.backdropSampleSize / 2 / scale)
+            let brightness = Self.brightness(of: snapshot, around: cursorPosition, radius: Self.backdropSampleSize / 2 / scale)
         {
             if brightness >= 0.55 {
                 cursorOverDarkBackdrop = false
@@ -733,6 +1091,29 @@ final class ScreenPresenter {
         #endif
         let committed = CACurrentMediaTime()
         let commit = commits &+ 1
+        let wantsTelemetry = run != nil && generation != nil
+        let linkDuration = displayLink?.duration ?? 0
+        let shortCommitInterval = linkDuration > 0 && lastCommitTime > 0 && (committed - lastCommitTime) < linkDuration * 0.75
+        let wantsDepthProbe =
+            excessDepth > 0 || drained || commitsSinceWake < 4 || shortCommitInterval
+            || (commit % Self.presentationProbeInterval == 0)
+        let presentedHandler: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?
+        if wantsTelemetry || wantsDepthProbe {
+            presentedHandler = { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
+                DispatchQueue.main.async {
+                    var time = time
+                    if composited {
+                        guard let link = self?.displayLink, link.duration > 0 else { return }
+                        time = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
+                    }
+                    self?.drawablePresented(commit, committed: committed, at: time)
+                    guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
+                    debugInfo.picturePresented(generation, at: time, run: run)
+                }
+            }
+        } else {
+            presentedHandler = nil
+        }
         let rendered = renderer.render(
             ScreenRenderer.Frame(
                 pixelBuffer: snapshot.pixelBuffer,
@@ -751,18 +1132,7 @@ final class ScreenPresenter {
                 loupe: loupe
             ),
             in: layer,
-            presented: { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
-                DispatchQueue.main.async {
-                    var time = time
-                    if composited {
-                        guard let link = self?.displayLink, link.duration > 0 else { return }
-                        time = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
-                    }
-                    self?.drawablePresented(commit, committed: committed, at: time)
-                    guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
-                    debugInfo.picturePresented(generation, at: time, run: run)
-                }
-            },
+            presented: presentedHandler,
             failed: { [weak self, pipeline] in
                 DispatchQueue.main.async {
                     guard let self, pipeline.isCurrentPresentation(epoch: epoch) else { return }
@@ -772,6 +1142,8 @@ final class ScreenPresenter {
         )
         if rendered {
             commits = commit
+            commitsSinceWake &+= 1
+            lastCommitTime = committed
         }
         return rendered
     }
@@ -780,49 +1152,121 @@ final class ScreenPresenter {
 #if os(iOS)
 extension ScreenPresenter {
     fileprivate static func brightness(of snapshot: DisplayPipeline.Snapshot, around center: CGPoint, radius: CGFloat) -> CGFloat? {
-        var locked: [CVPixelBuffer] = []
+        var locked: CVPixelBuffer?
         defer {
-            for buffer in locked { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            if let locked { CVPixelBufferUnlockBaseAddress(locked, .readOnly) }
+        }
+        func linearFromPQ(_ value: CGFloat) -> CGFloat {
+            let p = pow(max(value, 0), 1 / 78.84375)
+            return pow(max(p - 0.8359375, 0) / max(18.8515625 - 18.6875 * p, 1e-6), 1 / 0.1593017578125) * 100
+        }
+        func linearFromHLG(_ value: CGFloat) -> CGFloat {
+            let e = min(max(value, 0), 1)
+            let scene: CGFloat = e <= 0.5 ? (e * e) / 3 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12
+            return scene * pow(max(scene, 1e-6), 0.2) * 10
+        }
+        func encodeSRGB(_ linear: CGFloat) -> CGFloat {
+            let value = min(max(linear, 0), 1)
+            return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055
+        }
+        enum LumaTransfer {
+            case sdr
+            case pq
+            case hlg
+        }
+        func lumaTransfer(for buffer: CVPixelBuffer) -> LumaTransfer {
+            guard let raw = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil),
+                CFGetTypeID(raw) == CFStringGetTypeID()
+            else { return .sdr }
+            let transfer = unsafeDowncast(raw, to: CFString.self)
+            if CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) { return .pq }
+            if CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG) { return .hlg }
+            return .sdr
         }
         var total: CGFloat = 0
         var count = 0
+        var cachedTransfer = LumaTransfer.sdr
         for row in 0..<7 {
+            let sampleY = Int((center.y + radius * (CGFloat(row) / 3 - 1)).rounded(.down))
+            guard sampleY >= 0, sampleY < snapshot.height else { continue }
+            var buffer = snapshot.pixelBuffer
+            var y = sampleY
+            if buffer == nil, snapshot.stripHeight > 0, y / snapshot.stripHeight < snapshot.strips.count {
+                buffer = snapshot.strips[y / snapshot.stripHeight]
+                y %= snapshot.stripHeight
+            }
+            guard let buffer, y < CVPixelBufferGetHeight(buffer) else { continue }
+            if locked !== buffer {
+                if let locked { CVPixelBufferUnlockBaseAddress(locked, .readOnly) }
+                locked = nil
+                guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { continue }
+                locked = buffer
+                cachedTransfer = lumaTransfer(for: buffer)
+            }
+            let format = CVPixelBufferGetPixelFormatType(buffer)
+            if CVPixelBufferGetPlaneCount(buffer) >= 2 {
+                guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0), y < CVPixelBufferGetHeightOfPlane(buffer, 0) else { continue }
+                let line = base + y * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+                let width = min(snapshot.width, CVPixelBufferGetWidthOfPlane(buffer, 0))
+                for column in 0..<7 {
+                    let x = Int((center.x + radius * (CGFloat(column) / 3 - 1)).rounded(.down))
+                    guard x >= 0, x < width else { continue }
+                    let yNorm: CGFloat
+                    switch format {
+                    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                        kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
+                        kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+                        let sample = line.advanced(by: x).assumingMemoryBound(to: UInt8.self).pointee
+                        yNorm = min(max((CGFloat(sample) - 16) / 219, 0), 1)
+                    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                        kCVPixelFormatType_422YpCbCr8BiPlanarFullRange,
+                        kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+                        let sample = line.advanced(by: x).assumingMemoryBound(to: UInt8.self).pointee
+                        yNorm = CGFloat(sample) / 255
+                    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                        kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+                        let sample = line.advanced(by: x * 2).assumingMemoryBound(to: UInt16.self).pointee
+                        yNorm = min(max((CGFloat(sample) - 4096) / 56064, 0), 1)
+                    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+                        kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+                        let sample = line.advanced(by: x * 2).assumingMemoryBound(to: UInt16.self).pointee
+                        yNorm = min(max(CGFloat(sample) / 65472, 0), 1)
+                    default:
+                        continue
+                    }
+                    switch cachedTransfer {
+                    case .sdr:
+                        total += yNorm
+                    case .pq:
+                        total += encodeSRGB(linearFromPQ(yNorm))
+                    case .hlg:
+                        total += encodeSRGB(linearFromHLG(yNorm))
+                    }
+                    count += 1
+                }
+                continue
+            }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else { continue }
+            let line = base + y * CVPixelBufferGetBytesPerRow(buffer)
+            let width = min(snapshot.width, CVPixelBufferGetWidth(buffer))
             for column in 0..<7 {
-                let point = CGPoint(x: center.x + radius * (CGFloat(column) / 3 - 1), y: center.y + radius * (CGFloat(row) / 3 - 1))
-                let x = Int(point.x.rounded(.down))
-                var y = Int(point.y.rounded(.down))
-                guard x >= 0, y >= 0, x < snapshot.width, y < snapshot.height else { continue }
-                var buffer = snapshot.pixelBuffer
-                if buffer == nil, snapshot.stripHeight > 0, y / snapshot.stripHeight < snapshot.strips.count {
-                    buffer = snapshot.strips[y / snapshot.stripHeight]
-                    y %= snapshot.stripHeight
-                }
-                guard let buffer, x < CVPixelBufferGetWidth(buffer), y < CVPixelBufferGetHeight(buffer) else { continue }
-                if !locked.contains(where: { $0 === buffer }) {
-                    guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { continue }
-                    locked.append(buffer)
-                }
-                guard let base = CVPixelBufferGetBaseAddress(buffer) else { continue }
-                let line = base + y * CVPixelBufferGetBytesPerRow(buffer)
-                switch CVPixelBufferGetPixelFormatType(buffer) {
+                let x = Int((center.x + radius * (CGFloat(column) / 3 - 1)).rounded(.down))
+                guard x >= 0, x < width else { continue }
+                switch format {
                 case kCVPixelFormatType_32BGRA:
                     let pixel = line.advanced(by: x * 4).assumingMemoryBound(to: UInt8.self)
                     total += (0.0722 * CGFloat(pixel[0]) + 0.7152 * CGFloat(pixel[1]) + 0.2126 * CGFloat(pixel[2])) / 255
                 case kCVPixelFormatType_64RGBAHalf:
                     let pixel = line.advanced(by: x * 8).assumingMemoryBound(to: Float16.self)
-                    let linear = (0..<3).map { channel in
-                        let p = pow(max(CGFloat(pixel[channel]), 0), 1 / 78.84375)
-                        return pow(max(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p), 1 / 0.1593017578125) * 100
-                    }
-                    let encoded = [
-                        1.22494017 * linear[0] - 0.22494017 * linear[1],
-                        -0.04205696 * linear[0] + 1.04205696 * linear[1],
-                        -0.01963755 * linear[0] - 0.07863604 * linear[1] + 1.09827360 * linear[2],
-                    ].map { component in
-                        let component = min(max(component, 0), 1)
-                        return component <= 0.0031308 ? component * 12.92 : 1.055 * pow(component, 1 / 2.4) - 0.055
-                    }
-                    total += 0.2126 * encoded[0] + 0.7152 * encoded[1] + 0.0722 * encoded[2]
+                    let r = linearFromPQ(CGFloat(pixel[0]))
+                    let g = linearFromPQ(CGFloat(pixel[1]))
+                    let b = linearFromPQ(CGFloat(pixel[2]))
+                    total +=
+                        0.2126 * encodeSRGB(1.22494017 * r - 0.22494017 * g)
+                        + 0.7152 * encodeSRGB(-0.04205696 * r + 1.04205696 * g)
+                        + 0.0722 * encodeSRGB(-0.01963755 * r - 0.07863604 * g + 1.09827360 * b)
                 default:
                     continue
                 }

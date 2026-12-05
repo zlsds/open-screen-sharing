@@ -2,6 +2,39 @@
 import UIKit
 
 final class ScreenWindowTracker {
+    private static let emptyOcclusions: [CGRect] = []
+
+    private struct ScreenAreaCache {
+        weak var window: UIWindow?
+        var windowBounds: CGRect
+        var viewBounds: CGRect
+        var viewInWindow: CGRect
+        var fillsScreen: Bool
+        var isPhone: Bool
+        var safeAreaInsets: UIEdgeInsets
+        var orientation: UIInterfaceOrientation
+        var obstructionsVersion: UInt64
+        var value: CGRect?
+    }
+
+    private struct DisplayShapeCache {
+        weak var screen: UIScreen?
+        var screenBounds: CGSize
+        var orientation: UIInterfaceOrientation
+        var shape: DisplayShape?
+    }
+
+    private struct CutoutConversionCache {
+        weak var scene: UIWindowScene?
+        var cutout: CGRect
+        var screenBounds: CGSize
+        var orientation: UIInterfaceOrientation
+        var windowBounds: CGRect
+        var viewBounds: CGRect
+        var viewInScreen: CGRect
+        var occlusions: [CGRect]
+    }
+
     private unowned let view: UIView
     private let report: (_ area: CGSize, _ scale: CGFloat, _ screen: CGSize) -> Void
     private weak var scene: UIWindowScene?
@@ -12,6 +45,10 @@ final class ScreenWindowTracker {
     private var matchesWindow = false
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
+    private var obstructionsVersion: UInt64 = 0
+    private var screenAreaCache: ScreenAreaCache?
+    private var displayShapeCache: DisplayShapeCache?
+    private var cutoutConversionCache: CutoutConversionCache?
     private var replacedMinimumSize: CGSize?
     private var followsDeviceOrientation = false
     private var preferredOrientation: UIInterfaceOrientationMask?
@@ -28,26 +65,60 @@ final class ScreenWindowTracker {
 
     var screenArea: CGRect? {
         guard let window = view.window else { return nil }
-        var area = window.bounds
+        let windowBounds = window.bounds
+        let viewBounds = view.bounds
+        let viewInWindow = view.convert(viewBounds, to: window)
+        let isPhone = !fillsScreen && view.traitCollection.userInterfaceIdiom == .phone
+        let safeAreaInsets = isPhone ? window.safeAreaInsets : .zero
+        let orientation: UIInterfaceOrientation = isPhone ? (window.windowScene?.interfaceOrientationCompat ?? .unknown) : .unknown
+
+        if let cache = screenAreaCache,
+            cache.window === window,
+            cache.windowBounds == windowBounds,
+            cache.viewBounds == viewBounds,
+            cache.viewInWindow == viewInWindow,
+            cache.fillsScreen == fillsScreen,
+            cache.isPhone == isPhone,
+            cache.obstructionsVersion == obstructionsVersion,
+            !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
+        {
+            return cache.value
+        }
+
+        var area = windowBounds
         if !fillsScreen {
             var insets = UIEdgeInsets.zero
-            if view.traitCollection.userInterfaceIdiom == .phone {
-                let safeArea = window.safeAreaInsets
-                switch window.windowScene?.interfaceOrientationCompat {
+            if isPhone {
+                switch orientation {
                 case .landscapeLeft, .landscapeRight:
-                    insets.left = safeArea.left
-                    insets.right = safeArea.right
-                case .portraitUpsideDown: insets.bottom = safeArea.bottom
-                default: insets.top = safeArea.top
+                    insets.left = safeAreaInsets.left
+                    insets.right = safeAreaInsets.right
+                case .portraitUpsideDown: insets.bottom = safeAreaInsets.bottom
+                default: insets.top = safeAreaInsets.top
                 }
             }
             area = area.inset(by: obstructions.clearingCorners(insets))
         }
-        let visible = view.convert(area, from: window).intersection(view.bounds)
-        return visible.isNull || visible.isEmpty ? nil : visible
+        let visible = view.convert(area, from: window).intersection(viewBounds)
+        let result = visible.isNull || visible.isEmpty ? nil : visible
+        screenAreaCache = ScreenAreaCache(
+            window: window,
+            windowBounds: windowBounds,
+            viewBounds: viewBounds,
+            viewInWindow: viewInWindow,
+            fillsScreen: fillsScreen,
+            isPhone: isPhone,
+            safeAreaInsets: safeAreaInsets,
+            orientation: orientation,
+            obstructionsVersion: obstructionsVersion,
+            value: result
+        )
+        return result
     }
 
     func windowDidChange() {
+        screenAreaCache = nil
+        cutoutConversionCache = nil
         let newScene = view.window?.windowScene
         if newScene !== scene {
             detach()
@@ -65,13 +136,46 @@ final class ScreenWindowTracker {
     }
 
     func geometryDidChange() {
-        let shape = scene.flatMap { DisplayShape(screen: $0.screen, orientation: $0.interfaceOrientationCompat) }
-        var occlusions: [CGRect] = []
+        screenAreaCache = nil
+        let orientation = scene?.interfaceOrientationCompat ?? .unknown
+        let shape = cachedDisplayShape(for: scene, orientation: orientation)
+        let occlusions: [CGRect]
         if let scene, let cutout = shape?.cutout {
-            occlusions = [view.convert(cutout, from: scene.screen.coordinateSpace)]
+            let screenBounds = scene.screen.bounds.size
+            let windowBounds = view.window?.bounds ?? .zero
+            let viewBounds = view.bounds
+            let viewInScreen = view.convert(viewBounds, to: scene.screen.coordinateSpace)
+            if let cache = cutoutConversionCache,
+                cache.scene === scene,
+                cache.cutout == cutout,
+                cache.screenBounds == screenBounds,
+                cache.orientation == orientation,
+                cache.windowBounds == windowBounds,
+                cache.viewBounds == viewBounds,
+                cache.viewInScreen == viewInScreen
+            {
+                occlusions = cache.occlusions
+            } else {
+                let converted = [view.convert(cutout, from: scene.screen.coordinateSpace)]
+                cutoutConversionCache = CutoutConversionCache(
+                    scene: scene,
+                    cutout: cutout,
+                    screenBounds: screenBounds,
+                    orientation: orientation,
+                    windowBounds: windowBounds,
+                    viewBounds: viewBounds,
+                    viewInScreen: viewInScreen,
+                    occlusions: converted
+                )
+                occlusions = converted
+            }
+        } else {
+            cutoutConversionCache = nil
+            occlusions = Self.emptyOcclusions
         }
+        let nextObstructions: ScreenObstructions
         if #available(iOS 26, *) {
-            obstructions = ScreenObstructions(
+            nextObstructions = ScreenObstructions(
                 occlusions: occlusions,
                 topLeft: view.effectiveRadius(corner: .topLeft),
                 topRight: view.effectiveRadius(corner: .topRight),
@@ -80,14 +184,24 @@ final class ScreenWindowTracker {
             )
         } else {
             let radius = windowCoversScreen ? shape?.cornerRadius ?? 0 : 0
-            obstructions = ScreenObstructions(
+            nextObstructions = ScreenObstructions(
                 occlusions: occlusions, topLeft: radius, topRight: radius, bottomLeft: radius, bottomRight: radius)
         }
+        if nextObstructions != obstructions {
+            obstructions = nextObstructions
+            obstructionsVersion &+= 1
+        }
         guard let scene, let area = screenArea?.size, area.width > 0, area.height > 0 else { return }
-        updateOrientation(scene)
+        updateOrientation(scene, currentOrientation: orientation)
         let awaitsOrientation =
             view.traitCollection.userInterfaceIdiom == .phone && !followsDeviceOrientation && matchesWindow && preferredOrientation == nil
         guard !awaitsRotation, !awaitsOrientation, !scene.isInteractivelyResizingCompat else {
+            reportTask?.cancel()
+            reportTask = nil
+            return
+        }
+        let scale = view.traitCollection.displayScale
+        guard area != reportedArea || scale != reportedScale else {
             reportTask?.cancel()
             reportTask = nil
             return
@@ -98,6 +212,25 @@ final class ScreenWindowTracker {
             self.reportTask = nil
             self.reportArea()
         }
+    }
+
+    private func cachedDisplayShape(for scene: UIWindowScene?, orientation: UIInterfaceOrientation) -> DisplayShape? {
+        guard let screen = scene?.screen else {
+            displayShapeCache = nil
+            return nil
+        }
+        let screenBounds = screen.bounds.size
+        if let cache = displayShapeCache,
+            cache.screen === screen,
+            cache.screenBounds == screenBounds,
+            cache.orientation == orientation
+        {
+            return cache.shape
+        }
+        let shape = DisplayShape(screen: screen, orientation: orientation)
+        displayShapeCache = DisplayShapeCache(
+            screen: screen, screenBounds: screenBounds, orientation: orientation, shape: shape)
+        return shape
     }
 
     func setFollowsDeviceOrientation(_ follows: Bool) {
@@ -115,6 +248,7 @@ final class ScreenWindowTracker {
     func setFillsScreen(_ fills: Bool) {
         guard fills != fillsScreen else { return }
         fillsScreen = fills
+        screenAreaCache = nil
         view.setNeedsLayout()
     }
 
@@ -131,6 +265,9 @@ final class ScreenWindowTracker {
         reportTask = nil
         reportedArea = nil
         reportedScale = nil
+        screenAreaCache = nil
+        displayShapeCache = nil
+        cutoutConversionCache = nil
         awaitsRotation = false
         guard let scene else { return }
         if let replacedMinimumSize {
@@ -179,7 +316,7 @@ final class ScreenWindowTracker {
             || (abs(size.width - screen.height) < 1 && abs(size.height - screen.width) < 1)
     }
 
-    private func updateOrientation(_ scene: UIWindowScene) {
+    private func updateOrientation(_ scene: UIWindowScene, currentOrientation: UIInterfaceOrientation) {
         let orientation: UIInterfaceOrientationMask?
         if view.traitCollection.userInterfaceIdiom == .phone {
             orientation = followsDeviceOrientation ? nil : preferredOrientation
@@ -187,14 +324,21 @@ final class ScreenWindowTracker {
             orientation = windowCoversScreen ? .landscape : nil
         }
         if orientation != nil, restoredOrientation == nil {
-            restoredOrientation = UIInterfaceOrientationMask(rawValue: 1 << scene.interfaceOrientationCompat.rawValue)
+            restoredOrientation = UIInterfaceOrientationMask(rawValue: 1 << currentOrientation.rawValue)
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         }
-        let requested = SessionOrientation.update(scene, to: orientation) { [weak self] in
-            self?.rotationRefused(in: scene)
+        let requested: Bool
+        if SessionOrientation.matches(scene, orientation: orientation) {
+            requested = false
+        } else {
+            requested = SessionOrientation.update(scene, to: orientation) { [weak self] in
+                self?.rotationRefused(in: scene)
+            }
         }
-        let current = UIInterfaceOrientationMask(rawValue: 1 << scene.interfaceOrientationCompat.rawValue)
-        awaitsRotation = (requested || awaitsRotation) && orientation.map { !$0.contains(current) } ?? false
+        if requested || awaitsRotation {
+            let current = UIInterfaceOrientationMask(rawValue: 1 << currentOrientation.rawValue)
+            awaitsRotation = orientation.map { !$0.contains(current) } ?? false
+        }
     }
 
     private func rotationRefused(in scene: UIWindowScene) {
@@ -219,24 +363,41 @@ final class ScreenWindowTracker {
 }
 
 enum SessionOrientation {
-    private static let lockedScenes = NSMapTable<UIWindowScene, NSNumber>.weakToStrongObjects()
+    private struct LockedScene {
+        weak var scene: UIWindowScene?
+        var rawValue: UInt
+    }
+
+    private static var lockedScenes: [LockedScene] = []
 
     static func supportedOrientations(for scene: UIWindowScene?) -> UIInterfaceOrientationMask {
-        if let scene, let locked = lockedScenes.object(forKey: scene) {
-            return UIInterfaceOrientationMask(rawValue: locked.uintValue)
+        if let scene, let entry = lockedScenes.first(where: { $0.scene === scene }) {
+            return UIInterfaceOrientationMask(rawValue: entry.rawValue)
         }
         return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
+    static func matches(_ scene: UIWindowScene, orientation: UIInterfaceOrientationMask?) -> Bool {
+        let existing = lockedScenes.first { $0.scene === scene }?.rawValue
+        return existing == orientation?.rawValue
     }
 
     @discardableResult
     static func update(
         _ scene: UIWindowScene, to orientation: UIInterfaceOrientationMask?, refused: @escaping @MainActor @Sendable () -> Void = {}
     ) -> Bool {
-        guard lockedScenes.object(forKey: scene)?.uintValue != orientation?.rawValue else { return false }
+        lockedScenes.removeAll { $0.scene == nil }
+        let existingIndex = lockedScenes.firstIndex { $0.scene === scene }
+        let existingRawValue = existingIndex.map { lockedScenes[$0].rawValue }
+        guard existingRawValue != orientation?.rawValue else { return false }
         if let orientation {
-            lockedScenes.setObject(NSNumber(value: orientation.rawValue), forKey: scene)
-        } else {
-            lockedScenes.removeObject(forKey: scene)
+            if let existingIndex {
+                lockedScenes[existingIndex].rawValue = orientation.rawValue
+            } else {
+                lockedScenes.append(LockedScene(scene: scene, rawValue: orientation.rawValue))
+            }
+        } else if let existingIndex {
+            lockedScenes.remove(at: existingIndex)
         }
         guard #available(iOS 16, *) else {
             UIViewController.attemptRotationToDeviceOrientation()

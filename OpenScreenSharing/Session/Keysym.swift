@@ -76,84 +76,75 @@ nonisolated enum Keysym {
 
     #if os(iOS)
     static func special(for usage: UIKeyboardHIDUsage) -> UInt32? {
-        switch usage {
-        case .keyboardReturnOrEnter, .keyboardReturn: returnKey
-        case .keyboardEscape: escape
-        case .keyboardDeleteOrBackspace: backSpace
-        case .keyboardTab: tab
-        case .keyboardSpacebar: space
-        case .keyboardDeleteForward: forwardDelete
-        case .keyboardHome: home
-        case .keyboardEnd: end
-        case .keyboardPageUp: pageUp
-        case .keyboardPageDown: pageDown
-        case .keyboardLeftArrow: left
-        case .keyboardRightArrow: right
-        case .keyboardUpArrow: up
-        case .keyboardDownArrow: down
-        case .keyboardInsert: insert
-        case .keyboardPrintScreen: printScreen
-        case .keyboardScrollLock: scrollLock
-        case .keyboardPause: pause
-        case .keyboardHelp: help
-        case .keyboardMenu, .keyboardApplication: menu
-        case .keypadNumLock: numLock
-        case .keypadEnter: keypadEnter
-        case .keypadAsterisk: keypadMultiply
-        case .keypadPlus: keypadPlus
-        case .keypadHyphen: keypadMinus
-        case .keypadPeriod: keypadDecimal
-        case .keypadSlash: keypadDivide
-        case .keypadEqualSign: keypadEqual
-        case .keypad0: 0xffb0
-        case .keypad1: 0xffb1
-        case .keypad2: 0xffb2
-        case .keypad3: 0xffb3
-        case .keypad4: 0xffb4
-        case .keypad5: 0xffb5
-        case .keypad6: 0xffb6
-        case .keypad7: 0xffb7
-        case .keypad8: 0xffb8
-        case .keypad9: 0xffb9
-        case .keyboardLeftShift: shiftLeft
-        case .keyboardRightShift: shiftRight
-        case .keyboardLeftControl: controlLeft
-        case .keyboardRightControl: controlRight
-        case .keyboardLeftAlt: optionLeft
-        case .keyboardRightAlt: optionRight
-        case .keyboardLeftGUI: commandLeft
-        case .keyboardRightGUI: commandRight
-        default: functionKey(for: usage)
-        }
+        let raw = usage.rawValue
+        guard raw >= 0, raw < specialUsageTable.count else { return nil }
+        let value = specialUsageTable[raw]
+        return value == 0 ? nil : value
     }
 
-    private static func functionKey(for usage: UIKeyboardHIDUsage) -> UInt32? {
-        let raw = usage.rawValue
-        if (UIKeyboardHIDUsage.keyboardF1.rawValue...UIKeyboardHIDUsage.keyboardF12.rawValue).contains(raw) {
-            return function(raw - UIKeyboardHIDUsage.keyboardF1.rawValue + 1)
+    private static let specialUsageTable: [UInt32] = {
+        var table = [UInt32](repeating: 0, count: 256)
+        let mappings: [(UIKeyboardHIDUsage, UInt32)] = [
+            (.keyboardReturnOrEnter, returnKey), (.keyboardReturn, returnKey),
+            (.keyboardEscape, escape), (.keyboardDeleteOrBackspace, backSpace),
+            (.keyboardTab, tab), (.keyboardSpacebar, space),
+            (.keyboardDeleteForward, forwardDelete), (.keyboardHome, home),
+            (.keyboardEnd, end), (.keyboardPageUp, pageUp), (.keyboardPageDown, pageDown),
+            (.keyboardLeftArrow, left), (.keyboardRightArrow, right),
+            (.keyboardUpArrow, up), (.keyboardDownArrow, down),
+            (.keyboardInsert, insert), (.keyboardPrintScreen, printScreen),
+            (.keyboardScrollLock, scrollLock), (.keyboardPause, pause),
+            (.keyboardHelp, help), (.keyboardMenu, menu), (.keyboardApplication, menu),
+            (.keypadNumLock, numLock), (.keypadEnter, keypadEnter),
+            (.keypadAsterisk, keypadMultiply), (.keypadPlus, keypadPlus),
+            (.keypadHyphen, keypadMinus), (.keypadPeriod, keypadDecimal),
+            (.keypadSlash, keypadDivide), (.keypadEqualSign, keypadEqual),
+            (.keypad0, 0xffb0), (.keypad1, 0xffb1), (.keypad2, 0xffb2), (.keypad3, 0xffb3),
+            (.keypad4, 0xffb4), (.keypad5, 0xffb5), (.keypad6, 0xffb6), (.keypad7, 0xffb7),
+            (.keypad8, 0xffb8), (.keypad9, 0xffb9),
+            (.keyboardLeftShift, shiftLeft), (.keyboardRightShift, shiftRight),
+            (.keyboardLeftControl, controlLeft), (.keyboardRightControl, controlRight),
+            (.keyboardLeftAlt, optionLeft), (.keyboardRightAlt, optionRight),
+            (.keyboardLeftGUI, commandLeft), (.keyboardRightGUI, commandRight),
+        ]
+        for (usage, keysym) in mappings where usage.rawValue >= 0 && usage.rawValue < table.count {
+            table[usage.rawValue] = keysym
         }
-        if (UIKeyboardHIDUsage.keyboardF13.rawValue...UIKeyboardHIDUsage.keyboardF24.rawValue).contains(raw) {
-            return function(raw - UIKeyboardHIDUsage.keyboardF13.rawValue + 13)
+        let f1 = UIKeyboardHIDUsage.keyboardF1.rawValue
+        for offset in 0..<12 where f1 + offset < table.count {
+            table[f1 + offset] = function(offset + 1)
         }
-        return nil
-    }
+        let f13 = UIKeyboardHIDUsage.keyboardF13.rawValue
+        for offset in 0..<12 where f13 + offset < table.count {
+            table[f13 + offset] = function(offset + 13)
+        }
+        return table
+    }()
     #else
     static func special(forKeyCode keyCode: UInt16) -> UInt32? {
-        specialKeyCodes[keyCode]
+        guard keyCode < 128 else { return nil }
+        let value = specialKeyCodeTable[Int(keyCode)]
+        return value == 0 ? nil : value
     }
 
-    private static let specialKeyCodes: [UInt16: UInt32] = {
-        var table: [UInt16: UInt32] = [
-            36: returnKey, 53: escape, 51: backSpace, 48: tab, 49: space, 117: forwardDelete, 115: home, 119: end,
-            116: pageUp, 121: pageDown, 123: left, 124: right, 126: up, 125: down, 114: help, 110: menu, 71: numLock,
-            76: keypadEnter, 67: keypadMultiply, 69: keypadPlus, 78: keypadMinus, 65: keypadDecimal, 75: keypadDivide, 81: keypadEqual,
-            82: 0xffb0, 83: 0xffb1, 84: 0xffb2, 85: 0xffb3, 86: 0xffb4, 87: 0xffb5, 88: 0xffb6, 89: 0xffb7, 91: 0xffb8, 92: 0xffb9,
-            56: shiftLeft, 60: shiftRight, 59: controlLeft, 62: controlRight, 58: optionLeft, 61: optionRight,
-            55: commandLeft, 54: commandRight,
+    private static let specialKeyCodeTable: [UInt32] = {
+        var table = [UInt32](repeating: 0, count: 128)
+        let mappings: [(UInt16, UInt32)] = [
+            (36, returnKey), (53, escape), (51, backSpace), (48, tab), (49, space), (117, forwardDelete),
+            (115, home), (119, end), (116, pageUp), (121, pageDown), (123, left), (124, right), (126, up), (125, down),
+            (114, help), (110, menu), (71, numLock), (76, keypadEnter), (67, keypadMultiply), (69, keypadPlus),
+            (78, keypadMinus), (65, keypadDecimal), (75, keypadDivide), (81, keypadEqual),
+            (82, 0xffb0), (83, 0xffb1), (84, 0xffb2), (85, 0xffb3), (86, 0xffb4), (87, 0xffb5),
+            (88, 0xffb6), (89, 0xffb7), (91, 0xffb8), (92, 0xffb9),
+            (56, shiftLeft), (60, shiftRight), (59, controlLeft), (62, controlRight),
+            (58, optionLeft), (61, optionRight), (55, commandLeft), (54, commandRight),
         ]
+        for (keyCode, keysym) in mappings {
+            table[Int(keyCode)] = keysym
+        }
         for number in 1...20 {
-            if let keyCode = MacKey.function(number).keyCode {
-                table[keyCode] = function(number)
+            if let keyCode = MacKey.function(number).keyCode, keyCode < 128 {
+                table[Int(keyCode)] = function(number)
             }
         }
         return table
@@ -246,9 +237,9 @@ extension KeyChord {
 extension SystemCommand {
     var fallbackChord: KeyChord? {
         switch self {
-        case .missionControl: KeyChord(modifiers: [.control], keysym: Keysym.up)
-        case .appWindows: KeyChord(modifiers: [.control], keysym: Keysym.down)
-        case .showDesktop: KeyChord(modifiers: [], keysym: Keysym.function(11))
+        case .missionControl: KeyChord(modifiers: [.control], key: .up)
+        case .appWindows: KeyChord(modifiers: [.control], key: .down)
+        case .showDesktop: KeyChord(modifiers: [], key: MacKey.function(11))
         case .launchpad: nil
         }
     }

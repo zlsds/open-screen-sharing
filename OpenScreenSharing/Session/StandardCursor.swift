@@ -82,26 +82,131 @@ nonisolated enum StandardCursor: Equatable, Sendable {
     ]
 
     static func fingerprint(width: Int, height: Int, hotspotX: Int, hotspotY: Int, pixels: Data) -> UInt64? {
-        guard pixels.count >= width * height * 4 else { return nil }
+        guard width >= 0, height >= 0 else { return nil }
+        let (count, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, count <= pixels.count / 4 else { return nil }
+
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        func mix(_ byte: UInt8) {
-            hash ^= UInt64(byte)
-            hash &*= 0x100_0000_01b3
+        let prime: UInt64 = 0x100_0000_01b3
+        // Keep the two little-endian bytes per field and the alpha/opaque-luma stream used by known.
+        func mixField(_ value: Int) {
+            hash = (hash ^ UInt64(value & 0xff)) &* prime
+            hash = (hash ^ UInt64((value >> 8) & 0xff)) &* prime
         }
-        for value in [width, height, hotspotX, hotspotY] {
-            mix(UInt8(truncatingIfNeeded: value))
-            mix(UInt8(truncatingIfNeeded: value >> 8))
+        mixField(width)
+        mixField(height)
+        mixField(hotspotX)
+        mixField(hotspotY)
+        guard count > 0 else { return hash }
+        func mixPixel(_ word: UInt32) {
+            let alpha = word >> 24
+            hash = (hash ^ UInt64(alpha)) &* prime
+            if alpha == 255 {
+                let luma = (word & 0xff) + 2 * ((word >> 8) & 0xff) + ((word >> 16) & 0xff)
+                hash = (hash ^ (luma >= 512 ? 1 : 0)) &* prime
+            }
         }
-        pixels.withUnsafeBytes { bytes in
-            for offset in stride(from: 0, to: width * height * 4, by: 4) {
-                let alpha = bytes[offset + 3]
-                mix(alpha)
-                if alpha == 255 {
-                    mix(Int(bytes[offset]) + 2 * Int(bytes[offset + 1]) + Int(bytes[offset + 2]) >= 512 ? 1 : 0)
+        pixels.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var pixel = bytes.baseAddress!
+            // Transparent pixels mix a zero alpha byte each, regardless of their RGB bytes.
+            let groupEnd = pixel + (count / 4) * 16
+            while pixel != groupEnd {
+                let first = UInt64(littleEndian: pixel.loadUnaligned(as: UInt64.self))
+                let second = UInt64(littleEndian: (pixel + 8).loadUnaligned(as: UInt64.self))
+                if (first | second) & 0xff00_0000_ff00_0000 == 0 {
+                    hash &*= prime &* prime &* prime &* prime
+                } else {
+                    mixPixel(UInt32(truncatingIfNeeded: first))
+                    mixPixel(UInt32(first >> 32))
+                    mixPixel(UInt32(truncatingIfNeeded: second))
+                    mixPixel(UInt32(second >> 32))
                 }
+                pixel += 16
+            }
+            for _ in 0..<(count % 4) {
+                mixPixel(UInt32(littleEndian: pixel.loadUnaligned(as: UInt32.self)))
+                pixel += 4
             }
         }
         return hash
+    }
+
+    static func identify(width: Int, height: Int, hotspotX: Int, hotspotY: Int, pixels: Data)
+        -> (fingerprint: UInt64?, kind: StandardCursor?)
+    {
+        guard let fingerprint = fingerprint(width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY, pixels: pixels)
+        else { return (nil, nil) }
+        return (fingerprint, known[fingerprint] ?? inferKind(
+            width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY, pixels: pixels))
+    }
+
+    static func inferKind(width: Int, height: Int, hotspotX: Int, hotspotY: Int, pixels: Data) -> StandardCursor? {
+        guard (3...256).contains(width), (3...256).contains(height), (0..<width).contains(hotspotX),
+            (0..<height).contains(hotspotY), pixels.count >= width * height * 4
+        else { return nil }
+
+        return pixels.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            // Ignore faint shadows and antialiasing. Alpha is the fourth byte in the wire bitmap.
+            let alpha = bytes.baseAddress!.assumingMemoryBound(to: UInt8.self) + 3
+            let rowStride = width * 4
+            var minX = width, minY = height, maxX = -1, maxY = -1
+            for y in 0..<height {
+                let row = alpha + y * rowStride
+                var left = 0
+                while left < width, row[left * 4] < 128 { left += 1 }
+                guard left < width else { continue }
+                var right = width - 1
+                while right > left, row[right * 4] < 128 { right -= 1 }
+                minX = min(minX, left)
+                maxX = max(maxX, right)
+                minY = min(minY, y)
+                maxY = y
+            }
+            let occupiedWidth = maxX - minX + 1
+            let occupiedHeight = maxY - minY + 1
+            let vertical = occupiedHeight >= occupiedWidth
+            let length = vertical ? occupiedHeight : occupiedWidth
+            let breadth = vertical ? occupiedWidth : occupiedHeight
+            guard length >= 7, breadth >= 3, length * 3 >= breadth * 4,
+                abs(2 * hotspotX - minX - maxX) <= max(3, occupiedWidth / 3),
+                abs(2 * hotspotY - minY - maxY) <= max(3, occupiedHeight / 3)
+            else { return nil }
+
+            let first = alpha + minY * rowStride + minX * 4
+            let along = vertical ? rowStride : 4
+            let across = vertical ? 4 : rowStride
+            let middle = (breadth - 1) / 2
+            let endDepth = max(1, length / 8)
+            let shaftInset = length / 4
+            // Both ends must reach both sides early. Pointed resize arrows flare farther in.
+            var firstSerif = false
+            var lastSerif = false
+            for i in 0..<length {
+                let line = first + i * along
+                let inShaft = i >= shaftInset && i < length - shaftInset
+                let nearStart = i < endDepth
+                let nearEnd = i >= length - endDepth
+                guard inShaft || nearStart || nearEnd else { continue }
+                var left = breadth, right = -1
+                for j in 0..<breadth where line[j * across] >= 128 {
+                    left = min(left, j)
+                    right = j
+                }
+                let hasCenter = breadth.isMultiple(of: 2)
+                    ? (line[middle * across] >= 128 || line[(middle + 1) * across] >= 128)
+                    : (line[middle * across] >= 128)
+                let span = right - left + 1
+                if (i == 0 || i == length - 1), hasCenter, span < (breadth + 1) / 2 { return nil }
+                if inShaft {
+                    guard hasCenter, span <= (breadth + 1) / 2 else { return nil }
+                } else if left <= breadth / 4, right >= breadth - 1 - breadth / 4 {
+                    if nearStart { firstSerif = true }
+                    if nearEnd { lastSerif = true }
+                }
+            }
+            guard firstSerif, lastSerif else { return nil }
+            return vertical ? .iBeam : .verticalIBeam
+        }
     }
 
     init?(fingerprint: UInt64) {

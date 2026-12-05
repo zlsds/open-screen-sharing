@@ -36,6 +36,7 @@ final class NearbyBrowser {
     @PerceptionIgnored private var resolvers: [String: ServiceResolver] = [:]
     @PerceptionIgnored private var windowsResolvers: [String: ServiceResolver] = [:]
     @PerceptionIgnored private var windowsProbes: [String: Task<Void, Never>] = [:]
+    @PerceptionIgnored private var windowsAddresses: [String: Set<Data>] = [:]
     @PerceptionIgnored private var models: [String: String] = [:]
     @PerceptionIgnored private var serviceModels: [String: String] = [:]
     @PerceptionIgnored private var activeClients = 0
@@ -43,7 +44,40 @@ final class NearbyBrowser {
     @PerceptionIgnored private var search: Task<Void, Never>?
     @PerceptionIgnored private var isReady = false
     @PerceptionIgnored private var isFixed = false
+    @PerceptionIgnored private var lookupIndex = LookupIndex()
     private var currentResults: Set<RemoteProtocol> = []
+
+    private struct LookupIndex {
+        var byNormalizedHost: [String: [Int]] = [:]
+        var byExactName: [String: [Int]] = [:]
+        var byRawAddress: [Data: [Int]] = [:]
+        var hasUnresolvedVNC = false
+
+        mutating func rebuild(from computers: [NearbyComputer]) {
+            byNormalizedHost.removeAll(keepingCapacity: true)
+            byExactName.removeAll(keepingCapacity: true)
+            byRawAddress.removeAll(keepingCapacity: true)
+            hasUnresolvedVNC = false
+            for (index, computer) in computers.enumerated() {
+                if computer.remoteProtocol == .vnc, computer.hostName == nil {
+                    hasUnresolvedVNC = true
+                }
+                if let hostName = computer.hostName {
+                    byNormalizedHost[NearbyBrowser.normalized(hostName), default: []].append(index)
+                }
+                let normalizedName = NearbyBrowser.normalized(computer.name)
+                if byNormalizedHost[normalizedName]?.last != index {
+                    byNormalizedHost[normalizedName, default: []].append(index)
+                }
+                byExactName[computer.name, default: []].append(index)
+                for raw in computer.addresses {
+                    byRawAddress[raw, default: []].append(index)
+                }
+            }
+        }
+    }
+
+    private nonisolated static let browserQueue = DispatchQueue(label: "io.nekohasekai.screensharing.nearby", qos: .utility)
 
     /// NWBrowser can reach .ready before any results callback (observed on macOS 27.0.1 26A434).
     private static let searchPresentationDelay: TimeInterval = 2
@@ -52,13 +86,19 @@ final class NearbyBrowser {
     #if DEBUG || DEMO
     convenience init(fixed computers: [NearbyComputer]) {
         self.init()
-        self.computers = computers
+        setComputers(computers)
         state = .browsing
         hasSearched = true
         isFixed = true
         currentResults = [.vnc, .rdp]
     }
     #endif
+
+    private func setComputers(_ updated: [NearbyComputer]) {
+        guard updated != computers else { return }
+        computers = updated
+        lookupIndex.rebuild(from: updated)
+    }
 
     func start() {
         guard !isFixed else { return }
@@ -101,7 +141,7 @@ final class NearbyBrowser {
                 self.update(names: names, models: models)
             }
         }
-        browser.start(queue: .main)
+        browser.start(queue: Self.browserQueue)
         self.browser = browser
         browseWindows(using: parameters)
         state = .browsing
@@ -118,36 +158,48 @@ final class NearbyBrowser {
             }
         }
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
-            let names = results.compactMap { result -> String? in
+            let names = Set(results.compactMap { result -> String? in
                 guard case let .service(name, _, _, _) = result.endpoint,
                     !result.interfaces.contains(where: { $0.type == .loopback })
                 else { return nil }
                 return name
-            }
+            })
             Task { @MainActor in
                 guard let self, let browser, self.windowsBrowser === browser else { return }
-                self.updateWindows(names: Set(names))
+                self.updateWindows(names: names)
             }
         }
-        browser.start(queue: .main)
+        browser.start(queue: Self.browserQueue)
         windowsBrowser = browser
     }
 
     private func updateWindows(names: Set<String>) {
-        currentResults.insert(.rdp)
-        computers.removeAll { $0.remoteProtocol == .rdp && !names.contains($0.name) }
-        for name in windowsResolvers.keys where !names.contains(name) {
+        if !currentResults.contains(.rdp) {
+            currentResults.insert(.rdp)
+        }
+        if computers.contains(where: { $0.remoteProtocol == .rdp && !names.contains($0.name) }) {
+            var updated = computers
+            updated.removeAll { $0.remoteProtocol == .rdp && !names.contains($0.name) }
+            setComputers(updated)
+        }
+        for name in Array(windowsResolvers.keys) where !names.contains(name) {
             windowsResolvers.removeValue(forKey: name)?.cancel()
             windowsProbes.removeValue(forKey: name)?.cancel()
+            windowsAddresses.removeValue(forKey: name)
         }
         for name in names where windowsResolvers[name] == nil {
             let resolver = ServiceResolver(name: name, type: "_dosvc._tcp") { [weak self] hostName, _ in
                 self?.probeWindows(name: name, hostName: hostName)
             } addresses: { [weak self] addresses in
-                guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .rdp && $0.name == name }) else {
+                guard let self else { return }
+                windowsAddresses[name] = addresses
+                guard let index = computers.firstIndex(where: { $0.remoteProtocol == .rdp && $0.name == name }),
+                    computers[index].addresses != addresses
+                else {
                     return
                 }
                 computers[index].addresses = addresses
+                lookupIndex.rebuild(from: computers)
             }
             windowsResolvers[name] = resolver
             resolver.start()
@@ -163,17 +215,29 @@ final class NearbyBrowser {
             windowsProbes[name] = nil
             let index = computers.firstIndex { $0.remoteProtocol == .rdp && $0.name == name }
             guard answer != .nothing else {
-                if let index { computers.remove(at: index) }
+                if let index {
+                    var updated = computers
+                    updated.remove(at: index)
+                    setComputers(updated)
+                }
                 return
             }
             var computer = index.map { computers[$0] } ?? NearbyComputer(name: name, remoteProtocol: .rdp)
             computer.hostName = hostName
             computer.port = address.port
+            if let addresses = windowsAddresses[name] {
+                computer.addresses = addresses
+            }
             if let index {
-                computers[index] = computer
+                if computers[index] != computer {
+                    computers[index] = computer
+                    lookupIndex.rebuild(from: computers)
+                }
             } else {
-                computers.append(computer)
-                computers.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                var updated = computers
+                updated.append(computer)
+                updated.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                setComputers(updated)
             }
         }
     }
@@ -193,7 +257,7 @@ final class NearbyBrowser {
 
     private func cancelBrowsing() {
         currentResults.removeAll()
-        computers.removeAll()
+        setComputers([])
         browser?.cancel()
         browser = nil
         windowsBrowser?.cancel()
@@ -204,6 +268,7 @@ final class NearbyBrowser {
         windowsResolvers.removeAll()
         windowsProbes.values.forEach { $0.cancel() }
         windowsProbes.removeAll()
+        windowsAddresses.removeAll()
         models.removeAll()
         serviceModels.removeAll()
     }
@@ -224,26 +289,50 @@ final class NearbyBrowser {
     }
 
     func computer(matching address: ComputerAddress, remoteProtocol: RemoteProtocol) -> NearbyComputer? {
-        computers.first {
-            $0.remoteProtocol == remoteProtocol && ($0.port == nil || $0.port == address.port) && Self.matches($0, address)
-        }
+        let list = computers
+        guard !list.isEmpty else { return nil }
+        return matchingComputer(in: list, for: address, remoteProtocol: remoteProtocol)
     }
 
     func host(matching address: ComputerAddress) -> NearbyComputer? {
-        computers.first { Self.matches($0, address) }
+        let list = computers
+        guard !list.isEmpty else { return nil }
+        return matchingComputer(in: list, for: address, remoteProtocol: nil)
     }
 
     func lacksHost(matching address: ComputerAddress) -> Bool {
-        state == .browsing && currentResults.contains(.vnc)
-            && !computers.contains { $0.remoteProtocol == .vnc && $0.hostName == nil }
-            && host(matching: address) == nil
+        guard state == .browsing && currentResults.contains(.vnc) else { return false }
+        let list = computers
+        guard !lookupIndex.hasUnresolvedVNC else { return false }
+        return matchingComputer(in: list, for: address, remoteProtocol: nil) == nil
     }
 
-    private static func matches(_ computer: NearbyComputer, _ address: ComputerAddress) -> Bool {
-        let host = normalized(address.host)
-        if let hostName = computer.hostName, normalized(hostName) == host { return true }
-        if let raw = rawAddress(of: address.host), computer.addresses.contains(raw) { return true }
-        return normalized(computer.name) == host || address.bonjourServiceName == computer.name
+    private func matchingComputer(
+        in list: [NearbyComputer], for address: ComputerAddress, remoteProtocol: RemoteProtocol?
+    ) -> NearbyComputer? {
+        var bestIndex: Int?
+        func consider(_ indices: [Int]?) {
+            guard let indices else { return }
+            for idx in indices {
+                if let best = bestIndex, idx >= best { break }
+                let candidate = list[idx]
+                if let remoteProtocol {
+                    guard candidate.remoteProtocol == remoteProtocol,
+                        candidate.port == nil || candidate.port == address.port
+                    else { continue }
+                }
+                bestIndex = idx
+                break
+            }
+        }
+        consider(lookupIndex.byNormalizedHost[Self.normalized(address.host)])
+        if let raw = Self.rawAddress(of: address.host) {
+            consider(lookupIndex.byRawAddress[raw])
+        }
+        if let serviceName = address.bonjourServiceName {
+            consider(lookupIndex.byExactName[serviceName])
+        }
+        return bestIndex.map { list[$0] }
     }
 
     private static func normalized(_ host: String) -> String {
@@ -276,7 +365,9 @@ final class NearbyBrowser {
         guard models[name] != model else { return }
         models[name] = model
         guard let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }) else { return }
-        computers[index].model = self.model(of: name)
+        let resolvedModel = self.model(of: name)
+        guard computers[index].model != resolvedModel else { return }
+        computers[index].model = resolvedModel
     }
 
     private func model(of name: String) -> String? {
@@ -284,33 +375,58 @@ final class NearbyBrowser {
     }
 
     private func update(names: [String], models: [String: String] = [:]) {
-        currentResults.insert(.vnc)
+        if !currentResults.contains(.vnc) {
+            currentResults.insert(.vnc)
+        }
         serviceModels = models
         let unique = Set(names)
-        for name in resolvers.keys where !unique.contains(name) {
+        for name in Array(resolvers.keys) where !unique.contains(name) {
             resolvers[name]?.cancel()
             resolvers[name] = nil
             self.models[name] = nil
         }
-        let macs = unique.map { name in
-            var computer = computers.first { $0.remoteProtocol == .vnc && $0.name == name } ?? NearbyComputer(name: name)
-            computer.model = model(of: name)
-            return computer
-        }
-        computers = (macs + computers.filter { $0.remoteProtocol == .rdp }).sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-        for name in unique where resolvers[name] == nil {
-            let resolver = ServiceResolver(name: name) { [weak self] hostName, port in
-                guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }) else { return }
-                computers[index].hostName = hostName
-                computers[index].port = port
-            } addresses: { [weak self] addresses in
-                guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }) else { return }
-                computers[index].addresses = addresses
-            } model: { [weak self] model in
-                self?.update(model: model, for: name)
+        var existingVNC: [String: NearbyComputer] = [:]
+        existingVNC.reserveCapacity(computers.count)
+        var rdpComputers: [NearbyComputer] = []
+        for computer in computers {
+            if computer.remoteProtocol == .vnc {
+                existingVNC[computer.name] = computer
+            } else {
+                rdpComputers.append(computer)
             }
+        }
+        var combined: [NearbyComputer] = []
+        combined.reserveCapacity(unique.count + rdpComputers.count)
+        for name in unique {
+            var computer = existingVNC[name] ?? NearbyComputer(name: name)
+            computer.model = model(of: name)
+            combined.append(computer)
+        }
+        combined.append(contentsOf: rdpComputers)
+        combined.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        setComputers(combined)
+        for name in unique where resolvers[name] == nil {
+            let modelHandler: ((String) -> Void)? = serviceModels[name] == nil
+                ? { [weak self] model in self?.update(model: model, for: name) }
+                : nil
+            let resolver = ServiceResolver(
+                name: name,
+                resolved: { [weak self] hostName, port in
+                    guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }) else { return }
+                    guard computers[index].hostName != hostName || computers[index].port != port else { return }
+                    computers[index].hostName = hostName
+                    computers[index].port = port
+                    lookupIndex.rebuild(from: computers)
+                },
+                addresses: { [weak self] addresses in
+                    guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }),
+                        computers[index].addresses != addresses
+                    else { return }
+                    computers[index].addresses = addresses
+                    lookupIndex.rebuild(from: computers)
+                },
+                model: modelHandler
+            )
             resolvers[name] = resolver
             resolver.start()
         }
@@ -319,12 +435,216 @@ final class NearbyBrowser {
 
 final class ServiceResolver {
     nonisolated private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenScreenSharing", category: "discovery")
+    nonisolated private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.resolver", qos: .utility)
 
     nonisolated struct Failure: LocalizedError {
         let code: DNSServiceErrorType
 
         var errorDescription: String? {
             "Bonjour: \(NSError(domain: NSOSStatusErrorDomain, code: Int(code)).localizedDescription)"
+        }
+    }
+
+    private nonisolated final class Core: @unchecked Sendable {
+        let name: String
+        let type: String
+        let wantsAddresses: Bool
+        let wantsModel: Bool
+        private let onResolved: @Sendable (String, Int) -> Void
+        private let onAddresses: (@Sendable (Set<Data>) -> Void)?
+        private let onModel: (@Sendable (String) -> Void)?
+        private let onFailed: (@Sendable (Error) -> Void)?
+
+        // Accessed exclusively on ServiceResolver.queue.
+        private var cancelled = false
+        private var reference: DNSServiceRef?
+        private var addressReference: DNSServiceRef?
+        private var modelReference: DNSServiceRef?
+        private var addressHost: String?
+        private var addresses: Set<Data> = []
+        private var lastResolvedHost: String?
+        private var lastResolvedPort: Int?
+        // Keeps Core alive while any DNSServiceRef holds an unretained pointer to it.
+        private var activeKeepAlive: Core?
+
+        init(
+            name: String,
+            type: String,
+            wantsAddresses: Bool,
+            wantsModel: Bool,
+            onResolved: @escaping @Sendable (String, Int) -> Void,
+            onAddresses: (@Sendable (Set<Data>) -> Void)?,
+            onModel: (@Sendable (String) -> Void)?,
+            onFailed: (@Sendable (Error) -> Void)?
+        ) {
+            self.name = name
+            self.type = type
+            self.wantsAddresses = wantsAddresses
+            self.wantsModel = wantsModel
+            self.onResolved = onResolved
+            self.onAddresses = onAddresses
+            self.onModel = onModel
+            self.onFailed = onFailed
+        }
+
+        func startOnQueue() {
+            guard !cancelled, reference == nil else { return }
+            activeKeepAlive = self
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            var serviceReference: DNSServiceRef?
+            let error = DNSServiceResolve(
+                &serviceReference, 0, 0, name, type, "local.",
+                { _, _, _, errorCode, _, hostTarget, port, _, _, context in
+                    guard let context else { return }
+                    let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
+                    guard !core.cancelled else { return }
+                    guard errorCode == kDNSServiceErr_NoError, let hostTarget else {
+                        core.failOnQueue(errorCode == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadParam) : errorCode)
+                        return
+                    }
+                    let qualifiedHostName = String(cString: hostTarget)
+                    var hostName = qualifiedHostName
+                    if hostName.hasSuffix(".") { hostName.removeLast() }
+                    let hostPort = Int(UInt16(bigEndian: port))
+                    core.lookUpAddressesOnQueue(of: qualifiedHostName)
+                    if core.lastResolvedHost != hostName || core.lastResolvedPort != hostPort {
+                        core.lastResolvedHost = hostName
+                        core.lastResolvedPort = hostPort
+                        core.onResolved(hostName, hostPort)
+                    }
+                }, context)
+            guard error == kDNSServiceErr_NoError, let serviceReference else {
+                failOnQueue(error == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadReference) : error)
+                return
+            }
+            reference = serviceReference
+            let dispatchError = DNSServiceSetDispatchQueue(serviceReference, ServiceResolver.queue)
+            guard dispatchError == kDNSServiceErr_NoError else {
+                failOnQueue(dispatchError)
+                return
+            }
+            lookUpModelOnQueue()
+        }
+
+        /// A Mac answered a named _device-info._tcp TXT query with its model while a service browse found nothing
+        /// (observed on macOS 27.0.1 26A434).
+        private func lookUpModelOnQueue() {
+            guard wantsModel, !cancelled else { return }
+            var fullName = [CChar](repeating: 0, count: Int(kDNSServiceMaxDomainName))
+            let nameError = DNSServiceConstructFullName(&fullName, name, "_device-info._tcp", "local.")
+            guard nameError == kDNSServiceErr_NoError else {
+                ServiceResolver.logger.error("Model query name failed: \(nameError)")
+                return
+            }
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            var serviceReference: DNSServiceRef?
+            let error = DNSServiceQueryRecord(
+                &serviceReference, 0, 0, fullName, UInt16(kDNSServiceType_TXT), UInt16(kDNSServiceClass_IN),
+                { _, flags, _, errorCode, _, _, _, length, data, _, context in
+                    guard let context else { return }
+                    let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
+                    guard !core.cancelled else { return }
+                    guard errorCode == kDNSServiceErr_NoError else {
+                        ServiceResolver.logger.error("Model query failed: \(errorCode)")
+                        if let reference = core.modelReference { DNSServiceRefDeallocate(reference) }
+                        core.modelReference = nil
+                        return
+                    }
+                    guard flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0, let data else { return }
+                    var valueLength: UInt8 = 0
+                    guard let value = TXTRecordGetValuePtr(length, data, "model", &valueLength), valueLength > 0 else { return }
+                    let model = String(decoding: UnsafeRawBufferPointer(start: value, count: Int(valueLength)), as: UTF8.self)
+                    // A device's hardware model does not change while browsing; stop the TXT query once answered.
+                    if let reference = core.modelReference { DNSServiceRefDeallocate(reference) }
+                    core.modelReference = nil
+                    core.onModel?(model)
+                }, context)
+            guard error == kDNSServiceErr_NoError, let serviceReference else {
+                ServiceResolver.logger.error("Model query failed: \(error)")
+                return
+            }
+            modelReference = serviceReference
+            let dispatchError = DNSServiceSetDispatchQueue(serviceReference, ServiceResolver.queue)
+            if dispatchError != kDNSServiceErr_NoError {
+                ServiceResolver.logger.error("Model query dispatch failed: \(dispatchError)")
+                DNSServiceRefDeallocate(serviceReference)
+                modelReference = nil
+            }
+        }
+
+        private func lookUpAddressesOnQueue(of host: String) {
+            guard wantsAddresses, !cancelled, addressHost != host else { return }
+            if let addressReference {
+                DNSServiceRefDeallocate(addressReference)
+            }
+            addressReference = nil
+            addressHost = host
+            addresses = []
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            var serviceReference: DNSServiceRef?
+            let error = DNSServiceGetAddrInfo(
+                &serviceReference, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host,
+                { _, flags, _, errorCode, _, address, _, context in
+                    guard let context else { return }
+                    let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
+                    guard !core.cancelled else { return }
+                    guard errorCode == kDNSServiceErr_NoError else {
+                        ServiceResolver.logger.error("Address query failed: \(errorCode)")
+                        if let reference = core.addressReference { DNSServiceRefDeallocate(reference) }
+                        core.addressReference = nil
+                        core.addressHost = nil
+                        core.addresses = []
+                        core.onAddresses?([])
+                        return
+                    }
+                    guard let address, let raw = ServiceResolver.rawAddress(address) else { return }
+                    let added = flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0
+                    let moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
+                    if added {
+                        core.addresses.insert(raw)
+                    } else {
+                        core.addresses.remove(raw)
+                    }
+                    if !moreComing {
+                        core.onAddresses?(core.addresses)
+                    }
+                }, context)
+            guard error == kDNSServiceErr_NoError, let serviceReference else {
+                ServiceResolver.logger.error("Address query failed: \(error)")
+                return
+            }
+            addressReference = serviceReference
+            let dispatchError = DNSServiceSetDispatchQueue(serviceReference, ServiceResolver.queue)
+            if dispatchError != kDNSServiceErr_NoError {
+                ServiceResolver.logger.error("Address query dispatch failed: \(dispatchError)")
+                DNSServiceRefDeallocate(serviceReference)
+                addressReference = nil
+            }
+        }
+
+        private func failOnQueue(_ code: DNSServiceErrorType) {
+            guard !cancelled else { return }
+            let error = Failure(code: code)
+            ServiceResolver.logger.error("Service resolution failed: \(error.localizedDescription, privacy: .public)")
+            cancelOnQueue()
+            onFailed?(error)
+        }
+
+        func cancelOnQueue() {
+            cancelled = true
+            if let reference {
+                DNSServiceRefDeallocate(reference)
+            }
+            reference = nil
+            if let addressReference {
+                DNSServiceRefDeallocate(addressReference)
+            }
+            addressReference = nil
+            if let modelReference {
+                DNSServiceRefDeallocate(modelReference)
+            }
+            modelReference = nil
+            activeKeepAlive = nil
         }
     }
 
@@ -335,11 +655,13 @@ final class ServiceResolver {
     private let modelChanged: ((String) -> Void)?
     private let failed: ((Error) -> Void)?
     private var cancelled = false
-    private var reference: DNSServiceRef?
-    private var addressReference: DNSServiceRef?
-    private var modelReference: DNSServiceRef?
-    private var addressHost: String?
-    private var addresses: Set<Data> = []
+    nonisolated(unsafe) private var core: Core?
+
+    deinit {
+        if let core {
+            Self.queue.async { core.cancelOnQueue() }
+        }
+    }
 
     init(
         name: String, type: String = "_rfb._tcp", resolved: @escaping (String, Int) -> Void,
@@ -354,136 +676,55 @@ final class ServiceResolver {
     }
 
     func start() {
-        guard !cancelled, reference == nil else { return }
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        var serviceReference: DNSServiceRef?
-        let error = DNSServiceResolve(
-            &serviceReference, 0, 0, name, type, "local.",
-            { _, _, _, errorCode, _, hostTarget, port, _, _, context in
-                guard let context else { return }
-                let resolver = Unmanaged<ServiceResolver>.fromOpaque(context).takeUnretainedValue()
-                MainActor.assumeIsolated {
-                    guard errorCode == kDNSServiceErr_NoError, let hostTarget else {
-                        resolver.fail(errorCode == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadParam) : errorCode)
-                        return
-                    }
-                    let qualifiedHostName = String(cString: hostTarget)
-                    var hostName = qualifiedHostName
-                    if hostName.hasSuffix(".") { hostName.removeLast() }
-                    let hostPort = Int(UInt16(bigEndian: port))
-                    resolver.lookUpAddresses(of: qualifiedHostName)
-                    resolver.resolved(hostName, hostPort)
+        guard !cancelled, core == nil else { return }
+        let onResolved: @Sendable (String, Int) -> Void = { [weak self] hostName, port in
+            Task { @MainActor in
+                guard let self, !self.cancelled else { return }
+                self.resolved(hostName, port)
+            }
+        }
+        var onAddresses: (@Sendable (Set<Data>) -> Void)?
+        if addressesChanged != nil {
+            onAddresses = { [weak self] addresses in
+                Task { @MainActor in
+                    guard let self, !self.cancelled else { return }
+                    self.addressesChanged?(addresses)
                 }
-            }, context)
-        guard error == kDNSServiceErr_NoError, let serviceReference else {
-            fail(error == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadReference) : error)
-            return
+            }
         }
-        reference = serviceReference
-        let dispatchError = DNSServiceSetDispatchQueue(serviceReference, .main)
-        guard dispatchError == kDNSServiceErr_NoError else {
-            fail(dispatchError)
-            return
-        }
-        lookUpModel()
-    }
-
-    /// A Mac answered a named _device-info._tcp TXT query with its model while a service browse found nothing
-    /// (observed on macOS 27.0.1 26A434).
-    private func lookUpModel() {
-        guard modelChanged != nil else { return }
-        var fullName = [CChar](repeating: 0, count: Int(kDNSServiceMaxDomainName))
-        let nameError = DNSServiceConstructFullName(&fullName, name, "_device-info._tcp", "local.")
-        guard nameError == kDNSServiceErr_NoError else {
-            Self.logger.error("Model query name failed: \(nameError)")
-            return
-        }
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        var serviceReference: DNSServiceRef?
-        let error = DNSServiceQueryRecord(
-            &serviceReference, 0, 0, fullName, UInt16(kDNSServiceType_TXT), UInt16(kDNSServiceClass_IN),
-            { _, flags, _, errorCode, _, _, _, length, data, _, context in
-                guard let context else { return }
-                let resolver = Unmanaged<ServiceResolver>.fromOpaque(context).takeUnretainedValue()
-                guard errorCode == kDNSServiceErr_NoError else {
-                    ServiceResolver.logger.error("Model query failed: \(errorCode)")
-                    MainActor.assumeIsolated {
-                        if let reference = resolver.modelReference { DNSServiceRefDeallocate(reference) }
-                        resolver.modelReference = nil
-                    }
-                    return
+        var onModel: (@Sendable (String) -> Void)?
+        if modelChanged != nil {
+            onModel = { [weak self] model in
+                Task { @MainActor in
+                    guard let self, !self.cancelled else { return }
+                    self.modelChanged?(model)
                 }
-                guard flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0, let data else { return }
-                var valueLength: UInt8 = 0
-                guard let value = TXTRecordGetValuePtr(length, data, "model", &valueLength), valueLength > 0 else { return }
-                let model = String(decoding: UnsafeRawBufferPointer(start: value, count: Int(valueLength)), as: UTF8.self)
-                MainActor.assumeIsolated {
-                    resolver.modelChanged?(model)
+            }
+        }
+        var onFailed: (@Sendable (Error) -> Void)?
+        if failed != nil {
+            onFailed = { [weak self] error in
+                Task { @MainActor in
+                    guard let self, !self.cancelled else { return }
+                    self.cancelled = true
+                    self.core = nil
+                    self.failed?(error)
                 }
-            }, context)
-        guard error == kDNSServiceErr_NoError, let serviceReference else {
-            Self.logger.error("Model query failed: \(error)")
-            return
+            }
         }
-        modelReference = serviceReference
-        let dispatchError = DNSServiceSetDispatchQueue(serviceReference, .main)
-        if dispatchError != kDNSServiceErr_NoError {
-            Self.logger.error("Model query dispatch failed: \(dispatchError)")
-            DNSServiceRefDeallocate(serviceReference)
-            modelReference = nil
-        }
-    }
-
-    private func lookUpAddresses(of host: String) {
-        guard addressesChanged != nil, addressHost != host else { return }
-        if let addressReference {
-            DNSServiceRefDeallocate(addressReference)
-        }
-        addressReference = nil
-        addressHost = host
-        addresses = []
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        var serviceReference: DNSServiceRef?
-        let error = DNSServiceGetAddrInfo(
-            &serviceReference, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host,
-            { _, flags, _, errorCode, _, address, _, context in
-                guard let context else { return }
-                let resolver = Unmanaged<ServiceResolver>.fromOpaque(context).takeUnretainedValue()
-                guard errorCode == kDNSServiceErr_NoError else {
-                    ServiceResolver.logger.error("Address query failed: \(errorCode)")
-                    MainActor.assumeIsolated {
-                        if let reference = resolver.addressReference { DNSServiceRefDeallocate(reference) }
-                        resolver.addressReference = nil
-                        resolver.addressHost = nil
-                        resolver.addresses = []
-                        resolver.addressesChanged?([])
-                    }
-                    return
-                }
-                guard let address, let raw = ServiceResolver.rawAddress(address) else { return }
-                let added = flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0
-                let moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
-                MainActor.assumeIsolated {
-                    if added {
-                        resolver.addresses.insert(raw)
-                    } else {
-                        resolver.addresses.remove(raw)
-                    }
-                    if !moreComing {
-                        resolver.addressesChanged?(resolver.addresses)
-                    }
-                }
-            }, context)
-        guard error == kDNSServiceErr_NoError, let serviceReference else {
-            Self.logger.error("Address query failed: \(error)")
-            return
-        }
-        addressReference = serviceReference
-        let dispatchError = DNSServiceSetDispatchQueue(serviceReference, .main)
-        if dispatchError != kDNSServiceErr_NoError {
-            Self.logger.error("Address query dispatch failed: \(dispatchError)")
-            DNSServiceRefDeallocate(serviceReference)
-            addressReference = nil
+        let core = Core(
+            name: name,
+            type: type,
+            wantsAddresses: addressesChanged != nil,
+            wantsModel: modelChanged != nil,
+            onResolved: onResolved,
+            onAddresses: onAddresses,
+            onModel: onModel,
+            onFailed: onFailed
+        )
+        self.core = core
+        Self.queue.async {
+            core.startOnQueue()
         }
     }
 
@@ -502,28 +743,13 @@ final class ServiceResolver {
         }
     }
 
-    private func fail(_ code: DNSServiceErrorType) {
-        guard !cancelled else { return }
-        let error = Failure(code: code)
-        Self.logger.error("Service resolution failed: \(error.localizedDescription, privacy: .public)")
-        cancel()
-        failed?(error)
-    }
-
     func cancel() {
         cancelled = true
-        if let reference {
-            DNSServiceRefDeallocate(reference)
+        guard let core else { return }
+        self.core = nil
+        Self.queue.async {
+            core.cancelOnQueue()
         }
-        reference = nil
-        if let addressReference {
-            DNSServiceRefDeallocate(addressReference)
-        }
-        addressReference = nil
-        if let modelReference {
-            DNSServiceRefDeallocate(modelReference)
-        }
-        modelReference = nil
     }
 
     static func resolve(name: String) async throws -> ComputerAddress {

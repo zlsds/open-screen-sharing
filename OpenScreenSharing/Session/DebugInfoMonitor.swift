@@ -39,11 +39,12 @@ final class DebugInfoMonitor {
     static let spans = 60
     static let spanSeconds = 5
     private static let maxWaiting = 64
+    private static let waitingMask = maxWaiting - 1
+    private static let minimumPublishInterval: CFTimeInterval = 0.25
 
     private(set) var figures: Figures?
     private(set) var timeline: [Span] = []
-
-    var stutters: Int { timeline.reduce(0) { $0 + $1.stutters } }
+    private(set) var stutters = 0
 
     nonisolated let isRunning = ManagedAtomic<Bool>(false)
     @PerceptionIgnored private var run = 0
@@ -51,11 +52,22 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var lastPicture: Int?
     @PerceptionIgnored private var lastPresentation: CFTimeInterval?
     @PerceptionIgnored private var lastShown: Shown?
-    @PerceptionIgnored private var waiting: [Ready] = []
+    @PerceptionIgnored private var waitingRing: [Ready] = []
+    @PerceptionIgnored private var waitingHead = 0
+    @PerceptionIgnored private var waitingCount = 0
+    @PerceptionIgnored private var timelineRing: [Span] = []
+    @PerceptionIgnored private var timelineHead = 0
+    @PerceptionIgnored private var timelineCount = 0
+    @PerceptionIgnored private var runningStutters = 0
+    @PerceptionIgnored private var timelineDirty = false
+    @PerceptionIgnored private var lastFiguresPublish: CFTimeInterval = -.infinity
+    @PerceptionIgnored private var lastTimelinePublish: CFTimeInterval = -.infinity
     @PerceptionIgnored private var ready = 0
     @PerceptionIgnored private var shown = 0
-    @PerceptionIgnored private var delays: [TimeInterval] = []
-    @PerceptionIgnored private var remoteDelays: [TimeInterval] = []
+    @PerceptionIgnored private var delaySum = 0.0
+    @PerceptionIgnored private var delayCount = 0
+    @PerceptionIgnored private var remoteDelaySum = 0.0
+    @PerceptionIgnored private var remoteDelayCount = 0
     @PerceptionIgnored private var lateness: TimeInterval?
     @PerceptionIgnored private var hitches = 0
     @PerceptionIgnored private var remoteMilliseconds: Double?
@@ -66,41 +78,85 @@ final class DebugInfoMonitor {
     var presentationRun: Int? { isRunning.load(ordering: .relaxed) ? run : nil }
 
     func start() {
-        isRunning.store(true, ordering: .relaxed)
         run &+= 1
         startedAt = CACurrentMediaTime()
         windowStart = startedAt
-        figures = nil
-        timeline = []
+        if figures != nil {
+            figures = nil
+        }
+        if !timeline.isEmpty {
+            timeline = []
+        }
+        if stutters != 0 {
+            stutters = 0
+        }
         lastPicture = nil
         lastPresentation = nil
         lastShown = nil
-        waiting = []
+        if waitingRing.count != Self.maxWaiting {
+            waitingRing = Array(repeating: Ready(picture: 0, arrival: 0, capture: nil, composed: nil), count: Self.maxWaiting)
+        }
+        waitingHead = 0
+        waitingCount = 0
+        if timelineRing.count != Self.spans {
+            timelineRing = Array(repeating: Span(), count: Self.spans)
+        }
+        timelineHead = 0
+        timelineCount = 0
+        runningStutters = 0
+        timelineDirty = false
+        lastFiguresPublish = -.infinity
+        lastTimelinePublish = -.infinity
         ready = 0
         shown = 0
-        delays = []
-        remoteDelays = []
+        delaySum = 0
+        delayCount = 0
+        remoteDelaySum = 0
+        remoteDelayCount = 0
         lateness = nil
         hitches = 0
         remoteMilliseconds = nil
         deviceMilliseconds = nil
         previous = nil
+        isRunning.store(true, ordering: .releasing)
     }
 
     func stop() {
-        isRunning.store(false, ordering: .relaxed)
+        isRunning.store(false, ordering: .releasing)
         run &+= 1
-        waiting = []
+        waitingRing.removeAll(keepingCapacity: false)
+        waitingHead = 0
+        waitingCount = 0
+        timelineRing.removeAll(keepingCapacity: false)
+        timelineHead = 0
+        timelineCount = 0
+        runningStutters = 0
+        timelineDirty = false
+        ready = 0
+        shown = 0
+        delaySum = 0
+        delayCount = 0
+        remoteDelaySum = 0
+        remoteDelayCount = 0
+        lateness = nil
+        hitches = 0
+        previous = nil
     }
 
     func pictureReady(_ picture: Int, arrival: CFTimeInterval, capture: CFTimeInterval?, composed: CFTimeInterval?) {
         guard isRunning.load(ordering: .relaxed) else { return }
         if let lastPicture, picture <= lastPicture { return }
         ready += 1
-        if waiting.count == Self.maxWaiting {
-            waiting.removeFirst()
+        guard waitingRing.count == Self.maxWaiting else { return }
+        let tail: Int
+        if waitingCount == Self.maxWaiting {
+            tail = waitingHead
+            waitingHead = (waitingHead &+ 1) & Self.waitingMask
+        } else {
+            tail = (waitingHead &+ waitingCount) & Self.waitingMask
+            waitingCount += 1
         }
-        waiting.append(Ready(picture: picture, arrival: arrival, capture: capture, composed: composed))
+        waitingRing[tail] = Ready(picture: picture, arrival: arrival, capture: capture, composed: composed)
     }
 
     func picturePresented(_ picture: Int, at time: CFTimeInterval, run: Int) {
@@ -110,23 +166,42 @@ final class DebugInfoMonitor {
         lastPicture = picture
         lastPresentation = time
         shown += 1
-        var kept: [Ready] = []
         var newest: Ready?
         var late: TimeInterval = 0
-        for waited in waiting {
-            guard waited.picture <= picture else {
-                kept.append(waited)
-                continue
+        var keptCount = 0
+        var newHead = waitingHead
+        var compacted = false
+        let count = waitingCount
+        var readIndex = waitingHead
+        for _ in 0..<count {
+            let waited = waitingRing[readIndex]
+            readIndex = (readIndex &+ 1) & Self.waitingMask
+            if waited.picture <= picture {
+                let delay = time - waited.arrival
+                delaySum += delay
+                delayCount += 1
+                if let composed = waited.composed {
+                    remoteDelaySum += waited.arrival - composed
+                    remoteDelayCount += 1
+                }
+                if delay > late {
+                    late = delay
+                }
+                newest = waited
+                if keptCount == 0 {
+                    newHead = readIndex
+                } else {
+                    compacted = true
+                }
+            } else {
+                if compacted {
+                    waitingRing[(newHead &+ keptCount) & Self.waitingMask] = waited
+                }
+                keptCount += 1
             }
-            let delay = time - waited.arrival
-            delays.append(delay)
-            if let composed = waited.composed {
-                remoteDelays.append(waited.arrival - composed)
-            }
-            late = max(late, delay)
-            newest = waited
         }
-        waiting = kept
+        waitingHead = newHead
+        waitingCount = keptCount
         guard let newest else { return }
         if let capture = newest.capture {
             let last = lastShown
@@ -143,19 +218,25 @@ final class DebugInfoMonitor {
     }
 
     func sample(_ statistics: SessionStatistics?) {
+        guard isRunning.load(ordering: .relaxed) else { return }
         let now = CACurrentMediaTime()
         defer {
             previous = statistics
             windowStart = now
             ready = 0
             shown = 0
-            delays.removeAll(keepingCapacity: true)
-            remoteDelays.removeAll(keepingCapacity: true)
+            delaySum = 0
+            delayCount = 0
+            remoteDelaySum = 0
+            remoteDelayCount = 0
             lateness = nil
             hitches = 0
         }
         guard let statistics else {
-            figures = nil
+            if figures != nil {
+                figures = nil
+                lastFiguresPublish = now
+            }
             return
         }
         let elapsed = now - windowStart
@@ -179,13 +260,13 @@ final class DebugInfoMonitor {
         if let stream = statistics.video, let earlier = previous?.video, stream.losses > earlier.losses {
             losses = Int(stream.losses - earlier.losses)
         }
-        if !delays.isEmpty {
-            deviceMilliseconds = delays.reduce(0, +) / Double(delays.count) * 1000
+        if delayCount > 0 {
+            deviceMilliseconds = (delaySum / Double(delayCount)) * 1000
         }
-        if !remoteDelays.isEmpty {
-            remoteMilliseconds = remoteDelays.reduce(0, +) / Double(remoteDelays.count) * 1000
+        if remoteDelayCount > 0 {
+            remoteMilliseconds = (remoteDelaySum / Double(remoteDelayCount)) * 1000
         }
-        figures = Figures(
+        let nextFigures = Figures(
             readyPerSecond: measured ? Double(ready) / elapsed : nil,
             shownPerSecond: measured ? Double(shown) / elapsed : nil,
             bitsPerSecond: bitsPerSecond,
@@ -196,20 +277,72 @@ final class DebugInfoMonitor {
             lossy: statistics.packets != nil,
             loss: loss
         )
-        guard measured else { return }
-        var timeline = self.timeline
-        if timeline.last.map({ $0.seconds >= Self.spanSeconds }) ?? true {
-            if timeline.count == Self.spans {
-                timeline.removeFirst()
+        if figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
+            figures = nextFigures
+            lastFiguresPublish = now
+        }
+        guard measured, timelineRing.count == Self.spans else { return }
+
+        var spanAdded = false
+        let currentIndex: Int
+        if timelineCount == 0 {
+            timelineHead = 0
+            timelineCount = 1
+            currentIndex = 0
+            timelineRing[0] = Span()
+            spanAdded = true
+        } else {
+            let tailIndex = (timelineHead + timelineCount - 1) % Self.spans
+            if timelineRing[tailIndex].seconds >= Self.spanSeconds {
+                if timelineCount == Self.spans {
+                    runningStutters -= timelineRing[timelineHead].stutters
+                    timelineHead = (timelineHead + 1) % Self.spans
+                } else {
+                    timelineCount += 1
+                }
+                currentIndex = (timelineHead + timelineCount - 1) % Self.spans
+                timelineRing[currentIndex] = Span()
+                spanAdded = true
+            } else {
+                currentIndex = tailIndex
             }
-            timeline.append(Span())
         }
-        let index = timeline.count - 1
-        timeline[index].seconds += 1
-        timeline[index].stutters += max(hitches, losses)
+
+        let prevStutters = timelineRing[currentIndex].stutters
+        let prevLateness = timelineRing[currentIndex].lateness
+        let addedStutters = max(hitches, losses)
+        timelineRing[currentIndex].seconds += 1
+        timelineRing[currentIndex].stutters += addedStutters
+        runningStutters += addedStutters
         if let lateness {
-            timeline[index].lateness = max(timeline[index].lateness ?? 0, lateness)
+            timelineRing[currentIndex].lateness = max(timelineRing[currentIndex].lateness ?? 0, lateness)
         }
-        self.timeline = timeline
+
+        if spanAdded || timelineRing[currentIndex].stutters != prevStutters || timelineRing[currentIndex].lateness != prevLateness {
+            timelineDirty = true
+        }
+        if stutters != runningStutters && now - lastTimelinePublish >= Self.minimumPublishInterval {
+            stutters = runningStutters
+        }
+        if timelineDirty && (timeline.isEmpty || now - lastTimelinePublish >= Self.minimumPublishInterval) {
+            publishTimeline()
+            if stutters != runningStutters {
+                stutters = runningStutters
+            }
+            timelineDirty = false
+            lastTimelinePublish = now
+        }
+    }
+
+    private func publishTimeline() {
+        var snapshot: [Span] = []
+        snapshot.reserveCapacity(timelineCount)
+        let firstCount = min(timelineCount, Self.spans - timelineHead)
+        snapshot.append(contentsOf: timelineRing[timelineHead..<(timelineHead + firstCount)])
+        let remaining = timelineCount - firstCount
+        if remaining > 0 {
+            snapshot.append(contentsOf: timelineRing[0..<remaining])
+        }
+        timeline = snapshot
     }
 }

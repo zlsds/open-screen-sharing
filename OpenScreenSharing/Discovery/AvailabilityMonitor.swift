@@ -22,7 +22,10 @@ final class AvailabilityMonitor {
     @PerceptionIgnored private var pingedServers: Set<String>
     private static let pingedServersKey = "availabilityPingedServers"
     private static let refreshInterval: TimeInterval = 1
+    private static let maxRefreshInterval: TimeInterval = 5
     private static let remoteRefreshInterval: TimeInterval = 5
+    private static let maxRemoteRefreshInterval: TimeInterval = 15
+    private static let nearbySteadyInterval: TimeInterval = 5
 
     init(nearby: NearbyBrowser) {
         self.nearby = nearby
@@ -87,48 +90,74 @@ final class AvailabilityMonitor {
 
     private func probe(_ address: ComputerAddress) {
         probes[address]?.cancel()
+        let isLocal = address.isLocal
+        let serverKey = address.serverKey
+        let isPrivate = address.kind == .privateNetwork
+        let baseInterval = isPrivate ? Self.refreshInterval : Self.remoteRefreshInterval
+        let maxInterval = isPrivate ? Self.maxRefreshInterval : Self.maxRemoteRefreshInterval
         probes[address] = Task {
+            var currentInterval = baseInterval
+            var lastResult: ComputerAvailability?
+            var hasSample = false
             while !Task.isCancelled {
-                let result = await check(address)
+                let outcome = await check(address, isLocal: isLocal, serverKey: serverKey)
                 guard !Task.isCancelled else { return }
-                if availability[address] != result {
-                    availability[address] = result
+                if availability[address] != outcome.result {
+                    availability[address] = outcome.result
                 }
-                let interval = address.kind == .privateNetwork ? Self.refreshInterval : Self.remoteRefreshInterval
-                try? await Task.sleep(seconds: interval)
+                let sleepInterval: TimeInterval
+                if outcome.viaNearby {
+                    currentInterval = baseInterval
+                    lastResult = outcome.result
+                    hasSample = true
+                    sleepInterval = Self.nearbySteadyInterval
+                } else {
+                    if hasSample, outcome.result != nil, outcome.result == lastResult {
+                        currentInterval = min(maxInterval, currentInterval * 2)
+                    } else {
+                        currentInterval = baseInterval
+                    }
+                    lastResult = outcome.result
+                    hasSample = true
+                    sleepInterval = currentInterval
+                }
+                try? await Task.sleep(seconds: sleepInterval)
             }
         }
     }
 
-    private func check(_ address: ComputerAddress) async -> ComputerAvailability? {
+    private func check(
+        _ address: ComputerAddress, isLocal: Bool, serverKey: String
+    ) async -> (result: ComputerAvailability?, viaNearby: Bool) {
         if servers[address] == .rdp {
-            return await AvailabilityProbe.check(address, remoteProtocol: .rdp) == .nothing ? .unavailable : .available
+            let answer = await AvailabilityProbe.check(address, remoteProtocol: .rdp)
+            return (answer == .nothing ? .unavailable : .available, false)
         }
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return .available
+            return (.available, true)
         }
-        if address.isLocal, nearby.lacksHost(matching: address) {
-            return .unavailable
+        if isLocal, nearby.lacksHost(matching: address) {
+            return (.unavailable, true)
         }
-        if pingedServers.contains(address.serverKey) {
-            return await PingProbe.check(address.host)
+        if pingedServers.contains(serverKey) {
+            return (await PingProbe.check(address.host), false)
         }
         await AvailabilityProbe.waitAfterVNCSessionClose()
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return (nil, false) }
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return .available
+            return (.available, true)
         }
-        if address.isLocal, nearby.lacksHost(matching: address) {
-            return .unavailable
+        if isLocal, nearby.lacksHost(matching: address) {
+            return (.unavailable, true)
         }
         switch await AvailabilityProbe.check(address, remoteProtocol: .vnc) {
         case .mac:
-            return .available
+            return (.available, false)
         case .otherServer:
             rememberPingedServer(address)
-            return .available
+            return (.available, false)
         case .nothing:
-            return .unavailable
+            return (.unavailable, false)
         }
     }
 
@@ -161,6 +190,18 @@ nonisolated enum AvailabilityProbe {
 
     private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.availability", qos: .utility)
     private static let connectionTimeout = 15
+    private static let bannerTimeout: TimeInterval = 5
+    private static let tcpParameters: NWParameters = {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = connectionTimeout
+        return NWParameters(tls: nil, tcp: tcp)
+    }()
+    private nonisolated struct ProbeKey: Hashable, Sendable {
+        let host: String
+        let port: Int
+        let remoteProtocol: RemoteProtocol
+    }
+    private static let coordinator = Coordinator()
     /// screensharingd removes an active viewer about 500 to 600 ms after its connection closes. On macOS 27
     /// ScreenSharingLiveActivityAgent then ends its Live Activity, takes that end for a request to disconnect
     /// every viewer and passes it on; screensharingd closes all connections open at that moment and, if there
@@ -187,13 +228,15 @@ nonisolated enum AvailabilityProbe {
     }
 
     static func check(_ address: ComputerAddress, remoteProtocol: RemoteProtocol) async -> Answer {
-        let attempt = Attempt(address: address, remoteProtocol: remoteProtocol)
+        guard !Task.isCancelled else { return .nothing }
+        let key = ProbeKey(host: address.host.lowercased(), port: address.port, remoteProtocol: remoteProtocol)
+        let waiter = coordinator.makeWaiter(key: key, address: address)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                attempt.start(continuation)
+                coordinator.attach(waiter: waiter, continuation: continuation)
             }
         } onCancel: {
-            attempt.cancel()
+            coordinator.cancel(waiter: waiter)
         }
     }
 
@@ -202,60 +245,151 @@ nonisolated enum AvailabilityProbe {
         return banner.starts(with: "RFB 003.889".utf8) ? .mac : .otherServer
     }
 
-    private final class Attempt: @unchecked Sendable {
-        private let connection: NWConnection
-        private let remoteProtocol: RemoteProtocol
-        private var continuation: CheckedContinuation<Answer, Never>?
-        private var finished = false
+    private nonisolated final class Waiter: @unchecked Sendable {
+        let id: UInt64
+        let key: ProbeKey
+        let address: ComputerAddress
+        var continuation: CheckedContinuation<Answer, Never>?
+        var cancelled = false
+        weak var attempt: Attempt?
 
-        init(address: ComputerAddress, remoteProtocol: RemoteProtocol) {
-            self.remoteProtocol = remoteProtocol
-            let tcp = NWProtocolTCP.Options()
-            tcp.connectionTimeout = AvailabilityProbe.connectionTimeout
-            connection = NWConnection(
-                host: NWEndpoint.Host(address.host),
-                port: NWEndpoint.Port(integerLiteral: UInt16(clamping: address.port)),
-                using: NWParameters(tls: nil, tcp: tcp)
-            )
+        init(id: UInt64, key: ProbeKey, address: ComputerAddress) {
+            self.id = id
+            self.key = key
+            self.address = address
+        }
+    }
+
+    private nonisolated final class Coordinator: @unchecked Sendable {
+        private let nextID = LockedState(initialState: UInt64(0))
+        // Accessed exclusively on AvailabilityProbe.queue.
+        private var inFlight: [ProbeKey: Attempt] = [:]
+
+        func makeWaiter(key: ProbeKey, address: ComputerAddress) -> Waiter {
+            let id = nextID.withLock { value in
+                value &+= 1
+                return value
+            }
+            return Waiter(id: id, key: key, address: address)
         }
 
-        func start(_ continuation: CheckedContinuation<Answer, Never>) {
+        func attach(waiter: Waiter, continuation: CheckedContinuation<Answer, Never>) {
             AvailabilityProbe.queue.async { [self] in
-                guard !finished else {
+                guard !waiter.cancelled else {
                     continuation.resume(returning: .nothing)
                     return
                 }
-                self.continuation = continuation
-                connection.stateUpdateHandler = { [self] state in
-                    switch state {
-                    case .ready where remoteProtocol == .rdp:
-                        finish(.otherServer)
-                    case .ready:
-                        connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { [self] data, _, _, _ in
-                            finish(AvailabilityProbe.answer(for: data))
-                        }
-                    case .waiting, .failed, .cancelled:
-                        finish(.nothing)
-                    default:
-                        break
+                waiter.continuation = continuation
+                if let existing = inFlight[waiter.key], !existing.isFinished {
+                    waiter.attempt = existing
+                    existing.addWaiter(waiter)
+                    return
+                }
+                let attempt = Attempt(key: waiter.key, address: waiter.address) { [self] key, finishedAttempt in
+                    if inFlight[key] === finishedAttempt {
+                        inFlight[key] = nil
                     }
                 }
-                connection.start(queue: AvailabilityProbe.queue)
+                inFlight[waiter.key] = attempt
+                waiter.attempt = attempt
+                attempt.addWaiter(waiter)
+                attempt.startOnQueue()
             }
         }
 
-        func cancel() {
-            AvailabilityProbe.queue.async { [self] in finish(.nothing) }
+        func cancel(waiter: Waiter) {
+            AvailabilityProbe.queue.async {
+                guard !waiter.cancelled else { return }
+                waiter.cancelled = true
+                if let attempt = waiter.attempt {
+                    attempt.removeWaiter(waiter)
+                } else if let continuation = waiter.continuation {
+                    waiter.continuation = nil
+                    continuation.resume(returning: .nothing)
+                }
+            }
+        }
+    }
+
+    private nonisolated final class Attempt: @unchecked Sendable {
+        private let key: ProbeKey
+        private let address: ComputerAddress
+        private let onFinish: (ProbeKey, Attempt) -> Void
+        private var connection: NWConnection?
+        private var bannerTimeoutWork: DispatchWorkItem?
+        private var waiters: [UInt64: Waiter] = [:]
+        private var finished = false
+
+        var isFinished: Bool { finished }
+
+        init(key: ProbeKey, address: ComputerAddress, onFinish: @escaping (ProbeKey, Attempt) -> Void) {
+            self.key = key
+            self.address = address
+            self.onFinish = onFinish
+        }
+
+        func addWaiter(_ waiter: Waiter) {
+            waiters[waiter.id] = waiter
+        }
+
+        func removeWaiter(_ waiter: Waiter) {
+            waiters.removeValue(forKey: waiter.id)
+            if let continuation = waiter.continuation {
+                waiter.continuation = nil
+                continuation.resume(returning: .nothing)
+            }
+            if waiters.isEmpty {
+                finish(.nothing)
+            }
+        }
+
+        func startOnQueue() {
+            guard !finished else { return }
+            let connection = NWConnection(
+                host: NWEndpoint.Host(address.host),
+                port: NWEndpoint.Port(integerLiteral: UInt16(clamping: address.port)),
+                using: AvailabilityProbe.tcpParameters
+            )
+            self.connection = connection
+            let remoteProtocol = key.remoteProtocol
+            connection.stateUpdateHandler = { [self] state in
+                switch state {
+                case .ready where remoteProtocol == .rdp:
+                    finish(.otherServer)
+                case .ready:
+                    let timeout = DispatchWorkItem { [weak self] in
+                        self?.finish(.nothing)
+                    }
+                    bannerTimeoutWork = timeout
+                    AvailabilityProbe.queue.asyncAfter(deadline: .now() + AvailabilityProbe.bannerTimeout, execute: timeout)
+                    connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { [self] data, _, _, _ in
+                        finish(AvailabilityProbe.answer(for: data))
+                    }
+                case .waiting, .failed, .cancelled:
+                    finish(.nothing)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: AvailabilityProbe.queue)
         }
 
         private func finish(_ answer: Answer) {
             guard !finished else { return }
             finished = true
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            let continuation = continuation
-            self.continuation = nil
-            continuation?.resume(returning: answer)
+            bannerTimeoutWork?.cancel()
+            bannerTimeoutWork = nil
+            connection?.stateUpdateHandler = nil
+            connection?.cancel()
+            connection = nil
+            onFinish(key, self)
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending.values {
+                let continuation = waiter.continuation
+                waiter.continuation = nil
+                continuation?.resume(returning: answer)
+            }
         }
     }
 }
@@ -263,22 +397,91 @@ nonisolated enum AvailabilityProbe {
 nonisolated enum PingProbe {
     private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.ping", qos: .utility)
     private static let retryInterval: TimeInterval = 1
+    private static let timeout: TimeInterval = 5
     private static let identifier = UInt16.random(in: 1...UInt16.max)
     private static let sequence = LockedState(initialState: UInt16(0))
+    private static let coordinator = Coordinator()
 
     static func check(_ host: String) async -> ComputerAvailability? {
-        let attempt = Attempt(host: host)
+        guard !Task.isCancelled else { return nil }
+        let waiter = coordinator.makeWaiter(host: host)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                attempt.start(continuation)
+                coordinator.attach(waiter: waiter, continuation: continuation)
             }
         } onCancel: {
-            attempt.cancel()
+            coordinator.cancel(waiter: waiter)
         }
     }
 
-    private final class Attempt: @unchecked Sendable {
-        private struct Socket {
+    private nonisolated final class Waiter: @unchecked Sendable {
+        let id: UInt64
+        let key: String
+        let host: String
+        var continuation: CheckedContinuation<ComputerAvailability?, Never>?
+        var cancelled = false
+        weak var attempt: Attempt?
+
+        init(id: UInt64, key: String, host: String) {
+            self.id = id
+            self.key = key
+            self.host = host
+        }
+    }
+
+    private nonisolated final class Coordinator: @unchecked Sendable {
+        private let nextID = LockedState(initialState: UInt64(0))
+        // Accessed exclusively on PingProbe.queue.
+        private var inFlight: [String: Attempt] = [:]
+
+        func makeWaiter(host: String) -> Waiter {
+            let id = nextID.withLock { value in
+                value &+= 1
+                return value
+            }
+            return Waiter(id: id, key: host.lowercased(), host: host)
+        }
+
+        func attach(waiter: Waiter, continuation: CheckedContinuation<ComputerAvailability?, Never>) {
+            PingProbe.queue.async { [self] in
+                guard !waiter.cancelled else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                waiter.continuation = continuation
+                if let existing = inFlight[waiter.key], !existing.isFinished {
+                    waiter.attempt = existing
+                    existing.addWaiter(waiter)
+                    return
+                }
+                let attempt = Attempt(key: waiter.key, host: waiter.host) { [self] key, finishedAttempt in
+                    if inFlight[key] === finishedAttempt {
+                        inFlight[key] = nil
+                    }
+                }
+                inFlight[waiter.key] = attempt
+                waiter.attempt = attempt
+                attempt.addWaiter(waiter)
+                attempt.startOnQueue()
+            }
+        }
+
+        func cancel(waiter: Waiter) {
+            PingProbe.queue.async {
+                guard !waiter.cancelled else { return }
+                waiter.cancelled = true
+                if let attempt = waiter.attempt {
+                    attempt.removeWaiter(waiter)
+                } else if let continuation = waiter.continuation {
+                    waiter.continuation = nil
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private nonisolated final class Attempt: @unchecked Sendable {
+        private nonisolated struct Socket {
             let descriptor: Int32
             let reader: DispatchSourceRead
             let address: Data
@@ -287,8 +490,10 @@ nonisolated enum PingProbe {
             let isIPv6: Bool
         }
 
+        private let key: String
         private let host: String
-        private var continuation: CheckedContinuation<ComputerAvailability?, Never>?
+        private let onFinish: (String, Attempt) -> Void
+        private var waiters: [UInt64: Waiter] = [:]
         private var finished = false
         private var reference: DNSServiceRef?
         private var sockets: [Data: Socket] = [:]
@@ -297,74 +502,99 @@ nonisolated enum PingProbe {
         private var unreachable = false
         private var inconclusive = false
         private var retry: DispatchSourceTimer?
+        private var timeoutWork: DispatchWorkItem?
 
-        init(host: String) {
+        var isFinished: Bool { finished }
+
+        init(key: String, host: String, onFinish: @escaping (String, Attempt) -> Void) {
+            self.key = key
             self.host = host
+            self.onFinish = onFinish
         }
 
-        func start(_ continuation: CheckedContinuation<ComputerAvailability?, Never>) {
-            PingProbe.queue.async { [self] in
-                guard !finished else {
-                    continuation.resume(returning: nil)
+        func addWaiter(_ waiter: Waiter) {
+            waiters[waiter.id] = waiter
+        }
+
+        func removeWaiter(_ waiter: Waiter) {
+            waiters.removeValue(forKey: waiter.id)
+            if let continuation = waiter.continuation {
+                waiter.continuation = nil
+                continuation.resume(returning: nil)
+            }
+            if waiters.isEmpty {
+                finish(nil)
+            }
+        }
+
+        func startOnQueue() {
+            guard !finished else { return }
+            var hints = addrinfo()
+            hints.ai_flags = AI_NUMERICHOST
+            hints.ai_socktype = SOCK_DGRAM
+            var list: UnsafeMutablePointer<addrinfo>?
+            if getaddrinfo(host, nil, &hints, &list) == 0, let list {
+                defer { freeaddrinfo(list) }
+                add(list.pointee.ai_addr)
+                guard !sockets.isEmpty else {
+                    finish(nil)
                     return
                 }
-                self.continuation = continuation
-                var hints = addrinfo()
-                hints.ai_flags = AI_NUMERICHOST
-                hints.ai_socktype = SOCK_DGRAM
-                var list: UnsafeMutablePointer<addrinfo>?
-                if getaddrinfo(host, nil, &hints, &list) == 0, let list {
-                    defer { freeaddrinfo(list) }
-                    add(list.pointee.ai_addr)
-                    guard !sockets.isEmpty else {
-                        finish(nil)
-                        return
-                    }
-                } else {
-                    // With protocol 0, mDNSResponder queries both A and AAAA with SuppressUnusable and, with
-                    // ReturnIntermediates, answers a suppressed family negatively (mDNSResponder-2881.0.25,
-                    // mDNSShared/ClientRequests.c:117-121, mDNSCore/mDNS.c:5482-5494).
-                    unansweredFamilies = [AF_INET, AF_INET6]
-                    let error = DNSServiceGetAddrInfo(
-                        &reference, DNSServiceFlags(kDNSServiceFlagsReturnIntermediates), 0, 0, host,
-                        { _, flags, _, error, _, address, _, context in
-                            guard let context else { return }
-                            let attempt = Unmanaged<Attempt>.fromOpaque(context).takeUnretainedValue()
-                            guard let address, error == kDNSServiceErr_NoError || error == kDNSServiceErr_NoSuchRecord else {
-                                attempt.finish(nil)
-                                return
+            } else {
+                // With protocol 0, mDNSResponder queries both A and AAAA with SuppressUnusable and, with
+                // ReturnIntermediates, answers a suppressed family negatively (mDNSResponder-2881.0.25,
+                // mDNSShared/ClientRequests.c:117-121, mDNSCore/mDNS.c:5482-5494).
+                unansweredFamilies = [AF_INET, AF_INET6]
+                let error = DNSServiceGetAddrInfo(
+                    &reference, DNSServiceFlags(kDNSServiceFlagsReturnIntermediates), 0, 0, host,
+                    { _, flags, _, error, _, address, _, context in
+                        guard let context else { return }
+                        let attempt = Unmanaged<Attempt>.fromOpaque(context).takeUnretainedValue()
+                        guard let address, error == kDNSServiceErr_NoError || error == kDNSServiceErr_NoSuchRecord else {
+                            attempt.finish(nil)
+                            return
+                        }
+                        attempt.moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
+                        attempt.unansweredFamilies.remove(Int32(address.pointee.sa_family))
+                        if error == kDNSServiceErr_NoError {
+                            if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
+                                attempt.add(address)
+                            } else {
+                                let key = Data(bytes: address, count: Int(address.pointee.sa_len))
+                                attempt.sockets.removeValue(forKey: key)?.reader.cancel()
                             }
-                            attempt.moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
-                            attempt.unansweredFamilies.remove(Int32(address.pointee.sa_family))
-                            if error == kDNSServiceErr_NoError {
-                                if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
-                                    attempt.add(address)
-                                } else {
-                                    let key = Data(bytes: address, count: Int(address.pointee.sa_len))
-                                    attempt.sockets.removeValue(forKey: key)?.reader.cancel()
-                                }
-                            }
-                            attempt.settle()
-                        }, Unmanaged.passUnretained(self).toOpaque())
-                    guard error == kDNSServiceErr_NoError, let reference else {
-                        finish(nil)
-                        return
-                    }
-                    guard DNSServiceSetDispatchQueue(reference, PingProbe.queue) == kDNSServiceErr_NoError else {
-                        finish(nil)
-                        return
-                    }
+                        }
+                        attempt.settle()
+                    }, Unmanaged.passUnretained(self).toOpaque())
+                guard error == kDNSServiceErr_NoError, let reference else {
+                    finish(nil)
+                    return
                 }
-                let retry = DispatchSource.makeTimerSource(queue: PingProbe.queue)
-                retry.schedule(deadline: .now() + PingProbe.retryInterval, repeating: PingProbe.retryInterval)
-                retry.setEventHandler { [self] in
+                guard DNSServiceSetDispatchQueue(reference, PingProbe.queue) == kDNSServiceErr_NoError else {
+                    finish(nil)
+                    return
+                }
+            }
+            let retry = DispatchSource.makeTimerSource(queue: PingProbe.queue)
+            retry.schedule(deadline: .now() + PingProbe.retryInterval, repeating: PingProbe.retryInterval)
+            retry.setEventHandler { [self] in
+                if sockets.count == 1, let key = sockets.keys.first {
+                    send(key)
+                } else if sockets.count > 1 {
                     for key in Array(sockets.keys) {
                         send(key)
                     }
                 }
-                self.retry = retry
-                retry.resume()
             }
+            self.retry = retry
+            retry.resume()
+
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                guard let self, !self.finished else { return }
+                self.finish(self.inconclusive ? nil : .unavailable)
+            }
+            self.timeoutWork = timeoutWork
+            PingProbe.queue.asyncAfter(deadline: .now() + PingProbe.timeout, execute: timeoutWork)
         }
 
         private func add(_ address: UnsafePointer<sockaddr>) {
@@ -439,41 +669,41 @@ nonisolated enum PingProbe {
 
         private func read(_ key: Data) {
             guard let socket = sockets[key], !finished else { return }
-            var reply = [UInt8](repeating: 0, count: 2048)
-            while true {
-                let received = recv(socket.descriptor, &reply, reply.count, 0)
-                guard received > 0 else {
-                    if received < 0, errno == EINTR { continue }
-                    if received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
-                        inconclusive = true
-                        sockets.removeValue(forKey: key)?.reader.cancel()
-                        settle()
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2048) { reply in
+                guard let base = reply.baseAddress else { return }
+                while true {
+                    let received = recv(socket.descriptor, base, reply.count, 0)
+                    guard received > 0 else {
+                        if received < 0, errno == EINTR { continue }
+                        if received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                            inconclusive = true
+                            sockets.removeValue(forKey: key)?.reader.cancel()
+                            settle()
+                        }
+                        return
                     }
-                    return
-                }
-                var offset = 0
-                if !socket.isIPv6 {
-                    guard received >= 20 else { continue }
-                    offset = Int(reply[0] & 0x0f) * 4
-                    guard offset >= 20 else { continue }
-                }
-                guard received >= offset + 8, reply[offset] == (socket.isIPv6 ? 129 : 0) else { continue }
-                let identifier = UInt16(reply[offset + 4]) << 8 | UInt16(reply[offset + 5])
-                let sequence = UInt16(reply[offset + 6]) << 8 | UInt16(reply[offset + 7])
-                if identifier == PingProbe.identifier, sequence == socket.sequence {
-                    finish(.available)
-                    return
+                    var offset = 0
+                    if !socket.isIPv6 {
+                        guard received >= 20 else { continue }
+                        offset = Int(base[0] & 0x0f) * 4
+                        guard offset >= 20 else { continue }
+                    }
+                    guard received >= offset + 8, base[offset] == (socket.isIPv6 ? 129 : 0) else { continue }
+                    let identifier = UInt16(base[offset + 4]) << 8 | UInt16(base[offset + 5])
+                    let sequence = UInt16(base[offset + 6]) << 8 | UInt16(base[offset + 7])
+                    if identifier == PingProbe.identifier, sequence == socket.sequence {
+                        finish(.available)
+                        return
+                    }
                 }
             }
-        }
-
-        func cancel() {
-            PingProbe.queue.async { [self] in finish(nil) }
         }
 
         private func finish(_ result: ComputerAvailability?) {
             guard !finished else { return }
             finished = true
+            timeoutWork?.cancel()
+            timeoutWork = nil
             if let reference {
                 DNSServiceRefDeallocate(reference)
             }
@@ -482,9 +712,14 @@ nonisolated enum PingProbe {
             retry = nil
             sockets.values.forEach { $0.reader.cancel() }
             sockets.removeAll()
-            let continuation = continuation
-            self.continuation = nil
-            continuation?.resume(returning: result)
+            onFinish(key, self)
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending.values {
+                let continuation = waiter.continuation
+                waiter.continuation = nil
+                continuation?.resume(returning: result)
+            }
         }
     }
 

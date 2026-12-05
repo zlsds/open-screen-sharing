@@ -24,7 +24,7 @@ struct RemoteScreenView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: RemoteScreenNSView, context: Context) {
-        view.setAccessibilityValue(mode == .control ? String(localized: "Controlling") : String(localized: "Observing"))
+        view.updateAccessibilityMode(mode)
         view.refreshCursor()
         view.updateSymbolicHotKeys()
         view.setTakesTouches(touchesNatively && !isZoomModeOn)
@@ -38,7 +38,128 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private static let wheelPointsPerZoomDoubling: CGFloat = 100
     private static let defaultPictureSize = CGSize(width: 1280, height: 800)
     private static let cameraHousingRevealHeight: CGFloat = 6
-    private static let views = NSHashTable<RemoteScreenNSView>.weakObjects()
+    private static let maxLocalCursorCacheEntries = 64
+    private static let maxRemoteCursorCacheEntries = 16
+
+    private struct WeakView {
+        let id: ObjectIdentifier
+        weak var value: RemoteScreenNSView?
+    }
+
+    private enum StandardCursorKey: Hashable {
+        case arrow
+        case contextualMenu
+        case pointingHand
+        case openHand
+        case closedHand
+        case dragLink
+        case dragCopy
+        case operationNotAllowed
+        case iBeam
+        case verticalIBeam
+        case crosshair
+        case zoomIn
+        case zoomOut
+        case resize(StandardCursor.ResizeDirections)
+
+        init(_ cursor: StandardCursor) {
+            switch cursor {
+            case .arrow: self = .arrow
+            case .contextualMenu: self = .contextualMenu
+            case .pointingHand: self = .pointingHand
+            case .openHand: self = .openHand
+            case .closedHand: self = .closedHand
+            case .dragLink: self = .dragLink
+            case .dragCopy: self = .dragCopy
+            case .operationNotAllowed: self = .operationNotAllowed
+            case .iBeam: self = .iBeam
+            case .verticalIBeam: self = .verticalIBeam
+            case .crosshair: self = .crosshair
+            case .zoomIn: self = .zoomIn
+            case .zoomOut: self = .zoomOut
+            case .resize(let directions): self = .resize(directions)
+            }
+        }
+    }
+
+    private struct LocalCursorKey: Hashable {
+        let style: CursorStyle
+        let cursor: StandardCursorKey
+        let backingScaleBits: UInt64
+    }
+
+    private struct CachedLocalCursor {
+        let cursor: NSCursor
+        let image: CGImage
+        let pointWidth: CGFloat
+        let hotSpot: CGPoint
+    }
+
+    private struct ScrollSampleRing {
+        private var storage: (
+            (delta: CGPoint, time: TimeInterval), (delta: CGPoint, time: TimeInterval),
+            (delta: CGPoint, time: TimeInterval), (delta: CGPoint, time: TimeInterval),
+            (delta: CGPoint, time: TimeInterval), (delta: CGPoint, time: TimeInterval),
+            (delta: CGPoint, time: TimeInterval), (delta: CGPoint, time: TimeInterval)
+        ) = (
+            (.zero, 0), (.zero, 0), (.zero, 0), (.zero, 0),
+            (.zero, 0), (.zero, 0), (.zero, 0), (.zero, 0)
+        )
+        private var start = 0
+        private var count = 0
+
+        mutating func removeAll() {
+            start = 0
+            count = 0
+        }
+
+        mutating func append(delta: CGPoint, time: TimeInterval) {
+            let index: Int
+            if count < 8 {
+                index = (start + count) & 7
+                count += 1
+            } else {
+                index = start
+                start = (start + 1) & 7
+            }
+            withUnsafeMutablePointer(to: &storage) { pointer in
+                pointer.withMemoryRebound(to: (delta: CGPoint, time: TimeInterval).self, capacity: 8) { buffer in
+                    buffer[index] = (delta, time)
+                }
+            }
+        }
+
+        func velocity(at timestamp: TimeInterval) -> CGPoint {
+            guard count > 1 else { return .zero }
+            return withUnsafePointer(to: storage) { pointer in
+                pointer.withMemoryRebound(to: (delta: CGPoint, time: TimeInterval).self, capacity: 8) { buffer in
+                    var recentCount = 0
+                    var firstTime: TimeInterval = 0
+                    var lastTime: TimeInterval = 0
+                    var distanceX: CGFloat = 0
+                    var distanceY: CGFloat = 0
+                    for offset in 0..<count {
+                        let sample = buffer[(start + offset) & 7]
+                        guard timestamp - sample.time < 0.1 else { continue }
+                        if recentCount == 0 {
+                            firstTime = sample.time
+                        } else {
+                            distanceX += sample.delta.x
+                            distanceY += sample.delta.y
+                        }
+                        lastTime = sample.time
+                        recentCount += 1
+                    }
+                    guard recentCount > 1 else { return .zero }
+                    let interval = max(lastTime - firstTime, 0.008)
+                    return CGPoint(x: distanceX / interval, y: distanceY / interval)
+                }
+            }
+        }
+    }
+
+    private static var views: [WeakView] = []
+    private static var localCursorCache: [LocalCursorKey: CachedLocalCursor?] = [:]
 
     private let controller: SessionController
     private let touchRecognizer: DirectTouchRecognizer
@@ -72,7 +193,12 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private var trackingArea: NSTrackingArea?
     private var systemPointerLocation: CGPoint?
     private var drawsCursorLocally = false
-    private var remoteCursor: (image: CGImage, scale: CGFloat, backingScale: CGFloat, style: CursorStyle, cursor: NSCursor, drawn: CursorShape)?
+    private var appliedCursor: NSCursor?
+    private var remoteCursor: (
+        image: CGImage, kind: StandardCursor?, scale: CGFloat, backingScale: CGFloat, style: CursorStyle,
+        local: CachedLocalCursor?, cursor: NSCursor, drawn: CursorShape
+    )?
+    private var remoteCursorCache: [(image: CGImage, scale: CGFloat, cursor: NSCursor)] = []
     private var remoteCursorVisible = true
     private var clickedButtons: PointerButtons = []
     private var panStart: CGPoint?
@@ -84,6 +210,8 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private var releaseChordSpoiled = false
     private var shapedImageSize: CGSize?
     private var windowToolbarHeight: CGFloat = 0
+    private var cachedTitlebarHeight: (styleMask: NSWindow.StyleMask, height: CGFloat)?
+    private var lastAccessibilityMode: SessionMode?
     private var hasSizedWindow = false
     private var keepsRememberedSize = false
 
@@ -91,7 +219,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private var scrollUsesPhases = false
     private var scrollPansView = false
     private var scrollRemainder = CGPoint.zero
-    private var scrollSamples: [(delta: CGPoint, time: TimeInterval)] = []
+    private var scrollSamples = ScrollSampleRing()
     private var magnifyGoesToMac = false
     private var rotateGoesToMac = false
 
@@ -107,11 +235,13 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         loupeLayer.isHidden = true
         loupeLayer.borderWidth = LoupeSpot.borderWidth
         loupeLayer.borderColor = CGColor(gray: 1, alpha: 0.85)
+        loupeLayer.allowsGroupOpacity = false
         loupeLayer.actions = ["bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
         metalLayer.addSublayer(loupeLayer)
         presenter = ScreenPresenter(screen: self, controller: controller, layer: metalLayer)
         controller.screen = self
-        Self.views.add(self)
+        Self.views.removeAll { $0.value == nil }
+        Self.views.append(WeakView(id: ObjectIdentifier(self), value: self))
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(String(localized: "Screen of \(controller.title)"))
@@ -133,7 +263,9 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     deinit {
+        let id = ObjectIdentifier(self)
         MainActor.assumeIsolated {
+            Self.views.removeAll { $0.id == id || $0.value == nil }
             for monitor in [keyMonitor, cameraHousingLocalMonitor, cameraHousingGlobalMonitor].compactMap(\.self) {
                 NSEvent.removeMonitor(monitor)
             }
@@ -147,9 +279,15 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
                 SymbolicHotKeys.resume()
             }
             if locksMenuBar {
-                FullScreenCameraHousing.setMenuBarLocked(Self.views.allObjects.contains { $0 !== self && $0.locksMenuBar })
+                FullScreenCameraHousing.setMenuBarLocked(Self.views.contains { $0.value?.locksMenuBar == true })
             }
         }
+    }
+
+    func updateAccessibilityMode(_ mode: SessionMode) {
+        guard mode != lastAccessibilityMode else { return }
+        lastAccessibilityMode = mode
+        setAccessibilityValue(mode == .control ? String(localized: "Controlling") : String(localized: "Observing"))
     }
 
     override func makeBackingLayer() -> CALayer { metalLayer }
@@ -250,8 +388,10 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let sizeChanged = newSize != frame.size
         super.setFrameSize(newSize)
-        updateDrawableSize()
+        let drawableChanged = updateDrawableSize()
+        guard sizeChanged || drawableChanged else { return }
         geometryDidChange()
         if controller.isFullScreen {
             coverCameraHousing(true)
@@ -279,8 +419,8 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
+        if let trackingArea, trackingAreas.contains(trackingArea) {
+            return
         }
         let area = NSTrackingArea(
             rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self)
@@ -288,15 +428,30 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         trackingArea = area
     }
 
-    private func updateDrawableSize() {
+    @discardableResult
+    private func updateDrawableSize() -> Bool {
         let scale = backingScale
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let targetSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        var changed = false
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+            changed = true
+        }
+        if metalLayer.drawableSize != targetSize {
+            metalLayer.drawableSize = targetSize
+            changed = true
+        }
+        return changed
     }
 
     private func geometryDidChange() {
-        guard window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        guard let window, bounds.width > 0, bounds.height > 0 else { return }
         guard !inLiveResize else {
+            reportTask?.cancel()
+            reportTask = nil
+            return
+        }
+        guard bounds.size != reportedArea || window.backingScaleFactor != reportedScale else {
             reportTask?.cancel()
             reportTask = nil
             return
@@ -347,17 +502,17 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     static func isSessionWindow(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
-        return views.allObjects.contains { $0.window === window }
+        return views.contains { $0.value?.window === window }
     }
 
     static func fillsCameraHousing(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
-        return views.allObjects.contains { $0.window === window && $0.fillsScreen }
+        return views.contains { $0.value?.window === window && $0.value?.fillsScreen == true }
     }
 
     static func updateFillsScreen(_ fills: Bool) {
-        for view in views.allObjects {
-            view.setFillsScreen(fills)
+        for entry in views {
+            entry.value?.setFillsScreen(fills)
         }
     }
 
@@ -375,12 +530,15 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     private static func view(showing route: SessionRoute) -> RemoteScreenNSView? {
-        views.allObjects.first { view in
+        for entry in views {
+            guard let view = entry.value else { continue }
             if let id = route.computerID, let computerID = view.controller.computerID {
-                return id == computerID
+                if id == computerID { return view }
+            } else if view.controller.route.address.matches(route.address) {
+                return view
             }
-            return view.controller.route.address.matches(route.address)
         }
+        return nil
     }
 
     static func isShowing(_ route: SessionRoute) -> Bool {
@@ -428,6 +586,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         panStart = nil
         endScroll(velocity: .zero, cancelled: true)
         systemPointerLocation = nil
+        appliedCursor = nil
         controller.pointerLeftScreen()
         updateSymbolicHotKeys()
         updatePointerAtCameraHousingTop()
@@ -511,12 +670,13 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     static func fullScreenToolbarDidChange(_ window: NSWindow) {
-        for view in views.allObjects where view.window === window && view.controller.isFullScreen {
+        for entry in views {
+            guard let view = entry.value, view.window === window, view.controller.isFullScreen else { continue }
             if let state = FullScreenCameraHousing.toolbarState(for: window), state.window === view.fullScreenToolbarWindow {
                 guard state.isRevealed != view.menuBarIsRevealed else { continue }
                 view.menuBarIsRevealed = state.isRevealed
                 if !state.isRevealed {
-                    view.pointerAtCameraHousingTop = view.isPointerAtCameraHousingTop
+                    view.pointerAtCameraHousingTop = view.isPointerAtCameraHousingTop(at: nil)
                 }
                 view.updateMenuBar()
                 if view.cameraHousing != nil {
@@ -571,7 +731,8 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             let pointerEvents: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             if cameraHousingLocalMonitor == nil {
                 cameraHousingLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: pointerEvents) { [weak self] event in
-                    self?.updatePointerAtCameraHousingTop()
+                    self?.updatePointerAtCameraHousingTop(
+                        screenPoint: event.window?.convertPoint(toScreen: event.locationInWindow))
                     return event
                 }
             }
@@ -624,7 +785,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         cameraHousing = housing
         menuBarIsRevealed = state.isRevealed
         if housing != nil {
-            pointerAtCameraHousingTop = isPointerAtCameraHousingTop
+            pointerAtCameraHousingTop = isPointerAtCameraHousingTop(at: nil)
         }
         updateMenuBar()
         if needsRender {
@@ -632,9 +793,9 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         }
     }
 
-    private var isPointerAtCameraHousingTop: Bool {
+    private func isPointerAtCameraHousingTop(at screenPoint: CGPoint?) -> Bool {
         guard let cameraHousing, !isPointerLocked else { return false }
-        let point = NSEvent.mouseLocation
+        let point = screenPoint ?? NSEvent.mouseLocation
         return point.x >= cameraHousing.minX && point.x <= cameraHousing.maxX
             && point.y >= cameraHousing.maxY - Self.cameraHousingRevealHeight && point.y <= cameraHousing.maxY + 2
     }
@@ -642,7 +803,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private func setMenuBarLocked(_ locked: Bool) {
         guard locked != locksMenuBar else { return }
         locksMenuBar = locked
-        FullScreenCameraHousing.setMenuBarLocked(Self.views.allObjects.contains { $0.locksMenuBar })
+        FullScreenCameraHousing.setMenuBarLocked(Self.views.contains { $0.value?.locksMenuBar == true })
     }
 
     private func updateMenuBar() {
@@ -661,8 +822,9 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         setMenuBarLocked(!isOccluded && !menuBarIsRevealed && !pointerAtCameraHousingTop)
     }
 
-    private func updatePointerAtCameraHousingTop() {
-        let atTop = isPointerAtCameraHousingTop
+    private func updatePointerAtCameraHousingTop(screenPoint: CGPoint? = nil) {
+        guard cameraHousing != nil || pointerAtCameraHousingTop else { return }
+        let atTop = isPointerAtCameraHousingTop(at: screenPoint)
         guard atTop != pointerAtCameraHousingTop else { return }
         pointerAtCameraHousingTop = atTop
         updateMenuBar()
@@ -675,13 +837,25 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     private func updateLetterbox() {
         let letterbox = measureLetterbox()
-        controller.letterbox = letterbox
+        if controller.letterbox != letterbox {
+            controller.letterbox = letterbox
+        }
     }
 
     private func measureLetterbox() -> Letterbox? {
         guard let window, controller.imageSize.width > 0, controller.imageSize.height > 0 else { return nil }
-        let fullScreen = window.styleMask.contains(.fullScreen)
-        let titlebar = fullScreen ? 0 : NSWindow.frameRect(forContentRect: .zero, styleMask: window.styleMask.subtracting(.fullSizeContentView)).height
+        let styleMask = window.styleMask
+        let fullScreen = styleMask.contains(.fullScreen)
+        let titlebar: CGFloat
+        if fullScreen {
+            titlebar = 0
+        } else if let cached = cachedTitlebarHeight, cached.styleMask == styleMask {
+            titlebar = cached.height
+        } else {
+            let height = NSWindow.frameRect(forContentRect: .zero, styleMask: styleMask.subtracting(.fullSizeContentView)).height
+            cachedTitlebarHeight = (styleMask, height)
+            titlebar = height
+        }
         let toolbar = max(0, window.frame.height - titlebar - bounds.height)
         if toolbar > 0, !fullScreen {
             windowToolbarHeight = toolbar
@@ -745,24 +919,38 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     var imageRect: CGRect {
-        imageRect(in: bounds)
+        imageMetrics(in: bounds).rect
+    }
+
+    fileprivate func imageMetrics() -> (rect: CGRect, scale: CGFloat) {
+        imageMetrics(in: bounds)
     }
 
     private func imageRect(in area: CGRect) -> CGRect {
-        let scale = fitScale(in: area.size) * zoom
-        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        imageMetrics(in: area).rect
+    }
+
+    private func imageMetrics(in area: CGRect) -> (rect: CGRect, scale: CGFloat) {
+        let imgSize = imageSize
+        let bScale = backingScale
+        let fit = min(area.width / imgSize.width, area.height / imgSize.height)
+        let devicePixels = fit * bScale
+        let baseScale = devicePixels >= 1 && devicePixels < 1.01 ? 1 / bScale : fit
+        let scale = baseScale * zoom
+        let size = CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
         var origin = CGPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
         if let center = viewportCenter {
             origin = CGPoint(x: area.midX - center.x * scale, y: area.midY - center.y * scale)
         }
-        origin.x = (origin.x * backingScale).rounded() / backingScale
-        origin.y = (origin.y * backingScale).rounded() / backingScale
-        return CGRect(origin: origin, size: size)
+        origin.x = (origin.x * bScale).rounded() / bScale
+        origin.y = (origin.y * bScale).rounded() / bScale
+        return (CGRect(origin: origin, size: size), scale)
     }
 
     private func clampCenter() {
         guard let center = viewportCenter else { return }
         let scale = displayScale
+        let imgSize = imageSize
         func clamp(_ center: CGFloat, image: CGFloat, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
             let middle = (bounds.lowerBound + bounds.upperBound) / 2
@@ -776,30 +964,29 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             return (middle - origin) / scale
         }
         viewportCenter = CGPoint(
-            x: clamp(center.x, image: imageSize.width, bounds: bounds.minX...bounds.maxX),
-            y: clamp(center.y, image: imageSize.height, bounds: bounds.minY...bounds.maxY)
+            x: clamp(center.x, image: imgSize.width, bounds: bounds.minX...bounds.maxX),
+            y: clamp(center.y, image: imgSize.height, bounds: bounds.minY...bounds.maxY)
         )
     }
 
     private func currentCenter() -> CGPoint {
-        let rect = imageRect
-        let scale = displayScale
+        let (rect, scale) = imageMetrics()
         return CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
     }
 
     func imagePoint(for viewPoint: CGPoint) -> CGPoint {
-        let rect = imageRect
-        let scale = displayScale
+        let (rect, scale) = imageMetrics()
         return CGPoint(x: (viewPoint.x - rect.minX) / scale, y: (viewPoint.y - rect.minY) / scale)
     }
 
     func viewPoint(for imagePoint: CGPoint) -> CGPoint {
-        let rect = imageRect
-        let scale = displayScale
+        let (rect, scale) = imageMetrics()
         return CGPoint(x: rect.minX + imagePoint.x * scale, y: rect.minY + imagePoint.y * scale)
     }
 
     func applyScale(_ scale: ScaleMode) {
+        let previousRect = imageRect
+        let previousScaleMode = controller.scaleMode
         switch scale {
         case .fit:
             zoom = 1
@@ -808,18 +995,22 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             let anchor = controller.pointerPosition
             zoom = max(actualSizeZoom, 0.0001)
             viewportCenter = nil
-            let centered = currentCenter()
-            let scale = displayScale
+            let (rect, currentScale) = imageMetrics()
+            let centered = CGPoint(x: (bounds.midX - rect.minX) / currentScale, y: (bounds.midY - rect.minY) / currentScale)
             viewportCenter = CGPoint(
-                x: imageSize.width * scale > bounds.width ? anchor.x : centered.x,
-                y: imageSize.height * scale > bounds.height ? anchor.y : centered.y
+                x: imageSize.width * currentScale > bounds.width ? anchor.x : centered.x,
+                y: imageSize.height * currentScale > bounds.height ? anchor.y : centered.y
             )
             clampCenter()
         case .custom:
             break
         }
-        controller.scaleMode = scale
-        setNeedsRender()
+        if controller.scaleMode != scale {
+            controller.scaleMode = scale
+        }
+        if imageRect != previousRect || previousScaleMode != scale {
+            setNeedsRender()
+        }
     }
 
     private func toggleZoom(at viewPoint: CGPoint) {
@@ -831,6 +1022,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     private func setZoom(_ newZoom: CGFloat, keeping imageAnchor: CGPoint, at viewAnchor: CGPoint) {
+        let previousRect = imageRect
         zoom = min(max(newZoom, Self.minimumZoom), maximumZoom)
         let scale = displayScale
         viewportCenter = CGPoint(
@@ -839,31 +1031,41 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         )
         clampCenter()
         let mode: ScaleMode = abs(zoom - 1) < 0.01 ? .fit : (abs(zoom - actualSizeZoom) < 0.01 ? .actualSize : .custom)
-        controller.scaleMode = mode
-        setNeedsRender()
+        if controller.scaleMode != mode {
+            controller.scaleMode = mode
+        }
+        if imageRect != previousRect {
+            setNeedsRender()
+        }
     }
 
     private func keepPointerVisible() {
         guard zoom > 1.01 else { return }
-        let point = viewPoint(for: controller.pointerPosition)
+        let (rect, scale) = imageMetrics()
+        let pointer = controller.pointerPosition
+        let point = CGPoint(x: rect.minX + pointer.x * scale, y: rect.minY + pointer.y * scale)
         let inset = bounds.insetBy(dx: min(80, bounds.width / 4), dy: min(80, bounds.height / 4))
         var shift = CGPoint.zero
         if point.x < inset.minX { shift.x = point.x - inset.minX } else if point.x > inset.maxX { shift.x = point.x - inset.maxX }
         if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
         guard shift != .zero else { return }
-        let scale = displayScale
-        let current = currentCenter()
+        let current = CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
         viewportCenter = CGPoint(x: current.x + shift.x / scale, y: current.y + shift.y / scale)
         clampCenter()
-        setNeedsRender()
+        if imageRect != rect {
+            setNeedsRender()
+        }
     }
 
     private func panViewport(by delta: CGPoint) {
-        let scale = displayScale
-        let current = currentCenter()
+        guard delta != .zero else { return }
+        let (rect, scale) = imageMetrics()
+        let current = CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
-        setNeedsRender()
+        if imageRect != rect {
+            setNeedsRender()
+        }
     }
 
 
@@ -874,6 +1076,10 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         return imageRect.contains(systemPointerLocation)
     }
 
+    var canSkipCursorPositionRedraw: Bool {
+        drawsCursorLocally && showsRemoteCursorLocally && cameraHousing == nil && loupeLayer.isHidden
+    }
+
     func drawnCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) -> (shape: CursorShape, shownBySystem: Bool)? {
         updateRemoteCursor(shape, visible: visible, scale: scale)
         drawsCursorLocally = showsRemoteCursorLocally
@@ -882,14 +1088,18 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     func loupe(for icon: CGRect?) -> LoupeSpot? {
         guard let window, let cameraHousing, !menuBarIsRevealed, let icon, bounds.intersects(icon) else {
-            loupeLayer.isHidden = true
+            if !loupeLayer.isHidden {
+                loupeLayer.isHidden = true
+            }
             return nil
         }
         let occlusion = convert(window.convertFromScreen(cameraHousing), from: nil)
         guard imageRect.intersects(occlusion),
-            let spot = ScreenObstructions(occlusions: [occlusion]).loupe(for: icon, in: bounds)
+            let spot = ScreenObstructions.loupe(for: icon, occlusion: occlusion, in: bounds)
         else {
-            loupeLayer.isHidden = true
+            if !loupeLayer.isHidden {
+                loupeLayer.isHidden = true
+            }
             return nil
         }
         let scale = backingScale
@@ -900,85 +1110,172 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         }
         let aligned = LoupeSpot(source: pixelAligned(spot.source), frame: pixelAligned(spot.frame))
         guard bounds.contains(aligned.frame) else {
-            loupeLayer.isHidden = true
+            if !loupeLayer.isHidden {
+                loupeLayer.isHidden = true
+            }
             return nil
         }
         let border = aligned.frame.insetBy(dx: -LoupeSpot.borderWidth, dy: -LoupeSpot.borderWidth)
-        loupeLayer.frame =
+        let targetFrame =
             metalLayer.contentsAreFlipped()
             ? border
             : CGRect(x: border.minX, y: metalLayer.bounds.height - border.maxY, width: border.width, height: border.height)
-        loupeLayer.isHidden = false
+        if loupeLayer.frame != targetFrame {
+            loupeLayer.frame = targetFrame
+        }
+        if loupeLayer.isHidden {
+            loupeLayer.isHidden = false
+        }
         return aligned
     }
 
+    private static func cachedLocalCursor(style: CursorStyle, kind: StandardCursor, backingScale: CGFloat) -> CachedLocalCursor? {
+        let key = LocalCursorKey(
+            style: style,
+            cursor: StandardCursorKey(kind),
+            backingScaleBits: Double(backingScale).bitPattern
+        )
+        if let cached = localCursorCache[key] {
+            return cached
+        }
+        var local: NSCursor?
+        switch style {
+        case .system:
+            local = kind.systemCursor
+        case .remote:
+            break
+        case .theme(let id):
+            if let drawn = CursorThemeStore.shared.theme(id: id)?.image(for: kind, scale: backingScale) {
+                let size = NSSize(width: CGFloat(drawn.image.width) / drawn.scale, height: CGFloat(drawn.image.height) / drawn.scale)
+                local = NSCursor(image: NSImage(cgImage: drawn.image, size: size), hotSpot: drawn.hotspot)
+            }
+        }
+        var resolved: CachedLocalCursor?
+        if let local {
+            let pointSize = local.image.size
+            var rect = CGRect(
+                origin: .zero,
+                size: CGSize(width: pointSize.width * backingScale, height: pointSize.height * backingScale))
+            if let image = local.image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                resolved = CachedLocalCursor(cursor: local, image: image, pointWidth: pointSize.width, hotSpot: local.hotSpot)
+            }
+        }
+        if localCursorCache.count >= maxLocalCursorCacheEntries {
+            localCursorCache.removeAll(keepingCapacity: true)
+        }
+        localCursorCache[key] = resolved
+        return resolved
+    }
+
+    private func cachedRemoteCursor(for shape: CursorShape, scale: CGFloat) -> NSCursor {
+        if let cached = remoteCursorCache.first(where: { $0.image === shape.image && $0.scale == scale }) {
+            return cached.cursor
+        }
+        let size = NSSize(width: CGFloat(shape.image.width) / shape.scale * scale, height: CGFloat(shape.image.height) / shape.scale * scale)
+        let cursor = NSCursor(
+            image: NSImage(cgImage: shape.image, size: size),
+            hotSpot: NSPoint(x: shape.hotspot.x * scale, y: shape.hotspot.y * scale))
+        if remoteCursorCache.count >= Self.maxRemoteCursorCacheEntries {
+            remoteCursorCache.removeFirst()
+        }
+        remoteCursorCache.append((shape.image, scale, cursor))
+        return cursor
+    }
+
     private func updateRemoteCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) {
-        var changed = visible != remoteCursorVisible
+        var cursorChanged = visible != remoteCursorVisible
         remoteCursorVisible = visible
         if let shape {
             let style = AppSettings.shared.cursorStyle
-            if shape.image !== remoteCursor?.image || scale != remoteCursor?.scale || backingScale != remoteCursor?.backingScale
-                || style != remoteCursor?.style
+            let bScale = backingScale
+            if let current = remoteCursor,
+                shape.image === current.image, scale == current.scale, bScale == current.backingScale, style == current.style
             {
-                var local: NSCursor?
-                switch style {
-                case .system:
-                    local = shape.kind?.systemCursor
-                case .remote:
-                    break
-                case .theme(let id):
-                    if let kind = shape.kind, let drawn = CursorThemeStore.shared.theme(id: id)?.image(for: kind, scale: backingScale) {
-                        let size = NSSize(width: CGFloat(drawn.image.width) / drawn.scale, height: CGFloat(drawn.image.height) / drawn.scale)
-                        local = NSCursor(image: NSImage(cgImage: drawn.image, size: size), hotSpot: drawn.hotspot)
-                    }
+                if cursorChanged {
+                    refreshCursor()
                 }
-                var rect = CGRect(origin: .zero, size: (local?.image.size ?? .zero).applying(CGAffineTransform(scaleX: backingScale, y: backingScale)))
-                if let local, let image = local.image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-                    let drawn = CursorShape(
-                        image: image, hotspot: CGPoint(x: local.hotSpot.x / scale, y: local.hotSpot.y / scale), kind: shape.kind,
-                        scale: CGFloat(image.width) / local.image.size.width * scale)
-                    remoteCursor = (shape.image, scale, backingScale, style, local, drawn)
+                return
+            }
+            if style != .remote, let kind = shape.kind,
+                let current = remoteCursor, let local = current.local,
+                current.kind == kind, current.style == style, current.backingScale == bScale
+            {
+                let drawn = CursorShape(
+                    image: local.image,
+                    hotspot: CGPoint(x: local.hotSpot.x / scale, y: local.hotSpot.y / scale),
+                    kind: kind,
+                    scale: CGFloat(local.image.width) / local.pointWidth * scale)
+                remoteCursor = (shape.image, kind, scale, bScale, style, local, local.cursor, drawn)
+                if cursorChanged {
+                    refreshCursor()
+                }
+                return
+            }
+            let local: CachedLocalCursor? =
+                if style != .remote, let kind = shape.kind {
+                    Self.cachedLocalCursor(style: style, kind: kind, backingScale: bScale)
                 } else {
-                    let size = NSSize(width: CGFloat(shape.image.width) / shape.scale * scale, height: CGFloat(shape.image.height) / shape.scale * scale)
-                    let cursor = NSCursor(
-                        image: NSImage(cgImage: shape.image, size: size),
-                        hotSpot: NSPoint(x: shape.hotspot.x * scale, y: shape.hotspot.y * scale))
-                    remoteCursor = (shape.image, scale, backingScale, style, cursor, shape)
+                    nil
                 }
-                changed = true
+            let previousCursor = remoteCursor?.cursor
+            if let local {
+                let drawn = CursorShape(
+                    image: local.image,
+                    hotspot: CGPoint(x: local.hotSpot.x / scale, y: local.hotSpot.y / scale),
+                    kind: shape.kind,
+                    scale: CGFloat(local.image.width) / local.pointWidth * scale)
+                remoteCursor = (shape.image, shape.kind, scale, bScale, style, local, local.cursor, drawn)
+                if previousCursor !== local.cursor {
+                    cursorChanged = true
+                }
+            } else {
+                let cursor = cachedRemoteCursor(for: shape, scale: scale)
+                remoteCursor = (shape.image, shape.kind, scale, bScale, style, nil, cursor, shape)
+                if previousCursor !== cursor {
+                    cursorChanged = true
+                }
             }
         } else if remoteCursor != nil {
             remoteCursor = nil
-            changed = true
+            cursorChanged = true
         }
-        if changed {
+        if cursorChanged {
             refreshCursor()
         }
     }
 
-    func refreshCursor() {
+    func refreshCursor(force: Bool = false) {
         guard systemPointerLocation != nil, !isPointerLocked else { return }
+        refreshCursor(showsLocally: showsRemoteCursorLocally, force: force)
+    }
+
+    private func refreshCursor(showsLocally: Bool, force: Bool) {
+        let target: NSCursor
         if controller.isZoomModeOn {
-            (panStart != nil ? NSCursor.closedHand : NSCursor.openHand).set()
-        } else if showsRemoteCursorLocally {
-            (remoteCursorVisible ? remoteCursor?.cursor ?? .arrow : Self.hiddenCursor).set()
+            target = panStart != nil ? .closedHand : .openHand
+        } else if showsLocally {
+            target = remoteCursorVisible ? remoteCursor?.cursor ?? .arrow : Self.hiddenCursor
         } else {
-            NSCursor.arrow.set()
+            target = .arrow
         }
-        if showsRemoteCursorLocally != drawsCursorLocally {
+        if force || appliedCursor !== target || NSCursor.current !== target {
+            appliedCursor = target
+            target.set()
+        }
+        if showsLocally != drawsCursorLocally {
             setNeedsRender()
         }
     }
 
     override func cursorUpdate(with event: NSEvent) {
         systemPointerLocation = convert(event.locationInWindow, from: nil)
-        refreshCursor()
+        refreshCursor(force: true)
     }
 
     override func mouseEntered(with event: NSEvent) {
         systemPointerLocation = convert(event.locationInWindow, from: nil)
-        updatePointerAtCameraHousingTop()
-        refreshCursor()
+        updatePointerAtCameraHousingTop(screenPoint: window?.convertPoint(toScreen: event.locationInWindow))
+        refreshCursor(force: true)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -987,14 +1284,16 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         if let window, window.isKeyWindow, let previous = systemPointerLocation, controller.isControlling,
             clickedButtons.isEmpty, panStart == nil, !controller.isZoomModeOn
         {
-            let activeRect = imageRect.insetBy(dx: -Self.pointerMargin, dy: -Self.pointerMargin)
+            let (rect, scale) = imageMetrics()
+            let activeRect = rect.insetBy(dx: -Self.pointerMargin, dy: -Self.pointerMargin)
             let location = convert(window.mouseLocationOutsideOfEventStream, from: nil)
             if !bounds.contains(location), activeRect.contains(previous) || activeRect.contains(location) {
-                controller.movePointer(to: imagePoint(for: location))
+                controller.movePointer(to: CGPoint(x: (location.x - rect.minX) / scale, y: (location.y - rect.minY) / scale))
                 movedPointer = true
             }
         }
         systemPointerLocation = nil
+        appliedCursor = nil
         updatePointerAtCameraHousingTop()
         if clickedButtons.isEmpty {
             controller.pointerLeftScreen()
@@ -1032,9 +1331,12 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             keepPointerVisible()
             return
         }
-        let location = convert(event.locationInWindow, from: nil)
+        let windowLocation = event.locationInWindow
+        let location = convert(windowLocation, from: nil)
         systemPointerLocation = location
-        updatePointerAtCameraHousingTop()
+        if cameraHousing != nil || pointerAtCameraHousingTop {
+            updatePointerAtCameraHousingTop(screenPoint: window?.convertPoint(toScreen: windowLocation))
+        }
         if clickedButtons == [.primary], !bounds.contains(location), let offer = controller.takeRemoteDrag() {
             controller.cancelRemoteDrag()
             clickedButtons = []
@@ -1046,10 +1348,13 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             self.panStart = location
             return
         }
-        refreshCursor()
-        guard !controller.isZoomModeOn else { return }
-        if !clickedButtons.isEmpty || imageRect.insetBy(dx: -Self.pointerMargin, dy: -Self.pointerMargin).contains(location) {
-            controller.movePointer(to: imagePoint(for: location))
+        let (rect, scale) = imageMetrics()
+        let isZoomModeOn = controller.isZoomModeOn
+        let showsLocally = !isZoomModeOn && controller.isControlling && window?.isKeyWindow == true && rect.contains(location)
+        refreshCursor(showsLocally: showsLocally, force: false)
+        guard !isZoomModeOn else { return }
+        if !clickedButtons.isEmpty || rect.insetBy(dx: -Self.pointerMargin, dy: -Self.pointerMargin).contains(location) {
+            controller.movePointer(to: CGPoint(x: (location.x - rect.minX) / scale, y: (location.y - rect.minY) / scale))
         } else {
             controller.pointerLeftScreen()
         }
@@ -1121,10 +1426,10 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
 
     override func scrollWheel(with event: NSEvent) {
-        let location = convert(event.locationInWindow, from: nil)
         guard event.hasPreciseScrollingDeltas else {
             let delta = CGPoint(x: event.scrollingDeltaX * Self.pointsPerLine, y: event.scrollingDeltaY * Self.pointsPerLine)
             if controller.isZoomModeOn {
+                let location = convert(event.locationInWindow, from: nil)
                 let factor = pow(2, delta.y / Self.wheelPointsPerZoomDoubling)
                 setZoom(zoom * factor, keeping: imagePoint(for: location), at: location)
             } else {
@@ -1149,19 +1454,12 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             scrollUsesPhases = controller.sendsGesturesToMac
             scrollPansView = controller.isZoomModeOn
             scrollRemainder = .zero
-            scrollSamples = []
+            scrollSamples.removeAll()
             scrolled(by: delta, at: event.timestamp)
         case .changed:
             scrolled(by: delta, at: event.timestamp)
         case .ended:
-            let recent = scrollSamples.filter { event.timestamp - $0.time < 0.1 }
-            var velocity = CGPoint.zero
-            if recent.count > 1, let first = recent.first, let last = recent.last {
-                let interval = max(last.time - first.time, 0.008)
-                let distance = recent.dropFirst().reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.delta.x, y: $0.y + $1.delta.y) }
-                velocity = CGPoint(x: distance.x / interval, y: distance.y / interval)
-            }
-            endScroll(velocity: velocity, cancelled: false)
+            endScroll(velocity: scrollSamples.velocity(at: event.timestamp), cancelled: false)
         case .cancelled:
             endScroll(velocity: .zero, cancelled: true)
         default:
@@ -1172,8 +1470,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     private func scrolled(by delta: CGPoint, at time: TimeInterval) {
-        scrollSamples.append((delta, time))
-        if scrollSamples.count > 8 { scrollSamples.removeFirst() }
+        scrollSamples.append(delta: delta, time: time)
         if scrollPansView {
             panViewport(by: delta)
         } else if scrollUsesPhases {
@@ -1186,7 +1483,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     }
 
     private func endScroll(velocity: CGPoint, cancelled: Bool) {
-        scrollSamples = []
+        scrollSamples.removeAll()
         guard scrollStarted else { return }
         scrollStarted = false
         controller.scroll(byPixels: .zero, phase: cancelled ? .cancelled : .ended)
@@ -1284,6 +1581,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private func setPointerLocked(_ locked: Bool) {
         guard locked != isPointerLocked, let window else { return }
         isPointerLocked = locked
+        appliedCursor = nil
         controller.isPointerLocked = locked
         if locked {
             let location = convert(window.mouseLocationOutsideOfEventStream, from: nil)
@@ -1591,13 +1889,16 @@ private final class DirectTouchRecognizer: NSGestureRecognizer {
     override func touchesBegan(with event: NSEvent) {
         super.touchesBegan(with: event)
         guard let screen = view as? RemoteScreenNSView else { return }
+        let (rect, scale) = screen.imageMetrics()
+        let activeRect = rect.insetBy(dx: -Self.margin, dy: -Self.margin)
         var began: [RemoteTouch] = []
         for touch in event.touches(matching: .began, in: screen) where !contacts.contains(where: { $0.identity.isEqual(touch.identity) }) {
             let location = touch.location(in: screen)
-            guard screen.imageRect.insetBy(dx: -Self.margin, dy: -Self.margin).contains(location) else { continue }
+            guard activeRect.contains(location) else { continue }
             lastID += 1
-            contacts.append((touch.identity, lastID, screen.imagePoint(for: location)))
-            began.append(RemoteTouch(id: lastID, phase: .began, location: contacts[contacts.count - 1].location))
+            let imageLocation = CGPoint(x: (location.x - rect.minX) / scale, y: (location.y - rect.minY) / scale)
+            contacts.append((touch.identity, lastID, imageLocation))
+            began.append(RemoteTouch(id: lastID, phase: .began, location: imageLocation))
         }
         if !began.isEmpty {
             controller.stopScrollMomentum()
@@ -1639,16 +1940,20 @@ private final class DirectTouchRecognizer: NSGestureRecognizer {
     }
 
     func cancelTouches() {
+        guard !contacts.isEmpty else { return }
         controller.sendTouches(contacts.map { RemoteTouch(id: $0.id, phase: .cancelled, location: $0.location) })
-        contacts = []
+        contacts.removeAll(keepingCapacity: true)
     }
 
     private func tracked(_ event: NSEvent, in phase: NSTouch.Phase, as remotePhase: TouchPhase) -> [RemoteTouch] {
-        guard let screen = view as? RemoteScreenNSView else { return [] }
+        guard !contacts.isEmpty, let screen = view as? RemoteScreenNSView else { return [] }
+        let (rect, scale) = screen.imageMetrics()
         return event.touches(matching: phase, in: screen).compactMap { touch in
             guard let index = contacts.firstIndex(where: { $0.identity.isEqual(touch.identity) }) else { return nil }
-            contacts[index].location = screen.imagePoint(for: touch.location(in: screen))
-            return RemoteTouch(id: contacts[index].id, phase: remotePhase, location: contacts[index].location)
+            let location = touch.location(in: screen)
+            let imageLocation = CGPoint(x: (location.x - rect.minX) / scale, y: (location.y - rect.minY) / scale)
+            contacts[index].location = imageLocation
+            return RemoteTouch(id: contacts[index].id, phase: remotePhase, location: imageLocation)
         }
     }
 }
@@ -1711,14 +2016,15 @@ extension StandardCursor {
             return .zoomOut
         case .resize(let directions):
             if #available(macOS 15, *) {
-                let positions: [(StandardCursor.ResizeDirections, NSCursor.FrameResizePosition)] = [
-                    (.up, .top), (.down, .bottom), (.left, .left), (.right, .right),
-                    (.upLeft, .topLeft), (.upRight, .topRight), (.downLeft, .bottomLeft), (.downRight, .bottomRight),
-                ]
-                if let position = positions.first(where: { $0.0 == directions })?.1 {
-                    return .frameResize(position: position, directions: .outward)
-                }
                 switch directions {
+                case .up: return .frameResize(position: .top, directions: .outward)
+                case .down: return .frameResize(position: .bottom, directions: .outward)
+                case .left: return .frameResize(position: .left, directions: .outward)
+                case .right: return .frameResize(position: .right, directions: .outward)
+                case .upLeft: return .frameResize(position: .topLeft, directions: .outward)
+                case .upRight: return .frameResize(position: .topRight, directions: .outward)
+                case .downLeft: return .frameResize(position: .bottomLeft, directions: .outward)
+                case .downRight: return .frameResize(position: .bottomRight, directions: .outward)
                 case [.up, .down]: return .frameResize(position: .top, directions: .all)
                 case [.left, .right]: return .frameResize(position: .left, directions: .all)
                 case [.upLeft, .downRight]: return .frameResize(position: .topLeft, directions: .all)

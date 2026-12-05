@@ -14,7 +14,7 @@ nonisolated struct MacKey: Hashable, Sendable {
     }
 
     init(keysym: UInt32) {
-        self.init(keyCode: Self.namedKeyCodes[keysym], keysym: keysym)
+        self.init(keyCode: Self.namedKeyCode(for: keysym), keysym: keysym)
     }
 
     var isModifier: Bool { Keysym.isModifier(keysym) }
@@ -56,20 +56,32 @@ nonisolated struct MacKey: Hashable, Sendable {
         return MacKey(keyCode: keyCode, keysym: Keysym.function(number))
     }
 
-    private static let namedKeyCodes: [UInt32: UInt16] = {
-        var table: [UInt32: UInt16] = [:]
+    private static func namedKeyCode(for keysym: UInt32) -> UInt16? {
+        if keysym == Keysym.space { return 49 }
+        guard (keysym & ~0xff) == 0xff00 else { return nil }
+        let code = namedFFKeyCodes[Int(keysym & 0xff)]
+        return code == UInt16.max ? nil : code
+    }
+
+    private static let namedFFKeyCodes: [UInt16] = {
+        var table = [UInt16](repeating: UInt16.max, count: 256)
         let keys: [MacKey] = [
-            .returnKey, .tab, .space, .backspace, .escape, .forwardDelete, .home, .end, .pageUp, .pageDown,
+            .returnKey, .tab, .backspace, .escape, .forwardDelete, .home, .end, .pageUp, .pageDown,
             .left, .right, .down, .up, .command, .shift, .option, .control,
             MacKey(keyCode: 54, keysym: Keysym.commandRight), MacKey(keyCode: 60, keysym: Keysym.shiftRight),
             MacKey(keyCode: 61, keysym: Keysym.optionRight), MacKey(keyCode: 62, keysym: Keysym.controlRight),
             MacKey(keyCode: 114, keysym: Keysym.help),
         ]
         for key in keys {
-            table[key.keysym] = key.keyCode
+            if let keyCode = key.keyCode, (key.keysym & ~0xff) == 0xff00 {
+                table[Int(key.keysym & 0xff)] = keyCode
+            }
         }
         for (index, keyCode) in functionKeyCodes.enumerated() {
-            table[Keysym.function(index + 1)] = keyCode
+            let keysym = Keysym.function(index + 1)
+            if (keysym & ~0xff) == 0xff00 {
+                table[Int(keysym & 0xff)] = keyCode
+            }
         }
         return table
     }()
@@ -79,12 +91,16 @@ nonisolated struct MacKey: Hashable, Sendable {
         switch usage {
         case .keyboardGraveAccentAndTilde: return type == .iso ? 10 : 50
         case .keyboardNonUSBackslash: return type == .iso ? 50 : 10
-        default: return hidKeyCodes[usage.rawValue]
+        default:
+            let raw = usage.rawValue
+            guard raw >= 0, raw < hidKeyCodeTable.count else { return nil }
+            let code = hidKeyCodeTable[raw]
+            return code == UInt16.max ? nil : code
         }
     }
 
-    private static let hidKeyCodes: [Int: UInt16] = {
-        var table: [Int: UInt16] = [:]
+    private static let hidKeyCodeTable: [UInt16] = {
+        var table = [UInt16](repeating: UInt16.max, count: 256)
         let letters: [UInt16] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6]
         for (index, keyCode) in letters.enumerated() {
             table[UIKeyboardHIDUsage.keyboardA.rawValue + index] = keyCode
@@ -116,7 +132,7 @@ nonisolated struct MacKey: Hashable, Sendable {
             (.keyboardLeftControl, 59), (.keyboardLeftShift, 56), (.keyboardLeftAlt, 58), (.keyboardLeftGUI, 55),
             (.keyboardRightControl, 62), (.keyboardRightShift, 60), (.keyboardRightAlt, 61), (.keyboardRightGUI, 54),
         ]
-        for (usage, keyCode) in others {
+        for (usage, keyCode) in others where usage.rawValue >= 0 && usage.rawValue < table.count {
             table[usage.rawValue] = keyCode
         }
         return table
@@ -124,36 +140,40 @@ nonisolated struct MacKey: Hashable, Sendable {
     #endif
 
     static func usKeystroke(for character: Character) -> (key: MacKey, shift: Bool)? {
-        guard let ascii = character.asciiValue else { return nil }
-        let keysym = UInt32(ascii)
-        if let (keyCode, shift) = usKeystrokes[ascii] {
-            return (MacKey(keyCode: keyCode, keysym: keysym), shift)
-        }
-        return nil
+        guard let ascii = character.asciiValue, ascii < 128 else { return nil }
+        let entry = usKeystrokeTable[Int(ascii)]
+        guard entry != UInt16.max else { return nil }
+        return (MacKey(keyCode: entry & 0x7fff, keysym: UInt32(ascii)), (entry & 0x8000) != 0)
     }
 
-    private static let usKeystrokes: [UInt8: (UInt16, Bool)] = {
-        var table: [UInt8: (UInt16, Bool)] = [:]
+    private static let usKeystrokeTable: [UInt16] = {
+        var table = [UInt16](repeating: UInt16.max, count: 128)
         let letters: [UInt16] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6]
         for (index, keyCode) in letters.enumerated() {
-            table[UInt8(ascii: "a") + UInt8(index)] = (keyCode, false)
-            table[UInt8(ascii: "A") + UInt8(index)] = (keyCode, true)
+            table[Int(UInt8(ascii: "a")) + index] = keyCode
+            table[Int(UInt8(ascii: "A")) + index] = keyCode | 0x8000
         }
-        let plain: [(Character, UInt16)] = [
-            ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("5", 23), ("6", 22), ("7", 26), ("8", 28), ("9", 25), ("0", 29),
-            ("-", 27), ("=", 24), ("[", 33), ("]", 30), ("\\", 42), (";", 41), ("'", 39), (",", 43), (".", 47),
-            ("/", 44), ("`", 50), (" ", 49),
+        let plain: [(UInt8, UInt16)] = [
+            (UInt8(ascii: "1"), 18), (UInt8(ascii: "2"), 19), (UInt8(ascii: "3"), 20), (UInt8(ascii: "4"), 21),
+            (UInt8(ascii: "5"), 23), (UInt8(ascii: "6"), 22), (UInt8(ascii: "7"), 26), (UInt8(ascii: "8"), 28),
+            (UInt8(ascii: "9"), 25), (UInt8(ascii: "0"), 29), (UInt8(ascii: "-"), 27), (UInt8(ascii: "="), 24),
+            (UInt8(ascii: "["), 33), (UInt8(ascii: "]"), 30), (UInt8(ascii: "\\"), 42), (UInt8(ascii: ";"), 41),
+            (UInt8(ascii: "'"), 39), (UInt8(ascii: ","), 43), (UInt8(ascii: "."), 47), (UInt8(ascii: "/"), 44),
+            (UInt8(ascii: "`"), 50), (UInt8(ascii: " "), 49),
         ]
-        let shifted: [(Character, UInt16)] = [
-            ("!", 18), ("@", 19), ("#", 20), ("$", 21), ("%", 23), ("^", 22), ("&", 26), ("*", 28), ("(", 25), (")", 29),
-            ("_", 27), ("+", 24), ("{", 33), ("}", 30), ("|", 42), (":", 41), ("\"", 39), ("<", 43), (">", 47),
-            ("?", 44), ("~", 50),
+        let shifted: [(UInt8, UInt16)] = [
+            (UInt8(ascii: "!"), 18), (UInt8(ascii: "@"), 19), (UInt8(ascii: "#"), 20), (UInt8(ascii: "$"), 21),
+            (UInt8(ascii: "%"), 23), (UInt8(ascii: "^"), 22), (UInt8(ascii: "&"), 26), (UInt8(ascii: "*"), 28),
+            (UInt8(ascii: "("), 25), (UInt8(ascii: ")"), 29), (UInt8(ascii: "_"), 27), (UInt8(ascii: "+"), 24),
+            (UInt8(ascii: "{"), 33), (UInt8(ascii: "}"), 30), (UInt8(ascii: "|"), 42), (UInt8(ascii: ":"), 41),
+            (UInt8(ascii: "\""), 39), (UInt8(ascii: "<"), 43), (UInt8(ascii: ">"), 47), (UInt8(ascii: "?"), 44),
+            (UInt8(ascii: "~"), 50),
         ]
-        for (character, keyCode) in plain {
-            table[character.asciiValue!] = (keyCode, false)
+        for (ascii, keyCode) in plain {
+            table[Int(ascii)] = keyCode
         }
-        for (character, keyCode) in shifted {
-            table[character.asciiValue!] = (keyCode, true)
+        for (ascii, keyCode) in shifted {
+            table[Int(ascii)] = keyCode | 0x8000
         }
         return table
     }()
@@ -194,23 +214,31 @@ nonisolated enum WindowsKeyboardLayout {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
             let id = TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
         else { return 0 }
-        let name = (Unmanaged<CFString>.fromOpaque(id).takeUnretainedValue() as String).replacingOccurrences(of: "com.apple.keylayout.", with: "")
-        return identifiers[name] ?? 0
+        let sourceID = Unmanaged<CFString>.fromOpaque(id).takeUnretainedValue() as String
+        return identifiers[sourceID] ?? 0
     }
 
-    private static let identifiers: [String: Int] = [
-        "British": 0x0809, "British-PC": 0x0809, "Irish": 0x1809,
-        "German": 0x0407, "Austrian": 0x0407, "Swiss German": 0x0807, "Swiss French": 0x100C,
-        "French": 0x040C, "French-PC": 0x040C, "French-numerical": 0x040C, "Belgian": 0x080C, "Canadian-CSA": 0x1009,
-        "Spanish": 0x040A, "Spanish-ISO": 0x040A, "Italian": 0x0410, "Italian-Pro": 0x0410,
-        "Portuguese": 0x0816, "Brazilian": 0x0416, "Brazilian-ABNT2": 0x0416, "Brazilian-Pro": 0x0416,
-        "Dutch": 0x0413, "Danish": 0x0406, "Norwegian": 0x0414, "Swedish": 0x041D, "Swedish-Pro": 0x041D, "Finnish": 0x040B,
-        "Icelandic": 0x040F, "Polish": 0x0415, "PolishPro": 0x0415, "Czech": 0x0405, "Czech-QWERTY": 0x0405, "Slovak": 0x041B,
-        "Slovak-QWERTY": 0x041B, "Hungarian": 0x040E, "Romanian": 0x0418, "Croatian": 0x041A, "Slovenian": 0x0424,
-        "Estonian": 0x0425, "Latvian": 0x0426, "Lithuanian": 0x0427, "Turkish": 0x041F, "Turkish-QWERTY-PC": 0x041F,
-        "Russian": 0x0419, "RussianWin": 0x0419, "Russian-Phonetic": 0x0419, "Ukrainian": 0x0422, "Ukrainian-PC": 0x0422,
-        "Greek": 0x0408, "Hebrew": 0x040D, "Arabic": 0x0401, "Thai": 0x041E,
-    ]
+    private static let identifiers: [String: Int] = {
+        let base: [String: Int] = [
+            "British": 0x0809, "British-PC": 0x0809, "Irish": 0x1809,
+            "German": 0x0407, "Austrian": 0x0407, "Swiss German": 0x0807, "Swiss French": 0x100C,
+            "French": 0x040C, "French-PC": 0x040C, "French-numerical": 0x040C, "Belgian": 0x080C, "Canadian-CSA": 0x1009,
+            "Spanish": 0x040A, "Spanish-ISO": 0x040A, "Italian": 0x0410, "Italian-Pro": 0x0410,
+            "Portuguese": 0x0816, "Brazilian": 0x0416, "Brazilian-ABNT2": 0x0416, "Brazilian-Pro": 0x0416,
+            "Dutch": 0x0413, "Danish": 0x0406, "Norwegian": 0x0414, "Swedish": 0x041D, "Swedish-Pro": 0x041D, "Finnish": 0x040B,
+            "Icelandic": 0x040F, "Polish": 0x0415, "PolishPro": 0x0415, "Czech": 0x0405, "Czech-QWERTY": 0x0405, "Slovak": 0x041B,
+            "Slovak-QWERTY": 0x041B, "Hungarian": 0x040E, "Romanian": 0x0418, "Croatian": 0x041A, "Slovenian": 0x0424,
+            "Estonian": 0x0425, "Latvian": 0x0426, "Lithuanian": 0x0427, "Turkish": 0x041F, "Turkish-QWERTY-PC": 0x041F,
+            "Russian": 0x0419, "RussianWin": 0x0419, "Russian-Phonetic": 0x0419, "Ukrainian": 0x0422, "Ukrainian-PC": 0x0422,
+            "Greek": 0x0408, "Hebrew": 0x040D, "Arabic": 0x0401, "Thai": 0x041E,
+        ]
+        var table = Dictionary<String, Int>(minimumCapacity: base.count * 2)
+        for (name, value) in base {
+            table[name] = value
+            table["com.apple.keylayout.\(name)"] = value
+        }
+        return table
+    }()
     #endif
 }
 

@@ -1,31 +1,41 @@
 import AVFoundation
+import Accelerate
 import Atomics
 import Foundation
 import QuartzCore
 
 nonisolated final class AudioPlayer: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio")
+    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
     private let inputFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
+    private let isPCM: Bool
+    private let channelCount: Int
+    private let bytesPerFrame: Int
     private let ring: AudioRing
     private let output: AudioOutput
     private let packetFrames: Int
     private let sampleRate: Double
     private let fadeFrames: Int
+    private let playingAtomic = ManagedAtomic<Bool>(false)
+    private let stoppedAtomic = ManagedAtomic<Bool>(false)
     private var started = false
     private var foreground = false
     private var blocked = false
-    private var previous: AVAudioPCMBuffer?
+    private var decodeBuffers: (AVAudioPCMBuffer, AVAudioPCMBuffer)
+    private var decodeIndex = 0
+    private var hasPrevious = false
+    private var compressedInput: AVAudioCompressedBuffer?
+    private var concealBuffer: AVAudioPCMBuffer?
+    private var needsConverterReset = false
     private var undecoded = 0
     private var origin: CFTimeInterval?
     private var lastTimestamp: Int64 = 0
     private var lastArrival: CFTimeInterval = 0
     private var mediaFrames: Int64 = 0
     private var lastLag = 0.0
-    private var lags: [Double] = []
-    private var nextLag = 0
+    private var lagWindow = SlidingMinMax(window: AudioPlayer.lagWindow)
     private var earliestLag = 0.0
     private var unreviewed = 0
     private var target = AudioPlayer.minimumTarget
@@ -47,6 +57,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private static let restartJump = 1.0
     private static let quietLimit = 60.0
     private static let audibleLevel: Float = 1 / 32768
+    private static let int16ToFloatScale: Float = 1 / 32768
 
     init(format: AudioFormat, failed: @escaping @Sendable (any Error) -> Void, stopped: @escaping @Sendable () -> Void) throws {
         self.failed = failed
@@ -69,9 +80,22 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         if !pcm {
             converter.magicCookie = format.magicCookie
         }
+        let initialFrames = max(1, Int(format.framesPerPacket))
+        guard
+            let decode0 = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(initialFrames)),
+            let decode1 = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(initialFrames))
+        else { throw MessageError("AVAudioPCMBuffer rejected \(name)") }
         self.inputFormat = inputFormat
         self.outputFormat = outputFormat
         self.converter = converter
+        self.isPCM = pcm
+        self.channelCount = Int(format.channels)
+        self.bytesPerFrame = pcm ? max(1, Int(inputFormat.streamDescription.pointee.mBytesPerFrame)) : 0
+        self.decodeBuffers = (decode0, decode1)
+        if !pcm {
+            let initialPacketBytes = max(4096, initialFrames * max(1, Int(format.channels)) * 2)
+            self.compressedInput = AVAudioCompressedBuffer(format: inputFormat, packetCapacity: 1, maximumPacketSize: initialPacketBytes)
+        }
         packetFrames = Int(format.framesPerPacket)
         sampleRate = format.sampleRate
         fadeFrames = AudioOutput.fadeFrames(sampleRate: format.sampleRate)
@@ -100,6 +124,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     func stop() {
+        stoppedAtomic.store(true, ordering: .relaxed)
+        playingAtomic.store(false, ordering: .relaxed)
         queue.async { [self] in
             foreground = false
             halt()
@@ -107,7 +133,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     var isPlaying: Bool {
-        queue.sync { started && engine?.isRunning == true }
+        playingAtomic.load(ordering: .relaxed)
     }
 
     func setInBackground(_ background: Bool) {
@@ -143,11 +169,14 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
                     })
                 self.engine = engine
             }
+            output.resetWhileStopped()
             try engine.start()
             started = true
+            playingAtomic.store(true, ordering: .relaxed)
             stopWhenQuiet()
         } catch {
             blocked = true
+            playingAtomic.store(false, ordering: .relaxed)
             failed(error)
             stopped()
         }
@@ -160,6 +189,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
             engine?.stop()
             started = false
+            playingAtomic.store(false, ordering: .relaxed)
             ring.flushRequested.store(true, ordering: .relaxed)
             play()
         }
@@ -181,6 +211,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private func halt() {
         quietTimer?.cancel()
         quietTimer = nil
+        playingAtomic.store(false, ordering: .relaxed)
         guard started else { return }
         engine?.stop()
         started = false
@@ -203,16 +234,27 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     func enqueue(_ unit: AudioAccessUnit) {
+        guard !stoppedAtomic.load(ordering: .relaxed) else { return }
         let arrival = CACurrentMediaTime()
         queue.async { [self] in
+            guard !stoppedAtomic.load(ordering: .relaxed) else { return }
             measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
+            if !started && (!foreground || blocked) {
+                hasPrevious = false
+                undecoded = 0
+                needsConverterReset = true
+                return
+            }
             let lost = unit.lost + undecoded
             guard let pcm = decode(unit.data) else {
                 undecoded = lost + 1
                 return
             }
             undecoded = 0
-            defer { previous = pcm }
+            defer {
+                decodeIndex = 1 - decodeIndex
+                hasPrevious = true
+            }
             if isAudible(pcm) {
                 lastSound = arrival
                 if foreground, !blocked {
@@ -229,9 +271,12 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     private func isAudible(_ buffer: AVAudioPCMBuffer) -> Bool {
         guard let channels = buffer.floatChannelData else { return false }
-        let frames = Int(buffer.frameLength)
-        for channel in 0..<Int(buffer.format.channelCount) {
-            if UnsafeBufferPointer(start: channels[channel], count: frames).contains(where: { abs($0) > Self.audibleLevel }) {
+        let frames = vDSP_Length(buffer.frameLength)
+        guard frames > 0 else { return false }
+        for channel in 0..<channelCount {
+            var peak: Float = 0
+            vDSP_maxmgv(channels[channel], 1, &peak, frames)
+            if peak > Self.audibleLevel {
                 return true
             }
         }
@@ -256,19 +301,14 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             return
         }
         lastLag = lag
-        if lags.count < Self.lagWindow {
-            lags.append(lag)
-        } else {
-            lags[nextLag] = lag
-        }
-        nextLag = (nextLag + 1) % Self.lagWindow
+        lagWindow.push(lag)
         earliestLag = min(earliestLag, lag)
         target = max(target, min(lag - earliestLag + Self.minimumTarget, Self.maximumTarget))
         unreviewed += 1
         if unreviewed >= Self.reviewInterval {
             unreviewed = 0
-            earliestLag = lags.min() ?? lag
-            let wanted = min((lags.max() ?? lag) - earliestLag + Self.minimumTarget, Self.maximumTarget)
+            earliestLag = lagWindow.minimum ?? lag
+            let wanted = min((lagWindow.maximum ?? lag) - earliestLag + Self.minimumTarget, Self.maximumTarget)
             let decay = Self.targetDecay * Double(Self.reviewInterval * packetFrames) / sampleRate
             target = max(wanted, target - decay)
         }
@@ -281,33 +321,53 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         lastArrival = arrival
         mediaFrames = 0
         lastLag = 0
-        lags.removeAll(keepingCapacity: true)
-        nextLag = 0
+        lagWindow.reset()
         earliestLag = 0
         unreviewed = 0
     }
 
     private func conceal(_ lost: Int, before next: AVAudioPCMBuffer) {
-        guard let previous, let source = previous.floatChannelData, let destination = next.floatChannelData else { return }
+        guard hasPrevious else { return }
+        let previous = decodeIndex == 0 ? decodeBuffers.1 : decodeBuffers.0
+        guard let source = previous.floatChannelData, let destination = next.floatChannelData else { return }
         let length = Int(previous.frameLength)
         guard length > 1 else { return }
         let lostFrames = lost * packetFrames
         let filled = Double(lostFrames) / sampleRate <= max(Self.maximumFilledLoss, target) ? lostFrames : 0
         let joined = min(fadeFrames, Int(next.frameLength))
-        guard let filler = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(filled + joined)),
-            let fill = filler.floatChannelData
-        else { return }
+        let total = filled + joined
+        guard total > 0 else { return }
+        let filler: AVAudioPCMBuffer
+        if let existing = concealBuffer, Int(existing.frameCapacity) >= total {
+            filler = existing
+        } else {
+            guard let created = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(total)) else { return }
+            concealBuffer = created
+            filler = created
+        }
+        guard let fill = filler.floatChannelData else { return }
         let last = length - 1
+        let period = 2 * last
         let fading = Float(Self.fadedPackets * packetFrames)
-        for channel in 0..<Int(outputFormat.channelCount) {
-            for frame in 0..<(filled + joined) {
-                let turn = (frame + 1) % (2 * last)
+        let invFading = 1 / fading
+        let activeFrames = min(total, Int(fading.rounded(.up)))
+        let invJoinedPlus1 = 1 / Float(joined + 1)
+        for channel in 0..<channelCount {
+            let src = source[channel]
+            let dst = destination[channel]
+            let fl = fill[channel]
+            for frame in 0..<activeFrames {
+                let turn = (frame + 1) % period
                 let index = turn <= last ? last - turn : turn - last
-                fill[channel][frame] = source[channel][index] * max(0, 1 - Float(frame) / fading)
+                let scale = 1 - Float(frame) * invFading
+                fl[frame] = scale > 0 ? src[index] * scale : 0
+            }
+            if activeFrames < total {
+                memset(fl.advanced(by: activeFrames), 0, (total - activeFrames) * MemoryLayout<Float>.stride)
             }
             for frame in 0..<joined {
-                let weight = Float(frame + 1) / Float(joined + 1)
-                destination[channel][frame] = fill[channel][filled + frame] * (1 - weight) + destination[channel][frame] * weight
+                let weight = Float(frame + 1) * invJoinedPlus1
+                dst[frame] = fl[filled + frame] * (1 - weight) + dst[frame] * weight
             }
         }
         if filled > 0 {
@@ -321,30 +381,77 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
     }
 
+    private func currentDecodeBuffer(minFrames: Int) -> AVAudioPCMBuffer? {
+        let existing = decodeIndex == 0 ? decodeBuffers.0 : decodeBuffers.1
+        if Int(existing.frameCapacity) >= minFrames {
+            return existing
+        }
+        guard let grown = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(minFrames)) else {
+            return nil
+        }
+        if decodeIndex == 0 {
+            decodeBuffers.0 = grown
+        } else {
+            decodeBuffers.1 = grown
+        }
+        return grown
+    }
+
     private func decode(_ data: Data) -> AVAudioPCMBuffer? {
         guard !data.isEmpty else { return nil }
-        let input: AVAudioBuffer
-        if inputFormat.commonFormat == .pcmFormatInt16 {
-            let frames = AVAudioFrameCount(data.count / Int(inputFormat.streamDescription.pointee.mBytesPerFrame))
-            guard let samples = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames), let destination = samples.int16ChannelData
-            else { return nil }
+        if isPCM {
+            let frames = data.count / bytesPerFrame
+            guard frames > 0, let pcm = currentDecodeBuffer(minFrames: frames), let destination = pcm.floatChannelData else { return nil }
+            let channels = channelCount
+            var scale = Self.int16ToFloatScale
             data.withUnsafeBytes { raw in
-                UnsafeMutableRawPointer(destination[0]).copyMemory(from: raw.baseAddress!, byteCount: data.count)
+                guard let base = raw.baseAddress else { return }
+                if Int(bitPattern: base) & 1 == 0 {
+                    let samples = base.assumingMemoryBound(to: Int16.self)
+                    let stride = vDSP_Stride(channels)
+                    let count = vDSP_Length(frames)
+                    for channel in 0..<channels {
+                        let dst = destination[channel]
+                        vDSP_vflt16(samples.advanced(by: channel), stride, dst, 1, count)
+                        vDSP_vsmul(dst, 1, &scale, dst, 1, count)
+                    }
+                } else {
+                    for channel in 0..<channels {
+                        let dst = destination[channel]
+                        var byteOffset = channel * MemoryLayout<Int16>.size
+                        let byteStride = channels * MemoryLayout<Int16>.size
+                        for frame in 0..<frames {
+                            dst[frame] = Float(raw.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)) * scale
+                            byteOffset += byteStride
+                        }
+                    }
+                }
             }
-            samples.frameLength = frames
-            input = samples
-        } else {
-            let compressed = AVAudioCompressedBuffer(format: inputFormat, packetCapacity: 1, maximumPacketSize: data.count)
-            data.withUnsafeBytes { raw in
-                compressed.data.copyMemory(from: raw.baseAddress!, byteCount: data.count)
-            }
-            compressed.byteLength = UInt32(data.count)
-            compressed.packetCount = 1
-            compressed.packetDescriptions?.pointee = AudioStreamPacketDescription(
-                mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(data.count))
-            input = compressed
+            pcm.frameLength = AVAudioFrameCount(frames)
+            return pcm
         }
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(packetFrames)) else { return nil }
+        if needsConverterReset {
+            converter.reset()
+            needsConverterReset = false
+        }
+        let compressed: AVAudioCompressedBuffer
+        if let existing = compressedInput, existing.maximumPacketSize >= data.count {
+            compressed = existing
+        } else {
+            let newMax = max(data.count, (compressedInput?.maximumPacketSize ?? 2048) * 2)
+            let created = AVAudioCompressedBuffer(format: inputFormat, packetCapacity: 1, maximumPacketSize: newMax)
+            compressedInput = created
+            compressed = created
+        }
+        data.withUnsafeBytes { raw in
+            compressed.data.copyMemory(from: raw.baseAddress!, byteCount: data.count)
+        }
+        compressed.byteLength = UInt32(data.count)
+        compressed.packetCount = 1
+        compressed.packetDescriptions?.pointee = AudioStreamPacketDescription(
+            mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(data.count))
+        guard let pcm = currentDecodeBuffer(minFrames: max(1, packetFrames)) else { return nil }
+        pcm.frameLength = AVAudioFrameCount(max(1, packetFrames))
         var consumed = false
         var error: NSError?
         let status = converter.convert(to: pcm, error: &error) { _, outStatus in
@@ -354,17 +461,97 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             }
             consumed = true
             outStatus.pointee = .haveData
-            return input
+            return compressed
         }
         guard status != .error, pcm.frameLength > 0 else { return nil }
         return pcm
     }
 }
 
+private nonisolated struct SlidingMinMax {
+    private struct Entry {
+        var seq: Int
+        var value: Double
+    }
+
+    private let window: Int
+    private let mask: Int
+    private var minDeque: [Entry]
+    private var maxDeque: [Entry]
+    private var minHead = 0
+    private var minTail = 0
+    private var maxHead = 0
+    private var maxTail = 0
+    private var seq = 0
+
+    init(window: Int) {
+        self.window = max(1, window)
+        var cap = 1
+        while cap <= self.window {
+            cap <<= 1
+        }
+        self.mask = cap - 1
+        let zero = Entry(seq: 0, value: 0)
+        self.minDeque = Array(repeating: zero, count: cap)
+        self.maxDeque = Array(repeating: zero, count: cap)
+    }
+
+    var minimum: Double? {
+        minHead == minTail ? nil : minDeque[minHead].value
+    }
+
+    var maximum: Double? {
+        maxHead == maxTail ? nil : maxDeque[maxHead].value
+    }
+
+    mutating func reset() {
+        minHead = 0
+        minTail = 0
+        maxHead = 0
+        maxTail = 0
+        seq = 0
+    }
+
+    mutating func push(_ value: Double) {
+        let current = seq
+        seq &+= 1
+        let expireBefore = current - window + 1
+        let mask = self.mask
+
+        while minHead != minTail && minDeque[minHead].seq < expireBefore {
+            minHead = (minHead &+ 1) & mask
+        }
+        while minHead != minTail {
+            let last = (minTail &- 1) & mask
+            if minDeque[last].value >= value {
+                minTail = last
+            } else {
+                break
+            }
+        }
+        minDeque[minTail] = Entry(seq: current, value: value)
+        minTail = (minTail &+ 1) & mask
+
+        while maxHead != maxTail && maxDeque[maxHead].seq < expireBefore {
+            maxHead = (maxHead &+ 1) & mask
+        }
+        while maxHead != maxTail {
+            let last = (maxTail &- 1) & mask
+            if maxDeque[last].value <= value {
+                maxTail = last
+            } else {
+                break
+            }
+        }
+        maxDeque[maxTail] = Entry(seq: current, value: value)
+        maxTail = (maxTail &+ 1) & mask
+    }
+}
+
 nonisolated final class AudioRing: @unchecked Sendable {
     let channels: Int
-    private let capacity: Int
-    private let mask: Int
+    let capacity: Int
+    let mask: Int
     private let samples: UnsafeMutablePointer<Float>
     let written = ManagedAtomic<Int>(0)
     let read = ManagedAtomic<Int>(0)
@@ -394,20 +581,36 @@ nonisolated final class AudioRing: @unchecked Sendable {
         let end = written.load(ordering: .relaxed)
         guard end + frames - read.load(ordering: .acquiring) <= capacity - Self.history else { return false }
         let sourceChannels = Int(buffer.format.channelCount)
+        let offset = end & mask
+        let first = min(frames, capacity - offset)
+        let remaining = frames - first
         for channel in 0..<channels {
             let from = source[min(channel, sourceChannels - 1)]
-            let base = samples + channel * capacity
-            var done = 0
-            var offset = end & mask
-            while done < frames {
-                let count = min(frames - done, capacity - offset)
-                (base + offset).update(from: from + done, count: count)
-                done += count
-                offset = 0
+            let base = samples + channel &* capacity
+            (base + offset).update(from: from, count: first)
+            if remaining > 0 {
+                base.update(from: from + first, count: remaining)
             }
         }
         written.store(end + frames, ordering: .releasing)
         return true
+    }
+
+    @inline(__always)
+    func channelPointer(_ channel: Int) -> UnsafePointer<Float> {
+        UnsafePointer(samples + channel &* capacity)
+    }
+
+    @inline(__always)
+    func copyOut(channel: Int, from start: Int, count: Int, to destination: UnsafeMutablePointer<Float>) {
+        let base = samples + channel &* capacity
+        let offset = start & mask
+        let first = min(count, capacity - offset)
+        destination.update(from: base + offset, count: first)
+        let remaining = count - first
+        if remaining > 0 {
+            (destination + first).update(from: base, count: remaining)
+        }
     }
 
     @inline(__always)
@@ -449,11 +652,24 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         skipFrames = Self.skipThreshold * sampleRate
     }
 
+    func resetWhileStopped() {
+        let written = ring.written.load(ordering: .acquiring)
+        ring.flushRequested.store(false, ordering: .relaxed)
+        position = written
+        phase = 0
+        playing = false
+        fadeIn = 0
+        smoothedSlack = 0
+        adjusting = false
+        ring.read.store(written, ordering: .releasing)
+    }
+
     func render(_ count: Int, into list: UnsafeMutableAudioBufferListPointer) -> Bool {
         if ring.flushRequested.exchange(false, ordering: .acquiringAndReleasing) {
             position = ring.written.load(ordering: .acquiring)
             phase = 0
             playing = false
+            fadeIn = 0
             ring.read.store(position, ordering: .releasing)
         }
         let written = ring.written.load(ordering: .acquiring)
@@ -498,32 +714,184 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         if skip > 0, crossfade == 0 {
             index += skip
         }
-        let channels = list.count
-        for frame in 0..<frames {
-            var gain: Float = 1
-            if fadeIn > 0 {
-                gain = 1 - Float(fadeIn) / Float(fadeFrames)
-                fadeIn -= 1
-            }
-            if frame >= frames - fadeOut {
-                gain *= Float(frames - frame) / Float(fadeOut + 1)
-            }
-            let weight = frame < crossfade ? Float(frame + 1) / Float(crossfade + 1) : 0
-            for channel in 0..<channels {
-                guard let output = list[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
-                let source = min(channel, ring.channels - 1)
-                var value = interpolate(source, index, fraction)
-                if frame < crossfade {
-                    value = value * (1 - weight) + interpolate(source, index + skip, fraction) * weight
+        if frames > 0 {
+            let channels = list.count
+            let ringChannels = ring.channels
+            let mask = ring.mask
+            if rate == 1 && fraction == 0 && crossfade == 0 {
+                // Fast path: unity rate, integer phase, no crossfade -> direct memcpy + optional fade ramps
+                let startFadeIn = fadeIn
+                let inCount = min(startFadeIn, frames)
+                let invFadeIn = 1 / Float(fadeFrames)
+                let invFadeOut = fadeOut > 0 ? 1 / Float(fadeOut + 1) : 0
+                let fadeOutStart = frames - fadeOut
+                for channel in 0..<channels {
+                    guard let out = list[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    let srcChannel = min(channel, ringChannels - 1)
+                    ring.copyOut(channel: srcChannel, from: index, count: frames, to: out)
+                    if inCount > 0 {
+                        for frame in 0..<inCount {
+                            out[frame] *= 1 - Float(startFadeIn - frame) * invFadeIn
+                        }
+                    }
+                    if fadeOut > 0 {
+                        for frame in fadeOutStart..<frames {
+                            out[frame] *= Float(frames - frame) * invFadeOut
+                        }
+                    }
                 }
-                output[frame] = value * gain
-            }
-            fraction += rate
-            let whole = Int(fraction)
-            index += whole
-            fraction -= Double(whole)
-            if frame + 1 == crossfade {
-                index += skip
+                index &+= frames
+                if startFadeIn > 0 {
+                    fadeIn = startFadeIn - inCount
+                }
+            } else if crossfade == 0 && fadeIn == 0 && fadeOut == 0 {
+                // Fast path: steady-state resampling (drift correction or constant fractional phase)
+                if rate == 1 {
+                    let t = Float(fraction)
+                    let t2 = t * t
+                    let t3 = t2 * t
+                    let w0: Float = 0.5 * (-t + 2 * t2 - t3)
+                    let w1: Float = 1 - 2.5 * t2 + 1.5 * t3
+                    let w2: Float = 0.5 * (t + 4 * t2 - 3 * t3)
+                    let w3: Float = 0.5 * (-t2 + t3)
+                    for channel in 0..<channels {
+                        guard let out = list[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                        let src = ring.channelPointer(min(channel, ringChannels - 1))
+                        var idx = index
+                        for frame in 0..<frames {
+                            let a = src[(idx &- 1) & mask]
+                            let b = src[idx & mask]
+                            let c = src[(idx &+ 1) & mask]
+                            let d = src[(idx &+ 2) & mask]
+                            out[frame] = w0 * a + w1 * b + w2 * c + w3 * d
+                            idx &+= 1
+                        }
+                    }
+                    index &+= frames
+                } else if channels == 2,
+                    let out0 = list[0].mData?.assumingMemoryBound(to: Float.self),
+                    let out1 = list[1].mData?.assumingMemoryBound(to: Float.self)
+                {
+                    let src0 = ring.channelPointer(0)
+                    let src1 = ring.channelPointer(min(1, ringChannels - 1))
+                    let scale32: Double = 4_294_967_296.0
+                    let invScale32: Float = 1.0 / 4_294_967_296.0
+                    var posFP = UInt64((fraction * scale32).rounded(.down))
+                    let stepFP = UInt64((rate * scale32).rounded())
+                    for frame in 0..<frames {
+                        let idx = index &+ Int(posFP >> 32)
+                        let t = Float(posFP & 0xFFFF_FFFF) * invScale32
+                        let t2 = t * t
+                        let t3 = t2 * t
+                        let w0: Float = 0.5 * (-t + 2 * t2 - t3)
+                        let w1: Float = 1 - 2.5 * t2 + 1.5 * t3
+                        let w2: Float = 0.5 * (t + 4 * t2 - 3 * t3)
+                        let w3: Float = 0.5 * (-t2 + t3)
+                        let i0 = (idx &- 1) & mask
+                        let i1 = idx & mask
+                        let i2 = (idx &+ 1) & mask
+                        let i3 = (idx &+ 2) & mask
+                        out0[frame] = w0 * src0[i0] + w1 * src0[i1] + w2 * src0[i2] + w3 * src0[i3]
+                        out1[frame] = w0 * src1[i0] + w1 * src1[i1] + w2 * src1[i2] + w3 * src1[i3]
+                        posFP &+= stepFP
+                    }
+                    index &+= Int(posFP >> 32)
+                    fraction = Double(posFP & 0xFFFF_FFFF) * (1.0 / scale32)
+                } else {
+                    let scale32: Double = 4_294_967_296.0
+                    let invScale32: Float = 1.0 / 4_294_967_296.0
+                    let startFP = UInt64((fraction * scale32).rounded(.down))
+                    let stepFP = UInt64((rate * scale32).rounded())
+                    for channel in 0..<channels {
+                        guard let out = list[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                        let src = ring.channelPointer(min(channel, ringChannels - 1))
+                        var posFP = startFP
+                        for frame in 0..<frames {
+                            let idx = index &+ Int(posFP >> 32)
+                            let t = Float(posFP & 0xFFFF_FFFF) * invScale32
+                            let t2 = t * t
+                            let t3 = t2 * t
+                            let w0: Float = 0.5 * (-t + 2 * t2 - t3)
+                            let w1: Float = 1 - 2.5 * t2 + 1.5 * t3
+                            let w2: Float = 0.5 * (t + 4 * t2 - 3 * t3)
+                            let w3: Float = 0.5 * (-t2 + t3)
+                            out[frame] =
+                                w0 * src[(idx &- 1) & mask]
+                                + w1 * src[idx & mask]
+                                + w2 * src[(idx &+ 1) & mask]
+                                + w3 * src[(idx &+ 2) & mask]
+                            posFP &+= stepFP
+                        }
+                    }
+                    let endFP = startFP &+ stepFP &* UInt64(frames)
+                    index &+= Int(endFP >> 32)
+                    fraction = Double(endFP & 0xFFFF_FFFF) * (1.0 / scale32)
+                }
+            } else {
+                // General path: channel-outer with fade and/or skip crossfade
+                let startFadeIn = fadeIn
+                let invFadeIn = 1 / Float(fadeFrames)
+                let invFadeOut = fadeOut > 0 ? 1 / Float(fadeOut + 1) : 0
+                let invCrossfade = crossfade > 0 ? 1 / Float(crossfade + 1) : 0
+                let fadeOutStart = frames - fadeOut
+                var endIndex = index
+                var endFraction = fraction
+                var advanced = false
+                for channel in 0..<channels {
+                    guard let out = list[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    let src = ring.channelPointer(min(channel, ringChannels - 1))
+                    var idx = index
+                    var frac = fraction
+                    var chFadeIn = startFadeIn
+                    for frame in 0..<frames {
+                        var gain: Float = 1
+                        if chFadeIn > 0 {
+                            gain = 1 - Float(chFadeIn) * invFadeIn
+                            chFadeIn -= 1
+                        }
+                        if frame >= fadeOutStart {
+                            gain *= Float(frames - frame) * invFadeOut
+                        }
+                        var value = Self.interpolate(src, mask, idx, frac)
+                        if frame < crossfade {
+                            let weight = Float(frame + 1) * invCrossfade
+                            value = value * (1 - weight) + Self.interpolate(src, mask, idx &+ skip, frac) * weight
+                        }
+                        out[frame] = value * gain
+                        frac += rate
+                        let whole = Int(frac)
+                        idx &+= whole
+                        frac -= Double(whole)
+                        if frame + 1 == crossfade {
+                            idx &+= skip
+                        }
+                    }
+                    if !advanced {
+                        endIndex = idx
+                        endFraction = frac
+                        advanced = true
+                    }
+                }
+                if !advanced {
+                    var idx = index
+                    var frac = fraction
+                    for frame in 0..<frames {
+                        frac += rate
+                        let whole = Int(frac)
+                        idx &+= whole
+                        frac -= Double(whole)
+                        if frame + 1 == crossfade {
+                            idx &+= skip
+                        }
+                    }
+                    endIndex = idx
+                    endFraction = frac
+                }
+                index = endIndex
+                fraction = endFraction
+                if startFadeIn > 0 {
+                    fadeIn = max(0, startFadeIn - frames)
+                }
             }
         }
         silence(list, from: frames, to: count)
@@ -537,20 +905,24 @@ nonisolated final class AudioOutput: @unchecked Sendable {
     }
 
     @inline(__always)
-    private func interpolate(_ channel: Int, _ index: Int, _ phase: Double) -> Float {
-        let b = ring.sample(channel, index)
+    private static func interpolate(_ src: UnsafePointer<Float>, _ mask: Int, _ index: Int, _ phase: Double) -> Float {
+        let b = src[index & mask]
         guard phase > 0 else { return b }
-        let a = ring.sample(channel, index - 1)
-        let c = ring.sample(channel, index + 1)
-        let d = ring.sample(channel, index + 2)
+        let a = src[(index &- 1) & mask]
+        let c = src[(index &+ 1) & mask]
+        let d = src[(index &+ 2) & mask]
         let t = Float(phase)
         return b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)))
     }
 
     private func silence(_ list: UnsafeMutableAudioBufferListPointer, from start: Int, to end: Int) {
         guard start < end else { return }
+        let byteOffset = start * MemoryLayout<Float>.stride
+        let byteCount = (end - start) * MemoryLayout<Float>.stride
         for buffer in list {
-            buffer.mData?.assumingMemoryBound(to: Float.self).advanced(by: start).update(repeating: 0, count: end - start)
+            if let data = buffer.mData {
+                memset(data.advanced(by: byteOffset), 0, byteCount)
+            }
         }
     }
 }

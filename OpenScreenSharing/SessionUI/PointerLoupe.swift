@@ -3,7 +3,7 @@ import CoreGraphics
 import UIKit
 #endif
 
-struct LoupeSpot {
+struct LoupeSpot: Equatable {
     static let borderWidth: CGFloat = 2
 
     var source: CGRect
@@ -12,27 +12,54 @@ struct LoupeSpot {
 
 #if os(iOS)
 final class PointerLoupeView: UIView {
+    private static let disabledActions: [String: any CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "hidden": NSNull(),
+    ]
+
+    private var lastContentFrame: CGRect = .null
+
     init() {
         super.init(frame: .zero)
-        isHidden = true
+        super.isHidden = true
         isUserInteractionEnabled = false
         layer.borderWidth = LoupeSpot.borderWidth
         layer.borderColor = UIColor(white: 1, alpha: 0.85).cgColor
+        layer.allowsGroupOpacity = false
+        layer.actions = Self.disabledActions
     }
 
     required init?(coder: NSCoder) {
         fatalError()
     }
 
+    override var isHidden: Bool {
+        get { super.isHidden }
+        set {
+            guard newValue != super.isHidden else { return }
+            super.isHidden = newValue
+        }
+    }
+
     func show(content frame: CGRect) {
-        self.frame = frame.insetBy(dx: -LoupeSpot.borderWidth, dy: -LoupeSpot.borderWidth)
-        isHidden = false
+        if frame != lastContentFrame {
+            lastContentFrame = frame
+            let target = frame.insetBy(dx: -LoupeSpot.borderWidth, dy: -LoupeSpot.borderWidth)
+            if self.frame != target {
+                self.frame = target
+            }
+        }
+        if super.isHidden {
+            super.isHidden = false
+        }
     }
 }
 #endif
 
 struct ScreenObstructions: Equatable {
     private static let occlusionGap: CGFloat = 8
+    private static let cornerInsetFactor: CGFloat = 1 - 1 / 2.squareRoot()
 
     var occlusions: [CGRect] = []
     var topLeft: CGFloat = 0
@@ -41,77 +68,117 @@ struct ScreenObstructions: Equatable {
     var bottomRight: CGFloat = 0
     var areaHeight: CGFloat = 0
 
-    private var corners: [(radius: CGFloat, left: Bool, top: Bool)] {
-        [(topLeft, true, true), (topRight, false, true), (bottomLeft, true, false), (bottomRight, false, false)]
-    }
-
     #if os(iOS)
     func clearingCorners(_ insets: UIEdgeInsets) -> UIEdgeInsets {
+        guard topLeft > 0 || topRight > 0 || bottomLeft > 0 || bottomRight > 0 else { return insets }
         var cleared = insets
-        for (radius, left, top) in corners {
-            let horizontal = left ? cleared.left : cleared.right
-            let vertical = top ? cleared.top : cleared.bottom
-            guard Self.hides(radius: radius, horizontal: horizontal, vertical: vertical) else { continue }
+        @inline(__always)
+        func clearCorner(radius: CGFloat, horizontal: inout CGFloat, vertical: inout CGFloat) {
+            guard Self.hides(radius: radius, horizontal: horizontal, vertical: vertical) else { return }
             let outer = max(horizontal, vertical, Self.cornerInset(radius: radius))
-            let inner = radius - (radius * radius - (radius - outer) * (radius - outer)).squareRoot()
-            let (newHorizontal, newVertical) = horizontal >= vertical ? (outer, inner) : (inner, outer)
-            if left { cleared.left = newHorizontal } else { cleared.right = newHorizontal }
-            if top { cleared.top = newVertical } else { cleared.bottom = newVertical }
+            let delta = radius - outer
+            let inner = radius - (radius * radius - delta * delta).squareRoot()
+            if horizontal >= vertical {
+                horizontal = outer
+                vertical = inner
+            } else {
+                horizontal = inner
+                vertical = outer
+            }
         }
+        clearCorner(radius: topLeft, horizontal: &cleared.left, vertical: &cleared.top)
+        clearCorner(radius: topRight, horizontal: &cleared.right, vertical: &cleared.top)
+        clearCorner(radius: bottomLeft, horizontal: &cleared.left, vertical: &cleared.bottom)
+        clearCorner(radius: bottomRight, horizontal: &cleared.right, vertical: &cleared.bottom)
         return cleared
     }
     #endif
 
     func topCornerInset(left: Bool, in area: CGRect) -> CGFloat? {
         let radius = left ? topLeft : topRight
+        guard radius > 0 else { return nil }
         let side = CGRect(x: left ? area.minX : area.midX, y: area.minY, width: area.width / 2, height: area.height)
-        guard radius > 0, !occlusions.contains(where: { $0.intersects(side) }) else { return nil }
+        guard !occlusions.contains(where: { $0.intersects(side) }) else { return nil }
         return Self.cornerInset(radius: radius)
     }
 
-    func loupe(for icon: CGRect, in area: CGRect) -> LoupeSpot? {
+    @inline(__always)
+    static func loupe(for icon: CGRect, occlusion: CGRect, in area: CGRect) -> LoupeSpot? {
         let offset = Self.occlusionGap + LoupeSpot.borderWidth
+        let leftGap = occlusion.minX - area.minX
+        let rightGap = area.maxX - occlusion.maxX
+        let topGap = occlusion.minY - area.minY
+        let bottomGap = area.maxY - occlusion.maxY
+
+        var minIndex = 0
+        var minGap = leftGap
+        if rightGap < minGap {
+            minGap = rightGap
+            minIndex = 1
+        }
+        if topGap < minGap {
+            minGap = topGap
+            minIndex = 2
+        }
+        if bottomGap < minGap {
+            minIndex = 3
+        }
+
+        var source = occlusion
+        let frame: CGRect
+        switch minIndex {
+        case 0:
+            source.origin.x = area.minX
+            source.size.width += leftGap
+            frame = source.offsetBy(dx: source.width + offset, dy: 0)
+        case 1:
+            source.size.width += rightGap
+            frame = source.offsetBy(dx: -source.width - offset, dy: 0)
+        case 2:
+            source.origin.y = area.minY
+            source.size.height += topGap
+            frame = source.offsetBy(dx: 0, dy: source.height + offset)
+        default:
+            source.size.height += bottomGap
+            frame = source.offsetBy(dx: 0, dy: -source.height - offset)
+        }
+        return source.intersects(icon) ? LoupeSpot(source: source, frame: frame) : nil
+    }
+
+    func loupe(for icon: CGRect, in area: CGRect) -> LoupeSpot? {
         for occlusion in occlusions {
-            let gaps = [occlusion.minX - area.minX, area.maxX - occlusion.maxX, occlusion.minY - area.minY, area.maxY - occlusion.maxY]
-            var source = occlusion
-            let frame: CGRect
-            switch gaps.indices.min(by: { gaps[$0] < gaps[$1] }) {
-            case 0:
-                source.origin.x = area.minX
-                source.size.width += gaps[0]
-                frame = source.offsetBy(dx: source.width + offset, dy: 0)
-            case 1:
-                source.size.width += gaps[1]
-                frame = source.offsetBy(dx: -source.width - offset, dy: 0)
-            case 2:
-                source.origin.y = area.minY
-                source.size.height += gaps[2]
-                frame = source.offsetBy(dx: 0, dy: source.height + offset)
-            default:
-                source.size.height += gaps[3]
-                frame = source.offsetBy(dx: 0, dy: -source.height - offset)
-            }
-            if source.intersects(icon) {
-                return LoupeSpot(source: source, frame: frame)
+            if let spot = Self.loupe(for: icon, occlusion: occlusion, in: area) {
+                return spot
             }
         }
-        for (radius, left, top) in corners {
+        guard topLeft > 0 || topRight > 0 || bottomLeft > 0 || bottomRight > 0 else { return nil }
+        @inline(__always)
+        func cornerLoupe(radius: CGFloat, left: Bool, top: Bool) -> LoupeSpot? {
+            guard radius > 0 else { return nil }
             let horizontal = left ? max(icon.minX, area.minX) - area.minX : area.maxX - min(icon.maxX, area.maxX)
             let vertical = top ? max(icon.minY, area.minY) - area.minY : area.maxY - min(icon.maxY, area.maxY)
-            guard Self.hides(radius: radius, horizontal: horizontal, vertical: vertical) else { continue }
+            guard Self.hides(radius: radius, horizontal: horizontal, vertical: vertical) else { return nil }
             let source = CGRect(
                 x: left ? area.minX : area.maxX - radius, y: top ? area.minY : area.maxY - radius, width: radius, height: radius)
             let inset = Self.cornerInset(radius: radius) + LoupeSpot.borderWidth
             return LoupeSpot(source: source, frame: source.offsetBy(dx: left ? inset : -inset, dy: top ? inset : -inset))
         }
-        return nil
+        if let spot = cornerLoupe(radius: topLeft, left: true, top: true) { return spot }
+        if let spot = cornerLoupe(radius: topRight, left: false, top: true) { return spot }
+        if let spot = cornerLoupe(radius: bottomLeft, left: true, top: false) { return spot }
+        return cornerLoupe(radius: bottomRight, left: false, top: false)
     }
 
+    @inline(__always)
     private static func hides(radius: CGFloat, horizontal: CGFloat, vertical: CGFloat) -> Bool {
-        horizontal < radius && vertical < radius && hypot(radius - horizontal, radius - vertical) > radius
+        guard radius > 0, horizontal < radius, vertical < radius else { return false }
+        let dx = radius - horizontal
+        let dy = radius - vertical
+        return dx * dx + dy * dy > radius * radius
     }
 
+    @inline(__always)
     private static func cornerInset(radius: CGFloat) -> CGFloat {
-        radius * (1 - 1 / 2.squareRoot())
+        radius * cornerInsetFactor
     }
 }

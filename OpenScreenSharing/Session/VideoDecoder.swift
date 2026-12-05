@@ -27,6 +27,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var rejections = 0
     private var reportedUnsupported = false
     private let completions = LockedState(initialState: [Completion]())
+    private var completionBatch: [Completion] = []
     private let output: @Sendable (DecodedVideoFrame) -> Void
     private let failure: @Sendable () -> Void
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
@@ -88,8 +89,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     func setFormat(_ format: VideoFormat) {
         queue.sync {
             let changed =
-                format.codec != codec || format.parameterSets != parameterSets || format.isHDR != isHDR
-                || format.bands != bands || format.canvasHeight != canvasHeight
+                format.codec != codec || format.isHDR != isHDR || format.bands != bands
+                || format.canvasHeight != canvasHeight || format.parameterSets != parameterSets
             guard changed || formatDescription == nil else { return }
             if changed {
                 rejections = 0
@@ -216,8 +217,14 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) {
             [weak self, completions, queue] status, _, imageBuffer, _, _ in
             let completion = Completion(generation: epoch, ticket: ticket, status: status, pixelBuffer: imageBuffer)
-            completions.withLock { $0.append(completion) }
-            queue.async { [weak self] in self?.drainCompletions() }
+            let needsDrain = completions.withLock { values in
+                let wasEmpty = values.isEmpty
+                values.append(completion)
+                return wasEmpty
+            }
+            if needsDrain {
+                queue.async { [weak self] in self?.drainCompletions() }
+            }
         }
         if status != noErr {
             rejected(status)
@@ -225,12 +232,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     private func drainCompletions() {
-        let ready = completions.withLock { values in
-            let ready = values
-            values.removeAll(keepingCapacity: true)
-            return ready
-        }
-        for completion in ready {
+        completions.withLock { swap(&$0, &completionBatch) }
+        defer { completionBatch.removeAll(keepingCapacity: true) }
+        for completion in completionBatch {
             guard completion.generation == generation, let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
             guard completion.status == noErr else {
                 rejected(completion.status)
@@ -259,6 +263,15 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 base[band] = strip
             }
             pending.removeFirst()
+            let timing = FrameTiming(arrival: first.arrival, capture: first.capture, composed: first.composed)
+            if bands == 1, let pixelBuffer = base[0] {
+                guard CVPixelBufferGetWidth(pixelBuffer) > 0, CVPixelBufferGetHeight(pixelBuffer) > 0 else {
+                    recover()
+                    return
+                }
+                output(DecodedVideoFrame(pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing))
+                continue
+            }
             let strips = base.compactMap { $0 }
             if strips.count == bands {
                 incompleteBaseSince = nil
@@ -270,12 +283,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     recover()
                     return
                 }
-                let frame = DecodedVideoFrame(
-                    pixelBuffer: bands == 1 ? strips[0] : nil,
-                    strips: bands == 1 ? [] : strips,
-                    canvasHeight: canvasHeight,
-                    timing: FrameTiming(arrival: first.arrival, capture: first.capture, composed: first.composed))
-                output(frame)
+                output(DecodedVideoFrame(pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing))
             } else if let since = incompleteBaseSince {
                 let now = CACurrentMediaTime()
                 if now - since >= Self.partialRefreshTimeout {
@@ -308,12 +316,12 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func resetPipelineState() {
         generation &+= 1
-        pending = []
+        pending.removeAll(keepingCapacity: true)
         base = []
         incompleteBaseSince = nil
         lastSubmittedFrameID = nil
         lastSubmissionEnded = true
-        inFlight = [:]
+        inFlight.removeAll(keepingCapacity: true)
         completions.withLock { $0.removeAll(keepingCapacity: true) }
         waitingForSync = true
     }
@@ -338,10 +346,36 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         session = nil
     }
 
+    private static let preferredSDRPixelFormats: [OSType] = [
+        kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_32BGRA,
+    ]
+
+    private static let preferredHDRPixelFormats: [OSType] = [
+        kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_64RGBAHalf,
+    ]
+
     private func createSession() throws {
         guard let formatDescription else { return }
         let attributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: isHDR ? Self.preferredHDRPixelFormats : Self.preferredSDRPixelFormats,
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
@@ -356,16 +390,11 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     static func makeFormatDescription(_ format: VideoFormat) throws -> CMVideoFormatDescription {
-        let buffers = format.parameterSets.map { [UInt8]($0) }
+        let buffers = format.parameterSets.map { $0 as NSData }
         guard !buffers.isEmpty else { throw MessageError("the \(format.codec.rawValue.uppercased()) stream came without parameter sets") }
-        let copies = buffers.map { buffer -> UnsafeMutablePointer<UInt8> in
-            let pointer = UnsafeMutablePointer<UInt8>.allocate(capacity: max(buffer.count, 1))
-            pointer.initialize(from: buffer, count: buffer.count)
-            return pointer
-        }
-        defer { copies.forEach { $0.deallocate() } }
-        let pointers = copies.map { UnsafePointer($0) }
-        let sizes = buffers.map(\.count)
+        defer { withExtendedLifetime(buffers) {} }
+        let pointers = buffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let sizes = buffers.map(\.length)
         var description: CMVideoFormatDescription?
         let status: OSStatus
         let operation: String
@@ -389,18 +418,28 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     static func makeSampleBuffer(_ payload: Data, time: CMTime, format: CMVideoFormatDescription) -> CMSampleBuffer? {
         guard !payload.isEmpty else { return nil }
-        var blockBuffer: CMBlockBuffer?
-        let count = payload.count
-        guard
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: nil, memoryBlock: nil, blockLength: count, blockAllocator: nil, customBlockSource: nil,
-                offsetToData: 0, dataLength: count, flags: 0, blockBufferOut: &blockBuffer
-            ) == noErr, let blockBuffer
-        else { return nil }
-        let copied = payload.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: count)
+        // Retain the bridged storage for as long as CoreMedia (including asynchronous VideoToolbox) uses it.
+        // AssureMemoryNow makes AllocateBlock take that retain while storage is still alive here.
+        let storage = payload as CFData
+        var source = CMBlockBufferCustomBlockSource()
+        source.version = UInt32(kCMBlockBufferCustomBlockSourceVersion)
+        source.refCon = Unmanaged.passUnretained(storage).toOpaque()
+        source.AllocateBlock = { context, _ in
+            let storage = Unmanaged<CFData>.fromOpaque(context!)
+            guard let bytes = CFDataGetBytePtr(storage.takeUnretainedValue()) else { return nil }
+            _ = storage.retain()
+            return UnsafeMutableRawPointer(mutating: bytes)
         }
-        guard copied == noErr else { return nil }
+        source.FreeBlock = { context, _, _ in Unmanaged<CFData>.fromOpaque(context!).release() }
+        let count = payload.count
+        var blockBuffer: CMBlockBuffer?
+        let status = withExtendedLifetime(storage) {
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: nil, memoryBlock: nil, blockLength: count, blockAllocator: nil, customBlockSource: &source,
+                offsetToData: 0, dataLength: count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &blockBuffer
+            )
+        }
+        guard status == noErr, let blockBuffer else { return nil }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleSize = count
         var sampleBuffer: CMSampleBuffer?

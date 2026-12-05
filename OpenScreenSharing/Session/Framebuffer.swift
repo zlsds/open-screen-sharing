@@ -11,7 +11,16 @@ nonisolated final class Framebuffer: @unchecked Sendable {
     let bytesPerRow: Int
     let baseAddress: UnsafeMutableRawPointer
 
-    init(width: Int, height: Int) throws {
+    convenience init(width: Int, height: Int) throws {
+        try self.init(width: width, height: height, clear: true)
+    }
+
+    convenience init(copying source: Framebuffer) throws {
+        try self.init(width: source.width, height: source.height, clear: false)
+        copy(source.bounds, from: source)
+    }
+
+    private init(width: Int, height: Int, clear: Bool) throws {
         guard width > 0, height > 0 else { throw MessageError("framebuffer size \(width)x\(height)") }
         let attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
@@ -22,7 +31,8 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &buffer)
         guard status == kCVReturnSuccess, let buffer else { throw MessageError("CVPixelBufferCreate", status: status) }
-        CVPixelBufferLockBaseAddress(buffer, [])
+        let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
+        guard lockStatus == kCVReturnSuccess else { throw MessageError("CVPixelBufferLockBaseAddress", status: lockStatus) }
         guard let address = CVPixelBufferGetBaseAddress(buffer) else {
             CVPixelBufferUnlockBaseAddress(buffer, [])
             throw MessageError("CVPixelBufferGetBaseAddress returned no address")
@@ -32,7 +42,9 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         self.height = height
         bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
         baseAddress = address
-        memset(address, 0, bytesPerRow * height)
+        if clear {
+            memset(address, 0, bytesPerRow * height)
+        }
     }
 
     var bounds: CGRect {
@@ -41,11 +53,20 @@ nonisolated final class Framebuffer: @unchecked Sendable {
 
     func copy(_ rect: CGRect, from source: Framebuffer) {
         let rect = rect.intersection(bounds).intersection(source.bounds)
-        guard !rect.isEmpty else { return }
+        guard !rect.isEmpty, self !== source else { return }
         let offset = Int(rect.minX) * 4
+        let firstRow = Int(rect.minY)
+        let rows = Int(rect.maxY) - firstRow
+        guard rows > 0 else { return }
+        let destination = baseAddress + firstRow * bytesPerRow + offset
+        let input = source.baseAddress + firstRow * source.bytesPerRow + offset
+        if offset == 0, rect.width == CGFloat(width), width == source.width, bytesPerRow == source.bytesPerRow {
+            memcpy(destination, input, rows * bytesPerRow)
+            return
+        }
         let length = Int(rect.width) * 4
-        for row in Int(rect.minY)..<Int(rect.maxY) {
-            memcpy(baseAddress + row * bytesPerRow + offset, source.baseAddress + row * source.bytesPerRow + offset, length)
+        for row in 0..<rows {
+            memcpy(destination + row * bytesPerRow, input + row * source.bytesPerRow, length)
         }
     }
 

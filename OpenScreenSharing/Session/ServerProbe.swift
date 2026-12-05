@@ -31,66 +31,146 @@ nonisolated struct ResolvedRoute: Sendable {
 }
 
 nonisolated enum ServerProber {
+    // Run blocking Go/CGO network probes on a dedicated concurrent queue so they never starve
+    // Swift's cooperative thread pool when multiple endpoints or nearby hosts are probed in parallel.
+    private static let probeQueue = DispatchQueue(
+        label: "io.nekohasekai.screensharing.server-probe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private nonisolated struct ProbeKey: Hashable, Sendable {
+        let host: String
+        let port: Int?
+        let remoteProtocol: RemoteProtocol?
+        let checksOwnScreen: Bool
+    }
+
+    private nonisolated final class InFlightProbe: @unchecked Sendable {
+        let request = LibsharingNewProbeRequest()!
+        var waiters: [UInt64: CheckedContinuation<Result<ProbedServer, SessionFailure>, Never>] = [:]
+        var finished = false
+    }
+
+    private nonisolated struct ProbeRegistry {
+        var nextID: UInt64 = 0
+        var active: [ProbeKey: InFlightProbe] = [:]
+    }
+
+    private static let probeRegistry = LockedState(initialState: ProbeRegistry())
+
     static func probe(
         host: String, port: Int?, remoteProtocol: RemoteProtocol?, checksOwnScreen: Bool = false
     ) async -> Result<ProbedServer, SessionFailure> {
-        let request = UncheckedSendable(value: LibsharingNewProbeRequest()!)
+        guard !Task.isCancelled else { return .failure(SessionFailure(.other)) }
+        let key = ProbeKey(host: host.lowercased(), port: port, remoteProtocol: remoteProtocol, checksOwnScreen: checksOwnScreen)
+        let waiterID = probeRegistry.withLock { registry -> UInt64 in
+            registry.nextID &+= 1
+            return registry.nextID
+        }
+        let cancelledFlag = LockedState(initialState: false)
+
         return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) { () -> Result<ProbedServer, SessionFailure> in
-                LibsharingLog.installed
-                request.value.checkOwnScreen = checksOwnScreen
-                let probe: LibsharingServerProbe =
-                    switch remoteProtocol {
-                    case .vnc: request.value.probeServer(host, port: Int32(port ?? RemoteProtocol.vnc.defaultPort))!
-                    case .rdp: request.value.probeRDPServer(host, port: Int32(port ?? RemoteProtocol.rdp.defaultPort))!
-                    case nil: request.value.probeProtocol(host, port: Int32(port ?? 0))!
+            await withCheckedContinuation { continuation in
+                var entryToStart: InFlightProbe?
+                let cancelledEarly = probeRegistry.withLock { registry -> Bool in
+                    if cancelledFlag.withLock({ $0 }) {
+                        return true
                     }
-                guard probe.errorCode == LibsharingErrorNone else {
-                    return .failure(failure(code: probe.errorCode, message: probe.errorMessage, fingerprint: probe.fingerprint))
+                    if let existing = registry.active[key], !existing.finished {
+                        existing.waiters[waiterID] = continuation
+                        return false
+                    }
+                    let created = InFlightProbe()
+                    created.waiters[waiterID] = continuation
+                    registry.active[key] = created
+                    entryToStart = created
+                    return false
                 }
-                return .success(
-                    ProbedServer(
-                        address: ComputerAddress(host: host, port: Int(probe.port)),
-                        remoteProtocol: probe.protocol == LibsharingProtocolRDP ? .rdp : .vnc,
-                        authentication: ServerAuthentication(
-                            account: probe.supportsAccount,
-                            requestPermission: probe.supportsRequestControl || probe.supportsRequestObserve,
-                            vncPassword: probe.supportsVNCPassword,
-                            noPassword: probe.supportsNoPassword
-                        ),
-                        fingerprint: probe.fingerprint
-                    ))
-            }.value
+                if cancelledEarly {
+                    continuation.resume(returning: .failure(SessionFailure(.other)))
+                    return
+                }
+                guard let entry = entryToStart else { return }
+                probeQueue.async {
+                    LibsharingLog.installed
+                    entry.request.checkOwnScreen = checksOwnScreen
+                    let probe: LibsharingServerProbe =
+                        switch remoteProtocol {
+                        case .vnc: entry.request.probeServer(host, port: Int32(port ?? RemoteProtocol.vnc.defaultPort))!
+                        case .rdp: entry.request.probeRDPServer(host, port: Int32(port ?? RemoteProtocol.rdp.defaultPort))!
+                        case nil: entry.request.probeProtocol(host, port: Int32(port ?? 0))!
+                        }
+                    let result: Result<ProbedServer, SessionFailure>
+                    if probe.errorCode != LibsharingErrorNone {
+                        result = .failure(failure(code: probe.errorCode, message: probe.errorMessage, fingerprint: probe.fingerprint))
+                    } else {
+                        result = .success(
+                            ProbedServer(
+                                address: ComputerAddress(host: host, port: Int(probe.port)),
+                                remoteProtocol: probe.protocol == LibsharingProtocolRDP ? .rdp : .vnc,
+                                authentication: ServerAuthentication(
+                                    account: probe.supportsAccount,
+                                    requestPermission: probe.supportsRequestControl || probe.supportsRequestObserve,
+                                    vncPassword: probe.supportsVNCPassword,
+                                    noPassword: probe.supportsNoPassword
+                                ),
+                                fingerprint: probe.fingerprint
+                            ))
+                    }
+                    let waiters = probeRegistry.withLock { registry -> [CheckedContinuation<Result<ProbedServer, SessionFailure>, Never>] in
+                        entry.finished = true
+                        if registry.active[key] === entry {
+                            registry.active[key] = nil
+                        }
+                        let pending = Array(entry.waiters.values)
+                        entry.waiters.removeAll()
+                        return pending
+                    }
+                    for waiter in waiters {
+                        waiter.resume(returning: result)
+                    }
+                }
+            }
         } onCancel: {
-            request.value.cancel()
+            cancelledFlag.withLock { $0 = true }
+            let action = probeRegistry.withLock {
+                registry -> (CheckedContinuation<Result<ProbedServer, SessionFailure>, Never>?, LibsharingProbeRequest?) in
+                guard let entry = registry.active[key] else { return (nil, nil) }
+                let continuation = entry.waiters.removeValue(forKey: waiterID)
+                if entry.waiters.isEmpty, !entry.finished {
+                    entry.finished = true
+                    registry.active[key] = nil
+                    return (continuation, entry.request)
+                }
+                return (continuation, nil)
+            }
+            action.1?.cancel()
+            action.0?.resume(returning: .failure(SessionFailure(.other)))
         }
     }
 
     static func checkLogin(
         _ server: ProbedServer, credentials: SessionCredentials, allowsUnverifiedLogin: Bool = false
     ) async -> Result<LoginCheck, SessionFailure> {
-        let request = UncheckedSendable(value: LibsharingNewProbeRequest()!)
-        return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) { () -> Result<LoginCheck, SessionFailure> in
-                LibsharingLog.installed
-                let options = LibsharingNewSessionOptions()!
-                options.protocol = server.remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
-                options.host = server.address.host
-                options.port = Int32(server.address.port)
-                options.trustedFingerprint = server.fingerprint
-                options.allowUnverifiedLogin = allowsUnverifiedLogin
-                credentials.apply(to: options, observes: false)
-                let check = request.value.checkLogin(options)!
-                if server.remoteProtocol == .vnc {
-                    AvailabilityProbe.noteVNCSessionClosed()
-                }
-                guard check.errorCode == LibsharingErrorNone else {
-                    return .failure(failure(code: check.errorCode, message: check.errorMessage, fingerprint: check.fingerprint))
-                }
-                return .success(LoginCheck(supportsHighPerformance: check.supportsHighPerformance, fingerprint: check.fingerprint))
-            }.value
-        } onCancel: {
-            request.value.cancel()
+        guard !Task.isCancelled else { return .failure(SessionFailure(.other)) }
+        return await runRequest(cancelledValue: .failure(SessionFailure(.other))) { request in
+            LibsharingLog.installed
+            let options = LibsharingNewSessionOptions()!
+            options.protocol = server.remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
+            options.host = server.address.host
+            options.port = Int32(server.address.port)
+            options.trustedFingerprint = server.fingerprint
+            options.allowUnverifiedLogin = allowsUnverifiedLogin
+            credentials.apply(to: options, observes: false)
+            let check = request.checkLogin(options)!
+            if server.remoteProtocol == .vnc {
+                AvailabilityProbe.noteVNCSessionClosed()
+            }
+            guard check.errorCode == LibsharingErrorNone else {
+                return .failure(failure(code: check.errorCode, message: check.errorMessage, fingerprint: check.fingerprint))
+            }
+            return .success(LoginCheck(supportsHighPerformance: check.supportsHighPerformance, fingerprint: check.fingerprint))
         }
     }
 
@@ -98,38 +178,52 @@ nonisolated enum ServerProber {
         endpoints: [ComputerEndpoint], remoteProtocol: RemoteProtocol, trustedFingerprint: String, checksOwnScreen: Bool = false
     ) async -> Result<ResolvedRoute, SessionFailure> {
         guard !endpoints.isEmpty else { return .failure(SessionFailure(.hostNotFound)) }
-        let targets = endpoints.map { endpoint in
-            let host = endpoint.address.host.contains(":") ? "[\(endpoint.address.host)]" : endpoint.address.host
-            return "\(host):\(endpoint.address.port)"
-        }.joined(separator: "\n")
-        let request = UncheckedSendable(value: LibsharingNewProbeRequest()!)
-        return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) { () -> Result<ResolvedRoute, SessionFailure> in
-                LibsharingLog.installed
-                request.value.checkOwnScreen = checksOwnScreen
-                let protocolValue = remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
-                let resolved = request.value.resolveRoute(protocolValue, targets: targets, trustedFingerprint: trustedFingerprint)!
-                guard let probe = resolved.probe else {
-                    return .failure(SessionFailure(.unreachable))
-                }
-                guard probe.errorCode == LibsharingErrorNone else {
-                    return .failure(failure(code: probe.errorCode, message: probe.errorMessage, fingerprint: probe.fingerprint))
-                }
-                let index = endpoints.indices.contains(Int(resolved.index)) ? Int(resolved.index) : 0
-                return .success(
-                    ResolvedRoute(
-                        endpoint: endpoints[index],
-                        authentication: ServerAuthentication(
-                            account: probe.supportsAccount,
-                            requestPermission: probe.supportsRequestControl || probe.supportsRequestObserve,
-                            vncPassword: probe.supportsVNCPassword,
-                            noPassword: probe.supportsNoPassword
-                        ),
-                        fingerprint: probe.fingerprint
-                    ))
-            }.value
-        } onCancel: {
-            request.value.cancel()
+        guard !Task.isCancelled else { return .failure(SessionFailure(.other)) }
+
+        // Deduplicate normalized host:port targets so Go doesn't probe identical addresses twice,
+        // while mapping the winning index back to the original endpoint.
+        var seenTargets: Set<String> = []
+        seenTargets.reserveCapacity(endpoints.count)
+        var uniqueTargets: [String] = []
+        uniqueTargets.reserveCapacity(endpoints.count)
+        var originalIndices: [Int] = []
+        originalIndices.reserveCapacity(endpoints.count)
+
+        for (index, endpoint) in endpoints.enumerated() {
+            let rawHost = endpoint.address.host
+            let formattedHost = rawHost.contains(":") ? "[\(rawHost)]" : rawHost
+            let dedupeKey = "\(formattedHost.lowercased()):\(endpoint.address.port)"
+            if seenTargets.insert(dedupeKey).inserted {
+                uniqueTargets.append("\(formattedHost):\(endpoint.address.port)")
+                originalIndices.append(index)
+            }
+        }
+        let targets = uniqueTargets.joined(separator: "\n")
+        let indexMap = originalIndices
+
+        return await runRequest(cancelledValue: .failure(SessionFailure(.other))) { request in
+            LibsharingLog.installed
+            request.checkOwnScreen = checksOwnScreen
+            let protocolValue = remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
+            let resolved = request.resolveRoute(protocolValue, targets: targets, trustedFingerprint: trustedFingerprint)!
+            guard let probe = resolved.probe else {
+                return .failure(SessionFailure(.unreachable))
+            }
+            guard probe.errorCode == LibsharingErrorNone else {
+                return .failure(failure(code: probe.errorCode, message: probe.errorMessage, fingerprint: probe.fingerprint))
+            }
+            let mappedIndex = indexMap.indices.contains(Int(resolved.index)) ? indexMap[Int(resolved.index)] : 0
+            return .success(
+                ResolvedRoute(
+                    endpoint: endpoints[mappedIndex],
+                    authentication: ServerAuthentication(
+                        account: probe.supportsAccount,
+                        requestPermission: probe.supportsRequestControl || probe.supportsRequestObserve,
+                        vncPassword: probe.supportsVNCPassword,
+                        noPassword: probe.supportsNoPassword
+                    ),
+                    fingerprint: probe.fingerprint
+                ))
         }
     }
 
@@ -141,31 +235,69 @@ nonisolated enum ServerProber {
         sshHost: String?,
         credentials: SessionCredentials?
     ) async -> [ComputerAddress] {
-        let existingHosts = endpoints.map(\.address.host).joined(separator: "\n")
+        guard !Task.isCancelled else { return [] }
+        var seenHosts: Set<String> = []
+        seenHosts.reserveCapacity(endpoints.count)
+        var uniqueHosts: [String] = []
+        uniqueHosts.reserveCapacity(endpoints.count)
+        for endpoint in endpoints {
+            let host = endpoint.address.host
+            if seenHosts.insert(host.lowercased()).inserted {
+                uniqueHosts.append(host)
+            }
+        }
+        let existingHosts = uniqueHosts.joined(separator: "\n")
         let account = credentials?.account
-        let request = UncheckedSendable(value: LibsharingNewProbeRequest()!)
+        return await runRequest(cancelledValue: []) { request in
+            LibsharingLog.installed
+            let protocolValue = remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
+            let raw = request.suggestTailscaleAddresses(
+                protocolValue,
+                defaultPort: Int32(remoteProtocol.defaultPort),
+                name: name,
+                existingHosts: existingHosts,
+                trustedFingerprint: trustedFingerprint,
+                sshHost: sshHost ?? "",
+                username: account?.username ?? "",
+                password: account?.password ?? ""
+            )
+            return raw
+                .split(separator: "\n")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { ComputerAddress(host: $0, port: remoteProtocol.defaultPort) }
+        }
+    }
+
+    private static func runRequest<T: Sendable>(
+        cancelledValue: @autoclosure @escaping @Sendable () -> T,
+        _ work: @escaping @Sendable (LibsharingProbeRequest) -> T
+    ) async -> T {
+        let state = LockedState(initialState: (cancelled: false, request: LibsharingProbeRequest?.none))
         return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) { () -> [ComputerAddress] in
-                LibsharingLog.installed
-                let protocolValue = remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
-                let raw = request.value.suggestTailscaleAddresses(
-                    protocolValue,
-                    defaultPort: Int32(remoteProtocol.defaultPort),
-                    name: name,
-                    existingHosts: existingHosts,
-                    trustedFingerprint: trustedFingerprint,
-                    sshHost: sshHost ?? "",
-                    username: account?.username ?? "",
-                    password: account?.password ?? ""
-                )
-                return raw
-                    .split(separator: "\n")
-                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .map { ComputerAddress(host: $0, port: remoteProtocol.defaultPort) }
-            }.value
+            await withCheckedContinuation { continuation in
+                probeQueue.async {
+                    let request: LibsharingProbeRequest? = state.withLock { s in
+                        guard !s.cancelled else { return nil }
+                        let created = LibsharingNewProbeRequest()!
+                        s.request = created
+                        return created
+                    }
+                    guard let request else {
+                        continuation.resume(returning: cancelledValue())
+                        return
+                    }
+                    let result = work(request)
+                    state.withLock { $0.request = nil }
+                    continuation.resume(returning: result)
+                }
+            }
         } onCancel: {
-            request.value.cancel()
+            let request = state.withLock { s -> LibsharingProbeRequest? in
+                s.cancelled = true
+                return s.request
+            }
+            request?.cancel()
         }
     }
 

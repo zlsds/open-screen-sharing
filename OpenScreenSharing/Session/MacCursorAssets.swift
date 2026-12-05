@@ -58,9 +58,89 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
         0x1653_1b30_a60c_ab6b: "resizesouthwest",
     ]
 
-    private let directory: URL
-    private let lock = NSLock()
-    private var images: [String: CGImage] = [:]
+    private static let sourceEntries: [(fingerprint: UInt64, name: String)] = sources.map { ($0.key, $0.value) }
+    private static let deviceRGBColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let decodeOptions = UncheckedSendable(
+        value: [
+            kCGImageSourceShouldCache: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary
+    )
+    private static let dataConstSegmentBytes = Array("__DATA_CONST".utf8)
+    private static let constSectionBytes = Array("__const".utf8)
+
+    #if os(macOS)
+    private static let localBuildVersion: String? = {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: systemVersion)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let build = plist["ProductBuildVersion"] as? String, !build.isEmpty
+        else { return nil }
+        return build
+    }()
+    #endif
+
+    private nonisolated final class BuildCache: @unchecked Sendable {
+        let directory: URL
+        private let lock = NSLock()
+        private var images: [UInt64: CGImage]
+        private var missing: Set<UInt64> = []
+
+        init(directory: URL, preloaded: [UInt64: CGImage] = [:]) {
+            self.directory = directory
+            images = preloaded
+        }
+
+        func image(for fingerprint: UInt64, name: String) -> CGImage? {
+            lock.lock()
+            if let image = images[fingerprint] {
+                lock.unlock()
+                return image
+            }
+            if missing.contains(fingerprint) {
+                lock.unlock()
+                return nil
+            }
+            lock.unlock()
+
+            let url = directory.appendingPathComponent(name).appendingPathExtension("png")
+            let decoded: CGImage?
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let image = CGImageSourceCreateImageAtIndex(source, 0, MacCursorAssets.decodeOptions.value)
+            {
+                decoded = image
+            } else {
+                decoded = nil
+            }
+
+            lock.lock()
+            if let existing = images[fingerprint] {
+                lock.unlock()
+                return existing
+            }
+            if let decoded {
+                images[fingerprint] = decoded
+            } else {
+                missing.insert(fingerprint)
+            }
+            lock.unlock()
+            return decoded
+        }
+
+        func store(_ preloaded: [UInt64: CGImage]) {
+            guard !preloaded.isEmpty else { return }
+            lock.lock()
+            for (fingerprint, image) in preloaded {
+                images[fingerprint] = image
+                missing.remove(fingerprint)
+            }
+            lock.unlock()
+        }
+    }
+
+    private static let buildCaches = LockedState<[String: BuildCache]>(initialState: [:])
+
+    private let cache: BuildCache
 
     init(session: any RemoteSession) throws {
         let fileManager = FileManager.default
@@ -73,48 +153,112 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
         guard let build = (version as? [String: Any])?["ProductBuildVersion"] as? String, !build.isEmpty,
             build.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
         else { throw MessageError("SystemVersion.plist has no build version") }
-        directory = Self.directory.appendingPathComponent("\(build)@\(Int(Self.scale))x", isDirectory: true)
-        guard !fileManager.fileExists(atPath: directory.path) else { return }
-        try session.downloadFiles([Self.cursorFolder, Self.cursorAsset], localFolder: download)
-        let rendered = download.appendingPathComponent("rendered", isDirectory: true)
-        try fileManager.createDirectory(at: rendered, withIntermediateDirectories: true)
-        let cursors = download.appendingPathComponent("cursors", isDirectory: true)
-        let asset = try? Data(contentsOf: download.appendingPathComponent("CursorAsset"), options: .mappedIfSafe)
-        for name in Set(Self.sources.values) {
-            let image: CGImage?
-            if name == Self.arrow {
-                image = asset.flatMap { Self.arrowImage(in: $0) }
-            } else {
-                let modern = cursors.appendingPathComponent("macos27", isDirectory: true).appendingPathComponent(name, isDirectory: true)
-                image = Self.renderCursor(
-                    in: fileManager.fileExists(atPath: modern.path) ? modern : cursors.appendingPathComponent(name, isDirectory: true))
-            }
-            guard let image else { continue }
-            let url = rendered.appendingPathComponent(name).appendingPathExtension("png")
-            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-                throw MessageError("CGImageDestinationCreateWithURL failed")
-            }
-            CGImageDestinationAddImage(destination, image, nil)
-            guard CGImageDestinationFinalize(destination) else { throw MessageError("CGImageDestinationFinalize failed") }
+
+        let cacheKey = "\(build)@\(Int(Self.scale))x"
+        let directory = Self.directory.appendingPathComponent(cacheKey, isDirectory: true)
+        if fileManager.fileExists(atPath: directory.path) {
+            cache = Self.sharedCache(for: cacheKey, directory: directory)
+            return
         }
-        do {
-            try fileManager.moveItem(at: rendered, to: directory)
-        } catch {
-            guard fileManager.fileExists(atPath: directory.path) else { throw error }
+
+        // On macOS, if the remote Mac runs the exact same build as the local Mac, render directly from
+        // local system cursor assets to skip the ~4.2 MB file transfer completely.
+        var renderedImages: [UInt64: CGImage] = [:]
+        #if os(macOS)
+        if build == Self.localBuildVersion,
+           fileManager.fileExists(atPath: Self.cursorFolder),
+           fileManager.isReadableFile(atPath: Self.cursorAsset)
+        {
+            let localCursors = URL(fileURLWithPath: Self.cursorFolder, isDirectory: true)
+            let localAsset = URL(fileURLWithPath: Self.cursorAsset)
+            renderedImages = try Self.renderAndSaveAll(
+                cursorsFolder: localCursors,
+                cursorAssetURL: localAsset,
+                stagingParent: download,
+                destination: directory
+            )
         }
+        #endif
+
+        if renderedImages.isEmpty, !fileManager.fileExists(atPath: directory.path) {
+            try session.downloadFiles([Self.cursorFolder, Self.cursorAsset], localFolder: download)
+            renderedImages = try Self.renderAndSaveAll(
+                cursorsFolder: download.appendingPathComponent("cursors", isDirectory: true),
+                cursorAssetURL: download.appendingPathComponent("CursorAsset"),
+                stagingParent: download,
+                destination: directory
+            )
+        }
+
+        let shared = Self.sharedCache(for: cacheKey, directory: directory)
+        shared.store(renderedImages)
+        cache = shared
     }
 
     func image(for fingerprint: UInt64) -> CGImage? {
         guard let name = Self.sources[fingerprint] else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        if let image = images[name] { return image }
-        let url = directory.appendingPathComponent(name).appendingPathExtension("png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
+        return cache.image(for: fingerprint, name: name)
+    }
+
+    private static func sharedCache(for key: String, directory: URL) -> BuildCache {
+        buildCaches.withLock { caches in
+            if let existing = caches[key] {
+                return existing
+            }
+            let created = BuildCache(directory: directory)
+            caches[key] = created
+            return created
         }
-        images[name] = image
-        return image
+    }
+
+    private static func renderAndSaveAll(
+        cursorsFolder: URL, cursorAssetURL: URL, stagingParent: URL, destination: URL
+    ) throws -> [UInt64: CGImage] {
+        let fileManager = FileManager.default
+        let rendered = stagingParent.appendingPathComponent("rendered", isDirectory: true)
+        try fileManager.createDirectory(at: rendered, withIntermediateDirectories: true)
+        let asset = try? Data(contentsOf: cursorAssetURL, options: .mappedIfSafe)
+        let entries = Self.sourceEntries
+        let state = LockedState(initialState: (images: [UInt64: CGImage](minimumCapacity: entries.count), error: (any Error)?.none))
+
+        DispatchQueue.concurrentPerform(iterations: entries.count) { index in
+            let entry = entries[index]
+            let image: CGImage?
+            if entry.name == Self.arrow {
+                image = asset.flatMap { Self.arrowImage(in: $0) }
+            } else {
+                let modern = cursorsFolder.appendingPathComponent("macos27", isDirectory: true)
+                    .appendingPathComponent(entry.name, isDirectory: true)
+                let folder = FileManager.default.fileExists(atPath: modern.path)
+                    ? modern
+                    : cursorsFolder.appendingPathComponent(entry.name, isDirectory: true)
+                image = Self.renderCursor(in: folder)
+            }
+            guard let image else { return }
+            let url = rendered.appendingPathComponent(entry.name).appendingPathExtension("png")
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                state.withLock { if $0.error == nil { $0.error = MessageError("CGImageDestinationCreateWithURL failed") } }
+                return
+            }
+            CGImageDestinationAddImage(dest, image, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                state.withLock { if $0.error == nil { $0.error = MessageError("CGImageDestinationFinalize failed") } }
+                return
+            }
+            state.withLock { $0.images[entry.fingerprint] = image }
+        }
+
+        let outcome = state.withLock { $0 }
+        if let error = outcome.error {
+            throw error
+        }
+        guard !outcome.images.isEmpty else { return [:] }
+        do {
+            try fileManager.moveItem(at: rendered, to: destination)
+        } catch {
+            guard fileManager.fileExists(atPath: destination.path) else { throw error }
+        }
+        return outcome.images
     }
 
     // HIServices _setCursorFromBundle defaults shadowcolor to black at 1/3 alpha, and _createScaledCursor draws
@@ -132,7 +276,7 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
         let height = Int((box.height * scale).rounded(.up))
         guard
             let context = CGContext(
-                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: deviceRGBColorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         func number(_ key: String) -> CGFloat { CGFloat((info[key] as? NSNumber)?.doubleValue ?? 0) }
@@ -147,6 +291,14 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
         context.translateBy(x: -box.minX, y: -box.minY)
         context.drawPDFPage(page)
         return context.makeImage()
+    }
+
+    private static func matchesNullPadded(_ bytes: UnsafeRawBufferPointer, offset: Int, length: Int, expected: [UInt8]) -> Bool {
+        guard expected.count <= length else { return false }
+        for index in 0..<expected.count {
+            if bytes[offset + index] != expected[index] { return false }
+        }
+        return expected.count == length || bytes[offset + expected.count] == 0
     }
 
     // CursorAsset is a fat Mach-O whose only export, _cursors, starts __DATA_CONST,__const: {u32 id, descriptor
@@ -183,9 +335,12 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
                     for index in 0..<Int(sectionCount) {
                         let section = command + 72 + index * 80
                         guard section + 40 <= bytes.count else { return nil }
-                        let name = String(decoding: bytes[section..<section + 16].prefix { $0 != 0 }, as: UTF8.self)
-                        let segment = String(decoding: bytes[section + 16..<section + 32].prefix { $0 != 0 }, as: UTF8.self)
-                        if segment == "__DATA_CONST", name == "__const" { table = load(section + 32, UInt64.self).map(Int.init) }
+                        if table == nil,
+                           Self.matchesNullPadded(bytes, offset: section, length: 16, expected: Self.constSectionBytes),
+                           Self.matchesNullPadded(bytes, offset: section + 16, length: 16, expected: Self.dataConstSegmentBytes)
+                        {
+                            table = load(section + 32, UInt64.self).map(Int.init)
+                        }
                     }
                 }
                 command += Int(size)
@@ -214,7 +369,7 @@ nonisolated final class MacCursorAssets: @unchecked Sendable {
                     guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
                     return CGImage(
                         width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: pixelWidth * 4,
-                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        space: sRGBColorSpace,
                         bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
                         provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
                 }
