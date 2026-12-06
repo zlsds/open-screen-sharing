@@ -583,7 +583,12 @@ extension ComputerEndpoint {
         switch networkConfiguration.quality {
         case .localNetwork:
             let local = String(localized: "Local Network")
-            return kind == .tailscale ? "Tailscale · \(local)" : local
+            let base = kind == .tailscale ? "Tailscale · \(local)" : local
+            if networkConfiguration.lowLatencyGamingMode || NetworkConfiguration.isLowLatencyGamingModeEnabled {
+                let gaming = String(localized: "Low-Latency")
+                return "\(base) · \(gaming)"
+            }
+            return base
         case .internet:
             if networkConfiguration.internetHighDefinition {
                 let prefix = kind == .tailscale ? "Tailscale" : String(localized: "Internet")

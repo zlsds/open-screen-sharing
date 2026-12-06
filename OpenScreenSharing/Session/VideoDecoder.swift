@@ -1,3 +1,4 @@
+import Atomics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -17,6 +18,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var isHDR = false
     private var suspended = false
     private var generation: UInt64 = 0
+    private let formatGeneration = ManagedAtomic<UInt64>(0)
+    private var appliedFormatGeneration: UInt64 = 0
+    private var discardedForFormatChange = false
     private var nextTicket: UInt64 = 0
     private var inFlight: [UInt64: Submission] = [:]
     private var pending: [PendingFrame] = []
@@ -35,7 +39,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
 
     private static let maxInFlight = 16
-    private static let maxPendingFrames = 6
+    private static let maxPendingFrames = 8
     private static let rejectionLimit = 10
     private static let transientResetLimit = 20
     private static let partialRefreshTimeout: CFTimeInterval = 0.25
@@ -82,7 +86,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     func reset() {
+        let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
         queue.sync {
+            appliedFormatGeneration = targetFormatGeneration
+            discardedForFormatChange = false
             invalidateSession()
             lastSyncRequest = 0
             formatDescription = nil
@@ -92,32 +99,49 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     func setFormat(_ format: VideoFormat) {
-        queue.sync {
-            let changed =
-                format.codec != codec || format.isHDR != isHDR || format.bands != bands
-                || format.canvasHeight != canvasHeight || format.parameterSets != parameterSets
-            guard changed || formatDescription == nil else { return }
-            if changed {
-                rejections = 0
-                transientResets = 0
-                reportedUnsupported = false
-            }
+        let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        queue.async { [weak self] in
+            self?.applyFormat(format, formatGeneration: targetFormatGeneration)
+        }
+    }
+
+    private func applyFormat(_ format: VideoFormat, formatGeneration targetFormatGeneration: UInt64) {
+        let hadDiscarded = discardedForFormatChange
+        discardedForFormatChange = false
+        appliedFormatGeneration = targetFormatGeneration
+        guard targetFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
             invalidateSession()
-            lastSyncRequest = 0
-            formatDescription = nil
-            parameterSets = format.parameterSets
-            codec = format.codec
-            canvasHeight = format.canvasHeight
-            bands = format.bands
-            isHDR = format.isHDR
-            do {
-                guard bands == 1 || bands == 4, bands == 1 || canvasHeight > 0 else {
-                    throw MessageError("the video stream has an invalid band layout")
-                }
-                formatDescription = try Self.makeFormatDescription(format)
-            } catch {
-                reportUnsupported(error)
+            return
+        }
+        let changed =
+            format.codec != codec || format.isHDR != isHDR || format.bands != bands
+            || format.canvasHeight != canvasHeight || format.parameterSets != parameterSets
+        guard changed || formatDescription == nil else {
+            if hadDiscarded {
+                recover()
             }
+            return
+        }
+        if changed {
+            rejections = 0
+            transientResets = 0
+            reportedUnsupported = false
+        }
+        invalidateSession()
+        lastSyncRequest = 0
+        formatDescription = nil
+        parameterSets = format.parameterSets
+        codec = format.codec
+        canvasHeight = format.canvasHeight
+        bands = format.bands
+        isHDR = format.isHDR
+        do {
+            guard bands == 1 || bands == 4, bands == 1 || canvasHeight > 0 else {
+                throw MessageError("the video stream has an invalid band layout")
+            }
+            formatDescription = try Self.makeFormatDescription(format)
+        } catch {
+            reportUnsupported(error)
         }
     }
 
@@ -138,6 +162,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func submit(_ unit: VideoAccessUnit) {
         guard !suspended else { return }
+        guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+            discardedForFormatChange = true
+            return
+        }
         if unit.discontinuity {
             resetForDiscontinuity()
         }
@@ -255,7 +283,17 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private func drainCompletions() {
         completions.withLock { swap(&$0, &completionBatch) }
         defer { completionBatch.removeAll(keepingCapacity: true) }
+        guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+            if !completionBatch.isEmpty {
+                discardedForFormatChange = true
+            }
+            return
+        }
         for completion in completionBatch {
+            guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+                discardedForFormatChange = true
+                return
+            }
             guard completion.generation == generation, let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
             guard completion.status == noErr else {
                 rejected(completion.status)
@@ -275,6 +313,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func publishCompletedFrames() {
         while let first = pending.first, first.ended, first.remaining == 0 {
+            guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+                discardedForFormatChange = true
+                return
+            }
             for band in 0..<bands where first.submittedMask & (1 << band) != 0 {
                 guard let strip = first.strips[band] else {
                     recover()

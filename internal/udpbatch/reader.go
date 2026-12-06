@@ -5,4 +5,5 @@ package udpbatch
 type Reader interface {
 	Read() ([][]byte, error)
 	Release()
+	DroppedOversized() uint64
 }

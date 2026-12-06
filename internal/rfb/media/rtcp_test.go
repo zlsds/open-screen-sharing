@@ -172,7 +172,7 @@ func TestOWRDEstimatorDuplicateMillisecondPreservesSendState(t *testing.T) {
 	// Next advancing millisecond must progress cleanly without spike/disorder.
 	est.sample(25600, videoClockRate, 151)
 	if est.send.last != 1600 || est.receive.last != 51 {
-		t.Fatalf("post-duplicate sample state = (send.last=%d, recv.last=%d), want (1600, 51)", est.send.last, est.receive.last)
+		t.Fatalf("post-duplicate sample state = (send.last=%d, recv.last=%v), want (1600, 51)", est.send.last, est.receive.last)
 	}
 	if est.send.spike || est.send.disorder != 0 {
 		t.Fatalf("unexpected send spike/disorder after duplicate-ms batch: spike=%v disorder=%d", est.send.spike, est.send.disorder)
@@ -186,4 +186,167 @@ func TestOWRDEstimatorDuplicateMillisecondPreservesSendState(t *testing.T) {
 	if fresh.send != freshBefore {
 		t.Fatalf("initial duplicate-ms sample mutated send clock: got %+v, want %+v", fresh.send, freshBefore)
 	}
+}
+
+func TestOWRDEstimatorSubMillisecondPrecisionAndSampleReceived(t *testing.T) {
+	t.Run("sub-millisecond burst samples advance without quantization sawtooth", func(t *testing.T) {
+		var est owrdEstimator
+		// 60fps cadence: 400 ticks at 24 kHz = 16.666666... ms.
+		for frame := range 120 {
+			ts := uint32(24000 + frame*400)
+			arrivalMs := 100.0 + float64(frame)*(1000.0/60.0)
+			est.sample(ts, videoClockRate, arrivalMs)
+		}
+		if est.value > 1e-6 {
+			t.Fatalf("steady 60fps sub-ms OWRD = %v, want ~0", est.value)
+		}
+
+		// Two samples within the same integer millisecond (sub-ms delta) must both register.
+		var burst owrdEstimator
+		burst.sample(24000, videoClockRate, 100.1)
+		burst.sample(24012, videoClockRate, 100.6)
+		if burst.send.last != 12 || burst.receive.last < 0.49 || burst.receive.last > 0.51 {
+			t.Fatalf("sub-ms burst sample state = (send.last=%d, recv.last=%v), want (12, 0.5)", burst.send.last, burst.receive.last)
+		}
+	})
+
+	t.Run("sampleReceived includes the sampled packet", func(t *testing.T) {
+		epoch := time.Unix(100, 0)
+		feedback := newRateFeedback(epoch)
+		feedback.videoArrived = true
+
+		// Frame 1: 3 packets with timestamp 24000.
+		feedback.record(1, 1, 24000, epoch.Add(1*time.Millisecond))
+		data, ok := feedback.appendReport(nil, 7, epoch.Add(2*time.Millisecond))
+		if !ok {
+			t.Fatal("missing RCTL report after first packet")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) & 0xfff; got != 1 {
+			t.Fatalf("sampleReceived after packet 1 = %d, want 1", got)
+		}
+		feedback.record(1, 2, 24000, epoch.Add(2*time.Millisecond))
+		feedback.record(1, 3, 24000, epoch.Add(3*time.Millisecond))
+
+		// Frame 2: packet 4 with newer timestamp 24400.
+		feedback.record(1, 4, 24400, epoch.Add(17*time.Millisecond))
+		data, ok = feedback.appendReport(nil, 7, epoch.Add(18*time.Millisecond))
+		if !ok {
+			t.Fatal("missing RCTL report after frame 2")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) & 0xfff; got != 4 {
+			t.Fatalf("sampleReceived after packet 4 = %d, want 4", got)
+		}
+	})
+}
+
+func TestOWRDEstimatorSubMsBurstAndResetRecovery(t *testing.T) {
+	t.Run("sub-ms burst followed by 60fps frames does not trigger false spike drops", func(t *testing.T) {
+		var est owrdEstimator
+		// Coalesced 0.1ms burst at startup.
+		est.sample(24000, videoClockRate, 100.0)
+		est.sample(24400, videoClockRate, 100.1)
+		est.sample(24800, videoClockRate, 100.2)
+		est.sample(25200, videoClockRate, 100.3)
+
+		// Resume normal 60fps cadence (16.67ms per frame).
+		ts := uint32(25200)
+		arrival := 100.3
+		for i := range 30 {
+			ts += 400
+			arrival += 1000.0 / 60.0
+			prevLast := est.receive.last
+			est.sample(ts, videoClockRate, arrival)
+			if est.receive.spike || est.receive.disorder != 0 {
+				t.Fatalf("frame %d triggered false spike after sub-ms burst: spike=%v disorder=%d step=%v", i, est.receive.spike, est.receive.disorder, est.receive.step)
+			}
+			if est.receive.last <= prevLast {
+				t.Fatalf("frame %d was falsely dropped: receive.last=%v prev=%v", i, est.receive.last, prevLast)
+			}
+		}
+	})
+
+	t.Run("receive clock spike reset recovers cleanly without stalling for prior uptime", func(t *testing.T) {
+		// Case 1: Reset via settled spike after 60s of session uptime.
+		var est owrdEstimator
+		const stepMs = 1000.0 / 60.0
+		ts := uint32(24000)
+		arrival := 100.0
+		for range 3600 {
+			est.sample(ts, videoClockRate, arrival)
+			ts += 400
+			arrival += stepMs
+		}
+		if est.receive.last < 50000 {
+			t.Fatalf("expected >=50s prior uptime before spike, got receive.last=%v", est.receive.last)
+		}
+		// Trigger a receive spike (>10x step).
+		ts += 400
+		est.sample(ts, videoClockRate, arrival+300.0)
+		if !est.receive.spike {
+			t.Fatal("expected receive spike to be armed")
+		}
+		// Deliver a packet whose step from seen is smaller than c.step*owrdSettledFactor
+		// so the settled-spike branch triggers e.reset().
+		ts += 400
+		est.sample(ts, videoClockRate, arrival+20.0)
+		if est.receive.started || est.receive.last != 0 || est.receive.step != 0 {
+			t.Fatalf("receive clock not cleanly zeroed after spike reset: %+v", est.receive)
+		}
+
+		// Next samples must re-anchor and advance immediately (not dropped for 60s!).
+		postBase := arrival + 400.0
+		ts += 400
+		est.sample(ts, videoClockRate, postBase)
+		ts += 400
+		est.sample(ts, videoClockRate, postBase+stepMs)
+		ts += 400
+		est.sample(ts, videoClockRate, postBase+2*stepMs)
+		if !est.receive.started || est.receive.last < 30 || est.receive.last > 40 {
+			t.Fatalf("post-reset receive clock failed to recover: %+v", est.receive)
+		}
+		if est.firstReceive == 0 {
+			t.Fatal("post-reset estimator did not accept new OWRD samples")
+		}
+
+		// Case 2: Reset via disorder limit (> owrdResetAfter consecutive spike samples).
+		var est2 owrdEstimator
+		ts2 := uint32(48000)
+		arr2 := 1000.0
+		for range 120 {
+			est2.sample(ts2, videoClockRate, arr2)
+			ts2 += 400
+			arr2 += stepMs
+		}
+		// 5-second jump followed by 35 frames triggers disorder > 30 reset.
+		arr2 += 5000.0
+		for range owrdResetAfter + 5 {
+			ts2 += 400
+			arr2 += stepMs
+			est2.sample(ts2, videoClockRate, arr2)
+		}
+		// Subsequent steady frames must advance cleanly without stale huge step.
+		prevLast := est2.receive.last
+		for range 5 {
+			ts2 += 400
+			arr2 += stepMs
+			est2.sample(ts2, videoClockRate, arr2)
+		}
+		if est2.receive.last <= prevLast {
+			t.Fatalf("post-disorder-reset samples did not advance: last=%v prev=%v", est2.receive.last, prevLast)
+		}
+	})
+
+	t.Run("rejected send sample does not mutate receive clock", func(t *testing.T) {
+		var est owrdEstimator
+		est.sample(24000, videoClockRate, 100.0)
+		est.sample(24400, videoClockRate, 116.67)
+		est.sample(24800, videoClockRate, 133.34)
+
+		beforeReceive := est.receive
+		// Same RTP timestamp (send.relative returns -1) with advancing arrival time.
+		est.sample(24800, videoClockRate, 150.0)
+		if est.receive != beforeReceive {
+			t.Fatalf("send<0 mutated receive clock: got %+v, want %+v", est.receive, beforeReceive)
+		}
+	})
 }

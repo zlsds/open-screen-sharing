@@ -744,7 +744,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             scene === view.window?.windowScene
         else { return }
         lockedMouseSpeed = 0
-        controller.isPointerLocked = isPointerLocked
+        let locked = isPointerLocked
+        if controller.isPointerLocked != locked {
+            controller.isPointerLocked = locked
+        }
         let held = lockedButtons
         lockedButtons = []
         if !pointerTouches.isEmpty {
@@ -789,9 +792,13 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             guard !isSuppressedHover(gesture) else { return }
             let location = gesture.location(in: nil)
             systemPointerLocation = location
-            controller.lastSystemPointerLocation = location
+            if controller.lastSystemPointerLocation != location {
+                controller.lastSystemPointerLocation = location
+            }
             let overPicture = view.imageRect.contains(gesture.location(in: view))
-            controller.isSystemPointerOverPicture = overPicture
+            if controller.isSystemPointerOverPicture != overPicture {
+                controller.isSystemPointerOverPicture = overPicture
+            }
             var fromPointer = true
             if #available(iOS 16.1, *) { fromPointer = gesture.zOffset == 0 }
             systemPointerOverPicture = overPicture && fromPointer
@@ -816,7 +823,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             suppressedHoverLocation = nil
             if !isPointerLocked {
                 systemPointerLocation = touch.location(in: nil)
-                controller.lastSystemPointerLocation = systemPointerLocation
+                if controller.lastSystemPointerLocation != systemPointerLocation {
+                    controller.lastSystemPointerLocation = systemPointerLocation
+                }
             }
         }
     }

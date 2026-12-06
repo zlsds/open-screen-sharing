@@ -104,7 +104,10 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if let window {
             window.windowScene?.title = controller.title
             if #available(iOS 16, *) {
-                controller.displaySupportsHDR = (window.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1
+                let supportsHDR = (window.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1
+                if controller.displaySupportsHDR != supportsHDR {
+                    controller.displaySupportsHDR = supportsHDR
+                }
             }
             presenter.start(CADisplayLink.init(target:selector:))
             presenter.setRefreshRate(window.windowScene?.screen.maximumFramesPerSecond ?? 0)
@@ -206,15 +209,20 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if controller.screenObstructions != obstructions {
             controller.screenObstructions = obstructions
         }
-        controller.debugInfoInset =
+        let debugInfoInset =
             windowTracker.fillsScreen
             ? windowTracker.obstructions.topCornerInset(left: effectiveUserInterfaceLayoutDirection == .rightToLeft, in: bounds) : nil
+        if controller.debugInfoInset != debugInfoInset {
+            controller.debugInfoInset = debugInfoInset
+        }
         presenter.setNeedsRender()
     }
 
     private func updateLetterbox() {
         let letterbox = measureLetterbox()
-        controller.letterbox = letterbox
+        if controller.letterbox != letterbox {
+            controller.letterbox = letterbox
+        }
     }
 
     private func measureLetterbox() -> Letterbox? {
@@ -382,7 +390,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         case .custom:
             break
         }
-        controller.scaleMode = scale
+        if controller.scaleMode != scale {
+            controller.scaleMode = scale
+        }
         liftAboveKeyboard()
         setNeedsRender()
     }
@@ -410,7 +420,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     private func updateScaleMode() {
         let mode: ScaleMode = abs(zoom - 1) < 0.01 ? .fit : (abs(zoom - actualSizeZoom) < 0.01 ? .actualSize : .custom)
-        controller.scaleMode = mode
+        if controller.scaleMode != mode {
+            controller.scaleMode = mode
+        }
     }
 
     func keepPointerVisible() {

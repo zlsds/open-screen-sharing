@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -42,8 +43,10 @@ const (
 	playoutSlewDivisor               = 10
 	playoutQuantile                  = 0.9
 	playoutAllowance                 = 4 * time.Millisecond
-	maxPooledUnitBuffers             = 16
-	maxPooledUnitBytes               = 4 << 20
+	maxPooledUnitBuffers      = 16
+	maxPooledUnitBytes        = 4 << 20
+	largePooledUnitBytes      = 512 << 10
+	maxLargePooledUnitBuffers = 2
 )
 
 type videoAssembler struct {
@@ -54,6 +57,8 @@ type videoAssembler struct {
 	clock        *senderClock
 	onLoss       func()
 	owrdDelay    func() time.Duration
+	deliverOut   func(videoOutput)
+	deferFlush   bool
 	immediate    bool
 
 	depacketizers    map[uint32]*ssrcDepacketizer
@@ -98,6 +103,7 @@ type videoAssembler struct {
 	targetAnchorAt  int64
 	clockTimestamp  int64
 	outbox          []videoOutput
+	unitPoolMu      sync.Mutex
 	unitPool        [][]byte
 	playoutDelay    int64
 	offsets         []int64
@@ -153,15 +159,30 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 	a.height = answer.Height
 }
 
+func (a *videoAssembler) currentParameterSets() [][]byte {
+	return a.parameterSets
+}
+
 func (a *videoAssembler) takeUnitBuffer(minCap int) []byte {
-	if n := len(a.unitPool); n > 0 {
-		buf := a.unitPool[n-1]
-		a.unitPool[n-1] = nil
-		a.unitPool = a.unitPool[:n-1]
-		if cap(buf) >= minCap {
-			return buf[:0]
+	a.unitPoolMu.Lock()
+	best := -1
+	bestCap := 0
+	for i, buf := range a.unitPool {
+		if c := cap(buf); c >= minCap && (best < 0 || c < bestCap) {
+			best = i
+			bestCap = c
 		}
 	}
+	if best >= 0 {
+		buf := a.unitPool[best]
+		last := len(a.unitPool) - 1
+		a.unitPool[best] = a.unitPool[last]
+		a.unitPool[last] = nil
+		a.unitPool = a.unitPool[:last]
+		a.unitPoolMu.Unlock()
+		return buf[:0]
+	}
+	a.unitPoolMu.Unlock()
 	if minCap > 0 {
 		return make([]byte, 0, minCap)
 	}
@@ -169,10 +190,44 @@ func (a *videoAssembler) takeUnitBuffer(minCap int) []byte {
 }
 
 func (a *videoAssembler) recycleUnitBuffer(buf []byte) {
-	if cap(buf) == 0 || cap(buf) > maxPooledUnitBytes || len(a.unitPool) >= maxPooledUnitBuffers {
+	c := cap(buf)
+	if c == 0 || c > maxPooledUnitBytes {
 		return
 	}
-	a.unitPool = append(a.unitPool, buf[:0])
+	a.unitPoolMu.Lock()
+	isLarge := c > largePooledUnitBytes
+	if isLarge {
+		largeCount := 0
+		for _, existing := range a.unitPool {
+			if cap(existing) > largePooledUnitBytes {
+				largeCount++
+			}
+		}
+		if largeCount >= maxLargePooledUnitBuffers {
+			a.unitPoolMu.Unlock()
+			return
+		}
+	}
+	if len(a.unitPool) < maxPooledUnitBuffers {
+		a.unitPool = append(a.unitPool, buf[:0])
+	} else {
+		smallest := -1
+		smallestCap := c
+		for i, existing := range a.unitPool {
+			ec := cap(existing)
+			if (ec > largePooledUnitBytes) != isLarge {
+				continue
+			}
+			if ec < smallestCap {
+				smallest = i
+				smallestCap = ec
+			}
+		}
+		if smallest >= 0 {
+			a.unitPool[smallest] = buf[:0]
+		}
+	}
+	a.unitPoolMu.Unlock()
 }
 
 func (a *videoAssembler) push(packet rtpPacket, now int64) {
@@ -189,6 +244,7 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 			}
 			depacketizer = newSSRCDepacketizer(a.codec, a.decodeOrders, packet.ssrc, a.accept)
 			depacketizer.takeUnit = a.takeUnitBuffer
+			depacketizer.knownParameterSets = a.currentParameterSets
 			a.depacketizers[packet.ssrc] = depacketizer
 		}
 		a.lastSSRC = packet.ssrc
@@ -201,7 +257,9 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 	if a.pendingReset {
 		a.applyPendingReset()
 	}
-	a.flush(now)
+	if !a.deferFlush {
+		a.flush(now)
+	}
 }
 
 func (a *videoAssembler) forgetOldestSSRC() {
@@ -244,7 +302,9 @@ func (a *videoAssembler) tick(now int64) {
 			pendingGap = true
 		}
 	}
-	defer a.flush(now)
+	if !a.deferFlush {
+		defer a.flush(now)
+	}
 	if !a.awaitingSync && a.decodeOrders && a.stalledSince != 0 && now-a.stalledSince >= int64(decodeOrderWait) {
 		a.lose()
 	}
@@ -296,7 +356,9 @@ func (a *videoAssembler) flush(now int64) {
 		if output.format == nil && output.due > now {
 			break
 		}
-		if output.format != nil {
+		if a.deliverOut != nil {
+			a.deliverOut(output)
+		} else if output.format != nil {
 			a.sink.VideoFormat(*output.format)
 		} else {
 			a.sink.VideoAccessUnit(output.unit)
@@ -307,6 +369,18 @@ func (a *videoAssembler) flush(now int64) {
 	if sent > 0 {
 		a.outbox = slices.Delete(a.outbox, 0, sent)
 	}
+}
+
+func (a *videoAssembler) hasPendingWork() bool {
+	if len(a.outbox) > 0 || len(a.held) > 0 || a.frameActive || a.wantsKeyframe() {
+		return true
+	}
+	for _, depacketizer := range a.depacketizers {
+		if len(depacketizer.held) > 0 || depacketizer.haveUnit {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *videoAssembler) nextDue() int64 {

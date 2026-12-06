@@ -126,22 +126,27 @@ final class ScreenRenderer {
             sampler chromaSampler [[sampler(1)]],
             constant YCbCrUniforms &params [[buffer(0)]]
         ) {
-            float2 dx = dfdx(in.textureCoordinate);
-            float2 dy = dfdy(in.textureCoordinate);
-            float2 lumaSize = float2(lumaTexture.get_width(), lumaTexture.get_height());
-            float2 chromaSize = float2(chromaTexture.get_width(), chromaTexture.get_height());
-            float footprint = max(length(dx * lumaSize), length(dy * lumaSize));
-            if (footprint > 1.25) {
+            if (params.flags.y != 0u) {
+                float2 dx = dfdx(in.textureCoordinate);
+                float2 dy = dfdy(in.textureCoordinate);
+                float2 lumaSize = float2(lumaTexture.get_width(), lumaTexture.get_height());
                 float2 ox = 0.25 * dx;
                 float2 oy = 0.25 * dy;
                 float2 luv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, lumaSize);
                 float2 luv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, lumaSize);
                 float2 luv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, lumaSize);
                 float2 luv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, lumaSize);
-                float2 cuv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, chromaSize);
-                float2 cuv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, chromaSize);
-                float2 cuv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, chromaSize);
-                float2 cuv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, chromaSize);
+                float2 cuv0 = luv0;
+                float2 cuv1 = luv1;
+                float2 cuv2 = luv2;
+                float2 cuv3 = luv3;
+                if (params.flags.z != 0u) {
+                    float2 chromaSize = float2(chromaTexture.get_width(), chromaTexture.get_height());
+                    cuv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, chromaSize);
+                    cuv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, chromaSize);
+                    cuv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, chromaSize);
+                    cuv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, chromaSize);
+                }
                 float2 chromaOffset = float2(params.col1.w, params.col2.w);
                 if (params.flags.x != 0u) {
                     float3 lin0 = ycbcrToLinearDisplayP3(lumaTexture.sample(lumaSampler, luv0).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset, params);
@@ -281,11 +286,11 @@ final class ScreenRenderer {
         let lumaTexture: MTLTexture
         let chromaReference: CVMetalTexture?
         let chromaTexture: MTLTexture?
-        let ycbcr: YCbCrUniforms?
+        var ycbcr: YCbCrUniforms?
         let isSubsampledChroma: Bool
     }
 
-    private struct ColorAttachments {
+    private nonisolated struct ColorAttachments: Equatable {
         var pixelFormat: OSType = 0
         var matrix: CFString?
         var transfer: CFString?
@@ -294,6 +299,7 @@ final class ScreenRenderer {
 
         static func == (lhs: ColorAttachments, rhs: ColorAttachments) -> Bool {
             lhs.pixelFormat == rhs.pixelFormat
+                && lhs.hasCustomColorAttachments == rhs.hasCustomColorAttachments
                 && cfEqual(lhs.matrix, rhs.matrix)
                 && cfEqual(lhs.transfer, rhs.transfer)
                 && cfEqual(lhs.primaries, rhs.primaries)
@@ -320,9 +326,14 @@ final class ScreenRenderer {
     private var isHDR = false
     private var colorSpaceName: CFString?
     private var colorSpaceBuffer: CVPixelBuffer?
-    private var cachedLayerColorAttachments: ColorAttachments?
+    private var cachedColorAttachments: ColorAttachments?
     private var cachedYCbCrAttachments: ColorAttachments?
     private var cachedYCbCrUniforms: YCbCrUniforms?
+    private var cachedYCbCrFormat: OSType = 0
+    private var lastColorConfigEpoch = -1
+    private var lastColorConfigFormat: OSType = 0
+    private var lastColorConfigWidth = 0
+    private var lastColorConfigHeight = 0
     private var didConfigureColorSpace = false
     private let linearSampler: MTLSamplerState
     private let nearestSampler: MTLSamplerState
@@ -348,7 +359,9 @@ final class ScreenRenderer {
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
         layer.isOpaque = true
-        #if os(macOS)
+        #if os(iOS)
+        layer.maximumDrawableCount = 3
+        #elseif os(macOS)
         layer.displaySyncEnabled = true
         #endif
 
@@ -435,18 +448,63 @@ final class ScreenRenderer {
         var pixelsPerImagePixel: CGFloat
         var pixelsPerCursorPixel: CGFloat
         var loupe: LoupeSpot?
+        var presentationEpoch: Int = 0
     }
 
     func render(
         _ frame: Frame, in layer: CAMetalLayer,
+        minimumPresentDuration: CFTimeInterval? = nil,
         presented: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?,
         failed: @escaping @Sendable () -> Void,
         onDrawableWait: ((_ milliseconds: Double) -> Void)? = nil
     ) -> Bool {
-        guard updateImageTextures(for: frame) else { return false }
+        let primaryBuffer = frame.pixelBuffer ?? frame.strips.first.flatMap { $0 }
+        var primaryAttachments: ColorAttachments?
+        var shouldConfigureLayer = false
+        var colorAttachmentsChanged = false
+        if let primaryBuffer {
+            let fmt = CVPixelBufferGetPixelFormatType(primaryBuffer)
+            let w = CVPixelBufferGetWidth(primaryBuffer)
+            let h = CVPixelBufferGetHeight(primaryBuffer)
+            let metadataChanged =
+                !didConfigureColorSpace
+                || frame.presentationEpoch != lastColorConfigEpoch
+                || fmt != lastColorConfigFormat
+                || w != lastColorConfigWidth
+                || h != lastColorConfigHeight
+            if metadataChanged || primaryBuffer !== colorSpaceBuffer {
+                let attachments = Self.readColorAttachments(primaryBuffer)
+                primaryAttachments = attachments
+                let matchesCached =
+                    !metadataChanged
+                    && !attachments.hasCustomColorAttachments
+                    && CVImageBufferGetColorSpace(primaryBuffer) == nil
+                    && cachedColorAttachments == attachments
+                if !matchesCached {
+                    shouldConfigureLayer = true
+                    colorAttachmentsChanged = metadataChanged || cachedColorAttachments != attachments
+                }
+            }
+        } else if !didConfigureColorSpace || colorSpaceBuffer != nil {
+            shouldConfigureLayer = true
+        }
+        guard updateImageTextures(
+            for: frame,
+            primaryAttachments: primaryAttachments,
+            refreshExistingUniforms: colorAttachmentsChanged
+        ) else { return false }
         let screenTexture = self.screenTexture
         let stripTextures = self.stripTextures
-        configure(layer, for: screenTexture?.buffer ?? stripTextures.first?.buffer)
+        if shouldConfigureLayer {
+            configure(
+                layer,
+                for: screenTexture?.buffer ?? stripTextures.first?.buffer,
+                epoch: frame.presentationEpoch,
+                attachments: primaryAttachments
+            )
+        } else if let primaryBuffer {
+            colorSpaceBuffer = primaryBuffer
+        }
         let pipelines = isHDR ? hdrPipelines : standardPipelines
         var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: CursorMaterial?)?
         if let cursor = frame.cursor, let cursorRect = frame.cursorRect, !frame.cursorShownBySystem || frame.loupe != nil {
@@ -485,6 +543,8 @@ final class ScreenRenderer {
         attachment.texture = nil
         guard let encoder = renderEncoder else { return false }
         let sampler = self.sampler(pixelsPerTexel: frame.pixelsPerImagePixel)
+        let drawableScaleX = CGFloat(drawable.texture.width) / frame.viewSize.width
+        let drawableScaleY = CGFloat(drawable.texture.height) / frame.viewSize.height
         var boundScreenMode = 0 // 0 = none, 1 = RGB, 2 = YCbCr
         var boundYCbCr: YCbCrUniforms?
         var boundChromaSubsampled: Bool?
@@ -495,6 +555,12 @@ final class ScreenRenderer {
         func drawImage(_ image: ImageTexture, rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
             setQuad(rect, textureRect: textureRect)
             if let chromaTexture = image.chromaTexture, var ycbcr = image.ycbcr {
+                let quadPixelWidth = max(rect.width * drawableScaleX, 1)
+                let quadPixelHeight = max(rect.height * drawableScaleY, 1)
+                let footprintX = CGFloat(abs(textureRect.z - textureRect.x)) * CGFloat(image.lumaTexture.width) / quadPixelWidth
+                let footprintY = CGFloat(abs(textureRect.w - textureRect.y)) * CGFloat(image.lumaTexture.height) / quadPixelHeight
+                ycbcr.flags.y = max(footprintX, footprintY) > 1.25 ? 1 : 0
+                ycbcr.flags.z = image.isSubsampledChroma ? 1 : 0
                 if boundScreenMode != 2 {
                     encoder.setRenderPipelineState(pipelines.screenYCbCr)
                     encoder.setFragmentSamplerState(sampler, index: 0)
@@ -624,7 +690,11 @@ final class ScreenRenderer {
             }
         }
         #endif
-        commandBuffer.present(drawable)
+        if let minimumPresentDuration, minimumPresentDuration > 0 {
+            commandBuffer.present(drawable, afterMinimumDuration: minimumPresentDuration)
+        } else {
+            commandBuffer.present(drawable)
+        }
         commandBuffer.commit()
         return true
     }
@@ -657,13 +727,29 @@ final class ScreenRenderer {
             || CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
     }
 
-    private func configure(_ layer: CAMetalLayer, for pixelBuffer: CVPixelBuffer?) {
+    private func configure(
+        _ layer: CAMetalLayer,
+        for pixelBuffer: CVPixelBuffer?,
+        epoch: Int,
+        attachments preloadedAttachments: ColorAttachments?
+    ) {
+        if let pixelBuffer {
+            lastColorConfigEpoch = epoch
+            lastColorConfigFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            lastColorConfigWidth = CVPixelBufferGetWidth(pixelBuffer)
+            lastColorConfigHeight = CVPixelBufferGetHeight(pixelBuffer)
+        } else {
+            lastColorConfigEpoch = epoch
+            lastColorConfigFormat = 0
+            lastColorConfigWidth = 0
+            lastColorConfigHeight = 0
+        }
         guard !didConfigureColorSpace || colorSpaceBuffer !== pixelBuffer else { return }
         let attachedColorSpace = pixelBuffer.flatMap { CVImageBufferGetColorSpace($0)?.takeUnretainedValue() }
-        let attachments = pixelBuffer.map(Self.readColorAttachments)
+        let attachments = preloadedAttachments ?? pixelBuffer.map(Self.readColorAttachments)
         if didConfigureColorSpace, attachedColorSpace == nil,
             let attachments, !attachments.hasCustomColorAttachments,
-            let cached = cachedLayerColorAttachments, !cached.hasCustomColorAttachments,
+            let cached = cachedColorAttachments, !cached.hasCustomColorAttachments,
             cached == attachments
         {
             colorSpaceBuffer = pixelBuffer
@@ -671,7 +757,12 @@ final class ScreenRenderer {
         }
         didConfigureColorSpace = true
         colorSpaceBuffer = pixelBuffer
-        cachedLayerColorAttachments = (attachedColorSpace == nil && attachments?.hasCustomColorAttachments == false) ? attachments : nil
+        cachedColorAttachments = (attachedColorSpace == nil && attachments?.hasCustomColorAttachments == false) ? attachments : nil
+        if pixelBuffer == nil {
+            cachedYCbCrAttachments = nil
+            cachedYCbCrUniforms = nil
+            cachedYCbCrFormat = 0
+        }
         let hdr = attachments.map(Self.isHDR) ?? false
         if hdr != isHDR {
             isHDR = hdr
@@ -700,11 +791,20 @@ final class ScreenRenderer {
         layer.colorspace = colorSpace
     }
 
-    private func updateImageTextures(for frame: Frame) -> Bool {
+    private func updateImageTextures(
+        for frame: Frame,
+        primaryAttachments: ColorAttachments?,
+        refreshExistingUniforms: Bool
+    ) -> Bool {
         if let pixelBuffer = frame.pixelBuffer {
             if screenTexture?.buffer !== pixelBuffer {
-                guard let texture = makeTexture(pixelBuffer) else { return false }
+                guard let texture = makeTexture(pixelBuffer, stripCount: 1, preloadedAttachments: primaryAttachments) else { return false }
                 screenTexture = texture
+            } else if refreshExistingUniforms,
+                screenTexture?.chromaTexture != nil,
+                let format = Self.biPlanarFormat(for: CVPixelBufferGetPixelFormatType(pixelBuffer))
+            {
+                screenTexture?.ycbcr = ycbcrUniforms(for: pixelBuffer, format: format, preloadedAttachments: primaryAttachments)
             }
             if !stripTextures.isEmpty { stripTextures.removeAll() }
             return true
@@ -718,18 +818,25 @@ final class ScreenRenderer {
         guard frame.stripHeight > 0, frame.canvasHeight > 0,
             frame.canvasHeight <= frame.stripHeight * frame.strips.count
         else { return false }
-        if stripTextures.count > frame.strips.count {
-            stripTextures.removeLast(stripTextures.count - frame.strips.count)
+        let stripCount = frame.strips.count
+        if stripTextures.count > stripCount {
+            stripTextures.removeLast(stripTextures.count - stripCount)
         }
         for (band, buffer) in frame.strips.enumerated() {
             guard let buffer else { return false }
+            let attachments = (band == 0 || refreshExistingUniforms) ? primaryAttachments : nil
             if band < stripTextures.count {
                 if stripTextures[band].buffer !== buffer {
-                    guard let texture = makeTexture(buffer) else { return false }
+                    guard let texture = makeTexture(buffer, stripCount: stripCount, preloadedAttachments: attachments) else { return false }
                     stripTextures[band] = texture
+                } else if refreshExistingUniforms,
+                    stripTextures[band].chromaTexture != nil,
+                    let format = Self.biPlanarFormat(for: CVPixelBufferGetPixelFormatType(buffer))
+                {
+                    stripTextures[band].ycbcr = ycbcrUniforms(for: buffer, format: format, preloadedAttachments: primaryAttachments)
                 }
             } else {
-                guard let texture = makeTexture(buffer) else { return false }
+                guard let texture = makeTexture(buffer, stripCount: stripCount, preloadedAttachments: attachments) else { return false }
                 stripTextures.append(texture)
             }
         }
@@ -860,14 +967,49 @@ final class ScreenRenderer {
         )
     }
 
-    private func makeTexture(_ pixelBuffer: CVPixelBuffer) -> ImageTexture? {
+    private func ycbcrUniforms(
+        for pixelBuffer: CVPixelBuffer,
+        format: BiPlanarFormat,
+        preloadedAttachments: ColorAttachments?
+    ) -> YCbCrUniforms {
+        let pixelFormatType = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        if let attachments = preloadedAttachments, attachments.pixelFormat == pixelFormatType {
+            if cachedYCbCrFormat == pixelFormatType, cachedYCbCrAttachments == attachments, let cached = cachedYCbCrUniforms {
+                return cached
+            }
+            let uniforms = Self.makeYCbCrUniforms(for: attachments, format: format)
+            cachedYCbCrAttachments = attachments
+            cachedYCbCrUniforms = uniforms
+            cachedYCbCrFormat = pixelFormatType
+            return uniforms
+        }
+        if cachedYCbCrFormat == pixelFormatType, let cached = cachedYCbCrUniforms {
+            return cached
+        }
+        let attachments = Self.readColorAttachments(pixelBuffer)
+        if cachedYCbCrFormat == pixelFormatType, cachedYCbCrAttachments == attachments, let cached = cachedYCbCrUniforms {
+            return cached
+        }
+        let uniforms = Self.makeYCbCrUniforms(for: attachments, format: format)
+        cachedYCbCrAttachments = attachments
+        cachedYCbCrUniforms = uniforms
+        cachedYCbCrFormat = pixelFormatType
+        return uniforms
+    }
+
+    private func makeTexture(
+        _ pixelBuffer: CVPixelBuffer,
+        stripCount: Int,
+        preloadedAttachments: ColorAttachments?
+    ) -> ImageTexture? {
         guard let textureCache else { return nil }
         let pixelFormatType = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         textureCacheCreates += 1
+        let flushThreshold = Self.textureCacheFlushInterval * max(1, stripCount)
         if pixelFormatType != lastTextureFormat || width != lastTextureWidth || height != lastTextureHeight
-            || textureCacheCreates >= Self.textureCacheFlushInterval
+            || textureCacheCreates >= flushThreshold
         {
             CVMetalTextureCacheFlush(textureCache, 0)
             textureCacheCreates = 0
@@ -891,15 +1033,7 @@ final class ScreenRenderer {
                 nil, textureCache, pixelBuffer, nil, format.chromaFormat, chromaWidth, chromaHeight, 1, &chromaRef
             )
             guard chromaStatus == kCVReturnSuccess, let chromaRef, let chromaTexture = CVMetalTextureGetTexture(chromaRef) else { return nil }
-            let attachments = Self.readColorAttachments(pixelBuffer)
-            let uniforms: YCbCrUniforms
-            if let cachedAttachments = cachedYCbCrAttachments, cachedAttachments == attachments, let cached = cachedYCbCrUniforms {
-                uniforms = cached
-            } else {
-                uniforms = Self.makeYCbCrUniforms(for: attachments, format: format)
-                cachedYCbCrAttachments = attachments
-                cachedYCbCrUniforms = uniforms
-            }
+            let uniforms = ycbcrUniforms(for: pixelBuffer, format: format, preloadedAttachments: preloadedAttachments)
             return ImageTexture(
                 buffer: pixelBuffer,
                 lumaReference: lumaRef,
@@ -988,7 +1122,6 @@ protocol RemoteScreen: AnyObject {
 
 final class ScreenPresenter {
     private static let backdropSampleSize: CGFloat = 19
-    private nonisolated static let immediateCommitHeadroom: CFTimeInterval = 0.0032
     #if os(macOS)
     private static let presentationProbeInterval = 60
     #endif
@@ -1007,6 +1140,13 @@ final class ScreenPresenter {
     private var commits = 0
     private var commitsSinceWake = 0
     private var lastCommitTime: CFTimeInterval = 0
+    private var lastVideoPresentTarget: CFTimeInterval = 0
+    private var lastVideoCommitTime: CFTimeInterval = 0
+    private var lastDrawableWaitSeconds: CFTimeInterval = 0
+    private var lastCommitWasVideo = false
+    private var lastPresentedGeneration: Int?
+    private var lastPresentedEpoch = 0
+    private nonisolated let lastPresentedVideoTimeBits = ManagedAtomic<UInt64>(0)
     #if os(macOS)
     private var drainedThrough = 0
     private var presentationDepth = 1
@@ -1021,12 +1161,12 @@ final class ScreenPresenter {
     private var cursorOverDarkBackdrop: Bool?
     #if os(iOS)
     private var lastBackdropSampleTime: CFTimeInterval = 0
-    private var lastBackdropSamplePosition = CGPoint.zero
+    private var lastBackdropCursorTime: CFTimeInterval = 0
+    private var lastBackdropCursorPosition = CGPoint.zero
     #endif
     private nonisolated let displayLinkRunning = ManagedAtomic<Bool>(false)
     private nonisolated let wakePending = ManagedAtomic<Bool>(false)
     private nonisolated let pausedForOcclusion = ManagedAtomic<Bool>(false)
-    private nonisolated let armedTargetBits = ManagedAtomic<UInt64>(0)
 
     init(screen: any RemoteScreen, controller: SessionController, layer: CAMetalLayer) {
         self.screen = screen
@@ -1041,7 +1181,6 @@ final class ScreenPresenter {
         let displayLinkRunning = self.displayLinkRunning
         let wakePending = self.wakePending
         let pausedForOcclusion = self.pausedForOcclusion
-        let armedTargetBits = self.armedTargetBits
         pipeline.setWakeHandler { [weak self] in
             guard !displayLinkRunning.load(ordering: .sequentiallyConsistent),
                 !pausedForOcclusion.load(ordering: .acquiring)
@@ -1049,27 +1188,14 @@ final class ScreenPresenter {
             guard wakePending.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
             DispatchQueue.main.async { self?.contentChanged() }
         }
-        pipeline.setFrameArrivalHandler { [weak self] earliestDue, now in
-            guard displayLinkRunning.load(ordering: .acquiring),
-                !pausedForOcclusion.load(ordering: .acquiring)
-            else { return }
-            let bits = armedTargetBits.load(ordering: .acquiring)
-            guard bits != 0 else { return }
-            let target = CFTimeInterval(bitPattern: bits)
-            guard earliestDue <= target, now < target - ScreenPresenter.immediateCommitHeadroom else { return }
-            guard armedTargetBits.compareExchange(expected: bits, desired: 0, ordering: .acquiringAndReleasing).exchanged else { return }
-            DispatchQueue.main.async { self?.tryImmediateRender(target: target) }
-        }
     }
 
     deinit {
         MainActor.assumeIsolated {
             displayLink?.invalidate()
             displayLinkRunning.store(false, ordering: .releasing)
-            armedTargetBits.store(0, ordering: .releasing)
             presentationTimer?.cancel()
             pipeline.setWakeHandler(nil)
-            pipeline.setFrameArrivalHandler(nil)
         }
     }
 
@@ -1081,16 +1207,25 @@ final class ScreenPresenter {
         displayLinkRunning.store(true, ordering: .releasing)
         commitsSinceWake = 0
         refreshRate = 0
+        lastVideoPresentTarget = 0
+        lastVideoCommitTime = 0
+        lastDrawableWaitSeconds = 0
+        lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+        lastCommitWasVideo = false
     }
 
     func stop() {
-        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.invalidate()
         displayLink = nil
         displayLinkRunning.store(false, ordering: .releasing)
         presentationTimerGeneration &+= 1
         presentationTimer?.cancel()
         presentationTimer = nil
+        lastVideoPresentTarget = 0
+        lastVideoCommitTime = 0
+        lastDrawableWaitSeconds = 0
+        lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+        lastCommitWasVideo = false
     }
 
     func setRefreshRate(_ rate: Int) {
@@ -1103,12 +1238,16 @@ final class ScreenPresenter {
     }
 
     func pause() {
-        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.isPaused = true
         presentationTimerGeneration &+= 1
         presentationTimer?.schedule(deadline: .distantFuture)
         pausedForOcclusion.store(true, ordering: .releasing)
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
+        lastVideoPresentTarget = 0
+        lastVideoCommitTime = 0
+        lastDrawableWaitSeconds = 0
+        lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+        lastCommitWasVideo = false
     }
 
     func setNeedsRender() {
@@ -1121,7 +1260,6 @@ final class ScreenPresenter {
     }
 
     fileprivate func tick() {
-        armedTargetBits.store(0, ordering: .releasing)
         presentationTimerGeneration &+= 1
         renderedThisFrame = false
         guard !screen.isOccluded else {
@@ -1141,38 +1279,97 @@ final class ScreenPresenter {
             let duration = interval > 0 ? interval : displayLink.duration
             if duration > 0 && duration <= 0.010 {
                 presentationTimer?.schedule(deadline: .distantFuture)
-                if pipeline.hasDueFrame(through: target) || needsRender {
-                    let snapshot = pipeline.consume(through: target, now: CACurrentMediaTime())
-                    if let snapshot {
-                        lastSnapshot = snapshot
+                let now = CACurrentMediaTime()
+                if lastVideoPresentTarget > 0, target - lastVideoPresentTarget > 0.1 {
+                    lastVideoPresentTarget = 0
+                    lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+                    lastCommitWasVideo = false
+                }
+                let sourceInterval = pipeline.sourceFrameInterval
+                let cadenceStep: CFTimeInterval =
+                    (sourceInterval >= 0.012 && sourceInterval <= 0.022) ? (2 * duration) : duration
+                let isParityTick =
+                    lastVideoPresentTarget == 0
+                    || (target - lastVideoPresentTarget) >= cadenceStep - duration * 0.40
+
+                if !isParityTick {
+                    // Off-parity vsync: never advance a new video frame; only redraw cursor/overlay changes.
+                    let overlaySnapshot = pipeline.consumeOverlayOnly()
+                    if let overlaySnapshot {
+                        lastSnapshot = overlaySnapshot
                     }
-                    guard snapshot != nil || needsRender else {
+                    if lastSnapshot != nil, overlaySnapshot != nil || needsRender {
+                        idleFrames = 0
+                        renderedThisFrame = true
+                        needsRender = !render()
+                    } else if pipeline.hasPendingWork {
+                        idleFrames = 0
+                    } else {
                         idleFrames += 1
                         if idleFrames >= idleThreshold {
                             pauseIfIdle()
-                        } else {
-                            armedTargetBits.store(target.bitPattern, ordering: .releasing)
                         }
-                        return
                     }
-                    idleFrames = 0
-                    renderedThisFrame = true
-                    needsRender = !render()
                     return
                 }
-                if pipeline.hasPendingWork {
-                    idleFrames = 0
-                    armedTargetBits.store(target.bitPattern, ordering: .releasing)
-                } else {
-                    idleFrames += 1
-                    if idleFrames >= idleThreshold {
-                        pauseIfIdle()
+
+                // Parity vsync: Pull-In Hysteresis Window (+0.45 * linkDuration ≈ +3.75ms on 120Hz).
+                let pullInTarget = target + duration * 0.45
+                let snapshot = pipeline.consume(through: pullInTarget, now: now)
+                if let snapshot {
+                    lastSnapshot = snapshot
+                }
+                guard snapshot != nil || needsRender else {
+                    // No video frame ready on this parity tick: stay idle so next arrival adopts the new parity.
+                    if pipeline.hasPendingWork {
+                        idleFrames = 0
                     } else {
-                        armedTargetBits.store(target.bitPattern, ordering: .releasing)
+                        idleFrames += 1
+                        if idleFrames >= idleThreshold {
+                            pauseIfIdle()
+                        }
                     }
+                    return
+                }
+                let currentSnapshot = snapshot ?? lastSnapshot
+                let isNewVideoFrame: Bool
+                if let gen = currentSnapshot?.pictureGeneration, let epoch = currentSnapshot?.presentationEpoch {
+                    isNewVideoFrame = gen != lastPresentedGeneration || epoch != lastPresentedEpoch
+                } else {
+                    isNewVideoFrame = false
+                }
+                idleFrames = 0
+                renderedThisFrame = true
+                #if os(iOS)
+                let lastPresentedVideoTime = CFTimeInterval(bitPattern: lastPresentedVideoTimeBits.load(ordering: .relaxed))
+                let recentVideoTime = max(lastPresentedVideoTime, lastVideoCommitTime)
+                let minDuration: CFTimeInterval?
+                if isNewVideoFrame,
+                    lastCommitWasVideo,
+                    cadenceStep >= duration * 1.5,
+                    lastVideoPresentTarget > 0,
+                    recentVideoTime > 0,
+                    now - recentVideoTime < 0.06,
+                    lastDrawableWaitSeconds < 0.003
+                {
+                    minDuration = cadenceStep - duration * 0.35
+                } else {
+                    minDuration = nil
+                }
+                #else
+                let minDuration: CFTimeInterval? = nil
+                #endif
+                let didRender = render(minimumPresentDuration: minDuration)
+                needsRender = !didRender
+                if didRender && isNewVideoFrame {
+                    lastVideoPresentTarget = target
                 }
                 return
             }
+            lastVideoPresentTarget = 0
+            lastVideoCommitTime = 0
+            lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+            lastCommitWasVideo = false
             let immediateCutoff = displayLink.timestamp + min(duration * 0.35, 0.004)
             if pipeline.hasDueFrame(through: immediateCutoff) || needsRender {
                 presentationTimer?.schedule(deadline: .distantFuture)
@@ -1184,8 +1381,6 @@ final class ScreenPresenter {
                     idleFrames += 1
                     if idleFrames >= idleThreshold {
                         pauseIfIdle()
-                    } else {
-                        armedTargetBits.store(target.bitPattern, ordering: .releasing)
                     }
                     return
                 }
@@ -1199,7 +1394,6 @@ final class ScreenPresenter {
             if let nextDue, nextDue > target {
                 presentationTimer?.schedule(deadline: .distantFuture)
                 idleFrames = 0
-                armedTargetBits.store(target.bitPattern, ordering: .releasing)
                 return
             }
 
@@ -1226,7 +1420,6 @@ final class ScreenPresenter {
                 delay = max(midpoint - now, 0)
             }
             timer.schedule(deadline: .now() + delay, leeway: .microseconds(100))
-            armedTargetBits.store(target.bitPattern, ordering: .releasing)
             return
         }
         let now = CACurrentMediaTime()
@@ -1254,7 +1447,6 @@ final class ScreenPresenter {
         #if os(macOS)
         if drainsNext {
             drainsNext = false
-            armedTargetBits.store(0, ordering: .releasing)
             return
         }
         #endif
@@ -1267,47 +1459,21 @@ final class ScreenPresenter {
             if idleFrames >= idleThreshold { pauseIfIdle() }
             return
         }
-        armedTargetBits.store(0, ordering: .releasing)
-        idleFrames = 0
-        renderedThisFrame = true
-        needsRender = !render()
-    }
-
-    @MainActor
-    private func tryImmediateRender(target: CFTimeInterval) {
-        guard !renderedThisFrame, !screen.isOccluded, let displayLink, !displayLink.isPaused else { return }
-        let now = CACurrentMediaTime()
-        guard now < target - Self.immediateCommitHeadroom else { return }
-        let interval = displayLink.targetTimestamp - displayLink.timestamp
-        let linkDuration = interval > 0 ? interval : displayLink.duration
-        if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.45 {
-            return
-        }
-        guard pipeline.hasDueFrame(through: target) else { return }
-        #if os(macOS)
-        if drainsNext {
-            drainsNext = false
-            presentationTimerGeneration &+= 1
-            presentationTimer?.schedule(deadline: .distantFuture)
-            renderedThisFrame = true
-            return
-        }
-        #endif
-        guard let snapshot = pipeline.consume(through: target, now: now) else { return }
-        presentationTimerGeneration &+= 1
-        presentationTimer?.schedule(deadline: .distantFuture)
-        lastSnapshot = snapshot
         idleFrames = 0
         renderedThisFrame = true
         needsRender = !render()
     }
 
     private func pauseIfIdle() {
-        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.isPaused = true
         presentationTimerGeneration &+= 1
         presentationTimer?.schedule(deadline: .distantFuture)
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
+        lastVideoPresentTarget = 0
+        lastVideoCommitTime = 0
+        lastDrawableWaitSeconds = 0
+        lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
+        lastCommitWasVideo = false
         if pipeline.hasPendingWork {
             wake()
         }
@@ -1321,6 +1487,7 @@ final class ScreenPresenter {
         {
             wake()
         }
+        guard !pipeline.isSchedulingPresentation else { return }
         guard !renderedThisFrame, !screen.isOccluded else { return }
         let now = CACurrentMediaTime()
         let linkDuration: CFTimeInterval
@@ -1333,16 +1500,13 @@ final class ScreenPresenter {
         if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.75 {
             return
         }
-        let cutoff = pipeline.isSchedulingPresentation ? now + 0.002 : now
-        guard !pipeline.isSchedulingPresentation || pipeline.hasDueFrame(through: cutoff) else { return }
         #if os(macOS)
         if drainsNext {
             drainsNext = false
             return
         }
         #endif
-        armedTargetBits.store(0, ordering: .releasing)
-        guard let snapshot = pipeline.consume(through: cutoff, now: now) else { return }
+        guard let snapshot = pipeline.consume(through: now, now: now) else { return }
         presentationTimerGeneration &+= 1
         presentationTimer?.schedule(deadline: .distantFuture)
         lastSnapshot = snapshot
@@ -1408,7 +1572,7 @@ final class ScreenPresenter {
     }
     #endif
 
-    private func render() -> Bool {
+    private func render(minimumPresentDuration: CFTimeInterval? = nil) -> Bool {
         #if os(macOS)
         if drainsNext {
             drainsNext = false
@@ -1455,17 +1619,26 @@ final class ScreenPresenter {
         // -[_UILumaTrackingBackdropView backdropLayer:didChangeLuma:] 0x184b9654c..0x184b966c8; QuartzCore 1223.10.19,
         // UUID 2F6224C2-91DC-30A3-A132-806F887DD1D8, CA::OGL::MetalContext::calculate_average_luma block
         // 0x18460876c..0x1846087b8).
-        if let cursor, cursor.shape.material != nil, !cursor.shownBySystem || loupe != nil {
+        if !controller.isPointerLocked,
+            snapshot.cursorVisible,
+            let cursor, cursor.shape.material != nil,
+            !cursor.shownBySystem || loupe != nil
+        {
             let now = CACurrentMediaTime()
-            let shouldSample =
-                cursorOverDarkBackdrop == nil
-                || now - lastBackdropSampleTime >= 0.10
-                || hypot(cursorPosition.x - lastBackdropSamplePosition.x, cursorPosition.y - lastBackdropSamplePosition.y) > 4
+            let moveDistance = hypot(
+                cursorPosition.x - lastBackdropCursorPosition.x,
+                cursorPosition.y - lastBackdropCursorPosition.y
+            )
+            let moveInterval = lastBackdropCursorTime > 0 ? max(now - lastBackdropCursorTime, 0.001) : 1.0
+            let isMovingRapidly =
+                lastBackdropCursorTime > 0 && (moveDistance > 3.0 || (moveDistance / moveInterval) > 120.0)
+            lastBackdropCursorPosition = cursorPosition
+            lastBackdropCursorTime = now
+            let shouldSample = !isMovingRapidly && (cursorOverDarkBackdrop == nil || now - lastBackdropSampleTime >= 0.50)
             if shouldSample,
                 let brightness = Self.brightness(of: snapshot, around: cursorPosition, radius: Self.backdropSampleSize / 2 / scale)
             {
                 lastBackdropSampleTime = now
-                lastBackdropSamplePosition = cursorPosition
                 if brightness >= 0.55 {
                     cursorOverDarkBackdrop = false
                 } else if brightness <= 0.45 {
@@ -1478,6 +1651,7 @@ final class ScreenPresenter {
         #endif
         let committed = CACurrentMediaTime()
         let commit = commits &+ 1
+        let isNewVideo = generation != nil && (generation != lastPresentedGeneration || epoch != lastPresentedEpoch)
         let wantsTelemetry = run != nil && generation != nil
         #if os(macOS)
         let commitTimestamp = displayLink?.timestamp ?? committed
@@ -1486,26 +1660,61 @@ final class ScreenPresenter {
         let wantsDepthProbe =
             excessDepth > 0 || lowerDepthStreak > 0 || drained || commitsSinceWake < 4 || shortCommitInterval
             || (commit % Self.presentationProbeInterval == 0)
+        let wantsPresentedTime = false
         #else
         let wantsDepthProbe = false
+        let wantsPresentedTime = isNewVideo && pipeline.isSchedulingPresentation
         #endif
         let presentedHandler: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?
-        if wantsTelemetry || wantsDepthProbe {
-            presentedHandler = { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
-                DispatchQueue.main.async {
-                    var time = time
+        if wantsTelemetry || wantsDepthProbe || wantsPresentedTime {
+            #if os(macOS)
+            if wantsDepthProbe {
+                presentedHandler = { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
                     if composited {
-                        guard let link = self?.displayLink, link.duration > 0 else { return }
-                        time = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
+                        DispatchQueue.main.async {
+                            guard let link = self?.displayLink, link.duration > 0 else { return }
+                            let adjusted = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
+                            self?.drawablePresented(
+                                commit, committed: committed, commitTimestamp: commitTimestamp, commitDuration: commitDuration, at: adjusted)
+                            guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
+                            debugInfo.picturePresented(generation, at: adjusted, run: run)
+                        }
+                    } else {
+                        if let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) {
+                            debugInfo.picturePresented(generation, at: time, run: run)
+                        }
+                        DispatchQueue.main.async {
+                            self?.drawablePresented(
+                                commit, committed: committed, commitTimestamp: commitTimestamp, commitDuration: commitDuration, at: time)
+                        }
                     }
-                    #if os(macOS)
-                    self?.drawablePresented(
-                        commit, committed: committed, commitTimestamp: commitTimestamp, commitDuration: commitDuration, at: time)
-                    #endif
-                    guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
+                }
+            } else {
+                presentedHandler = { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
+                    if composited {
+                        DispatchQueue.main.async {
+                            guard let link = self?.displayLink, link.duration > 0 else { return }
+                            let adjusted = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
+                            guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
+                            debugInfo.picturePresented(generation, at: adjusted, run: run)
+                        }
+                    } else if let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) {
+                        debugInfo.picturePresented(generation, at: time, run: run)
+                    }
+                }
+            }
+            #else
+            let lastPresentedVideoTimeBits = self.lastPresentedVideoTimeBits
+            presentedHandler = { [pipeline, debugInfo = controller.debugInfo] time, _ in
+                guard pipeline.isCurrentPresentation(epoch: epoch) else { return }
+                if isNewVideo {
+                    lastPresentedVideoTimeBits.store(time.bitPattern, ordering: .relaxed)
+                }
+                if let generation, let run {
                     debugInfo.picturePresented(generation, at: time, run: run)
                 }
             }
+            #endif
         } else {
             presentedHandler = nil
         }
@@ -1524,9 +1733,11 @@ final class ScreenPresenter {
                 viewSize: viewSize,
                 pixelsPerImagePixel: scale * layer.contentsScale,
                 pixelsPerCursorPixel: cursorScale * layer.contentsScale,
-                loupe: loupe
+                loupe: loupe,
+                presentationEpoch: epoch
             ),
             in: layer,
+            minimumPresentDuration: minimumPresentDuration,
             presented: presentedHandler,
             failed: { [weak self, pipeline] in
                 DispatchQueue.main.async {
@@ -1534,14 +1745,21 @@ final class ScreenPresenter {
                     self.setNeedsRender()
                 }
             },
-            onDrawableWait: { [pipeline] milliseconds in
+            onDrawableWait: { [weak self, pipeline] milliseconds in
                 pipeline.recordDrawableWait(milliseconds: milliseconds)
+                self?.lastDrawableWaitSeconds = milliseconds / 1000.0
             }
         )
         if rendered {
             commits = commit
             commitsSinceWake &+= 1
             lastCommitTime = committed
+            lastCommitWasVideo = isNewVideo
+            if isNewVideo {
+                lastVideoCommitTime = committed
+                lastPresentedGeneration = generation
+                lastPresentedEpoch = epoch
+            }
         }
         return rendered
     }

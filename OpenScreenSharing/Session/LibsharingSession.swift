@@ -305,6 +305,9 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.pixelFormats = network.chroma.pixelFormats(available: capabilities.pixelFormats)
         if network.chroma == .yuv444 && capabilities.supportsFullChroma {
             options.supportedCodecs = LibsharingDecoderCodecHEVC
+        } else if network.isLocalGaming && capabilities.supportsHEVC {
+            options.supportedCodecs =
+                LibsharingDecoderCodecHEVC | (capabilities.supportsH264 ? LibsharingDecoderCodecH264 : 0)
         }
         lock.lock()
         options.audio = receivesAudio

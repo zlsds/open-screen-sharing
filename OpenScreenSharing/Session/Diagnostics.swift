@@ -44,6 +44,8 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var jitterHoldMs: Double? = nil
     var drawableWaitMs: Double? = nil
     var droppedFrames: Int? = nil
+    var judderCount: Int? = nil
+    var cadenceHitPercent: Double? = nil
 }
 
 nonisolated struct DiagnosticSnapshot: Codable, Sendable {
@@ -318,6 +320,12 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let droppedFrames = session.droppedFrames {
                     parts.append("dropped=\(droppedFrames)")
                 }
+                if let judderCount = session.judderCount {
+                    parts.append("judder=\(judderCount)")
+                }
+                if let cadenceHitPercent = session.cadenceHitPercent {
+                    parts.append(String(format: "cadence=%.1f%%", cadenceHitPercent))
+                }
                 parts.append("updated=\(formatter.string(from: session.updatedAt))")
                 lines.append(parts.joined(separator: " "))
             }
@@ -481,7 +489,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             owrdMs: Self.finite(metrics.owrdMs),
             jitterHoldMs: Self.finite(metrics.jitterHoldMs),
             drawableWaitMs: Self.finite(metrics.drawableWaitMs),
-            droppedFrames: metrics.droppedFrames
+            droppedFrames: metrics.droppedFrames,
+            judderCount: metrics.judderCount,
+            cadenceHitPercent: Self.finite(metrics.cadenceHitPercent)
         )
         state.withLock { state in
             state.sessions[sanitized.sessionID] = sanitized

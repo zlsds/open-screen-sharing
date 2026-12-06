@@ -245,6 +245,71 @@ func TestResolveDialHostPreservesHostnameOnSystemDNSAndFallsBackToMagicDNS(t *te
 	}
 }
 
+func TestResolveDialHostRejectsSurgeFakeIPAndFallsBackToMagicDNS(t *testing.T) {
+	origLookup := lookupHost
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		lookupHost = origLookup
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+	})
+
+	wantReal := netip.MustParseAddr("100.64.0.42")
+	magicServer := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		if q.Type == dnsmessage.TypeA && strings.HasSuffix(strings.ToLower(q.Name.String()), ".tailnet.ts.net.") {
+			return []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AResource{A: wantReal.As4()},
+			}}
+		}
+		return nil
+	})
+	quad100DNSAddr = magicServer
+	quad100IPv6DNSAddr = magicServer
+
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		switch host {
+		case "fake18.tailnet.ts.net":
+			return []string{"198.18.0.12"}, nil
+		case "fake19.tailnet.ts.net":
+			return []string{"198.19.255.254"}, nil
+		case "fakemapped.tailnet.ts.net":
+			return []string{"::ffff:198.18.1.9"}, nil
+		case "mixedv4v6.tailnet.ts.net":
+			return []string{"198.18.0.12", "fd7a:115c:a1e0::42"}, nil
+		case "mixedv6v4.tailnet.ts.net":
+			return []string{"fd7a:115c:a1e0::42", "198.18.0.12"}, nil
+		case "mixedmapped.tailnet.ts.net":
+			return []string{"fd7a:115c:a1e0::42", "::ffff:198.18.0.99"}, nil
+		case "real.tailnet.ts.net":
+			return []string{"100.64.0.99", "fd7a:115c:a1e0::42"}, nil
+		default:
+			return []string{"198.18.0.55"}, nil
+		}
+	}
+
+	for _, host := range []string{
+		"fake18.tailnet.ts.net",
+		"fake19.tailnet.ts.net",
+		"fakemapped.tailnet.ts.net",
+		"mixedv4v6.tailnet.ts.net",
+		"mixedv6v4.tailnet.ts.net",
+		"mixedmapped.tailnet.ts.net",
+	} {
+		if got := resolveDialHost(context.Background(), host); got != wantReal.String() {
+			t.Fatalf("resolveDialHost(%q) = %q, want Quad100 IP %q (must reject Surge 198.18.0.0/15 Fake-IP)", host, got, wantReal.String())
+		}
+	}
+	if got := resolveDialHost(context.Background(), "real.tailnet.ts.net"); got != "real.tailnet.ts.net" {
+		t.Fatalf("resolveDialHost(real.tailnet.ts.net) = %q, want hostname preserved", got)
+	}
+}
+
 func startMockMagicDNS(t *testing.T, handler func(q dnsmessage.Question) []dnsmessage.Resource) string {
 	t.Helper()
 	return startMockMagicDNSWithRCode(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {

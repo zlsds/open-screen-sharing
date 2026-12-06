@@ -158,7 +158,8 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 	}
 	session.stream = media.NewStream(media.StreamConfig{
 		Offer: offer, Remote: remote, Local: local,
-		Sink: &mediaSink{Sink: sink, client: c, session: session},
+		Sink:   &mediaSink{Sink: sink, client: c, session: session},
+		Logger: c.logger,
 		Restart: func() bool {
 			c.access.Lock()
 			defer c.access.Unlock()

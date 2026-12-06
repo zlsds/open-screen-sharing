@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 
 nonisolated enum NetworkQuality: String, Codable, Sendable {
     case localNetwork
@@ -30,10 +31,42 @@ nonisolated enum ChromaSampling: Sendable {
 nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     static let bandwidthRangeMbps = 5...60
     static let defaultBandwidthMbps = 15
+    static let gamingMaximumBitrateMbps = 35
+    static let lanGamingModeDefaultsKey = "lowLatencyGamingMode"
+
+    static var isLowLatencyGamingModeEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: lanGamingModeDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: lanGamingModeDefaultsKey) }
+    }
 
     var quality: NetworkQuality = .localNetwork
     var internetHighDefinition = false
     var internetBandwidthMbps = defaultBandwidthMbps
+    var lowLatencyGamingMode = false
+
+    init(
+        quality: NetworkQuality = .localNetwork,
+        internetHighDefinition: Bool = false,
+        internetBandwidthMbps: Int = defaultBandwidthMbps,
+        lowLatencyGamingMode: Bool = false
+    ) {
+        self.quality = quality
+        self.internetHighDefinition = internetHighDefinition
+        self.internetBandwidthMbps = internetBandwidthMbps
+        self.lowLatencyGamingMode = lowLatencyGamingMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        quality = try container.decodeIfPresent(NetworkQuality.self, forKey: .quality) ?? .localNetwork
+        internetHighDefinition = try container.decodeIfPresent(Bool.self, forKey: .internetHighDefinition) ?? false
+        internetBandwidthMbps = try container.decodeIfPresent(Int.self, forKey: .internetBandwidthMbps) ?? Self.defaultBandwidthMbps
+        lowLatencyGamingMode = try container.decodeIfPresent(Bool.self, forKey: .lowLatencyGamingMode) ?? false
+    }
 
     static func defaultConfiguration(for kind: AddressKind) -> NetworkConfiguration {
         switch kind {
@@ -47,15 +80,23 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     func effectiveConfiguration(for address: ComputerAddress) -> Self {
-        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active(),
+        if quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active(),
             !subnets.contains(where: { $0.contains(target) })
-        else { return self }
-        return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
+        {
+            return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
+        }
+        var resolved = self
+        if resolved.quality == .localNetwork && Self.isLowLatencyGamingModeEnabled {
+            resolved.lowLatencyGamingMode = true
+        }
+        return resolved
     }
+
+    var isLocalGaming: Bool { quality == .localNetwork && lowLatencyGamingMode }
 
     var usesCoreDevice: Bool { quality == .internet && !internetHighDefinition }
 
-    var bands: Int { quality == .localNetwork ? 4 : 1 }
+    var bands: Int { quality == .localNetwork && !lowLatencyGamingMode ? 4 : 1 }
 
     var schedulesPresentation: Bool { true }
 
@@ -64,11 +105,15 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     var maximumBitrate: Int64 {
-        quality == .internet && internetHighDefinition ? Int64(bandwidthMbps) * 1_000_000 : 0
+        if isLocalGaming {
+            return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
+        }
+        return quality == .internet && internetHighDefinition ? Int64(bandwidthMbps) * 1_000_000 : 0
     }
 
     /// Mode 5 negotiated 4:2:0 (observed on iPad17,1, iPadOS 27.2 24B5099f).
-    var chroma: ChromaSampling { usesCoreDevice ? .yuv420 : .yuv444 }
+    /// Low-Latency Gaming Mode also selects 4:2:0 on Mode 7 (single-band, 35 Mbps cap) to cut packet rate and HOL stalls.
+    var chroma: ChromaSampling { (usesCoreDevice || isLocalGaming) ? .yuv420 : .yuv444 }
 }
 
 private nonisolated struct IPv4Subnet {

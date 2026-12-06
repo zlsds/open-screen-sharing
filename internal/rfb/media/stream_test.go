@@ -2,10 +2,13 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -243,6 +246,188 @@ func TestVideoAssemblerUnitBufferPool(t *testing.T) {
 	}
 	if len(assembler.unitPool) == 0 || len(assembler.unitPool) > maxPooledUnitBuffers {
 		t.Fatalf("unitPool len = %d, want 1..%d", len(assembler.unitPool), maxPooledUnitBuffers)
+	}
+}
+
+func TestVideoAssemblerUnitPoolBestFitPreservesSmallBuffers(t *testing.T) {
+	assembler := newVideoAssembler(CodecHEVC, 4, true, &poolCheckSink{}, &senderClock{}, func() {})
+	assembler.recycleUnitBuffer(make([]byte, 0, 4096))
+	assembler.recycleUnitBuffer(make([]byte, 0, 65536))
+	assembler.recycleUnitBuffer(make([]byte, 0, 16384))
+
+	// Requesting a 45 KB buffer must pick 65536 without discarding 4096 or 16384.
+	large := assembler.takeUnitBuffer(45000)
+	if cap(large) != 65536 {
+		t.Fatalf("large cap = %d, want 65536", cap(large))
+	}
+	if len(assembler.unitPool) != 2 {
+		t.Fatalf("unitPool len after taking large = %d, want 2 preserved smaller buffers", len(assembler.unitPool))
+	}
+
+	// Requesting a 4 KB buffer must pick 4096 (best fit), leaving 16384 intact.
+	small := assembler.takeUnitBuffer(4000)
+	if cap(small) != 4096 {
+		t.Fatalf("small cap = %d, want 4096", cap(small))
+	}
+	mid := assembler.takeUnitBuffer(12000)
+	if cap(mid) != 16384 {
+		t.Fatalf("mid cap = %d, want 16384", cap(mid))
+	}
+
+	// Requesting a buffer larger than everything in pool must NOT discard smaller pooled buffers.
+	assembler.recycleUnitBuffer(small)
+	huge := assembler.takeUnitBuffer(100000)
+	if cap(huge) < 100000 {
+		t.Fatalf("huge cap = %d, want >= 100000", cap(huge))
+	}
+	if len(assembler.unitPool) != 1 || cap(assembler.unitPool[0]) != 4096 {
+		t.Fatalf("smaller buffer was discarded on miss: pool len=%d", len(assembler.unitPool))
+	}
+}
+
+func TestDepacketizerGapTimerPreservesEarliestArrivalAcrossSecondGap(t *testing.T) {
+	var emitted []accessUnit
+	d := newSSRCDepacketizer(CodecHEVC, false, 1, func(unit accessUnit, damaged bool) {
+		emitted = append(emitted, unit)
+	})
+	pkt := func(seq uint16, ts uint32, marker bool) rtpPacket {
+		return rtpPacket{
+			marker:      marker,
+			payloadType: payloadTypeHEVC,
+			sequence:    seq,
+			timestamp:   ts,
+			ssrc:        1,
+			payload:     []byte{19 << 1, 1, byte(seq), 0x02},
+		}
+	}
+	ms := func(v int64) int64 { return v * int64(time.Millisecond) }
+
+	// Seq 10 delivered cleanly -> nextSequence = 11.
+	d.push(pkt(10, 1000, true), ms(0))
+	// Seq 11 missing; seq 12 arrives at 1ms -> gapSince = 1ms.
+	d.push(pkt(12, 1400, true), ms(1))
+	// Seq 13 also missing; seq 14 arrives at 2ms (held with arrival = 2ms).
+	d.push(pkt(14, 1800, true), ms(2))
+
+	// At 111ms, first gap (seq 11) expires: skipGap drains seq 12 and stops at missing seq 13.
+	// gapSince MUST reflect seq 14's arrival (2ms), NOT reset to 111ms!
+	d.giveUp(ms(111))
+	_, since, _, stalled := d.stalled()
+	if !stalled {
+		t.Fatal("expected depacketizer to remain stalled on second gap (seq 13)")
+	}
+	if since != ms(2) {
+		t.Fatalf("second gap since = %v, want %v (earliest remaining held arrival, not 111ms)", time.Duration(since), 2*time.Millisecond)
+	}
+	if len(emitted) != 2 {
+		t.Fatalf("emitted = %d, want 2 (seq 10 and seq 12)", len(emitted))
+	}
+}
+
+func TestDepacketizerReusesUnchangedParameterSetsWithoutCloning(t *testing.T) {
+	known := [][]byte{
+		{hevcNALVPS << 1, 1, 0xaa},
+		{hevcNALSPS << 1, 1, 0xbb},
+		{hevcNALPPS << 1, 1, 0xcc},
+	}
+	var lastUnit accessUnit
+	d := newSSRCDepacketizer(CodecHEVC, false, 1, func(unit accessUnit, damaged bool) {
+		if damaged {
+			t.Fatal("unexpected damaged unit")
+		}
+		lastUnit = unit
+	})
+	d.knownParameterSets = func() [][]byte { return known }
+
+	// Build an HEVC AP (aggregation packet, NAL type 48) with VPS + SPS + PPS + IDR.
+	var ap []byte
+	ap = append(ap, hevcNALAggregation<<1, 1)
+	appendItem := func(nal []byte) {
+		ap = binary.BigEndian.AppendUint16(ap, uint16(len(nal)))
+		ap = append(ap, nal...)
+	}
+	for _, ps := range known {
+		appendItem(ps)
+	}
+	appendItem([]byte{19 << 1, 1, 0xdd, 0x02})
+
+	d.push(rtpPacket{marker: true, payloadType: payloadTypeHEVC, sequence: 1, timestamp: 1000, ssrc: 1, payload: ap}, int64(time.Millisecond))
+	if len(lastUnit.parameterSets) != len(known) {
+		t.Fatalf("parameterSets len = %d, want %d", len(lastUnit.parameterSets), len(known))
+	}
+	// Identical parameter sets must reuse the existing backing slice directly without cloning.
+	if &lastUnit.parameterSets[0] != &known[0] {
+		t.Fatal("unchanged parameter sets were needlessly cloned")
+	}
+
+	// Mutating one byte in PPS must allocate fresh parameter sets.
+	changedAP := bytes.Clone(ap)
+	changedAP[len(changedAP)-8] ^= 0xff
+	d.push(rtpPacket{marker: true, payloadType: payloadTypeHEVC, sequence: 2, timestamp: 1400, ssrc: 1, payload: changedAP}, 2*int64(time.Millisecond))
+	if &lastUnit.parameterSets[0] == &known[0] {
+		t.Fatal("changed parameter sets incorrectly reused stale slice")
+	}
+}
+
+func TestStreamAsyncCoalescedLTRAcknowledgment(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	key := make([]byte, masterKeyLength)
+	key[0] = 41
+	receiver := newSRTCPReceiver(key)
+
+	s := NewStream(StreamConfig{Sink: streamTestSink{stopped: make(chan error, 1)}})
+	s.video = &leg{
+		conn:      conn,
+		localSSRC: 0x11223344,
+		sender:    newSRTCPSender(key),
+		sources:   make(map[uint32]*receptionStats),
+		heard:     true,
+	}
+
+	// Queue multiple LTR-ACKs before feedback() starts to verify coalescing to the latest order.
+	assembler := &videoAssembler{}
+	assembler.acknowledgment, assembler.acknowledgmentPending = 10, true
+	s.queueVideoAcknowledgment(s.video, assembler)
+	assembler.acknowledgment, assembler.acknowledgmentPending = 42, true
+	s.queueVideoAcknowledgment(s.video, assembler)
+
+	s.wg.Add(1)
+	go s.feedback()
+	defer s.Close()
+
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(time.Second)
+	var gotOrder uint32
+	found := false
+	for !found {
+		if err := server.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("did not receive async LTR-ACK: %v", err)
+		}
+		plain, err := receiver.unprotect(buf[:n])
+		if err != nil {
+			t.Fatalf("SRTCP unprotect failed: %v", err)
+		}
+		if len(plain) == 16 && plain[1] == rtcpApplication && binary.BigEndian.Uint32(plain[8:12]) == 5 {
+			gotOrder = binary.BigEndian.Uint32(plain[12:16])
+			found = true
+		}
+	}
+	if gotOrder != 42 {
+		t.Fatalf("coalesced LTR-ACK order = %d, want 42", gotOrder)
 	}
 }
 
@@ -801,6 +986,206 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 			t.Fatalf("KeyframeRequests = %d, want 1", got)
 		}
 	})
+}
+
+type asyncVideoSink struct {
+	Sink
+	units   chan VideoAccessUnit
+	stopped chan error
+}
+
+func (s asyncVideoSink) VideoFormat(VideoFormat)          {}
+func (s asyncVideoSink) VideoAccessUnit(u VideoAccessUnit) { s.units <- u }
+func (s asyncVideoSink) StreamStopped(err error)           { s.stopped <- err }
+
+func TestReceiveVideoIdleRequestKeyframeInstantWakeup(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	reader, ok := udpbatch.New(conn, maxDatagram, readBatchSize)
+	if !ok {
+		t.Skip("requires batched UDP reader")
+	}
+
+	master := [masterKeyLength]byte{53}
+	keys := deriveSessionKeys(master[:], 0)
+	offer := &Offer{}
+	offer.options.TilesPerFrame = 1
+	offer.options.ImmediatePlayout = true
+	sink := asyncVideoSink{
+		units:   make(chan VideoAccessUnit, 4),
+		stopped: make(chan error, 1),
+	}
+	s := NewStream(StreamConfig{Offer: offer, Sink: sink})
+	s.video = &leg{
+		conn:      conn,
+		reader:    reader,
+		localSSRC: 0x55556666,
+		srtp:      newSRTPReceiver(master[:]),
+		reports:   newSRTCPReceiver(master[:]),
+		sender:    newSRTCPSender(master[:]),
+		sources:   make(map[uint32]*receptionStats),
+	}
+	s.wg.Add(1)
+	go s.receiveVideo(s.video)
+	defer s.Close()
+
+	// Send a single complete HEVC IDR packet so receiveVideo initializes assembler,
+	// delivers the frame, flushes outbox, and transitions to idleReceiveTick (100ms).
+	payload := []byte{19 << 1, 1, 0xaa, 0x02}
+	pkt := make([]byte, 12+len(payload), 12+len(payload)+authTagLength)
+	pkt[0], pkt[1] = 0x80, 0x80|payloadTypeHEVC
+	binary.BigEndian.PutUint16(pkt[2:], 1)
+	binary.BigEndian.PutUint32(pkt[4:], 24000)
+	binary.BigEndian.PutUint32(pkt[8:], 1)
+	copy(pkt[12:], payload)
+	keys.xorKeyStream(1, 1, pkt[12:])
+	wire := append(pkt, keys.rtpTag(pkt, 0)...)
+	if _, err := server.WriteToUDPAddrPort(wire, conn.LocalAddr().(*net.UDPAddr).AddrPort()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sink.units:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial video frame")
+	}
+	// Let receiveVideo re-enter Read() armed with idleReceiveTick (100ms).
+	time.Sleep(10 * time.Millisecond)
+
+	start := time.Now()
+	s.RequestKeyframe()
+	buf := make([]byte, 2048)
+	if err := server.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.ReadFromUDP(buf); err != nil {
+		t.Fatalf("did not receive FIR after RequestKeyframe: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("idle RequestKeyframe wakeup took %v, want < 50ms (must wake immediately instead of waiting idleReceiveTick=%v)", elapsed, idleReceiveTick)
+	}
+}
+
+func TestDepacketizerAndUnitPoolNoKeyframeRSSRatchet(t *testing.T) {
+	t.Run("noteUnitSize caps targetCap at 256KB and keyframes with parameter sets do not raise it", func(t *testing.T) {
+		var emitted accessUnit
+		d := newSSRCDepacketizer(CodecHEVC, false, 1, func(unit accessUnit, damaged bool) {
+			if damaged {
+				t.Fatal("unexpected damaged unit")
+			}
+			emitted = unit
+		})
+		d.noteUnitSize(16 << 10)
+		if d.targetCap != 16<<10 {
+			t.Fatalf("targetCap = %d, want %d", d.targetCap, 16<<10)
+		}
+
+		// Feed a keyframe with parameter sets (haveParams == true) and a 600KB IDR NAL.
+		idrPayload := make([]byte, 600<<10)
+		idrPayload[0], idrPayload[1] = 19<<1, 1
+		sps := []byte{hevcNALSPS << 1, 1, 0xaa}
+		d.push(rtpPacket{marker: false, payloadType: payloadTypeHEVC, sequence: 1, timestamp: 1000, ssrc: 1, payload: sps}, int64(time.Millisecond))
+		d.push(rtpPacket{marker: true, payloadType: payloadTypeHEVC, sequence: 2, timestamp: 1000, ssrc: 1, payload: idrPayload}, int64(time.Millisecond))
+		if len(emitted.data) < 600<<10 {
+			t.Fatalf("keyframe data len = %d, want >= 600KB", len(emitted.data))
+		}
+		if d.targetCap != 16<<10 {
+			t.Fatalf("keyframe with parameter sets ratcheted targetCap to %d, want %d", d.targetCap, 16<<10)
+		}
+
+		// Even a huge non-parameter-set unit caps targetCap at maxPFrameTargetCap (256KB).
+		d.noteUnitSize(2 << 20)
+		if d.targetCap != maxPFrameTargetCap {
+			t.Fatalf("capped targetCap = %d, want %d", d.targetCap, maxPFrameTargetCap)
+		}
+	})
+
+	t.Run("recycleUnitBuffer caps large slots and never evicts small P-frame buffers", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 1, true, &poolCheckSink{}, &senderClock{}, func() {})
+		for range maxPooledUnitBuffers {
+			assembler.recycleUnitBuffer(make([]byte, 0, 32<<10))
+		}
+		// Recycling large keyframe buffers into a full P-frame pool must NOT evict small buffers.
+		for range 4 {
+			assembler.recycleUnitBuffer(make([]byte, 0, 1<<20))
+		}
+		for i, buf := range assembler.unitPool {
+			if cap(buf) > largePooledUnitBytes {
+				t.Fatalf("slot %d evicted small P-frame buffer for large %d-byte buffer", i, cap(buf))
+			}
+		}
+
+		// In an empty pool, retain at most maxLargePooledUnitBuffers (2) large buffers.
+		assembler2 := newVideoAssembler(CodecHEVC, 1, true, &poolCheckSink{}, &senderClock{}, func() {})
+		for range 6 {
+			assembler2.recycleUnitBuffer(make([]byte, 0, 1<<20))
+		}
+		if len(assembler2.unitPool) != maxLargePooledUnitBuffers {
+			t.Fatalf("large buffers retained = %d, want %d", len(assembler2.unitPool), maxLargePooledUnitBuffers)
+		}
+	})
+}
+
+type countWarnHandler struct {
+	warns atomic.Int64
+}
+
+func (h *countWarnHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		h.warns.Add(1)
+	}
+	return nil
+}
+func (h *countWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countWarnHandler) WithGroup(string) slog.Handler      { return h }
+
+type fakeOversizedReader struct {
+	dropped atomic.Uint64
+}
+
+func (r *fakeOversizedReader) Read() ([][]byte, error)  { return nil, nil }
+func (r *fakeOversizedReader) Release()                 {}
+func (r *fakeOversizedReader) DroppedOversized() uint64 { return r.dropped.Load() }
+
+func TestStreamOversizedDropRateLimitedWarning(t *testing.T) {
+	handler := &countWarnHandler{}
+	s := NewStream(StreamConfig{Logger: slog.New(handler)})
+	reader := &fakeOversizedReader{}
+	target := &leg{reader: reader}
+	t0 := time.Unix(100, 0)
+
+	s.checkOversizedDrops(target, "video", t0)
+	if got := handler.warns.Load(); got != 0 {
+		t.Fatalf("warns before any drop = %d, want 0", got)
+	}
+
+	reader.dropped.Store(1)
+	s.checkOversizedDrops(target, "video", t0)
+	if got := handler.warns.Load(); got != 1 {
+		t.Fatalf("warns after first drop = %d, want 1", got)
+	}
+
+	// Additional drops within 5s window are rate-limited.
+	reader.dropped.Store(5)
+	s.checkOversizedDrops(target, "video", t0.Add(4*time.Second))
+	if got := handler.warns.Load(); got != 1 {
+		t.Fatalf("warns within 5s window = %d, want 1", got)
+	}
+
+	// Once 5s passes, the accumulated drops are logged.
+	s.checkOversizedDrops(target, "video", t0.Add(oversizedDropWarnInterval))
+	if got := handler.warns.Load(); got != 2 {
+		t.Fatalf("warns after 5s window = %d, want 2", got)
+	}
 }
 
 func BenchmarkVideoAssemblerPooled(b *testing.B) {

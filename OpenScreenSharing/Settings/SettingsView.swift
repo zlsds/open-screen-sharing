@@ -13,6 +13,7 @@ struct SettingsView: View {
     private let settings = AppSettings.shared
     private let themes = CursorThemeStore.shared
     private let diagnosticsServer = DiagnosticsServer.shared
+    @AppStorage(NetworkConfiguration.lanGamingModeDefaultsKey) private var lowLatencyGamingMode = false
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var clipboardSetting: ClipboardAccess.Setting? = ClipboardAccess.shared.setting
@@ -73,6 +74,16 @@ struct SettingsView: View {
                             Label("Control & Cursor", systemImage: "slider.horizontal.3")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: $lowLatencyGamingMode) {
+                        Label("Low-Latency Gaming Mode", systemImage: "gamecontroller")
+                    }
+                } header: {
+                    Text("Local Network")
+                } footer: {
+                    Text("Uses single-band 4:2:0 video capped at 35 Mbps on local networks to reduce Wi-Fi jitter and frame latency. Reconnect to apply.")
                 }
 
                 #if os(iOS)

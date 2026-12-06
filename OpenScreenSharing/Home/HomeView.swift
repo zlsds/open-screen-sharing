@@ -50,9 +50,11 @@ struct HomeView: View {
     @State private var tabs = SessionTabs()
     #endif
     private let homeRequest = HomeRequest.shared
+    private let sessionActivity = SessionActivity.shared
 
     var body: some View {
-        layout
+        WithPerceptionTracking {
+            layout
             .overlay {
                 if let lookup = linkLookup {
                     ZStack {
@@ -125,6 +127,7 @@ struct HomeView: View {
                 watchConnections()
             }
             .onChangeCompat(of: activeSession == nil) { watchConnections() }
+            .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
             .onChangeCompat(of: selection) {
                 linkLookup?.task.cancel()
                 linkLookup = nil
@@ -147,39 +150,38 @@ struct HomeView: View {
                 case .connect(let route): connect(route)
                 }
             }
+        }
     }
 
     @ViewBuilder
     private var layout: some View {
         #if os(iOS)
-        WithPerceptionTracking {
-            if #available(iOS 18, *) {
-                TabView(selection: $selection) {
-                    Tab("Connections", systemImage: "desktopcomputer", value: HomeTab.connections) {
-                        NavigationStackCompat {
-                            computersView
-                        }
-                    }
-                    Tab("Settings", systemImage: "gearshape", value: HomeTab.settings) {
-                        NavigationStackCompat {
-                            SettingsView()
-                        }
-                    }
-                }
-                .tabViewStyle(.sidebarAdaptable)
-            } else {
-                TabView(selection: $selection) {
+        if #available(iOS 18, *) {
+            TabView(selection: $selection) {
+                Tab("Connections", systemImage: "desktopcomputer", value: HomeTab.connections) {
                     NavigationStackCompat {
                         computersView
                     }
-                    .tabItem { Label("Connections", systemImage: "desktopcomputer") }
-                    .tag(HomeTab.connections)
+                }
+                Tab("Settings", systemImage: "gearshape", value: HomeTab.settings) {
                     NavigationStackCompat {
                         SettingsView()
                     }
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-                    .tag(HomeTab.settings)
                 }
+            }
+            .tabViewStyle(.sidebarAdaptable)
+        } else {
+            TabView(selection: $selection) {
+                NavigationStackCompat {
+                    computersView
+                }
+                .tabItem { Label("Connections", systemImage: "desktopcomputer") }
+                .tag(HomeTab.connections)
+                NavigationStackCompat {
+                    SettingsView()
+                }
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(HomeTab.settings)
             }
         }
         #else
@@ -225,10 +227,10 @@ struct HomeView: View {
 
     private func watchConnections() {
         #if os(iOS)
-        let showsSession = activeSession != nil || !tabs.sessions.isEmpty
+        let showsSession = activeSession != nil || !tabs.sessions.isEmpty || sessionActivity.hasActiveSessions
         let isWindowActive = true
         #else
-        let showsSession = activeSession != nil
+        let showsSession = activeSession != nil || sessionActivity.hasActiveSessions
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
         setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)

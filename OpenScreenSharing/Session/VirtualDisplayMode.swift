@@ -14,7 +14,7 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
 
     static let minimumWindowPoints = CGSize(width: minimumLongSide * 0.75, height: minimumShortSide * 0.75)
 
-    static let resolutionScaleRange: ClosedRange<Double> = 1...2
+    static let resolutionScaleRange: ClosedRange<Double> = 0.75...2
     static let resolutionScaleStep = 0.25
     static let resolutionScales = Array(
         stride(from: resolutionScaleRange.lowerBound, through: resolutionScaleRange.upperBound, by: resolutionScaleStep))

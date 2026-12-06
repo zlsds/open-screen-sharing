@@ -280,15 +280,14 @@ func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, ar
 	} else {
 		window.record(sequence, elapsed)
 	}
+	f.received++
 	if !f.haveSample || f.sampleTimestamp-timestamp > 0x7ffffffe {
 		f.haveSample = true
 		f.sampleTimestamp = timestamp
 		f.sampleArrival = arrival
 		f.sampleReceived = f.received
-		milliseconds := uint32(uint64(elapsed.Milliseconds()))
-		f.delay.sample(timestamp, videoClockRate, milliseconds)
+		f.delay.sample(timestamp, videoClockRate, elapsed.Seconds()*1000.0)
 	}
-	f.received++
 }
 
 func (f *rateFeedback) restart() {

@@ -2,6 +2,7 @@ package media
 
 import (
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -35,11 +36,16 @@ const (
 	keyframeInterval    = 250 * time.Millisecond
 	maxKeyframeInterval = time.Second
 	receiveTick         = 10 * time.Millisecond
-	// The media negotiation supplies no maximum RTP/RTCP datagram size.
-	// Keep room for fragmented IP packets and paths with jumbo frames.
-	maxDatagram    = 65536
-	readBatchSize  = 64
-	audioBatchSize = 8
+	idleReceiveTick     = 100 * time.Millisecond
+	// RTP/RTCP video and audio datagrams fit well within a 4 KB cache-friendly slot
+	// (standard 1500 MTU + VLAN/VPN/tunnel overhead). With 128-packet batches, the
+	// contiguous recvmsg_x slab is 512 KB (16x smaller stride than 64 KB) and drains
+	// an entire 60 Mbps frame in one syscall without thrashing L1/DTLB.
+	maxDatagram               = 4096
+	readBatchSize             = 128
+	audioBatchSize            = 8
+	videoDeliveryQueueSize    = 64
+	oversizedDropWarnInterval = 5 * time.Second
 
 	drainQuiet   = 150 * time.Millisecond
 	drainMinimum = 250 * time.Millisecond
@@ -75,6 +81,7 @@ type StreamConfig struct {
 	Remote    netip.Addr
 	Local     netip.Addr
 	Sink      Sink
+	Logger    *slog.Logger
 	Restart   func() bool
 	RoundTrip func() (time.Duration, bool)
 }
@@ -100,6 +107,7 @@ type StreamStats struct {
 
 type Stream struct {
 	config StreamConfig
+	logger *slog.Logger
 
 	access       sync.Mutex
 	ports        *Ports
@@ -111,6 +119,8 @@ type Stream struct {
 	done         chan struct{}
 	wg           sync.WaitGroup
 	keyframe     chan struct{}
+	ltrCh        chan struct{}
+	pendingLTR   atomic.Uint64
 
 	rate                 rateFeedback
 	owrd                 atomic.Int64
@@ -140,18 +150,26 @@ type leg struct {
 	lastSSRC          uint32
 	lastSource        *receptionStats
 	clock             senderClock
-	lastHeardAt       time.Time
-	heard             bool
-	heardSenderReport bool
+	lastHeardAt        time.Time
+	heard              bool
+	heardSenderReport  bool
+	lastOversizedCount uint64
+	lastOversizedWarn  time.Time
 }
 
 func NewStream(config StreamConfig) *Stream {
 	config.Remote = config.Remote.Unmap()
 	config.Local = config.Local.Unmap()
+	logger := config.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Stream{
 		config:   config,
+		logger:   logger,
 		done:     make(chan struct{}),
 		keyframe: make(chan struct{}, 1),
+		ltrCh:    make(chan struct{}, 1),
 		rate:     newRateFeedback(time.Now()),
 	}
 }
@@ -173,7 +191,11 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 			s.owrd.Store(0)
 			s.awaitPacketsLocked()
 			s.answeredAt = time.Now()
+			video := s.video
 			s.access.Unlock()
+			if video != nil && video.conn != nil {
+				_ = video.conn.SetReadDeadline(time.Now())
+			}
 		case *ServerError:
 			err = message
 		}
@@ -341,6 +363,38 @@ func (s *Stream) RequestKeyframe() {
 	case s.keyframe <- struct{}{}:
 	default:
 	}
+	s.wakeVideoRead()
+}
+
+func (s *Stream) wakeVideoRead() {
+	s.access.Lock()
+	video := s.video
+	s.access.Unlock()
+	if video != nil && video.conn != nil {
+		_ = video.conn.SetReadDeadline(time.Now())
+	}
+}
+
+func (s *Stream) checkOversizedDrops(target *leg, legName string, now time.Time) {
+	if target.reader == nil {
+		return
+	}
+	dropped := target.reader.DroppedOversized()
+	if dropped <= target.lastOversizedCount {
+		return
+	}
+	if !target.lastOversizedWarn.IsZero() && now.Sub(target.lastOversizedWarn) < oversizedDropWarnInterval {
+		return
+	}
+	delta := dropped - target.lastOversizedCount
+	target.lastOversizedCount = dropped
+	target.lastOversizedWarn = now
+	s.logger.Warn("media: dropped oversized UDP datagrams",
+		"leg", legName,
+		"dropped", delta,
+		"total", dropped,
+		"maxDatagram", maxDatagram,
+	)
 }
 
 func (s *Stream) SetRoundTrip(rtt time.Duration) {
@@ -436,9 +490,14 @@ func (s *Stream) stop(cause error) {
 }
 
 // Keep an already scheduled earlier wakeup. Re-arm immediately when a frame
-// is due before it, or after it has expired.
-func updateReadDeadline(conn *net.UDPConn, current *time.Time, now time.Time, due int64) {
-	deadline := now.Add(receiveTick)
+// is due before it, or after it has expired. Use a relaxed idle tick when no
+// reassembly, reordering, or scheduled playout work is pending.
+func updateReadDeadline(conn *net.UDPConn, current *time.Time, now time.Time, due int64, active bool) {
+	tick := idleReceiveTick
+	if active {
+		tick = receiveTick
+	}
+	deadline := now.Add(tick)
 	if due != 0 && due < deadline.UnixNano() {
 		deadline = time.Unix(0, due)
 	}
@@ -462,31 +521,88 @@ func updateAudioReadDeadline(conn *net.UDPConn, current *time.Time, due time.Tim
 	}
 }
 
+type videoDeliveryItem struct {
+	format    *VideoFormat
+	unit      VideoAccessUnit
+	assembler *videoAssembler
+}
+
+func (s *Stream) deliverVideo(items <-chan videoDeliveryItem, done chan<- struct{}) {
+	defer close(done)
+	sink := s.config.Sink
+	for item := range items {
+		if s.isDone() || sink == nil {
+			if item.assembler != nil && item.unit.Data != nil {
+				item.assembler.recycleUnitBuffer(item.unit.Data)
+			}
+			continue
+		}
+		if item.format != nil {
+			sink.VideoFormat(*item.format)
+		} else {
+			sink.VideoAccessUnit(item.unit)
+			if item.assembler != nil {
+				item.assembler.recycleUnitBuffer(item.unit.Data)
+			}
+		}
+	}
+}
+
 func (s *Stream) receiveVideo(video *leg) {
 	defer s.wg.Done()
+	deliveryCh := make(chan videoDeliveryItem, videoDeliveryQueueSize)
+	deliveryDone := make(chan struct{})
+	go s.deliverVideo(deliveryCh, deliveryDone)
+	defer func() {
+		close(deliveryCh)
+		<-deliveryDone
+	}()
+
 	var assembler *videoAssembler
 	var appliedAnswer *Answer
 	var unitsAtAnswer uint64
 	var deadline time.Time
 	var due int64
+	pendingWork := true
 	var batch [readBatchSize]receivedRTP
+	onDeliver := func(output videoOutput) {
+		item := videoDeliveryItem{
+			format:    output.format,
+			unit:      output.unit,
+			assembler: assembler,
+		}
+		select {
+		case deliveryCh <- item:
+		case <-s.done:
+			if output.format == nil && assembler != nil {
+				assembler.recycleUnitBuffer(output.unit.Data)
+			}
+		}
+	}
 	now := time.Now()
 	for {
-		updateReadDeadline(video.conn, &deadline, now, due)
+		if len(s.keyframe) > 0 || s.latestAnswer.Load() != appliedAnswer {
+			updateReadDeadline(video.conn, &deadline, now, now.UnixNano(), true)
+		} else {
+			updateReadDeadline(video.conn, &deadline, now, due, pendingWork)
+		}
 		datagrams, err := video.reader.Read()
 		now = time.Now()
+		s.checkOversizedDrops(video, "video", now)
 		if err != nil {
 			if s.isDone() {
 				return
 			}
-			if isTransientUDPError(err) {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				deadline = time.Time{}
+			} else if isTransientUDPError(err) {
 				select {
 				case <-s.done:
 					return
 				case <-time.After(receiveTick):
 				}
 				now = time.Now()
-			} else if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(video, err) {
+			} else if !s.refused(video, err) {
 				s.stop(E.Cause(err, "media: read video leg"))
 				return
 			}
@@ -502,26 +618,35 @@ func (s *Stream) receiveVideo(video *leg) {
 		if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
 			s.requestKeyframe(video)
 		}
-		err = s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now)
-		video.reader.Release()
-		if err != nil {
+		if err := s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver); err != nil {
+			video.reader.Release()
 			s.stop(err)
 			return
 		}
 		if assembler != nil {
 			assembler.tick(now.UnixNano())
 			if assembler.err != nil {
+				video.reader.Release()
 				s.stop(assembler.err)
 				return
 			}
-			s.sendVideoAcknowledgment(video, assembler)
+			s.queueVideoAcknowledgment(video, assembler)
 			if assembler.wantsKeyframe() {
 				s.requestKeyframe(video)
 			}
-			due = assembler.nextDue()
 		}
-		if s.finishVideoCycle(video, assembler, appliedAnswer, unitsAtAnswer, now) {
+		stopped := s.finishVideoCycle(video, assembler, appliedAnswer, unitsAtAnswer, now)
+		video.reader.Release()
+		if stopped {
 			return
+		}
+		if assembler != nil {
+			assembler.flush(now.UnixNano())
+			due = assembler.nextDue()
+			pendingWork = assembler.hasPendingWork()
+		} else {
+			due = 0
+			pendingWork = true
 		}
 	}
 }
@@ -556,7 +681,14 @@ func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures
 		return
 	}
 	s.access.Lock()
-	defer s.access.Unlock()
+	s.recordRTPBatchLocked(target, packets, authFailures, now, video)
+	s.access.Unlock()
+}
+
+func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool) {
+	if len(packets) == 0 && authFailures == 0 {
+		return
+	}
 	s.stats.AuthFailures += authFailures
 	if len(packets) == 0 {
 		return
@@ -585,7 +717,7 @@ func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures
 	}
 }
 
-func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time) error {
+func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time, onDeliver func(videoOutput)) error {
 	for len(datagrams) > 0 {
 		if datagram := datagrams[0]; isRTCP(datagram) {
 			if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
@@ -607,13 +739,17 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 				if *assembler == nil {
 					continue
 				}
+				if onDeliver != nil {
+					(*assembler).deferFlush = true
+					(*assembler).deliverOut = onDeliver
+				}
 			}
 			(*assembler).push(received.packet, now.UnixNano())
 			if (*assembler).err != nil {
 				clear(packets)
 				return (*assembler).err
 			}
-			s.sendVideoAcknowledgment(video, *assembler)
+			s.queueVideoAcknowledgment(video, *assembler)
 		}
 		clear(packets)
 		datagrams = datagrams[count:]
@@ -621,10 +757,13 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 	return nil
 }
 
-func (s *Stream) sendVideoAcknowledgment(video *leg, assembler *videoAssembler) {
+func (s *Stream) queueVideoAcknowledgment(video *leg, assembler *videoAssembler) {
 	if order, pending := assembler.takeAcknowledgment(); pending {
-		s.receiveRTCP = appendReferenceAcknowledgment(s.receiveRTCP[:0], video.localSSRC, order)
-		s.send(video, s.receiveRTCP)
+		s.pendingLTR.Store(uint64(1)<<48 | uint64(video.localSSRC)<<16 | uint64(order))
+		select {
+		case s.ltrCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -692,17 +831,21 @@ func (s *Stream) applyVideoAnswer(assembler *videoAssembler, applied **Answer, u
 		return false
 	}
 	s.access.Lock()
-	defer s.access.Unlock()
 	if s.answer == nil || s.answer == *applied {
+		s.access.Unlock()
 		return false
 	}
-	*applied = s.answer
+	answer := s.answer
+	missed := assembler == nil && s.stats.VideoPackets > 0
+	s.access.Unlock()
+
+	*applied = answer
 	*unitsAtAnswer = 0
 	if assembler == nil {
-		return s.stats.VideoPackets > 0
+		return missed
 	}
-	if s.answer.SSRC != 0 {
-		assembler.expectAnswer(s.answer)
+	if answer.SSRC != 0 {
+		assembler.expectAnswer(answer)
 	}
 	*unitsAtAnswer = assembler.units
 	return false
@@ -801,6 +944,7 @@ func (s *Stream) receiveAudio(audio *leg) {
 		updateAudioReadDeadline(audio.conn, &deadline, receiver.nextDeadline())
 		datagrams, err := audio.reader.Read()
 		now := time.Now()
+		s.checkOversizedDrops(audio, "audio", now)
 		if err != nil {
 			if s.isDone() {
 				return
@@ -895,6 +1039,16 @@ func (s *Stream) feedback() {
 		select {
 		case <-s.done:
 			return
+		case <-s.ltrCh:
+			if s.isDone() {
+				return
+			}
+			if pending := s.pendingLTR.Swap(0); pending != 0 {
+				ssrc := uint32(pending >> 16)
+				order := uint16(pending)
+				s.feedbackRTCP = appendReferenceAcknowledgment(s.feedbackRTCP[:0], ssrc, order)
+				s.send(s.video, s.feedbackRTCP)
+			}
 		case now := <-rateTicker.C:
 			var report bool
 			var heard bool

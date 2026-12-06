@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import Perception
@@ -115,7 +116,7 @@ final class NearbyBrowser {
     private func browse() {
         isReady = false
         let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = true
+        parameters.includePeerToPeer = false
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_rfb._tcp", domain: "local."), using: parameters)
         browser.stateUpdateHandler = { [weak self, weak browser] newState in
             Task { @MainActor in
@@ -494,10 +495,11 @@ final class ServiceResolver {
             var serviceReference: DNSServiceRef?
             let error = DNSServiceResolve(
                 &serviceReference, 0, 0, name, type, "local.",
-                { _, _, _, errorCode, _, hostTarget, port, _, _, context in
+                { _, _, interfaceIndex, errorCode, _, hostTarget, port, _, _, context in
                     guard let context else { return }
                     let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
                     guard !core.cancelled else { return }
+                    guard !ServiceResolver.isPeerToPeerInterface(interfaceIndex) else { return }
                     guard errorCode == kDNSServiceErr_NoError, let hostTarget else {
                         core.failOnQueue(errorCode == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadParam) : errorCode)
                         return
@@ -540,10 +542,11 @@ final class ServiceResolver {
             var serviceReference: DNSServiceRef?
             let error = DNSServiceQueryRecord(
                 &serviceReference, 0, 0, fullName, UInt16(kDNSServiceType_TXT), UInt16(kDNSServiceClass_IN),
-                { _, flags, _, errorCode, _, _, _, length, data, _, context in
+                { _, flags, interfaceIndex, errorCode, _, _, _, length, data, _, context in
                     guard let context else { return }
                     let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
                     guard !core.cancelled else { return }
+                    guard !ServiceResolver.isPeerToPeerInterface(interfaceIndex) else { return }
                     guard errorCode == kDNSServiceErr_NoError else {
                         ServiceResolver.logger.error("Model query failed: \(errorCode)")
                         if let reference = core.modelReference { DNSServiceRefDeallocate(reference) }
@@ -584,7 +587,7 @@ final class ServiceResolver {
             var serviceReference: DNSServiceRef?
             let error = DNSServiceGetAddrInfo(
                 &serviceReference, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host,
-                { _, flags, _, errorCode, _, address, _, context in
+                { _, flags, interfaceIndex, errorCode, _, address, _, context in
                     guard let context else { return }
                     let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
                     guard !core.cancelled else { return }
@@ -597,13 +600,16 @@ final class ServiceResolver {
                         core.onAddresses?([])
                         return
                     }
-                    guard let address, let raw = ServiceResolver.rawAddress(address) else { return }
-                    let added = flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0
                     let moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
-                    if added {
-                        core.addresses.insert(raw)
-                    } else {
-                        core.addresses.remove(raw)
+                    if !ServiceResolver.isPeerToPeerInterface(interfaceIndex),
+                        let address, let raw = ServiceResolver.rawAddress(address)
+                    {
+                        let added = flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0
+                        if added {
+                            core.addresses.insert(raw)
+                        } else {
+                            core.addresses.remove(raw)
+                        }
                     }
                     if !moreComing {
                         core.onAddresses?(core.addresses)
@@ -726,6 +732,14 @@ final class ServiceResolver {
         Self.queue.async {
             core.startOnQueue()
         }
+    }
+
+    nonisolated static func isPeerToPeerInterface(_ interfaceIndex: UInt32) -> Bool {
+        guard interfaceIndex != 0 else { return false }
+        var nameBuffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        guard if_indextoname(interfaceIndex, &nameBuffer) != nil else { return false }
+        let name = String(cString: nameBuffer)
+        return name.hasPrefix("awdl") || name.hasPrefix("llw")
     }
 
     nonisolated static func rawAddress(_ address: UnsafePointer<sockaddr>) -> Data? {

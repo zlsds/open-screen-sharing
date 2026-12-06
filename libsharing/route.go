@@ -789,13 +789,29 @@ func isTailscaleDomain(host string) bool {
 	return strings.HasSuffix(normalized, ".ts.net") || strings.HasSuffix(normalized, ".tailscale.net")
 }
 
+var fakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+
+func anyFakeIP(addrs []string) bool {
+	for _, raw := range addrs {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() && fakeIPv4Prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveDialHost(ctx context.Context, host string) string {
 	if !isTailscaleDomain(host) {
 		return host
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
 	defer cancel()
-	if addrs, err := lookupHost(lookupCtx, host); err == nil && len(addrs) > 0 {
+	if addrs, err := lookupHost(lookupCtx, host); err == nil && len(addrs) > 0 && !anyFakeIP(addrs) {
 		return host
 	}
 	if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {

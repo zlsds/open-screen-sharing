@@ -24,6 +24,7 @@ const (
 	h264NALIDR         = 5
 	decodeOrderAbsent  = -1
 	maxSparePackets    = 1024
+	maxPFrameTargetCap = 256 << 10
 )
 
 type accessUnit struct {
@@ -126,8 +127,10 @@ type ssrcDepacketizer struct {
 	inFragment    bool
 	avcC          [][]byte
 
-	emit     func(unit accessUnit, damaged bool)
-	takeUnit func(minCap int) []byte
+	emit               func(unit accessUnit, damaged bool)
+	takeUnit           func(minCap int) []byte
+	knownParameterSets func() [][]byte
+	targetCap          int
 }
 
 type heldPacket struct {
@@ -245,7 +248,15 @@ func (d *ssrcDepacketizer) drainHeld(now int64) {
 	for len(d.held) > 0 {
 		held, found := d.held[d.nextSequence]
 		if !found {
-			d.gapSince = now
+			earliest := now
+			first := true
+			for _, remaining := range d.held {
+				if first || remaining.arrival < earliest {
+					earliest = remaining.arrival
+					first = false
+				}
+			}
+			d.gapSince = earliest
 			return
 		}
 		delete(d.held, d.nextSequence)
@@ -321,24 +332,60 @@ func (d *ssrcDepacketizer) finish() {
 	d.emit(unit, damaged)
 }
 
+func (d *ssrcDepacketizer) noteUnitSize(size int) {
+	if size <= 0 {
+		return
+	}
+	if size > maxPFrameTargetCap {
+		size = maxPFrameTargetCap
+	}
+	if size > d.targetCap {
+		d.targetCap = size
+	} else {
+		d.targetCap = (d.targetCap*15 + size) / 16
+	}
+}
+
 func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
 	if !d.haveParams {
+		d.noteUnitSize(len(d.nalUnits))
 		if d.takeUnit != nil {
 			unit.data = d.nalUnits
-			d.nalUnits = d.takeUnit(0)
+			d.nalUnits = d.takeUnit(d.targetCap)
 			return
 		}
 		unit.data = bytes.Clone(d.nalUnits)
 		return
 	}
 	size := 0
+	var existing [][]byte
+	if d.knownParameterSets != nil {
+		existing = d.knownParameterSets()
+	}
+	paramIndex := 0
+	paramsMatch := len(existing) > 0
 	for rest := d.nalUnits; len(rest) > 0; {
 		var nal []byte
 		nal, rest = nextNAL(rest)
 		if isParameterSet(d.codec, nal) {
-			unit.parameterSets = append(unit.parameterSets, bytes.Clone(nal))
+			if paramsMatch && (paramIndex >= len(existing) || !bytes.Equal(nal, existing[paramIndex])) {
+				paramsMatch = false
+			}
+			paramIndex++
 		} else {
 			size += 4 + len(nal)
+		}
+	}
+	if paramsMatch && paramIndex == len(existing) {
+		unit.parameterSets = existing
+	} else if paramIndex > 0 {
+		unit.parameterSets = make([][]byte, 0, paramIndex)
+		for rest := d.nalUnits; len(rest) > 0; {
+			var nal []byte
+			nal, rest = nextNAL(rest)
+			if isParameterSet(d.codec, nal) {
+				unit.parameterSets = append(unit.parameterSets, bytes.Clone(nal))
+			}
 		}
 	}
 	if size == 0 {
