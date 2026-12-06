@@ -74,27 +74,27 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            activeMaxJitter: 0.024,
-            passiveMaxJitter: 0.038,
-            maxFrameHold: 0.052,
+            activeMaxJitter: 0.020,
+            passiveMaxJitter: 0.032,
+            maxFrameHold: 0.044,
             maxLateSkip: 0.065,
-            maxScheduled: 4,
-            jitterQuantile: 0.90,
+            maxScheduled: 8,
+            jitterQuantile: 0.88,
             ringCapacity: 60,
-            attackSlewRate: 0.10,
-            decaySlewRate: 0.04,
-            maxAttackStep: 0.002,
-            maxDecayStep: 0.0008,
+            attackSlewRate: 0.12,
+            decaySlewRate: 0.05,
+            maxAttackStep: 0.0025,
+            maxDecayStep: 0.0010,
             idleResetInterval: 2.0
         )
 
         static let internet = PresentationProfile(
-            activeMaxJitter: 0.035,
-            passiveMaxJitter: 0.065,
-            maxFrameHold: 0.085,
+            activeMaxJitter: 0.032,
+            passiveMaxJitter: 0.060,
+            maxFrameHold: 0.080,
             maxLateSkip: 0.085,
-            maxScheduled: 6,
-            jitterQuantile: 0.92,
+            maxScheduled: 8,
+            jitterQuantile: 0.90,
             ringCapacity: 90,
             attackSlewRate: 0.12,
             decaySlewRate: 0.04,
@@ -330,6 +330,18 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return dirty
             || (scheduled.first.map { $0.due <= time } ?? false)
             || scheduled.count > presentationProfile.maxScheduled
+    }
+
+    func hasBurstBacklog(through time: CFTimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scheduled.count >= 2 && scheduled[0].due <= time
+    }
+
+    func hasQueuedVideoFrame(through time: CFTimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scheduled.first.map { $0.due <= time } ?? false
     }
 
     func nextDueTime() -> CFTimeInterval? {
@@ -575,7 +587,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let lateDrop = stale > 0 ? min(stale + 1, due) : min(1, due)
         let activeBlend = currentActiveBlend(at: now)
         let activeDrop =
-            (scheduled.count > 2 && activeBlend > 0.5 && now - scheduled[0].due > 0.035)
+            (scheduled.count >= 4 && activeBlend > 0.5 && now - scheduled[0].due > 0.045)
             ? (scheduled.count - 1)
             : 0
         return max(activeDrop, lateDrop, overflow)

@@ -1288,11 +1288,13 @@ final class ScreenPresenter {
                 let sourceInterval = pipeline.sourceFrameInterval
                 let cadenceStep: CFTimeInterval =
                     (sourceInterval >= 0.012 && sourceInterval <= 0.022) ? (2 * duration) : duration
+                let pullInTarget = target + duration * 0.45
                 let isParityTick =
                     lastVideoPresentTarget == 0
                     || (target - lastVideoPresentTarget) >= cadenceStep - duration * 0.40
+                let isBurstDrain = !isParityTick && pipeline.hasBurstBacklog(through: pullInTarget)
 
-                if !isParityTick {
+                if !isParityTick && !isBurstDrain {
                     // Off-parity vsync: never advance a new video frame; only redraw cursor/overlay changes.
                     let overlaySnapshot = pipeline.consumeOverlayOnly()
                     if let overlaySnapshot {
@@ -1313,8 +1315,7 @@ final class ScreenPresenter {
                     return
                 }
 
-                // Parity vsync: Pull-In Hysteresis Window (+0.45 * linkDuration ≈ +3.75ms on 120Hz).
-                let pullInTarget = target + duration * 0.45
+                // Parity vsync (or elastic 120Hz burst drain): Pull-In Hysteresis Window (+0.45 * linkDuration ≈ +3.75ms on 120Hz).
                 let snapshot = pipeline.consume(through: pullInTarget, now: now)
                 if let snapshot {
                     lastSnapshot = snapshot
@@ -1343,8 +1344,11 @@ final class ScreenPresenter {
                 #if os(iOS)
                 let lastPresentedVideoTime = CFTimeInterval(bitPattern: lastPresentedVideoTimeBits.load(ordering: .relaxed))
                 let recentVideoTime = max(lastPresentedVideoTime, lastVideoCommitTime)
+                let hasFollowUpBurstFrame = pipeline.hasQueuedVideoFrame(through: target + duration * 1.45)
                 let minDuration: CFTimeInterval?
                 if isNewVideoFrame,
+                    !isBurstDrain,
+                    !hasFollowUpBurstFrame,
                     lastCommitWasVideo,
                     cadenceStep >= duration * 1.5,
                     lastVideoPresentTarget > 0,
