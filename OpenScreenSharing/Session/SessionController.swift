@@ -3208,9 +3208,17 @@ final class SessionController: Identifiable {
         inputDispatchQueue.sync {}
     }
 
-    func sendTouches(_ touches: [RemoteTouch]) {
+    func sendTouches(_ touches: [RemoteTouch], isScrollPan: Bool = false, scrollGlideSpeed: Double? = nil) {
         guard !touches.isEmpty else { return }
-        pipeline.noteUserInput()
+        let isGamingMode = (sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
+        if !isGamingMode && isScrollPan {
+            pipeline.noteScrollActivity(gliding: false)
+        } else if !isGamingMode, let speed = scrollGlideSpeed, speed > 50 {
+            let glideDuration = (log(max(speed, 10.0) / 10.0) / -log(0.994)) / 1000.0 + 0.15
+            pipeline.noteScrollActivity(gliding: true, glideDuration: glideDuration)
+        } else {
+            pipeline.noteUserInput()
+        }
         let now = CACurrentMediaTime()
         var hasBegan = false
         for touch in touches where touch.phase == .began {

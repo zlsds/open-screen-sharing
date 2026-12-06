@@ -40,6 +40,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private var nativeTouches: [UITouch: Int64] = [:]
     private var nextNativeTouchID: Int64 = 0
     private var nativeTap: (touch: UITouch, start: CGPoint, time: TimeInterval, travel: CGFloat)?
+    private var nativePan: (touch: UITouch, lastLocation: CGPoint, lastTime: TimeInterval, speed: CGFloat, isPanning: Bool)?
 
     private var pointerTouches: Set<UITouch> = []
     private var lockedButtons: PointerButtons = []
@@ -207,9 +208,12 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                     nextNativeTouchID += 1
                     nativeTouches[touch] = nextNativeTouchID
                     if nativeTouches.count == 1 {
-                        nativeTap = (touch, touch.location(in: view), touch.timestamp, 0)
+                        let location = touch.location(in: view)
+                        nativeTap = (touch, location, touch.timestamp, 0)
+                        nativePan = (touch, location, touch.timestamp, 0, false)
                     } else {
                         nativeTap = nil
+                        nativePan = nil
                     }
                     began.append(nativeTouch(touch, phase: .began))
                 } else {
@@ -225,14 +229,33 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         zoomTouchesMoved(touches)
         for touch in touches where nativeTouches[touch] != nil {
+            let location = touch.location(in: view)
             if let tap = nativeTap, tap.touch === touch {
-                let location = touch.location(in: view)
                 nativeTap?.travel = max(tap.travel, hypot(location.x - tap.start.x, location.y - tap.start.y))
             } else {
                 nativeTap = nil
             }
+            if var pan = nativePan, pan.touch === touch, nativeTouches.count == 1 {
+                let dt = touch.timestamp - pan.lastTime
+                if dt > 0.001 {
+                    let instantSpeed = hypot(location.x - pan.lastLocation.x, location.y - pan.lastLocation.y) / dt
+                    pan.speed = pan.speed > 0 ? pan.speed * 0.5 + instantSpeed * 0.5 : instantSpeed
+                }
+                pan.lastLocation = location
+                pan.lastTime = touch.timestamp
+                if !pan.isPanning, let tap = nativeTap, tap.touch === touch, tap.travel > Self.tapSlop {
+                    pan.isPanning = true
+                }
+                nativePan = pan
+            } else if nativeTouches.count > 1 {
+                nativePan = nil
+            }
         }
-        controller.sendTouches(touches.filter { nativeTouches[$0] != nil }.map { nativeTouch($0, phase: .moved) })
+        let isNativeScrollPan = nativePan?.isPanning == true && nativeTouches.count == 1
+        controller.sendTouches(
+            touches.filter { nativeTouches[$0] != nil }.map { nativeTouch($0, phase: .moved) },
+            isScrollPan: isNativeScrollPan
+        )
         for touch in touches where zoomTouches[touch] == nil && nativeTouches[touch] == nil {
             switch touch.type {
             case .direct, .pencil: fingerMoved(touch)
@@ -297,7 +320,15 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
     private func liftNativeTouches(_ touches: Set<UITouch>, phase: TouchPhase) {
-        controller.sendTouches(touches.map { nativeTouch($0, phase: phase) })
+        var glideSpeed: Double?
+        if phase == .ended, let pan = nativePan, pan.isPanning, touches.contains(pan.touch), nativeTouches.count == 1 {
+            let dt = pan.touch.timestamp - pan.lastTime
+            let scale = max(view.displayScale, 1)
+            if dt < 0.08, pan.speed > 60 {
+                glideSpeed = Double(pan.speed / scale)
+            }
+        }
+        controller.sendTouches(touches.map { nativeTouch($0, phase: phase) }, scrollGlideSpeed: glideSpeed)
         var completedTapLocation: CGPoint?
         for touch in touches {
             if phase == .ended, let tap = nativeTap, tap.touch === touch {
@@ -307,6 +338,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                 }
             } else if nativeTap?.touch === touch || phase == .cancelled {
                 nativeTap = nil
+            }
+            if nativePan?.touch === touch || phase == .cancelled {
+                nativePan = nil
             }
             nativeTouches[touch] = nil
         }
