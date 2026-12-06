@@ -215,10 +215,16 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private var hasSizedWindow = false
     private var keepsRememberedSize = false
 
+    private static let scrollCoalesceInterval: CFTimeInterval = 0.010
+    private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
+
     private var scrollStarted = false
     private var scrollUsesPhases = false
     private var scrollPansView = false
     private var scrollRemainder = CGPoint.zero
+    private var scrollPendingDelta = CGPoint.zero
+    private var scrollLastFlushTime: CFTimeInterval = 0
+    private var scrollFlushWork: DispatchWorkItem?
     private var scrollSamples = ScrollSampleRing()
     private var magnifyGoesToMac = false
     private var rotateGoesToMac = false
@@ -265,6 +271,8 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     deinit {
         let id = ObjectIdentifier(self)
         MainActor.assumeIsolated {
+            scrollFlushWork?.cancel()
+            scrollFlushWork = nil
             Self.views.removeAll { $0.id == id || $0.value == nil }
             for monitor in [keyMonitor, cameraHousingLocalMonitor, cameraHousingGlobalMonitor].compactMap(\.self) {
                 NSEvent.removeMonitor(monitor)
@@ -310,6 +318,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         guard let window, newWindow !== window else { return }
+        endScroll(velocity: .zero, cancelled: true)
         setPointerLocked(false)
         coverCameraHousing(false)
         if window.delegate === windowDelegate {
@@ -950,6 +959,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private func clampCenter() {
         guard let center = viewportCenter else { return }
         let scale = displayScale
+        guard scale > 0 else { return }
         let imgSize = imageSize
         func clamp(_ center: CGFloat, image: CGFloat, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
@@ -971,11 +981,13 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     private func currentCenter() -> CGPoint {
         let (rect, scale) = imageMetrics()
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
     }
 
     func imagePoint(for viewPoint: CGPoint) -> CGPoint {
         let (rect, scale) = imageMetrics()
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (viewPoint.x - rect.minX) / scale, y: (viewPoint.y - rect.minY) / scale)
     }
 
@@ -996,12 +1008,14 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             zoom = max(actualSizeZoom, 0.0001)
             viewportCenter = nil
             let (rect, currentScale) = imageMetrics()
-            let centered = CGPoint(x: (bounds.midX - rect.minX) / currentScale, y: (bounds.midY - rect.minY) / currentScale)
-            viewportCenter = CGPoint(
-                x: imageSize.width * currentScale > bounds.width ? anchor.x : centered.x,
-                y: imageSize.height * currentScale > bounds.height ? anchor.y : centered.y
-            )
-            clampCenter()
+            if currentScale > 0 {
+                let centered = CGPoint(x: (bounds.midX - rect.minX) / currentScale, y: (bounds.midY - rect.minY) / currentScale)
+                viewportCenter = CGPoint(
+                    x: imageSize.width * currentScale > bounds.width ? anchor.x : centered.x,
+                    y: imageSize.height * currentScale > bounds.height ? anchor.y : centered.y
+                )
+                clampCenter()
+            }
         case .custom:
             break
         }
@@ -1025,6 +1039,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         let previousRect = imageRect
         zoom = min(max(newZoom, Self.minimumZoom), maximumZoom)
         let scale = displayScale
+        guard scale > 0 else { return }
         viewportCenter = CGPoint(
             x: imageAnchor.x + (bounds.midX - viewAnchor.x) / scale,
             y: imageAnchor.y + (bounds.midY - viewAnchor.y) / scale
@@ -1042,6 +1057,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private func keepPointerVisible() {
         guard zoom > 1.01 else { return }
         let (rect, scale) = imageMetrics()
+        guard scale > 0 else { return }
         let pointer = controller.pointerPosition
         let point = CGPoint(x: rect.minX + pointer.x * scale, y: rect.minY + pointer.y * scale)
         let inset = bounds.insetBy(dx: min(80, bounds.width / 4), dy: min(80, bounds.height / 4))
@@ -1060,6 +1076,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private func panViewport(by delta: CGPoint) {
         guard delta != .zero else { return }
         let (rect, scale) = imageMetrics()
+        guard scale > 0 else { return }
         let current = CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
@@ -1397,6 +1414,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             controller.release(button)
             return
         }
+        flushPendingScroll()
         controller.stopScrollMomentum()
         window?.makeFirstResponder(self)
         controller.syncModifiers(event.modifierFlags)
@@ -1450,6 +1468,11 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             controller.stopScrollMomentum()
         case .began:
             controller.stopScrollMomentum()
+            if scrollStarted {
+                endScroll(velocity: .zero, cancelled: true)
+            }
+            cancelPendingScrollFlush()
+            scrollPendingDelta = .zero
             scrollStarted = false
             scrollUsesPhases = controller.sendsGesturesToMac
             scrollPansView = controller.isZoomModeOn
@@ -1469,27 +1492,84 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         }
     }
 
+    private func cancelPendingScrollFlush() {
+        scrollFlushWork?.cancel()
+        scrollFlushWork = nil
+    }
+
+    private func flushPendingScroll() {
+        cancelPendingScrollFlush()
+        guard scrollStarted, scrollPendingDelta != .zero else { return }
+        let flushed = scrollPendingDelta
+        scrollPendingDelta = .zero
+        let scale = displayScale
+        guard scale > 0 else { return }
+        scrollLastFlushTime = CACurrentMediaTime()
+        controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+    }
+
     private func scrolled(by delta: CGPoint, at time: TimeInterval) {
         scrollSamples.append(delta: delta, time: time)
         if scrollPansView {
             panViewport(by: delta)
         } else if scrollUsesPhases {
             let scale = displayScale
-            controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: scrollStarted ? .changed : .began)
-            scrollStarted = true
+            guard scale > 0 else { return }
+            let now = CACurrentMediaTime()
+            if !scrollStarted {
+                cancelPendingScrollFlush()
+                scrollPendingDelta = .zero
+                scrollLastFlushTime = now
+                scrollStarted = true
+                controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: .began)
+                return
+            }
+            scrollPendingDelta.x += delta.x
+            scrollPendingDelta.y += delta.y
+            let elapsed = now - scrollLastFlushTime
+            if elapsed >= Self.scrollCoalesceInterval {
+                let flushed = scrollPendingDelta
+                scrollPendingDelta = .zero
+                scrollLastFlushTime = now
+                cancelPendingScrollFlush()
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            } else if scrollFlushWork == nil {
+                let delay = max(Self.scrollCoalesceInterval - elapsed, Self.scrollMinimumDeferredInterval)
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushPendingScroll()
+                }
+                scrollFlushWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
         } else {
             sendScroll(delta)
         }
     }
 
     private func endScroll(velocity: CGPoint, cancelled: Bool) {
+        cancelPendingScrollFlush()
         scrollSamples.removeAll()
-        guard scrollStarted else { return }
+        guard scrollStarted else {
+            scrollPendingDelta = .zero
+            return
+        }
+        if !cancelled, scrollPendingDelta != .zero {
+            let flushed = scrollPendingDelta
+            scrollPendingDelta = .zero
+            let scale = displayScale
+            if scale > 0 {
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            }
+        } else {
+            scrollPendingDelta = .zero
+        }
         scrollStarted = false
         controller.scroll(byPixels: .zero, phase: cancelled ? .cancelled : .ended)
         if !cancelled {
             let scale = displayScale
-            controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            if scale > 0 {
+                controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            }
         }
     }
 
@@ -1502,11 +1582,13 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         scrollRemainder.x -= sendX
         scrollRemainder.y -= sendY
         let scale = displayScale
+        guard scale > 0 else { return }
         controller.scroll(byPixels: CGPoint(x: sendX / scale, y: sendY / scale))
     }
 
     override func magnify(with event: NSEvent) {
         if event.phase == .began {
+            flushPendingScroll()
             magnifyGoesToMac = controller.sendsGesturesToMac && !controller.isZoomModeOn
         }
         if magnifyGoesToMac {
@@ -1520,6 +1602,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
 
     override func rotate(with event: NSEvent) {
         if event.phase == .began {
+            flushPendingScroll()
             rotateGoesToMac = controller.sendsGesturesToMac && !controller.isZoomModeOn
         }
         guard rotateGoesToMac, let phase = GesturePhase(event.phase) else { return }

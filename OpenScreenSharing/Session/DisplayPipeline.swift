@@ -17,10 +17,10 @@ nonisolated enum PictureChange: Equatable {
 }
 
 nonisolated final class DisplayPipeline: @unchecked Sendable {
-    struct Snapshot {
+    struct Snapshot: @unchecked Sendable {
         var pixelBuffer: CVPixelBuffer?
         var framebuffer: Framebuffer?
-        var strips: [CVPixelBuffer?] = []
+        var strips: [CVPixelBuffer] = []
         var stripHeight: Int = 0
         var canvasHeight: Int = 0
         var width: Int
@@ -32,14 +32,31 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var presentationEpoch: Int
     }
 
+    enum RenderPollResult {
+        case consume(Snapshot)
+        case renderCurrent
+        case scheduleTimer(nextDue: CFTimeInterval?)
+        case waitNextVSync
+        case idle
+    }
+
     private struct Held {
         var pixelBuffer: CVPixelBuffer?
         var framebuffer: Framebuffer?
-        var strips: [CVPixelBuffer?]
+        var strips: [CVPixelBuffer]
         var canvasHeight: Int
         var width: Int
         var height: Int
         var change: PictureChange
+    }
+
+    private struct PromotionEffects {
+        var wake: (@Sendable () -> Void)?
+        var shown: (@Sendable () -> Void)?
+        var epoch = 0
+        var firstPicture = 0
+        var firstReady: (@Sendable (_ picture: Int) -> Void)?
+        var restReady: [@Sendable (_ picture: Int) -> Void] = []
     }
 
     private struct Scheduled {
@@ -112,7 +129,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var waitsForDisplay = false
     private var held: Held?
     private var videoFrame: CVPixelBuffer?
-    private var strips: [CVPixelBuffer?] = []
+    private var strips: [CVPixelBuffer] = []
     private var canvasHeight = 0
     private var isVideo = false
     private var width = 0
@@ -122,6 +139,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var cursorVisible = true
     private var pictureGeneration = 0
     private var presentationEpoch = 0
+    private let atomicPresentationEpoch = ManagedAtomic<Int>(0)
+    private var sessionGeneration: UInt64 = 0
     private var dirty = false
     private var hasUnrenderedVideoFrame = false
     private var wakeHandler: (@Sendable () -> Void)?
@@ -137,7 +156,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
     private var jitterRing = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
-    private var jitterScratch = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
+    private var jitterSorted = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
     private var jitterRingHead = 0
     private var jitterRingCount = 0
     private var jitterSamplesSinceQuantile = 0
@@ -234,15 +253,27 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return (shown.picture, shown.width, shown.height)
     }
 
-    func isCurrentPresentation(epoch: Int) -> Bool {
+    @discardableResult
+    func advanceSessionGeneration() -> UInt64 {
         lock.lock()
-        defer { lock.unlock() }
-        return epoch == presentationEpoch
+        sessionGeneration &+= 1
+        let next = sessionGeneration
+        lock.unlock()
+        return next
+    }
+
+    func isCurrentPresentation(epoch: Int) -> Bool {
+        atomicPresentationEpoch.load(ordering: .acquiring) == epoch
+    }
+
+    private func bumpPresentationEpochLocked() {
+        presentationEpoch &+= 1
+        atomicPresentationEpoch.store(presentationEpoch, ordering: .releasing)
     }
 
     func holdPicture() {
         update {
-            presentationEpoch &+= 1
+            bumpPresentationEpochLocked()
             resetPresentation()
             hold(.reconnection)
             framebufferUpdated = false
@@ -252,60 +283,83 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
     }
 
-    func attachFramebuffer(_ framebuffer: Framebuffer) {
+    func attachFramebuffer(_ framebuffer: Framebuffer, generation: UInt64? = nil) {
         copyLock.lock()
-        defer { copyLock.unlock() }
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            copyLock.unlock()
+            return
+        }
         copies.removeAll()
-        update {
-            presentationEpoch &+= 1
-            resetPresentation()
-            hold(.resize)
-            self.framebuffer = framebuffer
-            presented = nil
-            framebufferUpdated = false
-            framebufferHasPicture = false
-            isVideo = false
-            videoFrame = nil
-            strips = []
+        bumpPresentationEpochLocked()
+        resetPresentation()
+        hold(.resize)
+        self.framebuffer = framebuffer
+        presented = nil
+        framebufferUpdated = false
+        framebufferHasPicture = false
+        isVideo = false
+        videoFrame = nil
+        strips = []
+        width = framebuffer.width
+        height = framebuffer.height
+        let callbacks = finishUpdateLocked()
+        lock.unlock()
+        copyLock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
+    }
+
+    func beginVideo(generation: UInt64? = nil) {
+        copyLock.lock()
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            copyLock.unlock()
+            return
+        }
+        copies.removeAll()
+        bumpPresentationEpochLocked()
+        resetPresentation()
+        lastPixelFormatFourCC.store(0, ordering: .relaxed)
+        droppedFrames.store(0, ordering: .relaxed)
+        hold(.videoStart)
+        presented = nil
+        isVideo = true
+        videoFrame = nil
+        strips = []
+        let callbacks = finishUpdateLocked()
+        lock.unlock()
+        copyLock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
+    }
+
+    func endVideo(generation: UInt64? = nil) {
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            return
+        }
+        bumpPresentationEpochLocked()
+        resetPresentation()
+        lastPixelFormatFourCC.store(0, ordering: .relaxed)
+        droppedFrames.store(0, ordering: .relaxed)
+        hold(.reconnection)
+        isVideo = false
+        videoFrame = nil
+        strips = []
+        framebufferUpdated = false
+        framebufferHasPicture = false
+        if let framebuffer {
             width = framebuffer.width
             height = framebuffer.height
         }
-    }
-
-    func beginVideo() {
-        copyLock.lock()
-        defer { copyLock.unlock() }
-        copies.removeAll()
-        update {
-            presentationEpoch &+= 1
-            resetPresentation()
-            lastPixelFormatFourCC.store(0, ordering: .relaxed)
-            droppedFrames.store(0, ordering: .relaxed)
-            hold(.videoStart)
-            presented = nil
-            isVideo = true
-            videoFrame = nil
-            strips = []
-        }
-    }
-
-    func endVideo() {
-        update {
-            presentationEpoch &+= 1
-            resetPresentation()
-            lastPixelFormatFourCC.store(0, ordering: .relaxed)
-            droppedFrames.store(0, ordering: .relaxed)
-            hold(.reconnection)
-            isVideo = false
-            videoFrame = nil
-            strips = []
-            framebufferUpdated = false
-            framebufferHasPicture = false
-            if let framebuffer {
-                width = framebuffer.width
-                height = framebuffer.height
-            }
-        }
+        let callbacks = finishUpdateLocked()
+        lock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
     }
 
     var isSchedulingPresentation: Bool {
@@ -320,12 +374,16 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return dirty || !scheduled.isEmpty
     }
 
+    private func hasDueFrameLocked(through time: CFTimeInterval) -> Bool {
+        dirty
+            || (scheduled.first.map { $0.due <= time } ?? false)
+            || scheduled.count > presentationProfile.maxScheduled
+    }
+
     func hasDueFrame(through time: CFTimeInterval) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return dirty
-            || (scheduled.first.map { $0.due <= time } ?? false)
-            || scheduled.count > presentationProfile.maxScheduled
+        return hasDueFrameLocked(through: time)
     }
 
     func nextDueTime() -> CFTimeInterval? {
@@ -345,9 +403,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.unlock()
     }
 
-    func setVideoFrame(_ frame: DecodedVideoFrame, ready: @escaping @Sendable (_ picture: Int) -> Void) {
+    func setVideoFrame(_ frame: DecodedVideoFrame, generation: UInt64? = nil, ready: @escaping @Sendable (_ picture: Int) -> Void) {
         lock.lock()
-        guard isVideo else {
+        guard isVideo, generation == nil || generation == sessionGeneration else {
             lock.unlock()
             return
         }
@@ -364,7 +422,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             ? max(scheduled.count - presentationProfile.maxScheduled, 0)
             : dueCount(upTo: max(now, consumedThrough), now: now)
         if count > 0 {
-            promoteAndUnlock(count)
+            let effects = promoteLocked(count, notifyWake: true)
+            lock.unlock()
+            firePromotionEffects(effects)
         } else {
             let handler = (wasEmpty && !dirty) ? wakeHandler : nil
             lock.unlock()
@@ -396,12 +456,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func presentationDue(capture: CFTimeInterval, at now: CFTimeInterval) -> CFTimeInterval {
+        guard now.isFinite else { return CACurrentMediaTime() }
+        guard capture.isFinite else { return now }
         let offset = now - capture
+        guard offset.isFinite else { return now }
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
             var base = baselineOffset ?? offset
             if offset < base {
                 base += (offset - base) * 0.25
                 baselineOffset = base
+            }
+            if now < latencyWindowSince {
+                latencyWindowSince = now
+                latencySamples.removeAll(keepingCapacity: true)
             }
             if latencySamples.capacity < 128 {
                 latencySamples.reserveCapacity(128)
@@ -411,15 +478,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             let windowEnded = now - latencyWindowSince >= Self.baselineWindow
             var baseShifted = false
             if windowEnded && hasEnoughSamples {
-                latencySamples.sort()
-                let lastIndex = Double(latencySamples.count - 1)
+                let k = Int(Double(latencySamples.count - 1) * Self.baselineQuantile)
                 let previousBase = base
-                base = latencySamples[Int(lastIndex * Self.baselineQuantile)]
+                base = Self.quickselect(&latencySamples, k: k)
                 baselineOffset = base
                 if base > previousBase {
                     let shift = base - previousBase
                     for index in 0..<jitterRingCount {
                         jitterRing[index] = max(jitterRing[index] - shift, 0)
+                        jitterSorted[index] = max(jitterSorted[index] - shift, 0)
                     }
                     baseShifted = true
                 }
@@ -436,11 +503,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             }
 
             let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
-            jitterRing[jitterRingHead] = excess
-            jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
-            if jitterRingCount < Self.jitterRingCapacity {
-                jitterRingCount += 1
-            }
+            insertJitterSample(excess)
             jitterSamplesSinceQuantile += 1
             if baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
                 recomputeJitterQuantile()
@@ -467,9 +530,106 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             cachedJitterQuantile = 0
         }
         let appliedHold = max((presentationLatency ?? offset) - (baselineOffset ?? offset), 0)
-        jitterHoldMicroseconds.store(Int((appliedHold * 1_000_000).rounded()), ordering: .relaxed)
+        if appliedHold.isFinite {
+            let clampedMicros = min(appliedHold, 60.0) * 1_000_000
+            jitterHoldMicroseconds.store(Int(clampedMicros.rounded()), ordering: .relaxed)
+        }
         let scheduledDue = capture + (presentationLatency ?? offset)
+        guard scheduledDue.isFinite else { return now }
         return min(scheduledDue, now + presentationProfile.maxFrameHold)
+    }
+
+    private static func quickselect(_ array: inout [TimeInterval], k: Int) -> TimeInterval {
+        var lo = 0
+        var hi = array.count - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if array[mid] < array[lo] { array.swapAt(lo, mid) }
+            if array[hi] < array[lo] { array.swapAt(lo, hi) }
+            if array[hi] < array[mid] { array.swapAt(mid, hi) }
+            let pivot = array[mid]
+            var lt = lo
+            var i = lo
+            var gt = hi
+            while i <= gt {
+                let value = array[i]
+                if value < pivot {
+                    array.swapAt(lt, i)
+                    lt += 1
+                    i += 1
+                } else if value > pivot {
+                    array.swapAt(i, gt)
+                    gt -= 1
+                } else {
+                    i += 1
+                }
+            }
+            if k < lt {
+                hi = lt - 1
+            } else if k > gt {
+                lo = gt + 1
+            } else {
+                return pivot
+            }
+        }
+        return array[lo]
+    }
+
+    private func lowerBoundInJitterSorted(_ value: TimeInterval, lo start: Int, hi end: Int) -> Int {
+        var lo = start
+        var hi = end
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if jitterSorted[mid] < value {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private func insertJitterSample(_ excess: TimeInterval) {
+        if jitterRingCount < Self.jitterRingCapacity {
+            jitterRing[jitterRingHead] = excess
+            jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
+            let count = jitterRingCount
+            let ins = lowerBoundInJitterSorted(excess, lo: 0, hi: count)
+            if ins < count {
+                for i in stride(from: count, to: ins, by: -1) {
+                    jitterSorted[i] = jitterSorted[i - 1]
+                }
+            }
+            jitterSorted[ins] = excess
+            jitterRingCount = count + 1
+            return
+        }
+
+        let evicted = jitterRing[jitterRingHead]
+        jitterRing[jitterRingHead] = excess
+        jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
+        guard evicted != excess else { return }
+
+        let count = jitterRingCount
+        let oldIdx = min(lowerBoundInJitterSorted(evicted, lo: 0, hi: count), count - 1)
+        if excess > evicted {
+            let pos = lowerBoundInJitterSorted(excess, lo: oldIdx + 1, hi: count)
+            let target = pos - 1
+            if target > oldIdx {
+                for i in oldIdx..<target {
+                    jitterSorted[i] = jitterSorted[i + 1]
+                }
+            }
+            jitterSorted[target] = excess
+        } else {
+            let target = lowerBoundInJitterSorted(excess, lo: 0, hi: oldIdx)
+            if target < oldIdx {
+                for i in stride(from: oldIdx, to: target, by: -1) {
+                    jitterSorted[i] = jitterSorted[i - 1]
+                }
+            }
+            jitterSorted[target] = excess
+        }
     }
 
     private func recomputeJitterQuantile() {
@@ -479,17 +639,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             jitterSamplesSinceQuantile = 0
             return
         }
-        for i in 0..<count {
-            let value = jitterRing[i]
-            var j = i
-            while j > 0 && jitterScratch[j - 1] > value {
-                jitterScratch[j] = jitterScratch[j - 1]
-                j -= 1
-            }
-            jitterScratch[j] = value
-        }
         let index = Int(Double(count - 1) * presentationProfile.jitterQuantile)
-        let computed = jitterScratch[index]
+        let computed = jitterSorted[index]
         cachedJitterQuantile = count < Self.minWarmupSamples ? max(cachedJitterQuantile, computed) : computed
         jitterSamplesSinceQuantile = 0
     }
@@ -535,87 +686,115 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return max(lateDrop, overflow)
     }
 
-    // Called with lock held, like finishUpdateAndUnlock. Ready callbacks may reenter the pipeline.
-    private func promoteAndUnlock(_ count: Int) {
+    private func promoteLocked(_ count: Int, notifyWake: Bool) -> PromotionEffects {
         let overwritten = hasUnrenderedVideoFrame ? 1 : 0
         let skipped = max(count - 1, 0) + overwritten
         if skipped > 0 {
             droppedFrames.wrappingIncrement(by: skipped, ordering: .relaxed)
         }
         hasUnrenderedVideoFrame = true
-        let first = scheduled[0]
-        let rest = count > 1 ? Array(scheduled[1..<count]) : []
+        let firstReady = scheduled[0].ready
+        let restReady: [@Sendable (_ picture: Int) -> Void] = count > 1 ? scheduled[1..<count].map(\.ready) : []
         let firstPicture = pictureGeneration &+ 1
         let epoch = presentationEpoch
         let frame = scheduled[count - 1].frame
         scheduled.removeFirst(count)
         pictureGeneration &+= count
         videoFrame = frame.pixelBuffer
-        strips = frame.strips.map { Optional($0) }
+        strips = frame.strips
         canvasHeight = frame.canvasHeight
-        finishUpdateAndUnlock()
-        guard isCurrentPresentation(epoch: epoch) else { return }
-        first.ready(firstPicture)
-        for (offset, item) in rest.enumerated() {
-            guard isCurrentPresentation(epoch: epoch) else { break }
-            item.ready(firstPicture &+ (offset + 1))
+        let callbacks = finishUpdateLocked(notifyWake: notifyWake)
+        return PromotionEffects(
+            wake: callbacks.wake,
+            shown: callbacks.shown,
+            epoch: epoch,
+            firstPicture: firstPicture,
+            firstReady: firstReady,
+            restReady: restReady
+        )
+    }
+
+    private func firePromotionEffects(_ effects: PromotionEffects) {
+        effects.wake?()
+        effects.shown?()
+        guard let firstReady = effects.firstReady, isCurrentPresentation(epoch: effects.epoch) else { return }
+        firstReady(effects.firstPicture)
+        for (offset, ready) in effects.restReady.enumerated() {
+            guard isCurrentPresentation(epoch: effects.epoch) else { break }
+            ready(effects.firstPicture &+ (offset + 1))
         }
     }
 
-    func updateFramebuffer(_ dirty: CGRect) throws -> Int? {
-        try updateFramebuffer { $0.formUnion(dirty) }
+    func updateFramebuffer(_ dirty: CGRect, generation: UInt64? = nil) throws -> Int? {
+        try updateFramebuffer(generation: generation) { $0.formUnion(dirty) }
     }
 
-    func updateFramebuffer(_ dirtyRects: [CGRect]) throws -> Int? {
-        try updateFramebuffer { $0.formUnion(dirtyRects) }
+    func updateFramebuffer(_ dirtyRects: [CGRect], generation: UInt64? = nil) throws -> Int? {
+        try updateFramebuffer(generation: generation) { $0.formUnion(dirtyRects) }
     }
 
-    private func updateFramebuffer(_ markDirty: (inout DirtyRegion) -> Void) throws -> Int? {
+    private func updateFramebuffer(generation: UInt64? = nil, _ markDirty: (inout DirtyRegion) -> Void) throws -> Int? {
         copyLock.lock()
-        defer { copyLock.unlock() }
-        for index in copies.indices {
-            markDirty(&copies[index].stale)
-        }
-        lock.lock()
-        let framebuffer = isVideo ? nil : framebuffer
-        lock.unlock()
-        guard let framebuffer else { return nil }
-        var bestFree: Int?
-        var bestArea = CGFloat.greatestFiniteMagnitude
-        for index in copies.indices where isKnownUniquelyReferenced(&copies[index].framebuffer) {
-            let area = copies[index].stale.estimatedArea
-            if bestFree == nil || area < bestArea {
-                bestFree = index
-                bestArea = area
+        var callbacks: (wake: (@Sendable () -> Void)?, shown: (@Sendable () -> Void)?) = (nil, nil)
+        let taken: Int?
+        do {
+            defer { copyLock.unlock() }
+            lock.lock()
+            if let generation, generation != sessionGeneration {
+                lock.unlock()
+                return nil
             }
-        }
-        let target: Int
-        if let free = bestFree {
-            target = free
-        } else {
-            copies.append(Copy(framebuffer: try Framebuffer(copying: framebuffer)))
-            target = copies.endIndex - 1
-        }
-        let picture = copies[target].framebuffer
-        copies[target].stale.copy(into: picture, from: framebuffer)
-        copies[target].stale.removeAll(keepingCapacity: true)
-        var taken: Int?
-        update {
-            presented = picture
-            guard !isVideo else { return }
-            framebufferUpdated = true
-            guard framebufferHasPicture || !expectsVideo else { return }
-            pictureGeneration &+= 1
-            taken = pictureGeneration
-            framebufferHasPicture = true
-        }
-        var spares = 0
-        for index in copies.indices.reversed() where isKnownUniquelyReferenced(&copies[index].framebuffer) {
-            spares += 1
-            if spares > 1 {
-                copies.remove(at: index)
+            let framebuffer = isVideo ? nil : framebuffer
+            lock.unlock()
+            for index in copies.indices {
+                markDirty(&copies[index].stale)
             }
+            guard let framebuffer else { return nil }
+            var bestFree: Int?
+            var bestArea = CGFloat.greatestFiniteMagnitude
+            for index in copies.indices where isKnownUniquelyReferenced(&copies[index].framebuffer) {
+                let area = copies[index].stale.estimatedArea
+                if bestFree == nil || area < bestArea {
+                    bestFree = index
+                    bestArea = area
+                }
+            }
+            let target: Int
+            if let free = bestFree {
+                target = free
+            } else {
+                copies.append(Copy(framebuffer: try Framebuffer(copying: framebuffer)))
+                target = copies.endIndex - 1
+            }
+            let picture = copies[target].framebuffer
+            try copies[target].stale.copy(into: picture, from: framebuffer)
+            copies[target].stale.removeAll(keepingCapacity: true)
+            var result: Int?
+            lock.lock()
+            if generation == nil || generation == sessionGeneration {
+                presented = picture
+                if !isVideo {
+                    framebufferUpdated = true
+                    if framebufferHasPicture || !expectsVideo {
+                        pictureGeneration &+= 1
+                        result = pictureGeneration
+                        framebufferHasPicture = true
+                    }
+                }
+                callbacks = finishUpdateLocked()
+            }
+            lock.unlock()
+            var spares = 0
+            for index in copies.indices.reversed() where isKnownUniquelyReferenced(&copies[index].framebuffer) {
+                spares += 1
+                if spares > 1 {
+                    copies.remove(at: index)
+                }
+            }
+            taken = result
         }
+        callbacks.wake?()
+        callbacks.shown?()
         return taken
     }
 
@@ -641,8 +820,17 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
     }
 
-    func setCursor(_ cursor: CursorShape?) {
-        update { self.cursor = cursor }
+    func setCursor(_ cursor: CursorShape?, generation: UInt64? = nil) {
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            return
+        }
+        self.cursor = cursor
+        let callbacks = finishUpdateLocked()
+        lock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
     }
 
     func setCursorPosition(_ position: CGPoint, visible: Bool, redraw: Bool = true) {
@@ -660,24 +848,87 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         handler?()
     }
 
-    func consume(through time: CFTimeInterval, now: CFTimeInterval = CACurrentMediaTime()) -> Snapshot? {
-        lock.lock()
+    private func consumeLocked(through time: CFTimeInterval, now: CFTimeInterval) -> (snapshot: Snapshot?, effects: PromotionEffects?) {
         let count: Int
         if hasUnrenderedVideoFrame {
             count = max(scheduled.count - presentationProfile.maxScheduled, 0)
         } else {
             count = dueCount(upTo: time, now: now)
         }
+        var effects: PromotionEffects?
         if count > 0 {
-            promoteAndUnlock(count)
-            lock.lock()
+            effects = promoteLocked(count, notifyWake: false)
         }
-        defer { lock.unlock() }
         consumedThrough = max(consumedThrough, time)
-        guard dirty else { return nil }
+        guard dirty else { return (nil, effects) }
         dirty = false
         hasUnrenderedVideoFrame = false
-        return snapshotLocked()
+        return (snapshotLocked(), effects)
+    }
+
+    func consume(through time: CFTimeInterval, now: CFTimeInterval = CACurrentMediaTime()) -> Snapshot? {
+        lock.lock()
+        let (snap, effects) = consumeLocked(through: time, now: now)
+        lock.unlock()
+        if let effects {
+            firePromotionEffects(effects)
+        }
+        return snap
+    }
+
+    func pollForRender(
+        timestamp: CFTimeInterval,
+        target: CFTimeInterval,
+        immediateCutoff: CFTimeInterval,
+        highRefreshRate: Bool,
+        needsRender: Bool,
+        now: CFTimeInterval = CACurrentMediaTime()
+    ) -> RenderPollResult {
+        lock.lock()
+        if isVideo && schedulesPresentation {
+            if highRefreshRate {
+                if hasDueFrameLocked(through: target) || needsRender {
+                    let (snap, effects) = consumeLocked(through: target, now: now)
+                    lock.unlock()
+                    if let effects {
+                        firePromotionEffects(effects)
+                    }
+                    if let snap {
+                        return .consume(snap)
+                    }
+                    return needsRender ? .renderCurrent : .idle
+                }
+                let pending = dirty || !scheduled.isEmpty
+                lock.unlock()
+                return pending ? .waitNextVSync : .idle
+            }
+            if hasDueFrameLocked(through: immediateCutoff) || needsRender {
+                let (snap, effects) = consumeLocked(through: target, now: now)
+                lock.unlock()
+                if let effects {
+                    firePromotionEffects(effects)
+                }
+                if let snap {
+                    return .consume(snap)
+                }
+                return needsRender ? .renderCurrent : .idle
+            }
+            let nextDue: CFTimeInterval? = dirty ? now : scheduled.first?.due
+            lock.unlock()
+            if let nextDue, nextDue > target {
+                return .waitNextVSync
+            }
+            return .scheduleTimer(nextDue: nextDue)
+        }
+        let (snap, effects) = consumeLocked(through: timestamp, now: now)
+        lock.unlock()
+        if let effects {
+            firePromotionEffects(effects)
+        }
+        if let snap {
+            return .consume(snap)
+        }
+        return needsRender ? .renderCurrent : .idle
     }
 
     func snapshot() -> Snapshot {
@@ -723,8 +974,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
     }
 
-    private static func stripHeight(_ strips: [CVPixelBuffer?]) -> Int {
-        strips.first.flatMap { $0 }.map(CVPixelBufferGetHeight) ?? 0
+    private static func stripHeight(_ strips: [CVPixelBuffer]) -> Int {
+        strips.first.map(CVPixelBufferGetHeight) ?? 0
     }
 
     private func snapshotLocked() -> Snapshot {
@@ -762,26 +1013,24 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func update(_ body: () -> Void) {
         lock.lock()
         body()
-        finishUpdateAndUnlock()
+        let callbacks = finishUpdateLocked()
+        lock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
     }
 
-    private func finishUpdateAndUnlock() {
+    private func finishUpdateLocked(notifyWake: Bool = true) -> (wake: (@Sendable () -> Void)?, shown: (@Sendable () -> Void)?) {
         let newShown = shownLocked()
         if newShown.picture == .current {
             held = nil
         }
         let wasDirty = dirty
         dirty = true
-        let handler = wakeHandler
         let shownChanged = newShown != shown
         shown = newShown
-        let shownHandler = self.shownHandler
-        lock.unlock()
-        if !wasDirty {
-            handler?()
-        }
-        if shownChanged {
-            shownHandler?()
-        }
+        return (
+            wake: (notifyWake && !wasDirty) ? wakeHandler : nil,
+            shown: shownChanged ? shownHandler : nil
+        )
     }
 }

@@ -932,16 +932,12 @@ func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty
-	var packed []byte
-	if len(update.DirtyRects) > 1 {
-		packed = packDirtyRects(nil, update.DirtyRects)
-	}
 	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{
 		X:          int32(dirty.X),
 		Y:          int32(dirty.Y),
 		Width:      int32(dirty.Width),
 		Height:     int32(dirty.Height),
-		DirtyRects: packed,
+		DirtyRects: packDirtyRects(nil, update.DirtyRects),
 	})
 }
 

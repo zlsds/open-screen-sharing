@@ -262,15 +262,22 @@ final class DebugInfoMonitor {
                 let waited = state.waitingRing[readIndex]
                 readIndex = (readIndex &+ 1) & Self.waitingMask
                 if waited.picture <= picture {
-                    let delay = time - waited.arrival
-                    state.delaySum += delay
-                    state.delayCount += 1
-                    if let composed = waited.composed {
-                        state.remoteDelaySum += waited.arrival - composed
-                        state.remoteDelayCount += 1
-                    }
-                    if delay > late {
-                        late = delay
+                    if waited.arrival.isFinite {
+                        let delay = time - waited.arrival
+                        if delay.isFinite {
+                            state.delaySum += delay
+                            state.delayCount += 1
+                            if delay > late {
+                                late = delay
+                            }
+                        }
+                        if let composed = waited.composed, composed.isFinite {
+                            let remoteDelay = waited.arrival - composed
+                            if remoteDelay.isFinite {
+                                state.remoteDelaySum += remoteDelay
+                                state.remoteDelayCount += 1
+                            }
+                        }
                     }
                     if newest == nil || waited.picture > newest!.picture {
                         newest = waited
@@ -291,11 +298,16 @@ final class DebugInfoMonitor {
             state.waitingCount = keptCount
             guard let newest else { return }
             if let capture = newest.capture {
+                guard capture.isFinite else {
+                    state.lastShown = nil
+                    return
+                }
                 let last = state.lastShown
                 state.lastShown = Shown(capture: capture, presentation: time)
                 guard let last, capture >= last.capture else { return }
                 let presentDelta = time - last.presentation
                 let captureDelta = capture - last.capture
+                guard presentDelta.isFinite, captureDelta.isFinite else { return }
                 late = max(presentDelta - captureDelta, 0)
                 if captureDelta > 0, captureDelta <= 0.10 {
                     let cadenceError = abs(presentDelta - captureDelta)

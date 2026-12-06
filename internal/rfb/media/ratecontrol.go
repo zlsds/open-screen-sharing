@@ -16,14 +16,17 @@ type owrdEstimator struct {
 	firstReceive float64
 	short        float64
 	long         float64
+	hasLag       bool
 	value        float64
 	spurious     int
 }
 
 type owrdClock struct {
+	started    bool
 	base       uint32
 	last       uint32
 	wraps      uint64
+	hasSeen    bool
 	seen       uint32
 	step       float64
 	spike      bool
@@ -60,7 +63,7 @@ func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilli
 	}
 	send := e.send.relative(e, timestamp, clockRate)
 	if send < 0 {
-		if !e.receive.started && e.send.base != 0 {
+		if !e.receive.started && e.send.started {
 			e.receive.relative(e, arrivalMilliseconds)
 		}
 		return
@@ -69,15 +72,14 @@ func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilli
 	if receive < 0 {
 		return
 	}
-	if e.firstSend == 0 {
+	if !e.hasLag {
 		e.firstSend = send
-	}
-	if e.firstReceive == 0 {
 		e.firstReceive = receive
 	}
 	lag := (receive - e.firstReceive) - (send - e.firstSend)
-	if e.short == 0 || e.long == 0 {
+	if !e.hasLag {
 		e.short, e.long = lag, lag
+		e.hasLag = true
 	}
 	if lag-e.short > owrdSpuriousLag || e.long-lag > owrdSpuriousLag {
 		if e.send.spike || e.receive.spike {
@@ -108,9 +110,12 @@ func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilli
 // EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
 // -[VCRateControlOWRDEstimator resetOWRDEstimation] 0x1c059055c..0x1c0590574).
 func (e *owrdEstimator) reset() {
-	e.send.base, e.send.last, e.send.seen, e.send.step = 0, 0, 0, 0
+	wraps := e.send.wraps
+	e.send = owrdClock{wraps: wraps}
 	e.receive = owrdReceiveClock{}
 	e.firstSend, e.firstReceive, e.short, e.long = 0, 0, 0, 0
+	e.hasLag = false
+	e.spurious = 0
 }
 
 func (c *owrdReceiveClock) relative(e *owrdEstimator, arrivalMilliseconds float64) float64 {
@@ -183,14 +188,15 @@ func (c *owrdReceiveClock) outOfOrder(e *owrdEstimator, arrivalMilliseconds floa
 }
 
 func (c *owrdClock) relative(e *owrdEstimator, timestamp uint32, rate float64) float64 {
-	if c.base == 0 {
+	if !c.started {
+		c.started = true
 		c.base = timestamp
 	}
 	relative := timestamp - c.base
 	if relative == c.last {
 		return -1
 	}
-	if c.dropped(e, timestamp) || c.base == 0 {
+	if c.dropped(e, timestamp) || !c.started {
 		return -2
 	}
 	if relative-c.last <= 0x7ffffffe {
@@ -212,7 +218,8 @@ func (c *owrdClock) relative(e *owrdEstimator, timestamp uint32, rate float64) f
 }
 
 func (c *owrdClock) dropped(e *owrdEstimator, timestamp uint32) bool {
-	if c.seen == 0 {
+	if !c.hasSeen {
+		c.hasSeen = true
 		c.seen = timestamp
 		return false
 	}
@@ -237,7 +244,7 @@ func (c *owrdClock) dropped(e *owrdEstimator, timestamp uint32) bool {
 		c.seen = timestamp
 		c.spike = false
 	}
-	if c.base == 0 {
+	if !c.started {
 		return true
 	}
 	if c.step == 0 {

@@ -29,7 +29,6 @@ const (
 	multitransportSuccess = 0x00000000
 	multitransportAbort   = 0x80004004
 	multitransportTimeout = 10 * time.Second
-	tunnelCloseTimeout    = 5 * time.Second
 	multitransportCookie  = 16
 
 	tunnelCreateRequest   = 0x0
@@ -38,6 +37,8 @@ const (
 	tunnelHeaderLength    = 4
 	tunnelSubheaderLength = 2
 )
+
+var tunnelCloseTimeout = 5 * time.Second
 
 type tunnel struct {
 	conn    *tls.Conn
@@ -138,6 +139,41 @@ func (c *Client) respondMultitransport(requestID uint32, result uint32) error {
 	return c.mcs.send(c.mcs.message, binary.LittleEndian.AppendUint32(b, result))
 }
 
+func (c *Client) installTunnel(t *tunnel) *tunnel {
+	c.processAccess.Lock()
+	c.dynamic.access.Lock()
+	c.dynamic.tunnel = func(data []byte) error { return t.write(tunnelData, nil, data) }
+	prev := c.tunnel.Swap(t)
+	c.dynamic.access.Unlock()
+	c.processAccess.Unlock()
+	return prev
+}
+
+func (c *Client) clearTunnel(t *tunnel) bool {
+	c.processAccess.Lock()
+	c.dynamic.access.Lock()
+	cleared := c.tunnel.CompareAndSwap(t, nil)
+	if cleared {
+		c.dynamic.tunnel = nil
+	}
+	c.dynamic.access.Unlock()
+	c.processAccess.Unlock()
+	return cleared
+}
+
+func (c *Client) processTunnelPayload(t *tunnel, payload tunnelPayload) (owned bool, err error) {
+	c.processAccess.Lock()
+	if c.tunnel.Load() != t {
+		c.processAccess.Unlock()
+		_ = buf.Put(payload.buffer)
+		return false, nil
+	}
+	err = c.dynamic.process(payload.data, true)
+	c.processAccess.Unlock()
+	_ = buf.Put(payload.buffer)
+	return true, err
+}
+
 func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 	t, err := c.dialTunnel(requestID, cookie)
 	if err != nil {
@@ -147,20 +183,33 @@ func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 		}
 		return
 	}
-	context.AfterFunc(c.ctx, func() { _ = t.conn.Close() })
-	c.dynamic.access.Lock()
-	c.dynamic.tunnel = func(data []byte) error { return t.write(tunnelData, nil, data) }
-	c.dynamic.access.Unlock()
-	c.tunnel.Store(t)
+	defer func() {
+		c.clearTunnel(t)
+		_ = t.conn.Close()
+	}()
+	stop := context.AfterFunc(c.ctx, func() { _ = t.conn.Close() })
+	defer stop()
+
+	if prev := c.installTunnel(t); prev != nil && prev != t {
+		_ = prev.conn.Close()
+	}
+
 	err = c.respondMultitransport(requestID, multitransportSuccess)
 	if err != nil {
 		return
 	}
 	c.logger.Debug("open the UDP tunnel", "rtt", t.udp.RoundTrip())
 	payloads := make(chan tunnelPayload, receiveQueue)
+	defer func() {
+		_ = t.conn.Close()
+		for payload := range payloads {
+			_ = buf.Put(payload.buffer)
+		}
+	}()
 	c.tunnels.Go(func() {
 		defer close(payloads)
-		c.failTunnel(c.readTunnel(t, payloads))
+		readErr := c.readTunnel(t, payloads)
+		c.failTunnel(t, readErr)
 	})
 	for payload := range payloads {
 		select {
@@ -169,26 +218,34 @@ func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 			_ = buf.Put(payload.buffer)
 			return
 		}
-		c.processAccess.Lock()
-		err := c.dynamic.process(payload.data, true)
-		c.processAccess.Unlock()
-		_ = buf.Put(payload.buffer)
+		owned, err := c.processTunnelPayload(t, payload)
+		if !owned {
+			return
+		}
 		if err != nil {
-			c.failTunnel(err)
+			c.failTunnel(t, err)
 			return
 		}
 	}
 }
 
-func (c *Client) failTunnel(err error) {
+func (c *Client) failTunnel(t *tunnel, err error) {
+	if c.tunnel.Load() != t {
+		return
+	}
 	if E.IsClosed(err) {
+		timer := time.NewTimer(tunnelCloseTimeout)
 		select {
 		case <-c.ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(tunnelCloseTimeout):
+		case <-timer.C:
 		}
 	}
 	if c.ctx.Err() != nil {
+		return
+	}
+	if !c.clearTunnel(t) {
 		return
 	}
 	err = E.Cause(err, "rdp: receive from the UDP tunnel")

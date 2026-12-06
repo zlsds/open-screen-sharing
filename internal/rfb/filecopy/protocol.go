@@ -329,18 +329,18 @@ func validateExtendedAttributes(block []byte) error {
 		return E.New("filecopy: extended attribute block length ", blockLength, " is not between 18 and ", len(block))
 	}
 	table := block[10:blockLength]
-	count := int(binary.BigEndian.Uint32(table[4:]))
-	if count > (len(table)-8)/8 {
+	count := uint64(binary.BigEndian.Uint32(table[4:]))
+	if count > uint64(len(table)-8)/8 {
 		return E.New("filecopy: ", count, " extended attributes do not fit in a table of ", len(table), " bytes")
 	}
-	data := table[8+8*count:]
-	for i := range count {
-		nameLength := int(binary.BigEndian.Uint32(table[8+8*i:]))
-		valueLength := int(binary.BigEndian.Uint32(table[12+8*i:]))
-		if nameLength < 1 || valueLength < 0 || nameLength > len(data) || valueLength > len(data)-nameLength {
+	data := table[8+8*int(count):]
+	for i := range int(count) {
+		nameLength := uint64(binary.BigEndian.Uint32(table[8+8*i:]))
+		valueLength := uint64(binary.BigEndian.Uint32(table[12+8*i:]))
+		if nameLength < 1 || nameLength > uint64(len(data)) || valueLength > uint64(len(data))-nameLength {
 			return E.New("filecopy: extended attribute ", i, " with a ", nameLength, "-byte name and a ", valueLength, "-byte value does not fit in ", len(data), " bytes")
 		}
-		data = data[nameLength+valueLength:]
+		data = data[int(nameLength+valueLength):]
 	}
 	return nil
 }

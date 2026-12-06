@@ -57,6 +57,55 @@ nonisolated enum ServerProber {
         var active: [ProbeKey: InFlightProbe] = [:]
     }
 
+    private static let maxConcurrentProbes = 6
+
+    private nonisolated struct LimiterState {
+        var running = 0
+        var pending: [@Sendable () -> Void] = []
+        var head = 0
+    }
+
+    private static let limiter = LockedState(initialState: LimiterState())
+
+    private static func enqueueProbeWork(_ work: @escaping @Sendable () -> Void) {
+        let shouldRunNow = limiter.withLock { state -> Bool in
+            if state.running < maxConcurrentProbes {
+                state.running += 1
+                return true
+            }
+            state.pending.append(work)
+            return false
+        }
+        if shouldRunNow {
+            runLimitedProbeWork(work)
+        }
+    }
+
+    private static func runLimitedProbeWork(_ work: @escaping @Sendable () -> Void) {
+        probeQueue.async {
+            work()
+            let next = limiter.withLock { state -> (@Sendable () -> Void)? in
+                if state.head < state.pending.count {
+                    let item = state.pending[state.head]
+                    state.head += 1
+                    if state.head == state.pending.count {
+                        state.pending.removeAll(keepingCapacity: true)
+                        state.head = 0
+                    } else if state.head >= 32, state.head * 2 >= state.pending.count {
+                        state.pending.removeFirst(state.head)
+                        state.head = 0
+                    }
+                    return item
+                }
+                state.running -= 1
+                return nil
+            }
+            if let next {
+                runLimitedProbeWork(next)
+            }
+        }
+    }
+
     private static let probeRegistry = LockedState(initialState: ProbeRegistry())
 
     static func probe(
@@ -92,7 +141,8 @@ nonisolated enum ServerProber {
                     return
                 }
                 guard let entry = entryToStart else { return }
-                probeQueue.async {
+                enqueueProbeWork {
+                    guard !probeRegistry.withLock({ _ in entry.finished }) else { return }
                     LibsharingLog.installed
                     entry.request.checkOwnScreen = checksOwnScreen
                     let probe: LibsharingServerProbe =
@@ -276,7 +326,7 @@ nonisolated enum ServerProber {
         let state = LockedState(initialState: (cancelled: false, request: LibsharingProbeRequest?.none))
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                probeQueue.async {
+                enqueueProbeWork {
                     let request: LibsharingProbeRequest? = state.withLock { s in
                         guard !s.cancelled else { return nil }
                         let created = LibsharingNewProbeRequest()!

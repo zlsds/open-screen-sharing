@@ -49,12 +49,18 @@ const (
 	maxLargePooledUnitBuffers = 2
 )
 
+type depacketizerSlot struct {
+	ssrc         uint32
+	depacketizer *ssrcDepacketizer
+}
+
 type videoAssembler struct {
 	codec        Codec
 	bands        int
 	decodeOrders bool
 	sink         Sink
 	clock        *senderClock
+	epoch        time.Time
 	onLoss       func()
 	owrdDelay    func() time.Duration
 	deliverOut   func(videoOutput)
@@ -62,11 +68,10 @@ type videoAssembler struct {
 	deferFlush   bool
 	immediate    bool
 
-	depacketizers    map[uint32]*ssrcDepacketizer
-	lastSSRC         uint32
-	lastDepacketizer *ssrcDepacketizer
-	inDepacketize    bool
-	pendingReset     bool
+	depacketizers     map[uint32]*ssrcDepacketizer
+	depacketizerCache [4]depacketizerSlot
+	inDepacketize     bool
+	pendingReset      bool
 
 	expectedBase  uint32
 	haveExpected  bool
@@ -77,6 +82,7 @@ type videoAssembler struct {
 	recovering    bool
 	nextOrder     uint16
 	held          []accessUnit
+	hasStalled    bool
 	stalledSince  int64
 	parameterSets [][]byte
 	timestamps    timestampExtender
@@ -108,6 +114,7 @@ type videoAssembler struct {
 	unitPool        [][]byte
 	playoutDelay    int64
 	offsets         []int64
+	hasWindow       bool
 	windowSince     int64
 
 	now      int64
@@ -115,6 +122,7 @@ type videoAssembler struct {
 	units    uint64
 	frames   uint64
 	losses   uint64
+	late     uint64
 }
 
 type videoOutput struct {
@@ -137,12 +145,19 @@ func newVideoAssembler(codec Codec, bands int, immediate bool, sink Sink, clock 
 	}
 }
 
+func (a *videoAssembler) toTime(ns int64) time.Time {
+	if a.epoch.IsZero() {
+		return time.Unix(0, ns)
+	}
+	return a.epoch.Add(time.Duration(ns))
+}
+
 func (a *videoAssembler) expectAnswer(answer *Answer) {
 	if a.haveExpected && (answer.SSRC != a.expectedBase || answer.Width != a.width || answer.Height != a.height) {
 		a.requestSync()
 		a.recovering = false
 		clear(a.depacketizers)
-		a.lastDepacketizer = nil
+		clear(a.depacketizerCache[:])
 		a.timestamps = timestampExtender{}
 		a.frameID = 0
 		a.frameTimestamp = 0
@@ -236,8 +251,9 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 	if a.haveExpected && packet.ssrc-a.expectedBase >= uint32(a.bands) {
 		return
 	}
-	depacketizer := a.lastDepacketizer
-	if depacketizer == nil || a.lastSSRC != packet.ssrc {
+	slot := &a.depacketizerCache[packet.ssrc&3]
+	depacketizer := slot.depacketizer
+	if depacketizer == nil || slot.ssrc != packet.ssrc {
 		depacketizer = a.depacketizers[packet.ssrc]
 		if depacketizer == nil {
 			if len(a.depacketizers) >= maxTrackedVideoSSRC {
@@ -246,10 +262,12 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 			depacketizer = newSSRCDepacketizer(a.codec, a.decodeOrders, packet.ssrc, a.accept)
 			depacketizer.takeUnit = a.takeUnitBuffer
 			depacketizer.knownParameterSets = a.currentParameterSets
+			depacketizer.resetPending = &a.pendingReset
+			depacketizer.lateCounter = &a.late
 			a.depacketizers[packet.ssrc] = depacketizer
 		}
-		a.lastSSRC = packet.ssrc
-		a.lastDepacketizer = depacketizer
+		slot.ssrc = packet.ssrc
+		slot.depacketizer = depacketizer
 	}
 	depacketizer.lastSeen = now
 	a.inDepacketize = true
@@ -275,8 +293,9 @@ func (a *videoAssembler) forgetOldestSSRC() {
 		}
 	}
 	delete(a.depacketizers, oldest)
-	if a.lastSSRC == oldest {
-		a.lastDepacketizer = nil
+	slot := &a.depacketizerCache[oldest&3]
+	if slot.ssrc == oldest {
+		*slot = depacketizerSlot{}
 	}
 }
 
@@ -306,7 +325,7 @@ func (a *videoAssembler) tick(now int64) {
 	if !a.deferFlush {
 		defer a.flush(now)
 	}
-	if !a.awaitingSync && a.decodeOrders && a.stalledSince != 0 && now-a.stalledSince >= int64(decodeOrderWait) {
+	if !a.awaitingSync && a.decodeOrders && a.hasStalled && now-a.stalledSince >= int64(decodeOrderWait) {
 		a.lose()
 	}
 	if !a.awaitingSync && a.frameActive {
@@ -372,31 +391,49 @@ func (a *videoAssembler) flush(now int64) {
 	}
 }
 
-func (a *videoAssembler) hasPendingWork() bool {
-	if len(a.outbox) > 0 || len(a.held) > 0 || a.frameActive || a.wantsKeyframe() {
-		return true
-	}
-	for _, depacketizer := range a.depacketizers {
-		if len(depacketizer.held) > 0 || depacketizer.haveUnit {
-			return true
+func (a *videoAssembler) nextTick(now int64) (deadline int64, ok bool) {
+	setMin := func(t int64) {
+		if !ok || t < deadline {
+			deadline = t
+			ok = true
 		}
 	}
-	return false
-}
-
-func (a *videoAssembler) nextDue() int64 {
-	if len(a.outbox) == 0 {
-		return 0
+	if len(a.outbox) > 0 {
+		if a.outbox[0].format != nil {
+			setMin(now)
+		} else {
+			setMin(a.outbox[0].due)
+		}
 	}
-	return a.outbox[0].due
+	pendingGap := false
+	for ssrc, depacketizer := range a.depacketizers {
+		timestamp, since, newer, stalled := depacketizer.stalled()
+		if !stalled {
+			continue
+		}
+		setMin(a.giveUpAt(timestamp, since, newer))
+		if a.inGroup(ssrc) {
+			pendingGap = true
+		}
+	}
+	if !a.awaitingSync && a.decodeOrders && a.hasStalled {
+		setMin(a.stalledSince + int64(decodeOrderWait))
+	}
+	if !a.awaitingSync && a.frameActive {
+		if pendingGap {
+			setMin(a.frameStartedAt + int64(maxFrameCompleteWait))
+		} else {
+			setMin(a.frameStartedAt + int64(frameCompleteWait))
+		}
+	}
+	if a.wantsKeyframe() {
+		setMin(now + int64(receiveTick))
+	}
+	return deadline, ok
 }
 
 func (a *videoAssembler) latePackets() uint64 {
-	var late uint64
-	for _, depacketizer := range a.depacketizers {
-		late += depacketizer.late
-	}
-	return late
+	return a.late
 }
 
 func (a *videoAssembler) wantsKeyframe() bool {
@@ -413,6 +450,7 @@ func (a *videoAssembler) applyPendingReset() {
 func (a *videoAssembler) requestSync() {
 	a.awaitingSync = true
 	a.recovering = true
+	a.hasStalled = false
 	a.stalledSince = 0
 	for _, held := range a.held {
 		a.recycleUnitBuffer(held.data)
@@ -472,7 +510,7 @@ func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 		a.startChain(unit)
 		return
 	}
-	if _, picture := unit.frameEnd(a.codec); picture && a.awaitingSync {
+	if unit.hasPicture && a.awaitingSync {
 		a.recovering = true
 	}
 	if a.awaitingSync || !a.inGroup(unit.ssrc) {
@@ -495,9 +533,11 @@ func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 			return
 		}
 		if len(a.held) > 0 {
+			a.hasStalled = true
 			a.stalledSince = a.now
 			a.release()
 		} else {
+			a.hasStalled = false
 			a.stalledSince = 0
 		}
 		return
@@ -511,7 +551,7 @@ func orderNewer(a, b uint16) bool {
 }
 
 func (a *videoAssembler) canStartChain(unit *accessUnit) bool {
-	if !unit.isSync(a.codec) {
+	if !unit.sync {
 		return false
 	}
 	if a.decodeOrders && a.haveExpected && unit.ssrc != a.expectedBase {
@@ -542,6 +582,7 @@ func (a *videoAssembler) startChain(unit accessUnit) {
 	wasAwaitingSync := a.awaitingSync
 	a.awaitingSync = false
 	a.recovering = false
+	a.hasStalled = false
 	a.stalledSince = 0
 	if wasAwaitingSync && a.onSync != nil {
 		a.onSync()
@@ -591,7 +632,7 @@ func (a *videoAssembler) hold(unit accessUnit) {
 		}
 		evict := 0
 		if idx := slices.IndexFunc(a.held, func(held accessUnit) bool {
-			return !held.isSync(a.codec)
+			return !held.sync
 		}); idx >= 0 {
 			evict = idx
 		}
@@ -623,8 +664,10 @@ func (a *videoAssembler) release() {
 		return a.inGroup(held.ssrc)
 	})
 	if !waiting {
+		a.hasStalled = false
 		a.stalledSince = 0
-	} else if progressed || a.stalledSince == 0 {
+	} else if progressed || !a.hasStalled {
+		a.hasStalled = true
 		a.stalledSince = a.now
 	}
 }
@@ -658,7 +701,7 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 		a.frameBands = 0
 		a.discontinuity = true
 	}
-	frameEnd, hasPicture := unit.frameEnd(a.codec)
+	frameEnd, hasPicture := unit.frameEnd, unit.hasPicture
 	if len(unit.data) == 0 || !hasPicture {
 		a.recycleUnitBuffer(unit.data)
 		return
@@ -724,9 +767,9 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 		offset := a.now - rtpDuration(timestamp-a.anchorTimestamp)
 		switch {
 		case restarted:
-			a.windowSince, a.offsets = 0, a.offsets[:0]
-		case a.windowSince == 0:
-			a.windowSince, a.offsets = a.now, append(a.offsets[:0], offset)
+			a.hasWindow, a.windowSince, a.offsets = false, 0, a.offsets[:0]
+		case !a.hasWindow:
+			a.hasWindow, a.windowSince, a.offsets = true, a.now, append(a.offsets[:0], offset)
 		default:
 			a.offsets = append(a.offsets, offset)
 			if a.now-a.windowSince >= int64(playoutClockWindow) {
@@ -738,11 +781,13 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 	}
 	a.playoutDelay = due - a.now
 	var composedAt time.Time
-	if displayed := a.clock.localTime(a.base, a.bands, unit.timestamp); displayed != 0 && a.framePeriod > 0 {
-		// Apple stamps a frame with the time ScreenCaptureKit gives for displaying it, one refresh
-		// period after the vsync that composed it; the refresh period is the smallest timestamp
-		// step between frames (observed on Mac14,3, macOS 27.0.1 26A434, at 30 and 60 Hz).
-		composedAt = time.Unix(0, displayed-rtpDuration(a.framePeriod))
+	if a.clock != nil && a.framePeriod > 0 {
+		if displayed, ok := a.clock.localTime(a.base, a.bands, unit.timestamp); ok {
+			// Apple stamps a frame with the time ScreenCaptureKit gives for displaying it, one refresh
+			// period after the vsync that composed it; the refresh period is the smallest timestamp
+			// step between frames (observed on Mac14,3, macOS 27.0.1 26A434, at 30 and 60 Hz).
+			composedAt = a.toTime(displayed - rtpDuration(a.framePeriod))
+		}
 	}
 	a.outbox = append(a.outbox, videoOutput{due: due, unit: VideoAccessUnit{
 		Data:          unit.data,
@@ -753,11 +798,11 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 		FrameEnd:      frameEnd,
 		ChangedBands:  a.frameBands,
 		Discontinuity: a.discontinuity,
-		Sync:          unit.isSync(a.codec),
+		Sync:          unit.sync,
 		Band:          band,
 		Bands:         a.bands,
-		ReceivedAt:    time.Unix(0, unit.receivedAt),
-		CompletedAt:   time.Unix(0, unit.completedAt),
+		ReceivedAt:    a.toTime(unit.receivedAt),
+		CompletedAt:   a.toTime(unit.completedAt),
 		ComposedAt:    composedAt,
 	}})
 	a.discontinuity = false

@@ -363,8 +363,11 @@ func readACRice(r *bitReader, coefficients *block, limit uint8) (present bool) {
 			r.skip(6)
 			run := int(first) + 3
 			if first == 3 {
-				for {
+				for scan+run <= 64 {
 					extension := r.read(3)
+					if r.failed() {
+						return present
+					}
 					run += int(extension)
 					if extension != 7 {
 						break

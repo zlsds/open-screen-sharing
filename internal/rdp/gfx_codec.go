@@ -54,7 +54,14 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 		r.take(4)
 		format = r.u8()
 	}
-	data := r.take(int(r.u32()))
+	dataLen := r.u32()
+	if r.err != nil {
+		return r.err
+	}
+	if uint64(dataLen) > uint64(r.remaining()) {
+		return E.New("bitmap payload of ", dataLen, " bytes exceeds ", r.remaining(), " remaining bytes")
+	}
+	data := r.take(int(dataLen))
 	if r.err != nil {
 		return r.err
 	}
@@ -166,12 +173,19 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 		return nil
 	}
 	p.g.encoding.Store(uint32(codec))
-	for _, update := range updates {
-		if direct {
-			p.g.updated(update)
-		} else {
-			p.updated(s, update.Add(origin), opaque)
+	if direct {
+		batch := !p.g.inFrame && len(updates) > 1
+		if batch {
+			p.g.beginFrame()
 		}
+		for _, update := range updates {
+			p.g.updated(update)
+		}
+		if batch {
+			p.g.endFrame()
+		}
+	} else {
+		p.updatedBatch(s, updates, origin, opaque)
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 const (
 	maximumCompressedRectangle = 128 << 20
 	maximumInflatedRectangle   = 512 << 20
+	maximumRetainedBuffer      = 4 << 20
 )
 
 type decoders struct {
@@ -25,11 +26,47 @@ type decoders struct {
 	tile      []byte
 }
 
+func retainedBufferSize(width, height int) int {
+	if width <= 0 || height <= 0 {
+		return maximumRetainedBuffer
+	}
+	fbBytes := int64(width) * int64(height) * 4
+	// Allow slice-growth headroom above a full framebuffer (e.g. 1.25x for
+	// full-frame ZRLE/Zlib) while keeping small framebuffers capped at 4 MiB.
+	retain := fbBytes + fbBytes/4 + 64<<10
+	if retain < maximumRetainedBuffer {
+		return maximumRetainedBuffer
+	}
+	if retain > maximumInflatedRectangle {
+		return maximumInflatedRectangle
+	}
+	return int(retain)
+}
+
 func (d *decoders) resetMVS(width, height int) {
 	if d.mvs == nil {
 		d.mvs = mvs.NewDecoder()
 	}
 	d.mvs.Reset(width, height)
+	d.trimAll(retainedBufferSize(width, height))
+}
+
+func (d *decoders) trimAll(retain int) {
+	d.trimPayload(retain)
+	d.zlib.trim(retain)
+	d.zrle.trim(retain)
+	d.halftone.trim(retain)
+	d.gray.trim(retain)
+	d.thousands.trim(retain)
+}
+
+func (d *decoders) trimPayload(retain int) {
+	if retain < maximumRetainedBuffer {
+		retain = maximumRetainedBuffer
+	}
+	if cap(d.payload) > retain {
+		d.payload = nil
+	}
 }
 
 func (d *decoders) readPayload(input *stream) ([]byte, error) {
@@ -49,6 +86,10 @@ func (d *decoders) readPayload(input *stream) ([]byte, error) {
 
 func (d *decoders) decode(input *stream, framebuffer *bgra.Image, rectangle Rectangle) error {
 	x, y, width, height := rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height
+	retain := maximumRetainedBuffer
+	if framebuffer != nil {
+		retain = retainedBufferSize(framebuffer.Width, framebuffer.Height)
+	}
 	switch rectangle.Encoding {
 	case EncodingRaw:
 		return decodeRaw(input, framebuffer, x, y, width, height)
@@ -64,6 +105,7 @@ func (d *decoders) decode(input *stream, framebuffer *bgra.Image, rectangle Rect
 	case EncodingZlib, EncodingAppleHalftone, EncodingAppleGray, EncodingAppleThousands:
 		payload, err := d.readPayload(input)
 		if err != nil {
+			d.trimPayload(retain)
 			return err
 		}
 		var zlib *zlibStream
@@ -78,12 +120,20 @@ func (d *decoders) decode(input *stream, framebuffer *bgra.Image, rectangle Rect
 		default:
 			zlib, rowBytes = &d.thousands, width*2
 		}
-		data, err := zlib.inflate(payload, rowBytes*height)
+		expected := int64(rowBytes) * int64(height)
+		if expected < 0 || expected > maximumInflatedRectangle {
+			d.trimPayload(retain)
+			return E.New("rfb: rectangle of ", width, "x", height, " (", expected, " bytes) is over the ", maximumInflatedRectangle, "-byte limit")
+		}
+		data, err := zlib.inflateRetained(payload, int(expected), retain)
+		d.trimPayload(retain)
 		if err != nil {
+			zlib.trim(retain)
 			return err
 		}
-		if len(data) != rowBytes*height {
-			return E.New("rfb: inflated ", len(data), " bytes, want ", rowBytes*height)
+		if len(data) != int(expected) {
+			zlib.trim(retain)
+			return E.New("rfb: inflated ", len(data), " bytes, want ", expected)
 		}
 		switch rectangle.Encoding {
 		case EncodingZlib:
@@ -95,23 +145,32 @@ func (d *decoders) decode(input *stream, framebuffer *bgra.Image, rectangle Rect
 		default:
 			blitThousands(framebuffer, x, y, width, height, data)
 		}
+		zlib.trim(retain)
 		return nil
 	case EncodingZRLE:
 		payload, err := d.readPayload(input)
 		if err != nil {
+			d.trimPayload(retain)
 			return err
 		}
-		data, err := d.zrle.inflate(payload, maximumInflatedRectangle)
+		data, err := d.zrle.inflateRetained(payload, maximumInflatedRectangle, retain)
+		d.trimPayload(retain)
 		if err != nil {
+			d.zrle.trim(retain)
 			return err
 		}
-		return d.decodeZRLE(framebuffer, x, y, width, height, data)
+		err = d.decodeZRLE(framebuffer, x, y, width, height, data)
+		d.zrle.trim(retain)
+		return err
 	case EncodingMVS:
 		payload, err := d.readPayload(input)
 		if err != nil {
+			d.trimPayload(retain)
 			return err
 		}
-		return d.mvs.Decode(payload, x, y, width, height, framebuffer)
+		err = d.mvs.Decode(payload, x, y, width, height, framebuffer)
+		d.trimPayload(retain)
+		return err
 	default:
 		return E.New("rfb: not a pixel encoding")
 	}

@@ -186,22 +186,22 @@ func (r *planeReader) read(out []byte) error {
 			if len(r.src) < runHeaderSize {
 				return E.New("truncated run header: ", len(r.src), " of 3 bytes")
 			}
-			var length int
+			var length uint64
 			if r.src[2] < longRunMarker {
-				length = int(r.src[2]) + 2
+				length = uint64(r.src[2]) + 2
 				r.src = r.src[runHeaderSize:]
 			} else {
 				if len(r.src) < longRunHeaderSize {
 					return E.New("truncated long run header: ", len(r.src), " of 7 bytes")
 				}
-				length = int(binary.LittleEndian.Uint32(r.src[runHeaderSize:]))
+				length = uint64(binary.LittleEndian.Uint32(r.src[runHeaderSize:]))
 				r.src = r.src[longRunHeaderSize:]
 			}
-			if length > r.left-rawTailSize {
+			if length > uint64(r.left-rawTailSize) {
 				return E.New("run of ", length, " bytes exceeds the ", r.left-rawTailSize, " bytes left before the raw tail")
 			}
-			r.left -= length
-			r.value, r.run = value, length
+			r.left -= int(length)
+			r.value, r.run = value, int(length)
 		case r.left == rawTailSize:
 			if len(r.src) < rawTailSize {
 				return E.New("truncated raw tail: ", len(r.src), " of 4 bytes")

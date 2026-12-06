@@ -30,9 +30,10 @@ const (
 	suggestTimeout     = 8 * time.Second
 	quad100Address     = "100.100.100.100"
 	quad100IPv6Address = "fd7a:115c:a1e0::53"
-	quad100HTTPTimeout = 1500 * time.Millisecond
-	quad100DNSTimeout  = 1500 * time.Millisecond
-	magicDNSSuffixMax  = 16
+	quad100HTTPTimeout     = 1500 * time.Millisecond
+	quad100DNSTimeout      = 1500 * time.Millisecond
+	magicDNSSuffixMax      = 16
+	magicDNSMaxConcurrency = 8
 )
 
 var (
@@ -243,14 +244,38 @@ func (r *ProbeRequest) SuggestTailscaleAddresses(
 	existing := common.FilterNotDefault(strings.Split(existingHosts, "\n"))
 	existingNormalized := common.Map(existing, normalizeHost)
 	existingIPs := make(map[netip.Addr]bool)
+	var existingTSHosts []string
 	for _, host := range existing {
 		if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
 			existingIPs[addr.Unmap()] = true
 		} else if isTailscaleDomain(host) {
-			if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {
-				existingIPs[addr.Unmap()] = true
-			}
+			existingTSHosts = append(existingTSHosts, normalizeHost(host))
 		}
+	}
+	if len(existingTSHosts) > 0 {
+		preCtx, preCancel := context.WithTimeout(ctx, quad100DNSTimeout)
+		var preMu sync.Mutex
+		var preGroup sync.WaitGroup
+		sem := make(chan struct{}, magicDNSMaxConcurrency)
+		for _, host := range existingTSHosts {
+			preGroup.Add(1)
+			go func(host string) {
+				defer preGroup.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-preCtx.Done():
+					return
+				}
+				if addr, ok := lookupQuad100A(preCtx, host); ok {
+					preMu.Lock()
+					existingIPs[addr.Unmap()] = true
+					preMu.Unlock()
+				}
+			}(host)
+		}
+		preGroup.Wait()
+		preCancel()
 	}
 
 	var (
@@ -504,10 +529,17 @@ func (r *ProbeRequest) probeTailscaleViaMagicDNS(
 	}
 	resolvedChannel := make(chan resolvedCandidate, len(fqdns))
 	var dnsGroup sync.WaitGroup
+	dnsSem := make(chan struct{}, magicDNSMaxConcurrency)
 	for _, fqdn := range fqdns {
 		dnsGroup.Add(1)
 		go func(fqdn string) {
 			defer dnsGroup.Done()
+			select {
+			case dnsSem <- struct{}{}:
+				defer func() { <-dnsSem }()
+			case <-ctx.Done():
+				return
+			}
 			if addr, ok := lookupQuad100A(ctx, fqdn); ok {
 				resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: addr}
 			}
@@ -528,10 +560,17 @@ func (r *ProbeRequest) probeTailscaleViaMagicDNS(
 	defer cancel()
 	matched := make(chan resolvedCandidate, len(candidates))
 	var probeGroup sync.WaitGroup
+	probeSem := make(chan struct{}, magicDNSMaxConcurrency)
 	for _, item := range candidates {
 		probeGroup.Add(1)
 		go func(item resolvedCandidate) {
 			defer probeGroup.Done()
+			select {
+			case probeSem <- struct{}{}:
+				defer func() { <-probeSem }()
+			case <-probeCtx.Done():
+				return
+			}
 			var probe *ServerProbe
 			if protocol == ProtocolRDP {
 				probe = r.probeRDP(probeCtx, item.addr.String(), defaultPort, false)
@@ -733,7 +772,11 @@ func exchangeDNSServer(ctx context.Context, server string, qname string, qtype d
 	if err != nil {
 		return dnsmessage.Message{}, false, false
 	}
-	defer conn.Close()
+	stop := context.AfterFunc(dnsCtx, func() { _ = conn.Close() })
+	defer func() {
+		stop()
+		_ = conn.Close()
+	}()
 	if deadline, ok := dnsCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}

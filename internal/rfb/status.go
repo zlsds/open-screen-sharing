@@ -91,7 +91,11 @@ func (c *Client) receiveStatus() error {
 	case StatusObserveOnly:
 		c.access.Lock()
 		c.mode = ModeObserve
+		momentum := c.resetObserveInputLocked()
 		c.access.Unlock()
+		if momentum != nil {
+			close(momentum.stop)
+		}
 	case StatusDisplaysSleep, StatusDisplaysWake:
 		asleep := status == StatusDisplaysSleep
 		c.access.Lock()

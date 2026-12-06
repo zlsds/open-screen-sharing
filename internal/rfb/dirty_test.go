@@ -51,16 +51,72 @@ func TestDirtyRegionCoalescing(t *testing.T) {
 		}
 	})
 
-	t.Run("more than 16 disjoint rects collapse to bounds", func(t *testing.T) {
+	t.Run("more than 16 disjoint rects merge min-waste pairs and stay within cap", func(t *testing.T) {
 		var r dirtyRegion
+		var inputs []image.Rectangle
 		for i := range maxDirtyRects + 1 {
 			x := i * 100
-			r.add(image.Rect(x, 0, x+10, 10))
+			rect := image.Rect(x, 0, x+10, 10)
+			inputs = append(inputs, rect)
+			r.add(rect)
 		}
 		rects := r.finish()
-		want := image.Rect(0, 0, maxDirtyRects*100+10, 10)
-		if len(rects) != 1 || rects[0] != want {
-			t.Fatalf("rects = %v, want collapsed [%v]", rects, want)
+		if len(rects) > maxDirtyRects || len(rects) < 2 {
+			t.Fatalf("len(rects) = %d, want 2..%d: %v", len(rects), maxDirtyRects, rects)
+		}
+		for _, in := range inputs {
+			covered := false
+			for _, out := range rects {
+				if in.In(out) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				t.Fatalf("input %v not covered by %v", in, rects)
+			}
+		}
+	})
+
+	t.Run("2-cluster 20-rect 4K update stays sparse instead of full-screen collapse", func(t *testing.T) {
+		var r dirtyRegion
+		var inputs []image.Rectangle
+		// 10 small rects near top-left + 10 small rects near bottom-right of 3840x2160.
+		for i := range 10 {
+			a := image.Rect(i*24, 10, i*24+16, 26)
+			b := image.Rect(3500+i*24, 2100, 3500+i*24+16, 2116)
+			inputs = append(inputs, a, b)
+			r.add(a)
+			r.add(b)
+		}
+		rects := r.finish()
+		if len(rects) < 2 || len(rects) > maxDirtyRects {
+			t.Fatalf("len(rects) = %d, want 2..%d (must not collapse 4K clusters): %v", len(rects), maxDirtyRects, rects)
+		}
+		var totalArea int64
+		for i, a := range rects {
+			totalArea += rectArea(a)
+			for j := i + 1; j < len(rects); j++ {
+				if a.Overlaps(rects[j]) {
+					t.Fatalf("overlapping output rects %v and %v", a, rects[j])
+				}
+			}
+		}
+		boundsArea := rectArea(r.bounds)
+		if totalArea*20 >= boundsArea {
+			t.Fatalf("merged 2-cluster area %d is too large vs 4K bounds %d", totalArea, boundsArea)
+		}
+		for _, in := range inputs {
+			covered := false
+			for _, out := range rects {
+				if in.In(out) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				t.Fatalf("input %v not covered by %v", in, rects)
+			}
 		}
 	})
 

@@ -57,9 +57,11 @@ type audioChannel struct {
 	send      func([]byte) error
 	formats   []AudioFormat
 	active    AudioFormat
-	announced bool
-	pending   *audioPendingWave
-	clock     audioTimestampClock
+	announced   bool
+	pending     *audioPendingWave
+	pendingWave audioPendingWave
+	pcm         []byte
+	clock       audioTimestampClock
 }
 
 type audioTimestampClock struct {
@@ -78,6 +80,7 @@ func (c *audioChannel) OnOpen(send func([]byte) error) error {
 func (c *audioChannel) OnClose() {
 	c.send = nil
 	c.pending = nil
+	c.pcm = nil
 	if c.available.Swap(false) {
 		c.changed()
 	}
@@ -90,7 +93,11 @@ func (c *audioChannel) OnData(data []byte) error {
 		if len(data) != wave.dataSize {
 			return E.New("rdp: audio wave data of ", len(data), " bytes, want ", wave.dataSize)
 		}
-		pcm := append([]byte(nil), data...)
+		if cap(c.pcm) < len(data) {
+			c.pcm = make([]byte, len(data))
+		}
+		pcm := c.pcm[:len(data)]
+		copy(pcm, data)
 		copy(pcm, wave.prefix[:])
 		return c.deliver(wave, pcm)
 	}
@@ -108,13 +115,14 @@ func (c *audioChannel) OnData(data []byte) error {
 		if r.remaining() != audioWaveInfoLength {
 			return E.New("rdp: audio wave info of ", r.remaining(), " bytes, want ", audioWaveInfoLength)
 		}
-		wave := &audioPendingWave{
+		c.pendingWave = audioPendingWave{
 			timestamp: r.u16(),
 			format:    r.u16(),
 			block:     r.u8(),
 			dataSize:  bodySize - audioWaveInfoLength + audioWaveInfoPrefix,
 			arrival:   time.Now(),
 		}
+		wave := &c.pendingWave
 		r.take(3)
 		wave.audioTime = uint32(wave.timestamp)
 		wave.timeBits = 16
@@ -142,7 +150,7 @@ func (c *audioChannel) OnData(data []byte) error {
 		if bodySize < audioWave2HeaderLength {
 			return E.New("rdp: audio wave2 of ", bodySize, " bytes is shorter than its ", audioWave2HeaderLength, "-byte header")
 		}
-		wave := &audioPendingWave{
+		wave := audioPendingWave{
 			timestamp: r.u16(),
 			format:    r.u16(),
 			block:     r.u8(),
@@ -152,11 +160,17 @@ func (c *audioChannel) OnData(data []byte) error {
 		r.take(3)
 		wave.audioTime = r.u32()
 		wave.timeBits = 32
-		err := c.validateWave(wave)
+		err := c.validateWave(&wave)
 		if err != nil {
 			return err
 		}
-		return c.deliver(wave, append([]byte(nil), r.rest()...))
+		rest := r.rest()
+		if cap(c.pcm) < len(rest) {
+			c.pcm = make([]byte, len(rest))
+		}
+		pcm := c.pcm[:len(rest)]
+		copy(pcm, rest)
+		return c.deliver(&wave, pcm)
 	case audioClose:
 		if bodySize != 0 {
 			return E.New("rdp: audio close of ", bodySize, " bytes, want 0")

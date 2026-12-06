@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -107,6 +108,7 @@ type Conn struct {
 	inflight          []*outgoing
 	lost              []*outgoing
 	inflightBytes     int
+	ptoProbes         int
 	congestionWindow  int
 	slowStart         int
 	avoidance         int
@@ -264,6 +266,7 @@ func (c *Conn) Close() error {
 	c.access.Lock()
 	defer c.access.Unlock()
 	c.fail(net.ErrClosed)
+	c.clearReadQueueLocked()
 	return nil
 }
 
@@ -299,6 +302,18 @@ func (c *Conn) Packets() (expected, missed uint64) {
 	return c.sequencedPackets, c.missedPackets
 }
 
+func (c *Conn) clearReadQueueLocked() {
+	for i := c.readHead; i < len(c.readQueue); i++ {
+		if len(c.readQueue[i]) > 0 {
+			_ = buf.Put(c.readQueue[i])
+		}
+		c.readQueue[i] = nil
+	}
+	c.readQueue = nil
+	c.readHead = 0
+	c.readOffset = 0
+}
+
 func (c *Conn) fail(err error) {
 	if c.err != nil {
 		return
@@ -312,6 +327,9 @@ func (c *Conn) fail(err error) {
 		}
 	}
 	clear(c.reorder)
+	if !errors.Is(err, io.EOF) {
+		c.clearReadQueueLocked()
+	}
 	_ = c.socket.Close()
 	c.readable.Broadcast()
 	c.logger.Debug("close the UDP transport", "error", err, "version", c.version, "sent", c.sentPackets, "retransmitted", c.retransmits, "received", c.receivedPackets, "rtt", c.srtt)
@@ -508,6 +526,7 @@ func (c *Conn) acknowledge(received func(p *outgoing) bool) *outgoing {
 	c.inflight = inflight
 	if newly > 0 {
 		c.inflightBytes -= newly
+		c.ptoProbes = 0
 		if c.congestionWindow < c.slowStart {
 			c.congestionWindow += newly
 		} else {
@@ -537,16 +556,31 @@ func (c *Conn) detectLoss(now time.Time) {
 }
 
 func (c *Conn) declareLost(count int) {
-	lost := c.inflight[:count]
-	c.inflight = slices.Clone(c.inflight[count:])
-	for _, p := range lost {
+	firstOrder := c.inflight[0].order
+	for _, p := range c.inflight[:count] {
 		c.inflightBytes -= len(p.data)
+		c.lost = append(c.lost, p)
 	}
-	c.lost = append(c.lost, lost...)
-	if lost[0].order >= c.recovery {
+	remaining := copy(c.inflight, c.inflight[count:])
+	clear(c.inflight[remaining:])
+	c.inflight = c.inflight[:remaining]
+	if firstOrder >= c.recovery {
 		c.recovery = c.nextOrder
 		c.reduce()
 	}
+}
+
+func (c *Conn) advanceReceiveState(n uint64) {
+	if n == 0 {
+		return
+	}
+	if n >= uint64(len(c.receiveState)) {
+		c.receiveState = c.receiveState[:0]
+	} else {
+		remaining := copy(c.receiveState, c.receiveState[n:])
+		c.receiveState = c.receiveState[:remaining]
+	}
+	c.receiveBase += n
 }
 
 func (c *Conn) reduce() {
@@ -659,6 +693,7 @@ func (c *Conn) expire() {
 	}
 	if !c.retransmitAt.IsZero() && !now.Before(c.retransmitAt) {
 		c.retransmitAt = time.Time{}
+		oldRTO := c.rto
 		c.rto = min(2*c.rto, maximumRTO)
 		if !c.connected {
 			if c.handshakeRetries >= handshakeRetries {
@@ -670,7 +705,14 @@ func (c *Conn) expire() {
 			c.retransmitAt = now.Add(c.rto)
 		} else {
 			if len(c.inflight) > 0 {
-				c.declareLost(1)
+				expired := 1
+				for expired < len(c.inflight) && now.Sub(c.inflight[expired].sent) >= oldRTO {
+					expired++
+				}
+				c.declareLost(expired)
+			}
+			if len(c.lost) > 0 {
+				c.ptoProbes = max(c.ptoProbes, 2)
 			}
 			c.updateRetransmit(now)
 		}
@@ -699,18 +741,22 @@ func (c *Conn) flush(now time.Time) {
 	if c.err != nil || !c.connected {
 		return
 	}
-	for c.inflightBytes < c.congestionWindow {
+	for c.inflightBytes < c.congestionWindow || (c.ptoProbes > 0 && len(c.lost) > 0) {
 		var p *outgoing
 		if len(c.lost) > 0 {
+			overWindow := c.inflightBytes >= c.congestionWindow
 			p = c.lost[0]
 			c.lost[0] = nil
 			c.lost = c.lost[1:]
 			if len(c.lost) == 0 {
 				c.lost = nil
 			}
+			if overWindow {
+				c.ptoProbes--
+			}
 			c.retransmits++
 			c.retransmitAt = now.Add(c.rto)
-		} else if c.queueHead < len(c.queue) && c.windowOpen() {
+		} else if c.inflightBytes < c.congestionWindow && c.queueHead < len(c.queue) && c.windowOpen() {
 			p = &outgoing{seq: c.nextSeq, data: c.queue[c.queueHead]}
 			c.queue[c.queueHead] = nil
 			c.queueHead++
@@ -732,6 +778,9 @@ func (c *Conn) flush(now time.Time) {
 		c.inflight = append(c.inflight, p)
 		c.inflightBytes += len(p.data)
 		c.send(p, now)
+	}
+	if len(c.lost) == 0 {
+		c.ptoProbes = 0
 	}
 	if c.ackNow || c.unacknowledged >= c.ackEvery || c.unacknowledged > 0 && !now.Before(c.ackAt) || !now.Before(c.keepAliveAt) {
 		c.send(nil, now)

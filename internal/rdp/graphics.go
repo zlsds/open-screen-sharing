@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"image"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -260,7 +259,7 @@ func (g *graphics) endFrame() {
 	}
 	var dirtyRects []image.Rectangle
 	if !dirty.Empty() {
-		dirtyRects = slices.Clone(g.dirtyRegion.finish())
+		dirtyRects = g.dirtyRegion.finish()
 	}
 	g.dirty, g.inFrame = image.Rectangle{}, false
 	if !dirty.Empty() {
@@ -438,10 +437,14 @@ func (g *graphics) processSlowPathUpdate(data []byte) error {
 
 func (g *graphics) processPaletteUpdate(r *reader) error {
 	r.take(2)
-	count := int(r.u32())
-	if count > len(g.palette) {
-		return E.New("rdp: invalid palette entry count ", count)
+	uCount := r.u32()
+	if r.err != nil {
+		return r.err
 	}
+	if uint64(uCount) > uint64(len(g.palette)) {
+		return E.New("rdp: invalid palette entry count ", uCount)
+	}
+	count := int(uCount)
 	entries := r.take(count * paletteEntrySize)
 	if r.err != nil {
 		return r.err
@@ -556,11 +559,17 @@ func (g *graphics) processSurfaceBits(r *reader) error {
 	r.take(1)
 	codecID := r.u8()
 	width, height := int(r.u16()), int(r.u16())
-	length := int(r.u32())
+	length := r.u32()
 	if flags&bitmapDataExCompressedHeader != 0 {
 		r.take(compressedBitmapHeaderSize)
 	}
-	payload := r.take(length)
+	if r.err != nil {
+		return r.err
+	}
+	if uint64(length) > uint64(r.remaining()) {
+		return E.New("rdp: surface bits payload of ", length, " bytes exceeds ", r.remaining(), " remaining bytes")
+	}
+	payload := r.take(int(length))
 	if r.err != nil {
 		return r.err
 	}

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -29,19 +30,39 @@ type Item struct {
 	LinkTarget string
 }
 
-const maximumUncompressedSize = 16 << 20
+const (
+	maximumUncompressedSize = 16 << 20
+	queuedMessageOverhead   = 64
+)
+
+var (
+	maximumQueuedDownloadBytes    = 32 << 20
+	maximumQueuedDownloadMessages = 1024
+	downloadQueueWaitTimeout      = 2 * time.Second
+)
 
 type received struct {
 	command uint16
 	body    []byte
 	buf     *packetBuffer
+	charged int
 }
 
 type download struct {
 	transfer *Transfer
 	source   string
 	receiver *directoryReceiver
-	messages chan received
+
+	queueMu          sync.Mutex
+	queueCond        *sync.Cond
+	queue            []received
+	queueHead        int
+	queuedBytes      int
+	maxQueueBytes    int
+	maxQueueMessages int
+	queueWait        time.Duration
+	queueClosed      bool
+	queueOverflow    bool
 
 	folders           []string
 	rootName          string
@@ -58,11 +79,14 @@ func (m *Manager) Download(ctx context.Context, source string, directory string,
 		return nil, E.New("filecopy: source ", strconv.Quote(source), " is not an absolute path")
 	}
 	job := &download{
-		source:   source,
-		receiver: &directoryReceiver{directory: directory},
-		messages: make(chan received, 32),
-		folders:  []string{""},
+		source:           source,
+		receiver:         &directoryReceiver{directory: directory},
+		maxQueueBytes:    maximumQueuedDownloadBytes,
+		maxQueueMessages: maximumQueuedDownloadMessages,
+		queueWait:        downloadQueueWaitTimeout,
+		folders:          []string{""},
 	}
+	job.queueCond = sync.NewCond(&job.queueMu)
 	transfer := newTransfer(m, FromMac, onProgress)
 	transfer.handler = job
 	job.transfer = transfer
@@ -76,23 +100,116 @@ func (m *Manager) Download(ctx context.Context, source string, directory string,
 	return transfer, nil
 }
 
+func (d *download) onHalt() {
+	d.queueMu.Lock()
+	d.queueClosed = true
+	d.queueCond.Broadcast()
+	d.queueMu.Unlock()
+}
+
 func (d *download) handle(command uint16, body []byte, buf *packetBuffer) {
-	select {
-	case d.messages <- received{command: command, body: body, buf: buf}:
-	case <-d.transfer.stop:
-		putPacketBuffer(buf)
+	bufCap := 0
+	if buf != nil {
+		bufCap = cap(buf.data)
 	}
+	size := max(len(body), bufCap) + queuedMessageOverhead
+	d.queueMu.Lock()
+	if d.queueClosed || d.transfer.stopped() {
+		d.queueMu.Unlock()
+		putPacketBuffer(buf)
+		return
+	}
+	limit := d.maxQueueBytes
+	if limit <= 0 {
+		limit = maximumQueuedDownloadBytes
+	}
+	maxMessages := d.maxQueueMessages
+	if maxMessages <= 0 {
+		maxMessages = maximumQueuedDownloadMessages
+	}
+	queuedCount := len(d.queue) - d.queueHead
+	if (d.queuedBytes+size > limit || queuedCount >= maxMessages) && size <= limit && d.queueWait > 0 {
+		// Briefly apply TCP backpressure for slow destination disks (e.g. SMB/HDD)
+		// without letting a paused or wedged transfer block the RFB reader forever.
+		timedOut := false
+		timer := time.AfterFunc(d.queueWait, func() {
+			d.queueMu.Lock()
+			timedOut = true
+			d.queueCond.Broadcast()
+			d.queueMu.Unlock()
+		})
+		for !d.queueClosed && !d.transfer.stopped() && !timedOut &&
+			(d.queuedBytes+size > limit || len(d.queue)-d.queueHead >= maxMessages) {
+			d.queueCond.Wait()
+		}
+		timer.Stop()
+		if d.queueClosed || d.transfer.stopped() {
+			d.queueMu.Unlock()
+			putPacketBuffer(buf)
+			return
+		}
+		queuedCount = len(d.queue) - d.queueHead
+	}
+	if d.queuedBytes+size > limit || queuedCount >= maxMessages {
+		d.queueClosed = true
+		d.queueOverflow = true
+		d.queueMu.Unlock()
+		putPacketBuffer(buf)
+		if queuedCount >= maxMessages {
+			d.transfer.halt(E.New("filecopy: download queue exceeded ", maxMessages, " messages"))
+		} else {
+			d.transfer.halt(E.New("filecopy: download queue exceeded ", limit, " bytes"))
+		}
+		return
+	}
+	if d.queueHead > 0 && len(d.queue) == cap(d.queue) {
+		remaining := copy(d.queue, d.queue[d.queueHead:])
+		clear(d.queue[remaining:])
+		d.queue = d.queue[:remaining]
+		d.queueHead = 0
+	}
+	d.queue = append(d.queue, received{command: command, body: body, buf: buf, charged: size})
+	d.queuedBytes += size
+	d.queueCond.Signal()
+	d.queueMu.Unlock()
+}
+
+func (d *download) nextMessage() (received, bool) {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	for d.queueHead == len(d.queue) {
+		if d.transfer.stopped() {
+			return received{}, false
+		}
+		d.queueCond.Wait()
+	}
+	if d.transfer.stopped() {
+		return received{}, false
+	}
+	msg := d.queue[d.queueHead]
+	d.queue[d.queueHead] = received{}
+	d.queueHead++
+	d.queuedBytes -= msg.charged
+	if d.queueHead == len(d.queue) {
+		d.queueHead = 0
+		d.queue = d.queue[:0]
+	}
+	d.queueCond.Broadcast()
+	return msg, true
 }
 
 func (d *download) drainMessages() {
-	for {
-		select {
-		case message := <-d.messages:
-			putPacketBuffer(message.buf)
-		default:
-			return
-		}
+	d.queueMu.Lock()
+	d.queueClosed = true
+	for i := d.queueHead; i < len(d.queue); i++ {
+		putPacketBuffer(d.queue[i].buf)
+		d.queue[i] = received{}
 	}
+	d.queue = nil
+	d.queueHead = 0
+	d.queuedBytes = 0
+	d.queueCond.Broadcast()
+	d.queueMu.Unlock()
 }
 
 func (d *download) run(ctx context.Context) {
@@ -116,24 +233,36 @@ func (d *download) receive() error {
 		return err
 	}
 	for {
-		select {
-		case message := <-d.messages:
-			var finished bool
-			finished, err = d.process(message)
-			putPacketBuffer(message.buf)
-			if finished {
-				return err
+		message, ok := d.nextMessage()
+		if !ok {
+			d.queueMu.Lock()
+			overflow := d.queueOverflow
+			d.queueMu.Unlock()
+			if overflow {
+				d.transfer.stopRemote()
 			}
-			if err != nil {
-				if d.transfer.halt(err) {
-					d.transfer.stopRemote()
-				}
-				return err
-			}
-		case <-d.transfer.stop:
 			return d.transfer.stopError
 		}
+		var finished bool
+		finished, err = d.process(message)
+		putPacketBuffer(message.buf)
+		if finished {
+			return err
+		}
+		if err != nil {
+			if d.transfer.halt(err) {
+				d.transfer.stopRemote()
+			}
+			return err
+		}
 	}
+}
+
+func remainingBytesCapped(data, resource, capVal uint64) uint64 {
+	if data >= capVal || resource >= capVal {
+		return capVal
+	}
+	return min(data+resource, capVal)
 }
 
 func (d *download) process(message received) (bool, error) {
@@ -159,7 +288,7 @@ func (d *download) process(message received) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		limit := min(d.dataRemaining+d.resourceRemaining, maximumUncompressedSize)
+		limit := remainingBytesCapped(d.dataRemaining, d.resourceRemaining, maximumUncompressedSize)
 		if uint64(compressed.uncompressedSize) > limit {
 			return false, E.New("filecopy: compressed data expands to ", compressed.uncompressedSize, " bytes, more than the ", limit, " bytes allowed")
 		}
@@ -176,8 +305,8 @@ func (d *download) process(message received) (bool, error) {
 		if status != 0 {
 			return true, &SourceError{Status: status}
 		}
-		if d.dataRemaining+d.resourceRemaining > 0 {
-			return true, E.New("filecopy: ", d.itemPath, " ended ", d.dataRemaining+d.resourceRemaining, " bytes short")
+		if d.dataRemaining > 0 || d.resourceRemaining > 0 {
+			return true, E.New("filecopy: ", d.itemPath, " ended ", d.dataRemaining, " data and ", d.resourceRemaining, " resource bytes short")
 		}
 		if d.rootName == "" {
 			return true, E.New("filecopy: the Mac sent no item")
@@ -188,8 +317,8 @@ func (d *download) process(message received) (bool, error) {
 }
 
 func (d *download) newItem(body []byte) error {
-	if d.dataRemaining+d.resourceRemaining > 0 {
-		return E.New("filecopy: ", d.itemPath, " is missing ", d.dataRemaining+d.resourceRemaining, " bytes")
+	if d.dataRemaining > 0 || d.resourceRemaining > 0 {
+		return E.New("filecopy: ", d.itemPath, " is missing ", d.dataRemaining, " data and ", d.resourceRemaining, " resource bytes")
 	}
 	wire, err := parseNewItem(body)
 	if err != nil {

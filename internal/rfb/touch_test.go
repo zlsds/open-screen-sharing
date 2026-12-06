@@ -168,3 +168,41 @@ func TestSendTouchesCombinesUpdateAndRelease(t *testing.T) {
 		t.Fatalf("stationary TouchEnded = len %d count %d, want len %d count 0", len(stationaryRelease), stationaryRelease[20+1], hidDigitizerMessageSize)
 	}
 }
+
+func TestObserveModeClearsActiveTouchContacts(t *testing.T) {
+	client, conn := newTestTouchClient(t)
+
+	// Fill all digitizer contact slots.
+	touches := make([]Touch, digitizerContactCount)
+	for i := range touches {
+		touches[i] = Touch{ID: int64(i + 1), Phase: TouchBegan, X: 100 + i*10, Y: 100}
+	}
+	if err := client.SendTouches(touches); err != nil {
+		t.Fatalf("SendTouches(fill) failed: %v", err)
+	}
+	_ = readWrite(t, conn.writes)
+	if client.touch.idle() {
+		t.Fatal("expected active touch contacts before observe mode")
+	}
+
+	// Switching to observe mode must clear all RFB touch contact slots.
+	if err := client.SetMode(ModeObserve); err != nil {
+		t.Fatalf("SetMode(ModeObserve) failed: %v", err)
+	}
+	_ = readWrite(t, conn.writes)
+	if !client.touch.idle() {
+		t.Fatal("expected RFB touch contacts to be cleared on ModeObserve")
+	}
+
+	// Returning to control mode can immediately allocate contacts again.
+	if err := client.SetMode(ModeControl); err != nil {
+		t.Fatalf("SetMode(ModeControl) failed: %v", err)
+	}
+	_ = readWrite(t, conn.writes)
+	if err := client.SendTouches([]Touch{{ID: 99, Phase: TouchBegan, X: 200, Y: 200}}); err != nil {
+		t.Fatalf("SendTouches after returning to ModeControl failed: %v", err)
+	}
+	if client.touch.idle() {
+		t.Fatal("expected new touch contact to be accepted after resuming ModeControl")
+	}
+}

@@ -221,12 +221,14 @@ func (u *upload) send() (Result, error) {
 	}
 	err = conn.SendMessage(itemInfoMessage(session, u.info))
 	if err != nil {
+		u.abortSender()
 		return Result{}, err
 	}
 	for i := range u.items {
 		item := &u.items[i]
 		err = u.checkpoint()
 		if err != nil {
+			u.transfer.stopRemote()
 			return Result{}, err
 		}
 		u.transfer.update(func(progress *Progress) {
@@ -239,6 +241,7 @@ func (u *upload) send() (Result, error) {
 		}
 		err = conn.SendMessage(message)
 		if err != nil {
+			u.abortSender()
 			return Result{}, err
 		}
 		if item.wire.itemType == itemTypeFile && item.wire.dataSize > 0 {
@@ -250,12 +253,14 @@ func (u *upload) send() (Result, error) {
 	}
 	err = conn.SendMessage(endMessage(session, 0))
 	if err != nil {
+		u.abortSender()
 		return Result{}, err
 	}
 	select {
 	case remote := <-u.remote:
 		return remote.result()
 	case <-u.transfer.stop:
+		u.transfer.stopRemote()
 		return Result{}, u.transfer.stopError
 	}
 }
@@ -273,6 +278,7 @@ func (u *upload) sendContents(item *plannedItem) error {
 	for remaining > 0 {
 		err := u.checkpoint()
 		if err != nil {
+			u.transfer.stopRemote()
 			return err
 		}
 		n := int(min(remaining, chunkSize))
@@ -287,6 +293,7 @@ func (u *upload) sendContents(item *plannedItem) error {
 		writeDataHeader(u.buffer, u.transfer.session, n)
 		err = u.transfer.manager.conn.SendMessage(u.buffer[:dataHeaderSize+n])
 		if err != nil {
+			u.abortSender()
 			return err
 		}
 		remaining -= int64(n)
@@ -314,10 +321,21 @@ func (u *upload) checkpoint() error {
 	}
 }
 
+func (u *upload) abortSender() {
+	_ = u.transfer.stopRemote()
+	u.transfer.manager.removeSender(u.transfer)
+}
+
 func (u *upload) fail(err error) error {
-	u.transfer.manager.conn.SendMessage(endMessage(u.transfer.session, 1))
+	if sendErr := u.transfer.manager.conn.SendMessage(endMessage(u.transfer.session, 1)); sendErr != nil {
+		u.transfer.manager.removeSender(u.transfer)
+	} else {
+		_ = u.transfer.stopRemote()
+	}
 	return err
 }
+
+func (u *upload) onHalt() {}
 
 func (r remoteResult) result() (Result, error) {
 	if r.status != 0 {

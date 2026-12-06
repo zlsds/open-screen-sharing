@@ -182,11 +182,12 @@ func (s *Session) SendMicrophoneAudio(data []byte) error {
 }
 
 type rdpSessionEvents struct {
-	session        *Session
-	audioFrameSize int
-	audioFrames    int
-	audioPending   []byte
-	audioTimestamp int64
+	session          *Session
+	audioFrameSize   int
+	audioFrames      int
+	audioPending     []byte
+	audioTimestamp   int64
+	audioInitialized bool
 }
 
 func (e *rdpSessionEvents) StateChanged(state rdp.State) {
@@ -212,17 +213,13 @@ func (e *rdpSessionEvents) ResizeFramebuffer(width, height int) (*bgra.Image, er
 }
 
 func (e *rdpSessionEvents) FramebufferUpdated(update rdp.Update) {
-	var packed []byte
-	if len(update.DirtyRects) > 1 {
-		packed = packDirtyRects(nil, update.DirtyRects)
-	}
 	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{
 		X:               int32(update.Rectangle.Min.X),
 		Y:               int32(update.Rectangle.Min.Y),
 		Width:           int32(update.Rectangle.Dx()),
 		Height:          int32(update.Rectangle.Dy()),
 		HoldNanoseconds: int64(update.Hold),
-		DirtyRects:      packed,
+		DirtyRects:      packDirtyRects(nil, update.DirtyRects),
 	})
 }
 
@@ -253,7 +250,8 @@ func (e *rdpSessionEvents) Bell() {
 }
 
 func (e *rdpSessionEvents) AudioFormatChanged(format rdp.AudioFormat) {
-	e.audioPending = nil
+	e.audioPending = e.audioPending[:0]
+	e.audioInitialized = false
 	e.audioFrameSize = format.Channels * 2
 	e.audioFrames = format.SampleRate / 100
 	e.session.handler.OnAudioFormat(&AudioFormat{
@@ -265,21 +263,27 @@ func (e *rdpSessionEvents) AudioFormatChanged(format rdp.AudioFormat) {
 }
 
 func (e *rdpSessionEvents) AudioPacketReceived(data []byte, timestamp uint64) {
-	if timestamp > math.MaxInt64 {
+	if e.audioFrameSize <= 0 || e.audioFrames <= 0 || timestamp > math.MaxInt64 {
 		return
 	}
 	start := int64(timestamp)
 	end := e.audioTimestamp + int64(len(e.audioPending)/e.audioFrameSize)
-	if e.audioPending == nil || start > end+2*int64(e.audioFrames) {
-		e.audioPending = []byte{}
+	if !e.audioInitialized || start > end+2*int64(e.audioFrames) {
+		e.audioPending = e.audioPending[:0]
 		e.audioTimestamp = start
+		e.audioInitialized = true
 	}
 	e.audioPending = append(e.audioPending, data...)
 	size := e.audioFrames * e.audioFrameSize
-	for len(e.audioPending) >= size {
-		e.session.handler.OnAudioPacket(&AudioPacket{Data: e.audioPending[:size:size], Timestamp: e.audioTimestamp})
-		e.audioPending = e.audioPending[size:]
+	offset := 0
+	for len(e.audioPending)-offset >= size {
+		e.session.handler.OnAudioAccessUnit(e.audioPending[offset:offset+size:offset+size], e.audioTimestamp, 0)
+		offset += size
 		e.audioTimestamp += int64(e.audioFrames)
+	}
+	if offset > 0 {
+		remaining := copy(e.audioPending, e.audioPending[offset:])
+		e.audioPending = e.audioPending[:remaining]
 	}
 }
 

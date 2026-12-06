@@ -426,7 +426,11 @@ func (c *Client) receiveCutText() error {
 	}
 	length := int32(binary.BigEndian.Uint32(header[3:]))
 	if length < 0 {
-		return c.stream.discard(int(-length))
+		extended := uint64(-int64(length))
+		if extended > maximumPasteboard {
+			return E.New("rfb: extended cut text of ", extended, " bytes is over the 100 MiB limit")
+		}
+		return c.stream.discard(int(extended))
 	}
 	if length > maximumPasteboard {
 		return E.New("rfb: cut text of ", length, " bytes is over the 100 MiB limit")

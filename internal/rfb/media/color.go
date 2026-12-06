@@ -70,6 +70,10 @@ func (r *bitReader) bit() uint {
 }
 
 func (r *bitReader) bits(count int) uint {
+	if r.overrun || count <= 0 || count > 64 {
+		r.overrun = true
+		return 0
+	}
 	var value uint
 	for i := 0; i < count; i++ {
 		value = value<<1 | r.bit()
@@ -89,6 +93,9 @@ func (r *bitReader) unsignedGolomb() uint {
 			return 0
 		}
 		zeros++
+	}
+	if zeros == 0 {
+		return 0
 	}
 	return 1<<zeros - 1 + r.bits(zeros)
 }
@@ -122,6 +129,9 @@ func parseHEVCColor(r *bitReader) (Color, error) {
 	color.BitDepth = 8 + int(r.unsignedGolomb())
 	r.unsignedGolomb()
 	log2MaxPictureOrderCount := 4 + int(r.unsignedGolomb())
+	if log2MaxPictureOrderCount < 4 || log2MaxPictureOrderCount > 16 {
+		return color, E.New("media: HEVC sequence parameter set has invalid log2_max_pic_order_cnt_lsb ", log2MaxPictureOrderCount)
+	}
 	orderingInfoForAll := r.flag()
 	first := maxSubLayersMinus1
 	if orderingInfoForAll {
@@ -146,7 +156,7 @@ func parseHEVCColor(r *bitReader) (Color, error) {
 		r.bits(1)
 	}
 	shortTermSets := int(r.unsignedGolomb())
-	if shortTermSets > 64 {
+	if shortTermSets < 0 || shortTermSets > 64 {
 		return color, E.New("media: HEVC sequence parameter set has ", shortTermSets, " short-term reference picture sets, more than 64")
 	}
 	deltaPictureCounts := make([]int, shortTermSets)
@@ -158,6 +168,9 @@ func parseHEVCColor(r *bitReader) (Color, error) {
 	}
 	if r.flag() {
 		longTermPictures := int(r.unsignedGolomb())
+		if longTermPictures < 0 || longTermPictures > 32 {
+			return color, E.New("media: HEVC sequence parameter set has ", longTermPictures, " long-term reference pictures, more than 32")
+		}
 		for i := 0; i < longTermPictures && !r.overrun; i++ {
 			r.bits(log2MaxPictureOrderCount)
 			r.bits(1)
@@ -191,7 +204,9 @@ func skipHEVCProfileTierLevel(r *bitReader, maxSubLayersMinus1 int) {
 	}
 	for i := 0; i < maxSubLayersMinus1; i++ {
 		if profilePresent[i] {
-			r.bits(88)
+			r.bits(8)
+			r.bits(32)
+			r.bits(48)
 		}
 		if levelPresent[i] {
 			r.bits(8)

@@ -208,25 +208,29 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 	switch command {
 	case gfxCapsConfirm:
 		version, length := r.u32(), r.u32()
-		body := r.take(int(length))
+		if r.err != nil {
+			return r.err
+		}
+		if length != gfxCapsDataSize {
+			return E.New("invalid capability length ", length)
+		}
+		r.take(gfxCapsDataSize)
 		if r.err != nil {
 			return r.err
 		}
 		if !slices.Contains(gfxCapsVersions[:], version) {
 			return E.New("unsupported graphics version 0x", strconv.FormatUint(uint64(version), 16))
 		}
-		if len(body) != gfxCapsDataSize {
-			return E.New("invalid capability length ", length)
-		}
 		return p.offerCache()
 	case gfxResetGraphics:
-		width, height, count := int(r.u32()), int(r.u32()), int(r.u32())
+		uw, uh, ucount := r.u32(), r.u32(), r.u32()
 		if r.err != nil {
 			return r.err
 		}
-		if !validDesktopSize(width, height) || count < 1 || count > gfxMaxMonitors {
-			return E.New("invalid reset to ", width, "x", height, " with ", count, " monitors")
+		if uw == 0 || uh == 0 || uw > maxGraphicsDimension || uh > maxGraphicsDimension || uint64(uw)*uint64(uh) > maxGraphicsPixels || ucount < 1 || ucount > gfxMaxMonitors {
+			return E.New("invalid reset to ", uw, "x", uh, " with ", ucount, " monitors")
 		}
+		width, height, count := int(uw), int(uh), int(ucount)
 		for range count {
 			left, top, right, bottom := int32(r.u32()), int32(r.u32()), int32(r.u32()), int32(r.u32())
 			r.u32()
@@ -286,7 +290,7 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 	case gfxMapSurfaceToOutput:
 		id := r.u16()
 		r.take(2)
-		x, y := int(r.u32()), int(r.u32())
+		ux, uy := r.u32(), r.u32()
 		if r.err != nil {
 			return r.err
 		}
@@ -294,9 +298,10 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 		if err != nil {
 			return err
 		}
-		if x > maxGraphicsDimension || y > maxGraphicsDimension {
-			return E.New("invalid output origin ", x, ",", y, " for surface ", id)
+		if ux > maxGraphicsDimension || uy > maxGraphicsDimension {
+			return E.New("invalid output origin ", ux, ",", uy, " for surface ", id)
 		}
+		x, y := int(ux), int(uy)
 		p.syncSurface(s)
 		s.origin, s.mapped = image.Pt(x, y), true
 		p.updated(s, s.image.Bounds(), false)
@@ -408,35 +413,73 @@ func (p *rdpgfx) discardSurfaceOutput(s *gfxSurface) {
 }
 
 func (p *rdpgfx) updated(s *gfxSurface, rect image.Rectangle, opaque bool) {
-	rect = rect.Intersect(s.image.Bounds())
-	if rect.Empty() {
+	single := [1]image.Rectangle{rect}
+	p.updatedBatch(s, single[:], image.Point{}, opaque)
+}
+
+func (p *rdpgfx) updatedBatch(s *gfxSurface, rects []image.Rectangle, origin image.Point, opaque bool) {
+	if len(rects) == 0 {
 		return
 	}
+	surfaceBounds := s.image.Bounds()
 	if opaque {
-		setOpaque(s.image.SubImage(rect))
+		for _, rect := range rects {
+			clipped := rect.Add(origin).Intersect(surfaceBounds)
+			if !clipped.Empty() {
+				setOpaque(s.image.SubImage(clipped))
+			}
+		}
 	}
 	if !s.mapped {
 		return
 	}
 	g := p.g
+	var targetsBuf [32]image.Rectangle
+	targets := targetsBuf[:0]
 	g.framebufferAccess.Lock()
 	if g.framebuffer == nil {
 		g.framebufferAccess.Unlock()
 		return
 	}
 	bounds := g.framebuffer.Bounds()
-	target := rect.Add(s.origin).Intersect(bounds)
-	if target.Empty() {
-		g.framebufferAccess.Unlock()
-		return
+	restored := false
+	fullSurface := false
+	for _, rect := range rects {
+		clipped := rect.Add(origin).Intersect(surfaceBounds)
+		if clipped.Empty() {
+			continue
+		}
+		target := clipped.Add(s.origin).Intersect(bounds)
+		if target.Empty() {
+			continue
+		}
+		if !restored {
+			g.restoreFramebufferSurface()
+			restored = true
+		}
+		g.framebuffer.Copy(target.Min, s.image, target.Sub(s.origin))
+		if target == bounds && s.origin == (image.Point{}) && surfaceBounds == bounds && s.image.Stride == g.framebuffer.Stride {
+			fullSurface = true
+		}
+		targets = append(targets, target)
 	}
-	g.restoreFramebufferSurface()
-	g.framebuffer.Copy(target.Min, s.image, target.Sub(s.origin))
-	if target == bounds && s.origin == (image.Point{}) && s.image.Bounds() == bounds && s.image.Stride == g.framebuffer.Stride {
+	if fullSurface {
 		g.framebufferSurface = s
 	}
 	g.framebufferAccess.Unlock()
-	g.updated(target)
+	if len(targets) == 0 {
+		return
+	}
+	batch := !g.inFrame && len(targets) > 1
+	if batch {
+		g.beginFrame()
+	}
+	for _, target := range targets {
+		g.updated(target)
+	}
+	if batch {
+		g.endFrame()
+	}
 }
 
 func (p *rdpgfx) blit(dst *gfxSurface, at image.Point, src *bgra.Image, format byte, rect image.Rectangle) {

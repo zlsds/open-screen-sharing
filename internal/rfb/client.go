@@ -722,7 +722,7 @@ func (c *Client) receiveRectangles(count int) (Update, error) {
 			}
 		}
 	}
-	update.DirtyRects = slices.Clone(c.dirty.finish())
+	update.DirtyRects = c.dirty.finish()
 	return update, nil
 }
 
@@ -866,10 +866,30 @@ func (c *Client) SetMediaStream(enabled bool) error {
 	return c.rearm(width, height)
 }
 
+func (c *Client) resetObserveInputLocked() *scrollMomentum {
+	clear(c.touch.contacts[:])
+	c.gestures.active = 0
+	c.gestures.scrollRemainderX = 0
+	c.gestures.scrollRemainderY = 0
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil {
+		momentum.ended = true
+	}
+	return momentum
+}
+
 func (c *Client) SetMode(mode Mode) error {
 	c.access.Lock()
 	c.mode = mode
+	var momentum *scrollMomentum
+	if mode == ModeObserve {
+		momentum = c.resetObserveInputLocked()
+	}
 	c.access.Unlock()
+	if momentum != nil {
+		close(momentum.stop)
+	}
 	if c.info.Dialect != DialectApple {
 		return nil
 	}

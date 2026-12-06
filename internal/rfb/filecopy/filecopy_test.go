@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -419,5 +421,209 @@ func TestProgressThrottling10HzAndImmediateStateFlush(t *testing.T) {
 	mu.Unlock()
 	if final.Transferred != 100<<20 {
 		t.Fatalf("expected finish() to flush final Transferred=%d, got %d", 100<<20, final.Transferred)
+	}
+}
+
+func TestDownloadNonBlockingQueueOverflowAndCancel(t *testing.T) {
+	origCap := maximumQueuedDownloadBytes
+	maximumQueuedDownloadBytes = 256
+	t.Cleanup(func() { maximumQueuedDownloadBytes = origCap })
+
+	started := make(chan struct{})
+	var startOnce sync.Once
+	conn := &recordingConn{
+		onSend: func(msg []byte) {
+			if len(msg) >= headerSize && binary.BigEndian.Uint16(msg[8:10]) == commandStartSend {
+				startOnce.Do(func() { close(started) })
+			}
+		},
+	}
+	manager := NewManager(conn, Capabilities{FileCopy: true})
+	transfer, err := manager.Download(context.Background(), "/Users/test/big.bin", t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("download never sent startSend")
+	}
+
+	dl := transfer.handler.(*download)
+	// Hold queueMu briefly? No: send messages faster than cap via ReadMessage so handle() overflows immediately.
+	// Even better: fill queue via direct handle() calls exceeding 256 bytes; handle() MUST never block!
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Lock download consumer by injecting huge burst > 256 bytes in one call.
+		big := make([]byte, 512)
+		dl.handle(commandData, big, nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("download.handle() blocked on queue overflow")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := transfer.Wait(ctx); err == nil {
+		t.Fatal("expected download transfer to fail on queue overflow")
+	}
+}
+
+func TestDownloadQueueAccountsPooledBufferCapAndZeroLengthCap(t *testing.T) {
+	t.Run("small pooled buffers charge backing capacity", func(t *testing.T) {
+		origCap := maximumQueuedDownloadBytes
+		maximumQueuedDownloadBytes = 256 << 10 // 256 KiB -> at most 3 full 64 KiB pooled buffers
+		t.Cleanup(func() { maximumQueuedDownloadBytes = origCap })
+
+		transfer := newTransfer(nil, FromMac, nil)
+		dl := &download{
+			transfer:         transfer,
+			maxQueueBytes:    maximumQueuedDownloadBytes,
+			maxQueueMessages: maximumQueuedDownloadMessages,
+		}
+		dl.queueCond = sync.NewCond(&dl.queueMu)
+		transfer.handler = dl
+
+		for range 8 {
+			pb := getPacketBuffer(1) // 1-byte payload backed by >=64 KiB pooled slice
+			dl.handle(commandData, pb.data, pb)
+			if transfer.stopped() {
+				break
+			}
+		}
+		if !dl.queueOverflow || !transfer.stopped() {
+			t.Fatalf("expected pooled 1-byte messages to hit 256 KiB cap (queuedBytes=%d, len=%d)", dl.queuedBytes, len(dl.queue))
+		}
+		dl.drainMessages()
+	})
+
+	t.Run("zero-length records hit message count cap", func(t *testing.T) {
+		transfer := newTransfer(nil, FromMac, nil)
+		dl := &download{
+			transfer:         transfer,
+			maxQueueBytes:    32 << 20, // huge byte cap so message count cap triggers first
+			maxQueueMessages: maximumQueuedDownloadMessages,
+		}
+		dl.queueCond = sync.NewCond(&dl.queueMu)
+		transfer.handler = dl
+
+		for i := range maximumQueuedDownloadMessages + 5 {
+			dl.handle(commandData, nil, nil)
+			if transfer.stopped() {
+				if i != maximumQueuedDownloadMessages {
+					t.Fatalf("overflowed at message %d, want %d", i, maximumQueuedDownloadMessages)
+				}
+				break
+			}
+		}
+		if !dl.queueOverflow || !transfer.stopped() {
+			t.Fatalf("expected zero-length messages to hit maxQueueMessages=%d (queued=%d, bytes=%d)",
+				maximumQueuedDownloadMessages, len(dl.queue)-dl.queueHead, dl.queuedBytes)
+		}
+		dl.drainMessages()
+	})
+
+	t.Run("slow consumer draining within queueWait avoids overflow failure", func(t *testing.T) {
+		transfer := newTransfer(nil, FromMac, nil)
+		dl := &download{
+			transfer:         transfer,
+			maxQueueBytes:    32 << 20,
+			maxQueueMessages: 2,
+			queueWait:        300 * time.Millisecond,
+		}
+		dl.queueCond = sync.NewCond(&dl.queueMu)
+		transfer.handler = dl
+
+		dl.handle(commandData, []byte("a"), nil)
+		dl.handle(commandData, []byte("b"), nil)
+
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			_, _ = dl.nextMessage()
+		}()
+
+		dl.handle(commandData, []byte("c"), nil)
+		if dl.queueOverflow || transfer.stopped() {
+			t.Fatal("download overflowed despite consumer draining within queueWait")
+		}
+		dl.drainMessages()
+	})
+}
+
+func TestDownloadUint64OverflowAndExtendedAttributesBounds(t *testing.T) {
+	if got := remainingBytesCapped(math.MaxUint64, 1, maximumUncompressedSize); got != maximumUncompressedSize {
+		t.Fatalf("remainingBytesCapped(MaxUint64, 1) = %d, want %d", got, maximumUncompressedSize)
+	}
+	if got := remainingBytesCapped(100, 200, maximumUncompressedSize); got != 300 {
+		t.Fatalf("remainingBytesCapped(100, 200) = %d, want 300", got)
+	}
+
+	// d.dataRemaining + d.resourceRemaining wrapping to 0 must still report missing bytes.
+	dl := &download{
+		itemPath:          "overflow.bin",
+		rootName:          "overflow.bin",
+		dataRemaining:     math.MaxUint64,
+		resourceRemaining: 1,
+	}
+	if finished, err := dl.process(received{command: commandEnd, body: []byte{0, 0, 0, 0}}); !finished || err == nil {
+		t.Fatalf("commandEnd with wrapping uint64 remaining = (%v, %v), want (true, error)", finished, err)
+	}
+	if err := dl.newItem(nil); err == nil {
+		t.Fatal("newItem with wrapping uint64 remaining succeeded, want error")
+	}
+
+	// validateExtendedAttributes rejects 0xFFFFFFFF count.
+	block := make([]byte, 20)
+	copy(block[:4], attributesMagic[:])
+	binary.BigEndian.PutUint16(block[8:10], 18)
+	binary.BigEndian.PutUint32(block[14:18], 0xFFFFFFFF)
+	if err := validateExtendedAttributes(block); err == nil {
+		t.Fatal("validateExtendedAttributes(0xFFFFFFFF) succeeded, want error")
+	}
+}
+
+type failingSendConn struct {
+	mu       sync.Mutex
+	calls    int
+	failFrom int
+}
+
+func (c *failingSendConn) SendMessage([]byte) error {
+	c.mu.Lock()
+	c.calls++
+	n := c.calls
+	c.mu.Unlock()
+	if n >= c.failFrom {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func (c *failingSendConn) SetDownloading(bool) error { return nil }
+
+func TestFailedUploadDoesNotHangQuiesce(t *testing.T) {
+	// Fail on 2nd SendMessage (itemInfoMessage, right after start() succeeded).
+	conn := &failingSendConn{failFrom: 2}
+	manager := NewManager(conn, Capabilities{FileCopy: true})
+	fsys := fstest.MapFS{
+		"hello.txt": {Data: []byte("hello"), Mode: 0o644},
+	}
+	transfer, err := manager.Upload(context.Background(), Source{fsys: fsys, name: "hello.txt"}, "~/Desktop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := transfer.Wait(ctx); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Upload Wait err = %v, want io.ErrClosedPipe", err)
+	}
+
+	quiesceCtx, qCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer qCancel()
+	if err := manager.Quiesce(quiesceCtx); err != nil {
+		t.Fatalf("Quiesce hung after failed upload: %v", err)
 	}
 }

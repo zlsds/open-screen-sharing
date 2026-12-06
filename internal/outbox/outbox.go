@@ -27,6 +27,7 @@ type Outbox struct {
 	priorityStreak int
 	bulk           [][]byte
 	bulkWaiters    []chan error
+	bulkHead       int
 	wake           chan struct{}
 	closed         bool
 	err            error
@@ -34,6 +35,10 @@ type Outbox struct {
 
 func New() *Outbox {
 	return &Outbox{wake: make(chan struct{}, 1)}
+}
+
+func (o *Outbox) bulkLen() int {
+	return len(o.bulk) - o.bulkHead
 }
 
 // PushWait enqueues a bulk/synchronous message (used by file transfers) and waits
@@ -51,7 +56,16 @@ func (o *Outbox) PushWait(message []byte) error {
 		}
 		return err
 	}
-	wake := len(o.priority) == 0 && len(o.bulk) == 0
+	wake := len(o.priority) == 0 && o.bulkLen() == 0
+	if o.bulkHead > 0 && len(o.bulk) == cap(o.bulk) {
+		remaining := copy(o.bulk, o.bulk[o.bulkHead:])
+		clear(o.bulk[remaining:])
+		o.bulk = o.bulk[:remaining]
+		copy(o.bulkWaiters, o.bulkWaiters[o.bulkHead:])
+		clear(o.bulkWaiters[remaining:])
+		o.bulkWaiters = o.bulkWaiters[:remaining]
+		o.bulkHead = 0
+	}
 	o.bulk = append(o.bulk, message)
 	o.bulkWaiters = append(o.bulkWaiters, written)
 	o.access.Unlock()
@@ -73,7 +87,7 @@ func (o *Outbox) Push(message []byte, motion bool) error {
 		}
 		return err
 	}
-	wake := len(o.priority) == 0 && len(o.bulk) == 0
+	wake := len(o.priority) == 0 && o.bulkLen() == 0
 	if motion && o.pendingMotion {
 		o.priority[len(o.priority)-1] = message
 	} else {
@@ -100,8 +114,9 @@ func (o *Outbox) Close(err error) {
 func (o *Outbox) Abort(err error) {
 	o.access.Lock()
 	o.closed, o.err = true, err
-	waiters := o.bulkWaiters
+	waiters := o.bulkWaiters[o.bulkHead:]
 	o.priority, o.bulk, o.bulkWaiters = nil, nil, nil
+	o.bulkHead = 0
 	o.pendingMotion = false
 	o.priorityStreak = 0
 	o.access.Unlock()
@@ -121,38 +136,35 @@ func (o *Outbox) signal() {
 func (o *Outbox) take(spareMessages [][]byte, spareWaiters []chan error) ([][]byte, []chan error, bool, bool) {
 	o.access.Lock()
 	defer o.access.Unlock()
-	if len(o.priority) > 0 && (len(o.bulk) == 0 || o.priorityStreak < maxPriorityStreak) {
+	if len(o.priority) > 0 && (o.bulkLen() == 0 || o.priorityStreak < maxPriorityStreak) {
 		messages := o.priority
 		o.priority = spareMessages[:0]
 		o.pendingMotion = false
-		if len(o.bulk) > 0 {
+		if o.bulkLen() > 0 {
 			o.priorityStreak++
 		} else {
 			o.priorityStreak = 0
 		}
-		return messages, spareWaiters[:0], o.closed, len(o.bulk) > 0
+		return messages, spareWaiters[:0], o.closed, o.bulkLen() > 0
 	}
 	o.priorityStreak = 0
-	if len(o.bulk) > 0 {
-		messages := append(spareMessages[:0], o.bulk[0])
-		waiters := append(spareWaiters[:0], o.bulkWaiters[0])
-		if len(o.bulk) == 1 {
-			o.bulk[0] = nil
-			o.bulk = o.bulk[:0]
-			o.bulkWaiters[0] = nil
-			o.bulkWaiters = o.bulkWaiters[:0]
+	if o.bulkLen() > 0 {
+		messages := append(spareMessages[:0], o.bulk[o.bulkHead])
+		waiters := append(spareWaiters[:0], o.bulkWaiters[o.bulkHead])
+		o.bulk[o.bulkHead] = nil
+		o.bulkWaiters[o.bulkHead] = nil
+		o.bulkHead++
+		if o.bulkHead == len(o.bulk) {
+			o.bulkHead = 0
 			if cap(o.bulk) > maxRetainedMessages {
 				o.bulk = nil
 				o.bulkWaiters = nil
+			} else {
+				o.bulk = o.bulk[:0]
+				o.bulkWaiters = o.bulkWaiters[:0]
 			}
 			return messages, waiters, o.closed, len(o.priority) > 0
 		}
-		copy(o.bulk, o.bulk[1:])
-		o.bulk[len(o.bulk)-1] = nil
-		o.bulk = o.bulk[:len(o.bulk)-1]
-		copy(o.bulkWaiters, o.bulkWaiters[1:])
-		o.bulkWaiters[len(o.bulkWaiters)-1] = nil
-		o.bulkWaiters = o.bulkWaiters[:len(o.bulkWaiters)-1]
 		return messages, waiters, o.closed, true
 	}
 	return spareMessages[:0], spareWaiters[:0], o.closed, false

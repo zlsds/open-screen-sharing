@@ -350,3 +350,167 @@ func TestOWRDEstimatorSubMsBurstAndResetRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestOWRDEstimatorStaticPauseResetRecovery(t *testing.T) {
+	var est owrdEstimator
+	const stepMs = 1000.0 / 60.0
+	ts := uint32(24000)
+	arrival := 100.0
+
+	// Steady 60fps to establish send.step ~ 400 ticks (16.67ms).
+	for range 60 {
+		est.sample(ts, videoClockRate, arrival)
+		ts += 400
+		arrival += stepMs
+	}
+	est.send.wraps = 3 // Verify wraps are preserved across reset.
+
+	// Simulate a >167ms static pause (500ms = 12000 ticks at 24 kHz) where both
+	// send and receive advance together, then resume 60fps.
+	ts += 12000
+	arrival += 500.0
+	for range owrdResetAfter + 40 {
+		est.sample(ts, videoClockRate, arrival)
+		ts += 400
+		arrival += stepMs
+	}
+
+	if est.send.wraps != 3 {
+		t.Fatalf("send.wraps = %d, want 3 preserved across reset", est.send.wraps)
+	}
+	if est.send.spike {
+		t.Fatal("send.spike remained stuck true after static pause reset (infinite reset loop)")
+	}
+	if !est.hasLag {
+		t.Fatal("estimator did not recover and re-anchor lag after static pause reset")
+	}
+
+	// Inject a real 40ms queuing delay after recovery; OWRD must climb above 0.
+	for range 10 {
+		est.sample(ts, videoClockRate, arrival+40.0)
+		ts += 400
+		arrival += stepMs
+	}
+	if est.value < 0.015 {
+		t.Fatalf("post-pause OWRD under 40ms queuing = %v, want >= 0.015s", est.value)
+	}
+}
+
+func TestOWRDEstimatorZeroTimestampAndZeroLagFirstSpike(t *testing.T) {
+	t.Run("timestamp 0 anchors both clocks cleanly", func(t *testing.T) {
+		var est owrdEstimator
+		est.sample(0, videoClockRate, 100.0)
+		if !est.send.started || !est.receive.started {
+			t.Fatalf("ts=0 failed to anchor clocks: send.started=%v recv.started=%v", est.send.started, est.receive.started)
+		}
+		est.sample(400, videoClockRate, 100.0+1000.0/60.0)
+		if !est.hasLag || !est.send.hasSeen {
+			t.Fatalf("second sample after ts=0 did not initialize lag: hasLag=%v hasSeen=%v", est.hasLag, est.send.hasSeen)
+		}
+		// Wrap across 0 cleanly without re-triggering first-seen sentinel.
+		est.sample(800, videoClockRate, 100.0+2000.0/60.0)
+		if est.send.last != 800 {
+			t.Fatalf("send.last = %d, want 800", est.send.last)
+		}
+	})
+
+	t.Run("steady lag==0 does not re-seed long average on first spike", func(t *testing.T) {
+		var est owrdEstimator
+		// 3000 ticks at 24 kHz = 125.0 ms = 0.125 s (exact in binary float64 so lag == 0.0).
+		const stepTicks = 3000
+		const stepMs = 125.0
+		for i := range 5 {
+			est.sample(uint32(1000+i*stepTicks), videoClockRate, 100.0+float64(i)*stepMs)
+		}
+		if !est.hasLag || est.short != 0 || est.long != 0 {
+			t.Fatalf("steady zero-lag baseline unexpected: hasLag=%v short=%v long=%v", est.hasLag, est.short, est.long)
+		}
+		// First queuing spike (+50ms): must NOT re-seed est.long = 0.05!
+		est.sample(1000+5*stepTicks, videoClockRate, 100.0+5*stepMs+50.0)
+		if est.value <= 0.004 {
+			t.Fatalf("first spike after lag==0 was swallowed: OWRD=%v (short=%v long=%v), want > 0.004s", est.value, est.short, est.long)
+		}
+	})
+}
+
+func TestRateLossWindowSplitAtCapacityPreservesGrace(t *testing.T) {
+	setupFull := func(t *testing.T) *rateLossWindow {
+		t.Helper()
+		w := &rateLossWindow{highest: 100}
+		// Slot 0 has gap [101..105] (count=5) created at t=1ms.
+		w.record(106, time.Millisecond)
+		seq := uint16(106)
+		// Remaining 63 slots have 1-packet gaps created later (t=20ms) so at
+		// t = 1ms + rateLossReorderGrace only slot 0's split halves have expired.
+		for range maxRateLossGaps - 1 {
+			seq += 2
+			w.record(seq, 20*time.Millisecond)
+		}
+		if w.gapLen != maxRateLossGaps {
+			t.Fatalf("gapLen = %d, want %d", w.gapLen, maxRateLossGaps)
+		}
+		// Receive packet 102 inside gap [101..105]: splits into left [101] and
+		// overflow right-half [103..105] with original timestamp 1ms.
+		w.record(102, 3*time.Millisecond)
+		return w
+	}
+
+	t.Run("right-half arriving within grace reports zero loss", func(t *testing.T) {
+		w := setupFull(t)
+		// Still within grace: must report 0 loss.
+		if got := w.takeBurst(4*time.Millisecond, rateLossReorderGrace); got != 0 {
+			t.Fatalf("takeBurst within grace = %d, want 0", got)
+		}
+		// All packets of the split gap arrive (out of order) before grace expires.
+		w.record(104, 8*time.Millisecond)
+		w.record(105, 10*time.Millisecond)
+		w.record(103, 12*time.Millisecond)
+		w.record(101, 14*time.Millisecond)
+		// After slot 0's grace expires (other slots at 20ms are still within grace):
+		if got := w.takeBurst(time.Millisecond+rateLossReorderGrace, rateLossReorderGrace); got != 0 {
+			t.Fatalf("takeBurst after all split packets arrived = %d, want 0", got)
+		}
+	})
+
+	t.Run("missing right-half reports burst only after grace expires", func(t *testing.T) {
+		w := setupFull(t)
+		w.record(101, 4*time.Millisecond)
+		// Before grace expires, right-half [103..105] must NOT be reported yet.
+		if got := w.takeBurst(rateLossReorderGrace, rateLossReorderGrace); got != 0 {
+			t.Fatalf("takeBurst before grace expiry = %d, want 0", got)
+		}
+		// Once grace expires (1ms + grace), right-half [103..105] reports burst == 3.
+		if got := w.takeBurst(time.Millisecond+rateLossReorderGrace, rateLossReorderGrace); got != 3 {
+			t.Fatalf("takeBurst after grace expiry = %d, want 3", got)
+		}
+	})
+
+	t.Run("partial right-half arrival splits burst accurately", func(t *testing.T) {
+		w := setupFull(t)
+		w.record(101, 4*time.Millisecond)
+		w.record(104, 6*time.Millisecond) // leaves 103 and 105 missing -> max contiguous burst = 1
+		if got := w.takeBurst(time.Millisecond+rateLossReorderGrace, rateLossReorderGrace); got != 1 {
+			t.Fatalf("takeBurst with middle packet received = %d, want 1", got)
+		}
+	})
+
+	t.Run("128-packet split right-half arriving within grace reports zero loss", func(t *testing.T) {
+		w := &rateLossWindow{highest: 100}
+		// Slot 0 has 130-packet gap [101..230] created at t=1ms.
+		w.record(231, time.Millisecond)
+		seq := uint16(231)
+		for range maxRateLossGaps - 1 {
+			seq += 2
+			w.record(seq, 20*time.Millisecond)
+		}
+		// Packet 102 splits slot 0 into [101] and 128-packet right-half [103..230].
+		w.record(102, 3*time.Millisecond)
+		w.record(101, 4*time.Millisecond)
+		for s := uint16(230); s >= 103; s-- {
+			w.record(s, 10*time.Millisecond)
+		}
+		if got := w.takeBurst(time.Millisecond+rateLossReorderGrace, rateLossReorderGrace); got != 0 {
+			t.Fatalf("takeBurst after all 128 split packets arrived within grace = %d, want 0", got)
+		}
+	})
+}

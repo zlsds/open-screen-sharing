@@ -124,9 +124,10 @@ type inputQueue struct {
 	logger    *slog.Logger
 	keepAlive bool
 
-	access    sync.Mutex
-	pending   []inputGroup
-	next      time.Time
+	access      sync.Mutex
+	pending     []inputGroup
+	pendingHead int
+	next        time.Time
 	last      time.Time
 	pointer   bool
 	unicode   bool
@@ -271,11 +272,26 @@ func (q *inputQueue) deliver(group inputGroup) error {
 	return nil
 }
 
-func (q *inputQueue) enqueue(groups ...inputGroup) error {
-	if len(q.pending)+len(groups) > maximumPendingInput {
-		return E.New("rdp: ", len(groups), " input groups do not fit behind ", len(q.pending), " waiting ones, limit ", maximumPendingInput)
+func (q *inputQueue) pendingLen() int {
+	return len(q.pending) - q.pendingHead
+}
+
+func (q *inputQueue) popPending() inputGroup {
+	head := q.pending[q.pendingHead]
+	q.pending[q.pendingHead] = inputGroup{}
+	q.pendingHead++
+	if q.pendingHead == len(q.pending) {
+		q.pendingHead = 0
+		q.pending = q.pending[:0]
 	}
-	for len(q.pending) == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(groups[0]) <= 0 {
+	return head
+}
+
+func (q *inputQueue) enqueue(groups ...inputGroup) error {
+	if q.pendingLen()+len(groups) > maximumPendingInput {
+		return E.New("rdp: ", len(groups), " input groups do not fit behind ", q.pendingLen(), " waiting ones, limit ", maximumPendingInput)
+	}
+	for q.pendingLen() == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(groups[0]) <= 0 {
 		err := q.deliver(groups[0])
 		if err != nil {
 			return err
@@ -286,10 +302,15 @@ func (q *inputQueue) enqueue(groups ...inputGroup) error {
 		return nil
 	}
 	for _, group := range groups {
-		last := len(q.pending) - 1
-		if group.motion && last >= 0 && q.pending[last].motion {
-			q.pending[last] = group
+		if group.motion && q.pendingLen() > 0 && q.pending[len(q.pending)-1].motion {
+			q.pending[len(q.pending)-1] = group
 		} else {
+			if q.pendingHead > 0 && len(q.pending) == cap(q.pending) {
+				remaining := copy(q.pending, q.pending[q.pendingHead:])
+				clear(q.pending[remaining:])
+				q.pending = q.pending[:remaining]
+				q.pendingHead = 0
+			}
 			q.pending = append(q.pending, group)
 		}
 	}
@@ -301,12 +322,16 @@ func (q *inputQueue) enqueue(groups ...inputGroup) error {
 }
 
 func (q *inputQueue) run() {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		q.access.Lock()
-		var timer <-chan time.Time
+		var timerC <-chan time.Time
 		var gate <-chan error
-		if len(q.pending) == 0 {
+		if q.pendingLen() == 0 {
 			q.pending = nil
+			q.pendingHead = 0
 			if q.keepAlive {
 				idle := time.Since(q.last)
 				if idle >= keepAliveInterval {
@@ -319,14 +344,16 @@ func (q *inputQueue) run() {
 					}
 					continue
 				}
-				timer = time.After(keepAliveInterval - idle)
+				timer.Reset(keepAliveInterval - idle)
+				timerC = timer.C
 			}
-		} else if head := q.pending[0]; head.gate != nil {
+		} else if head := q.pending[q.pendingHead]; head.gate != nil {
 			gate = head.gate
 		} else if wait := q.delay(head); wait > 0 {
-			timer = time.After(wait)
+			timer.Reset(wait)
+			timerC = timer.C
 		} else {
-			q.pending = q.pending[1:]
+			head = q.popPending()
 			err := q.deliver(head)
 			q.access.Unlock()
 			if err != nil {
@@ -337,8 +364,10 @@ func (q *inputQueue) run() {
 		q.access.Unlock()
 		select {
 		case <-q.wake:
-		case <-timer:
+			timer.Stop()
+		case <-timerC:
 		case err := <-gate:
+			timer.Stop()
 			q.open(gate, err)
 		case <-q.done:
 			return
@@ -349,24 +378,26 @@ func (q *inputQueue) run() {
 func (q *inputQueue) open(gate <-chan error, err error) {
 	q.access.Lock()
 	defer q.access.Unlock()
-	if len(q.pending) == 0 || q.pending[0].gate != gate {
+	if q.pendingLen() == 0 || q.pending[q.pendingHead].gate != gate {
 		return
 	}
 	if err != nil {
-		q.pending = q.pending[1:]
+		q.popPending()
 		q.logger.Warn("drop input that waited for the server", "error", err)
 		return
 	}
-	q.pending[0].gate = nil
+	q.pending[q.pendingHead].gate = nil
 }
 
 func (q *inputQueue) reactivate(unicode bool) []inputEvent {
 	q.access.Lock()
 	defer q.access.Unlock()
-	if len(q.pending) > 0 {
-		q.logger.Warn("drop input queued before reactivation", "groups", len(q.pending))
+	if n := q.pendingLen(); n > 0 {
+		q.logger.Warn("drop input queued before reactivation", "groups", n)
 	}
+	clear(q.pending[q.pendingHead:])
 	q.pending = nil
+	q.pendingHead = 0
 	q.locksDown = 0
 	q.unicode = unicode
 	return q.synchronize(q.locks)

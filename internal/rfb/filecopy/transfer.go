@@ -92,6 +92,7 @@ type Transfer struct {
 
 	handler interface {
 		handle(command uint16, body []byte, buf *packetBuffer)
+		onHalt()
 	}
 }
 
@@ -217,6 +218,9 @@ func (t *Transfer) halt(err error) bool {
 		t.stopError = err
 		close(t.stop)
 		stopped = true
+		if t.handler != nil {
+			t.handler.onHalt()
+		}
 	})
 	return stopped
 }

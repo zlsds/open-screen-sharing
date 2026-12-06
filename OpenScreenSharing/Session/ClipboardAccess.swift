@@ -295,6 +295,27 @@ final class ClipboardAccess {
         return nil
     }
 
+    private nonisolated static func boundedFlavors(_ flavors: [String: Data]) -> [String: Data]? {
+        let hasPlainText = flavors[UTType.utf8PlainText.identifier] != nil
+        var bounded: [String: Data] = [:]
+        var totalBytes = 0
+        let sortedKeys = flavors.keys.sorted { lhs, rhs in
+            let lhsText = textFlavorIdentifiers.contains(lhs)
+            let rhsText = textFlavorIdentifiers.contains(rhs)
+            if lhsText != rhsText { return lhsText }
+            return (flavors[lhs]?.count ?? 0) < (flavors[rhs]?.count ?? 0)
+        }
+        for key in sortedKeys {
+            guard let data = flavors[key] else { continue }
+            let isText = textFlavorIdentifiers.contains(key)
+            let limit = (hasPlainText && !isText) ? maxNonTextFlavorBytesWhenTextPresent : maxFlavorBytes
+            guard data.count <= limit, totalBytes + data.count <= maxItemBytes else { continue }
+            bounded[key] = data
+            totalBytes += data.count
+        }
+        return bounded.isEmpty ? nil : bounded
+    }
+
     nonisolated static func readClipboard() -> (content: ClipboardContent, readable: Bool) {
         #if os(iOS)
         let items = UIPasteboard.general.items
@@ -332,34 +353,27 @@ final class ClipboardAccess {
                     flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
                 }
             }
-            let hasPlainText = flavors[UTType.utf8PlainText.identifier] != nil
-            var bounded: [String: Data] = [:]
-            var totalBytes = 0
-            let sortedKeys = flavors.keys.sorted { lhs, rhs in
-                let lhsText = textFlavorIdentifiers.contains(lhs)
-                let rhsText = textFlavorIdentifiers.contains(rhs)
-                if lhsText != rhsText { return lhsText }
-                return (flavors[lhs]?.count ?? 0) < (flavors[rhs]?.count ?? 0)
-            }
-            for key in sortedKeys {
-                guard let data = flavors[key] else { continue }
-                let isText = textFlavorIdentifiers.contains(key)
-                let limit = (hasPlainText && !isText) ? maxNonTextFlavorBytesWhenTextPresent : maxFlavorBytes
-                guard data.count <= limit, totalBytes + data.count <= maxItemBytes else { continue }
-                bounded[key] = data
-                totalBytes += data.count
-            }
-            return bounded.isEmpty ? nil : bounded
+            return boundedFlavors(flavors)
         }
         return (content, items.contains { !$0.isEmpty })
         #else
         let items = NSPasteboard.general.pasteboardItems ?? []
         let content: ClipboardContent = items.compactMap { item in
-            var flavors: [String: Data] = [:]
-            for type in item.types where !type.rawValue.hasPrefix("dyn.") {
-                flavors[type.rawValue] = item.data(forType: type)
+            let types = item.types
+            let hasCompressedImage = types.contains {
+                $0.rawValue == UTType.png.identifier || $0.rawValue == UTType.jpeg.identifier
             }
-            return flavors.isEmpty ? nil : flavors
+            var flavors: [String: Data] = [:]
+            for type in types where !type.rawValue.hasPrefix("dyn.") {
+                if type.rawValue == UTType.tiff.identifier, hasCompressedImage { continue }
+                if let data = item.data(forType: type) {
+                    flavors[type.rawValue] = data
+                }
+            }
+            if flavors[UTType.utf8PlainText.identifier] == nil, let text = extractPlainText(from: flavors) {
+                flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+            }
+            return boundedFlavors(flavors)
         }
         return (content, !content.isEmpty)
         #endif

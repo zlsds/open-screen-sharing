@@ -219,10 +219,19 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var lastCursorUpdateTime: CFTimeInterval = 0
     @PerceptionIgnored private var lastRemoteClipboard: ClipboardContent?
     @PerceptionIgnored private var syncedClipboardChangeCount = ClipboardAccess.changeCount
+    @PerceptionIgnored private var inFlightClipboardChangeCount: Int?
+    @PerceptionIgnored private var inFlightClipboardTicket: UInt64 = 0
+    @PerceptionIgnored private var clipboardTicket: UInt64 = 0
+    @PerceptionIgnored private var lastConfirmedClipboardTicket: UInt64 = 0
     @PerceptionIgnored private var reportedClipboardNotRestored = false
     @PerceptionIgnored private var readingClipboard = false
+    @PerceptionIgnored private var activePasteID: UInt64?
+    @PerceptionIgnored private var nextPasteID: UInt64 = 0
+    @PerceptionIgnored private var deferredInputsAfterPaste: [(move: PendingPointerMove?, action: @Sendable (any RemoteSession) -> Void)] = []
     @PerceptionIgnored private var isWritingClipboard = false
     @PerceptionIgnored private var decidedClipboardSharing = false
+
+    private var pastingClipboard: Bool { activePasteID != nil }
     #if os(iOS)
     private enum AutoKeyboardPendingAction {
         case show(viewPoint: CGPoint, tapTime: CFTimeInterval)
@@ -265,10 +274,27 @@ final class SessionController: Identifiable {
     private let store = ComputerStore.shared
     @PerceptionIgnored var onClose: () -> Void = {}
 
+    private nonisolated struct PendingPointerMove: Sendable {
+        var session: any RemoteSession
+        var x: Int
+        var y: Int
+        var buttons: PointerButtons
+        var clickCount: Int
+    }
+
+    private nonisolated struct PendingPointerMoveState: Sendable {
+        var generation: UInt64 = 0
+        var move: PendingPointerMove?
+    }
+
     @PerceptionIgnored private var session: (any RemoteSession)?
     @PerceptionIgnored private let inputDispatchQueue = DispatchQueue(
         label: "io.nekohasekai.screensharing.input", qos: .userInteractive
     )
+    @PerceptionIgnored private let clipboardQueue = DispatchQueue(
+        label: "io.nekohasekai.screensharing.clipboard", qos: .userInitiated
+    )
+    @PerceptionIgnored private let pendingPointerMove = LockedState(initialState: PendingPointerMoveState())
     @PerceptionIgnored private var sink: SessionEventSink?
     @PerceptionIgnored private var dragID: Int64?
     @PerceptionIgnored private var drops: [Int64: DropDelivery] = [:]
@@ -324,11 +350,15 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var hasConnected = false
     @PerceptionIgnored private var cursorAssets: MacCursorAssets?
     @PerceptionIgnored private var cursorAssetsAttempted = false
+    @PerceptionIgnored private var cursorAssetsTask: Task<Void, Never>?
     @PerceptionIgnored private var microphoneFormat: AudioFormat?
     @PerceptionIgnored private var microphone: MicrophoneSender?
     @PerceptionIgnored private var reconnectAttempts = 0
     @PerceptionIgnored private var reconnectTask: Task<Void, Never>?
     @PerceptionIgnored private var videoStabilityTask: Task<Void, Never>?
+    @PerceptionIgnored private var waitingForNetworkPath = false
+    @PerceptionIgnored private var reconnectBackoffActive = false
+    @PerceptionIgnored nonisolated(unsafe) private var pathObserverID: UUID?
     @PerceptionIgnored private var steppedDownToCoreDevice = false
     @PerceptionIgnored private var chosenDisplay: DisplaySelection?
     @PerceptionIgnored private var restoresDisplay = false
@@ -407,12 +437,19 @@ final class SessionController: Identifiable {
                 self.handle(picture: shown.picture, width: shown.width, height: shown.height)
             }
         }
+        pathObserverID = NetworkPathMonitor.shared.addObserver { [weak self] snapshot, previous in
+            self?.handleNetworkPathChange(snapshot, previous: previous)
+        }
     }
 
     deinit {
         let activityID = ObjectIdentifier(self)
+        let observerID = pathObserverID
         Task { @MainActor in
             SessionActivity.shared.remove(activityID)
+            if let observerID {
+                NetworkPathMonitor.shared.removeObserver(observerID)
+            }
         }
         if let diagnosticsSettingsObserver { NotificationCenter.default.removeObserver(diagnosticsSettingsObserver) }
         #if os(iOS)
@@ -713,12 +750,15 @@ final class SessionController: Identifiable {
             disablesUDP: disablesUDP,
             cacheName: computerID?.uuidString ?? ""
         )
-        let sink = SessionEventSink(controller: self, pipeline: pipeline)
+        let sessionGeneration = pipeline.advanceSessionGeneration()
+        let sink = SessionEventSink(controller: self, pipeline: pipeline, sessionGeneration: sessionGeneration)
         let session = Demo.current?.makeSession(self, sink) ?? LibsharingRemoteSession(configuration: configuration, delegate: sink)
         sink.session = session
         if sceneInBackground {
             sink.setSceneInBackground(true)
         }
+        self.waitingForNetworkPath = false
+        self.reconnectBackoffActive = false
         self.keepsAlive = keepsAlive
         self.session = session
         self.sink = sink
@@ -749,16 +789,32 @@ final class SessionController: Identifiable {
         session.connect()
     }
 
+    private func cancelPendingClipboardAndPasteState() {
+        activePasteID = nil
+        deferredInputsAfterPaste.removeAll(keepingCapacity: true)
+        inFlightClipboardChangeCount = nil
+        inFlightClipboardTicket = 0
+    }
+
     func abort() {
+        cancelPendingClipboardAndPasteState()
         releaseAllKeys()
         isClosing = true
+        waitingForNetworkPath = false
+        reconnectBackoffActive = false
+        if let observerID = pathObserverID {
+            pathObserverID = nil
+            NetworkPathMonitor.shared.removeObserver(observerID)
+        }
         teardown()
         phase = .disconnected
         endBackgroundTask()
     }
 
     func close() {
+        cancelPendingClipboardAndPasteState()
         releaseAllKeys()
+        discardPendingPointerMove()
         let closingSession = session
         session = nil
         if let closingSession {
@@ -784,6 +840,8 @@ final class SessionController: Identifiable {
     }
 
     func retry() {
+        waitingForNetworkPath = false
+        reconnectBackoffActive = false
         teardown()
         reconnectAttempts = 0
         steppedDownToCoreDevice = false
@@ -806,6 +864,11 @@ final class SessionController: Identifiable {
         reconnectTask = nil
         videoStabilityTask?.cancel()
         videoStabilityTask = nil
+        cursorAssetsTask?.cancel()
+        cursorAssetsTask = nil
+        if cursorAssets == nil {
+            cursorAssetsAttempted = false
+        }
         probeTask?.cancel()
         probeTask = nil
         connectBannerWindowTask?.cancel()
@@ -843,7 +906,10 @@ final class SessionController: Identifiable {
         microphoneFormat = nil
         updateMicrophone()
         sink?.detach()
+        pipeline.advanceSessionGeneration()
+        cancelPendingClipboardAndPasteState()
         releaseAllKeys()
+        discardPendingPointerMove()
         awaitsResolutionChange = false
         pipeline.holdPicture()
         let closingSession = session
@@ -985,7 +1051,7 @@ final class SessionController: Identifiable {
         guard hasConnected, credentials != nil else { return false }
         switch phase {
         case .reconnecting:
-            return reconnectAttempts > 0
+            return reconnectAttempts > 0 || waitingForNetworkPath
         case .failed(let failure):
             return failure.kind == .connectionLost || failure.kind == .unreachable || failure.kind == .hostNotFound
         default:
@@ -1014,28 +1080,75 @@ final class SessionController: Identifiable {
     }
     #endif
 
+    private func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot, previous: NetworkPathSnapshot?) {
+        guard !isClosing else { return }
+        if !snapshot.isSatisfied {
+            if case .reconnecting = phase, reconnectBackoffActive || waitingForNetworkPath {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                reconnectBackoffActive = false
+                waitingForNetworkPath = true
+            }
+            return
+        }
+        guard waitingForNetworkPath || (reconnectBackoffActive && previous != nil) else { return }
+        guard !sceneInBackground, hasConnected, credentials != nil else { return }
+        resumeReconnectFromNetworkPath()
+    }
+
+    private func resumeReconnectFromNetworkPath() {
+        guard let credentials else { return }
+        reconnectsOnReturn = false
+        waitingForNetworkPath = false
+        reconnectBackoffActive = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        let attempt = max(reconnectAttempts, 1)
+        releaseAllKeys()
+        teardown()
+        phase = .reconnecting(attempt: attempt)
+        connect(with: credentials)
+    }
+
     private func reconnectNow() {
         guard let credentials else { return }
         reconnectsOnReturn = false
+        waitingForNetworkPath = false
+        reconnectBackoffActive = false
         releaseAllKeys()
         teardown()
         reconnectAttempts = 0
         steppedDownToCoreDevice = false
-        connect(with: credentials)
         phase = .reconnecting(attempt: 1)
+        connect(with: credentials)
     }
 
     private func scheduleReconnect(with credentials: SessionCredentials) {
+        if !NetworkPathMonitor.shared.isSatisfied {
+            releaseAllKeys()
+            teardown()
+            reconnectBackoffActive = false
+            waitingForNetworkPath = true
+            phase = .reconnecting(attempt: max(reconnectAttempts, 1))
+            return
+        }
+        waitingForNetworkPath = false
         reconnectAttempts += 1
         let attempt = reconnectAttempts
         releaseAllKeys()
         teardown()
         phase = .reconnecting(attempt: attempt)
         reconnectTask?.cancel()
+        reconnectBackoffActive = true
         let delay = TimeInterval(min(1 << (attempt - 1), 8))
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(seconds: delay)
             guard let self, !Task.isCancelled, case .reconnecting = self.phase else { return }
+            self.reconnectBackoffActive = false
+            if !NetworkPathMonitor.shared.isSatisfied {
+                self.waitingForNetworkPath = true
+                return
+            }
             self.connect(with: credentials)
             self.phase = .reconnecting(attempt: attempt)
         }
@@ -1070,7 +1183,7 @@ final class SessionController: Identifiable {
         phase = newPhase
         switch newPhase {
         case .connected:
-            if !usesHighPerformance {
+            if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             }
             if !hasConnected || passwordUpdate.isPending {
@@ -1129,14 +1242,23 @@ final class SessionController: Identifiable {
         guard !cursorAssetsAttempted, capabilities.contains(.fileTransfer), mode.controls else { return false }
         cursorAssetsAttempted = true
         phase = .preparingCursors
-        Task.detached(priority: .userInitiated) { [weak self] in
+        cursorAssetsTask?.cancel()
+        cursorAssetsTask = Task.detached(priority: .userInitiated) { [weak self] in
             let assets = try? MacCursorAssets(session: session)
-            await self?.cursorAssetsPrepared(assets)
+            guard !Task.isCancelled else { return }
+            await self?.cursorAssetsPrepared(assets, for: session)
         }
         return true
     }
 
-    private func cursorAssetsPrepared(_ assets: MacCursorAssets?) {
+    private func cursorAssetsPrepared(_ assets: MacCursorAssets?, for targetSession: any RemoteSession) {
+        cursorAssetsTask = nil
+        guard let currentSession = session, (currentSession as AnyObject) === (targetSession as AnyObject) else {
+            if cursorAssets == nil {
+                cursorAssetsAttempted = false
+            }
+            return
+        }
         cursorAssets = assets
         if phase == .preparingCursors {
             handle(phase: .connected)
@@ -1165,7 +1287,28 @@ final class SessionController: Identifiable {
             if !video {
                 videoStabilityTask?.cancel()
                 videoStabilityTask = nil
+            } else if picture == .current {
+                scheduleVideoStabilityResetIfNeeded()
             }
+        }
+    }
+
+    private func scheduleVideoStabilityResetIfNeeded() {
+        guard isVideo, picture == .current, reconnectAttempts > 0, videoStabilityTask == nil else { return }
+        let targetSession = session
+        videoStabilityTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 6)
+            guard !Task.isCancelled, let self else { return }
+            self.videoStabilityTask = nil
+            guard self.phase == .connected,
+                self.isVideo,
+                self.picture == .current,
+                !self.sceneInBackground,
+                let current = self.session,
+                let targetSession,
+                (current as AnyObject) === (targetSession as AnyObject)
+            else { return }
+            self.reconnectAttempts = 0
         }
     }
 
@@ -1173,22 +1316,10 @@ final class SessionController: Identifiable {
         self.picture = picture
         if picture == .current {
             hasPicture = true
-            if isVideo, reconnectAttempts > 0, videoStabilityTask == nil {
-                let targetSession = session
-                videoStabilityTask = Task { [weak self] in
-                    try? await Task.sleep(seconds: 6)
-                    guard !Task.isCancelled, let self else { return }
-                    self.videoStabilityTask = nil
-                    guard self.phase == .connected,
-                        self.isVideo,
-                        self.picture == .current,
-                        !self.sceneInBackground,
-                        let current = self.session,
-                        let targetSession,
-                        (current as AnyObject) === (targetSession as AnyObject)
-                    else { return }
-                    self.reconnectAttempts = 0
-                }
+            if !usesHighPerformance || !capabilities.contains(.highPerformance) {
+                reconnectAttempts = 0
+            } else {
+                scheduleVideoStabilityResetIfNeeded()
             }
         }
         let size = CGSize(width: width, height: height)
@@ -1229,6 +1360,9 @@ final class SessionController: Identifiable {
     fileprivate func handle(mode: SessionMode) {
         self.mode = mode
         if mode == .observe {
+            #if os(iOS)
+            screen?.cancelActiveInput()
+            #endif
             releaseAllKeys()
         } else {
             maybeScheduleAutoBiometricUnlock()
@@ -1300,6 +1434,10 @@ final class SessionController: Identifiable {
         if content == lastRemoteClipboard, ClipboardAccess.changeCount == syncedClipboardChangeCount {
             return
         }
+        clipboardTicket &+= 1
+        lastConfirmedClipboardTicket = clipboardTicket
+        inFlightClipboardChangeCount = nil
+        inFlightClipboardTicket = 0
         lastRemoteClipboard = content
         isWritingClipboard = true
         ClipboardAccess.shared.write(content)
@@ -1928,7 +2066,11 @@ final class SessionController: Identifiable {
     func setMode(_ newMode: SessionMode) {
         guard newMode != mode else { return }
         if newMode == .observe {
+            #if os(iOS)
+            screen?.cancelActiveInput()
+            #endif
             releaseAllKeys()
+            flushPendingInput()
         }
         mode = newMode
         session?.setMode(newMode)
@@ -2163,6 +2305,7 @@ final class SessionController: Identifiable {
     func sendClipboardToMac() {
         guard !readingClipboard else { return }
         let changeCount = ClipboardAccess.changeCount
+        let targetSession = session
         readingClipboard = true
         Task {
             let (content, explanation) = await ClipboardAccess.shared.read()
@@ -2170,7 +2313,10 @@ final class SessionController: Identifiable {
             if let explanation {
                 alert = explanation
             }
-            guard !content.isEmpty, phase == .connected else { return }
+            guard !content.isEmpty, phase == .connected,
+                let targetSession, let currentSession = self.session,
+                (currentSession as AnyObject) === (targetSession as AnyObject)
+            else { return }
             sendClipboard(content, changeCount: changeCount)
         }
     }
@@ -2179,7 +2325,9 @@ final class SessionController: Identifiable {
     private func pasteboardDidChange() {
         guard !isWritingClipboard, !sceneInBackground, phase == .connected, clipboardSharing, capabilities.contains(.clipboard) else { return }
         let changeCount = ClipboardAccess.changeCount
-        guard changeCount != syncedClipboardChangeCount, !ClipboardAccess.isSyncSuppressed(for: changeCount) else { return }
+        guard changeCount != syncedClipboardChangeCount, changeCount != inFlightClipboardChangeCount,
+            !ClipboardAccess.isSyncSuppressed(for: changeCount)
+        else { return }
         pasteboardSyncTask?.cancel()
         pasteboardSyncTask = Task { [weak self] in
             try? await Task.sleep(seconds: 0.15)
@@ -2190,11 +2338,13 @@ final class SessionController: Identifiable {
     #endif
 
     @discardableResult
-    func sendChangedClipboard(completion: @escaping (Bool) -> Void = { _ in }) -> Bool {
+    func sendChangedClipboard(completion: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) -> Bool {
         let changeCount = ClipboardAccess.changeCount
         guard clipboardSharing, phase == .connected, capabilities.contains(.clipboard), !readingClipboard,
-            changeCount != syncedClipboardChangeCount, !ClipboardAccess.isSyncSuppressed(for: changeCount)
+            changeCount != syncedClipboardChangeCount, changeCount != inFlightClipboardChangeCount,
+            !ClipboardAccess.isSyncSuppressed(for: changeCount)
         else { return false }
+        let targetSession = session
         readingClipboard = true
         Task {
             let (content, explanation) = await ClipboardAccess.shared.read()
@@ -2202,79 +2352,154 @@ final class SessionController: Identifiable {
             if let explanation {
                 alert = explanation
             }
-            let sent = !content.isEmpty && phase == .connected && sendClipboard(content, changeCount: changeCount)
-            completion(sent)
-            if sent, ClipboardAccess.changeCount != syncedClipboardChangeCount {
-                sendChangedClipboard()
+            let currentChangeCount = ClipboardAccess.changeCount
+            let sameSession =
+                targetSession != nil && self.session != nil
+                && (self.session as AnyObject) === (targetSession as AnyObject)
+            guard !content.isEmpty, phase == .connected, sameSession, currentChangeCount == changeCount else {
+                completion(false)
+                if phase == .connected,
+                    currentChangeCount != syncedClipboardChangeCount,
+                    currentChangeCount != inFlightClipboardChangeCount,
+                    !ClipboardAccess.isSyncSuppressed(for: currentChangeCount),
+                    currentChangeCount != changeCount
+                {
+                    sendChangedClipboard()
+                }
+                return
+            }
+            sendClipboard(content, changeCount: changeCount) { [weak self] sent in
+                completion(sent)
+                guard let self, self.phase == .connected else { return }
+                let latestChangeCount = ClipboardAccess.changeCount
+                if latestChangeCount != self.syncedClipboardChangeCount,
+                    latestChangeCount != self.inFlightClipboardChangeCount,
+                    !ClipboardAccess.isSyncSuppressed(for: latestChangeCount),
+                    sent || latestChangeCount != changeCount
+                {
+                    self.sendChangedClipboard()
+                }
             }
         }
         return true
     }
 
     func pasteFromDevice() {
-        guard isControlling else { return }
+        guard isControlling, session != nil else { return }
         commandTapPending = false
         let changeCount = ClipboardAccess.changeCount
         let content = ClipboardAccess.shared.readDirect()
-        guard !content.isEmpty, sendClipboard(content, changeCount: changeCount, pasting: true) else { return }
+        guard !content.isEmpty else { return }
+        flushPendingPointerMoveNow()
         textCursorMayHaveMoved()
+        sendClipboard(content, changeCount: changeCount, pasting: true)
     }
 
     func pasteFromDeviceAsync() {
-        guard isControlling, !readingClipboard else { return }
+        guard isControlling, !pastingClipboard, let targetSession = session else { return }
+        commandTapPending = false
         let changeCount = ClipboardAccess.changeCount
-        readingClipboard = true
+        flushPendingPointerMoveNow()
+        nextPasteID &+= 1
+        let pasteID = nextPasteID
+        activePasteID = pasteID
         Task {
             let (content, explanation) = await ClipboardAccess.shared.read()
-            readingClipboard = false
+            guard activePasteID == pasteID else { return }
+            activePasteID = nil
+            let deferred = deferredInputsAfterPaste
+            deferredInputsAfterPaste.removeAll(keepingCapacity: true)
             if let explanation {
                 alert = explanation
             }
-            guard isControlling, !content.isEmpty else { return }
-            commandTapPending = false
-            if sendClipboard(content, changeCount: changeCount, pasting: true) {
-                textCursorMayHaveMoved()
+            let sameSessionObject =
+                self.session != nil && (self.session as AnyObject) === (targetSession as AnyObject)
+            guard sameSessionObject else {
+                discardPendingPointerMove()
+                return
             }
+            if isControlling, !content.isEmpty {
+                commandTapPending = false
+                textCursorMayHaveMoved()
+                sendClipboard(content, changeCount: changeCount, pasting: true)
+            }
+            for item in deferred {
+                inputDispatchQueue.async {
+                    if let move = item.move {
+                        move.session.sendPointer(
+                            x: move.x, y: move.y, buttons: move.buttons, clickCount: move.clickCount)
+                    }
+                    item.action(targetSession)
+                }
+            }
+            flushPendingPointerMoveNow()
         }
     }
 
-    @discardableResult
-    private func sendClipboard(_ content: ClipboardContent, changeCount: Int = ClipboardAccess.changeCount, pasting: Bool = false) -> Bool {
+    private func sendClipboard(
+        _ content: ClipboardContent,
+        changeCount: Int = ClipboardAccess.changeCount,
+        pasting: Bool = false,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
         guard let session else {
             alert = AlertState(title: String(localized: "Clipboard Sync Failed"), message: String(localized: "Not connected."))
-            return false
+            completion?(false)
+            return
         }
-        if pasting {
-            syncedClipboardChangeCount = changeCount
-            lastRemoteClipboard = content
-            var fields = Self.clipboardDiagnosticFields(content)
-            fields["pasting"] = "true"
-            Diagnostics.record(category: "clipboard", event: "sent", fields: fields)
-            inputDispatchQueue.async { [weak self] in
-                do {
-                    try session.sendClipboard(content, pasting: true)
-                } catch {
-                    Task { @MainActor in
-                        guard let self, let currentSession = self.session,
-                            (currentSession as AnyObject) === (session as AnyObject)
-                        else { return }
+        clipboardTicket &+= 1
+        let ticket = clipboardTicket
+        inFlightClipboardChangeCount = changeCount
+        inFlightClipboardTicket = ticket
+        let finish: @Sendable ((any Error)?) -> Void = { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.inFlightClipboardTicket == ticket {
+                    self.inFlightClipboardChangeCount = nil
+                    self.inFlightClipboardTicket = 0
+                }
+                let sameSession =
+                    self.session != nil && (self.session as AnyObject) === (session as AnyObject)
+                if let error {
+                    if sameSession {
                         self.alert = AlertState(String(localized: "Clipboard Sync Failed"), error: error)
                     }
+                    completion?(false)
+                    return
+                }
+                if sameSession {
+                    if ticket > self.lastConfirmedClipboardTicket {
+                        self.lastConfirmedClipboardTicket = ticket
+                        self.syncedClipboardChangeCount = changeCount
+                        self.lastRemoteClipboard = content
+                    }
+                    var fields = Self.clipboardDiagnosticFields(content)
+                    fields["pasting"] = pasting ? "true" : "false"
+                    Diagnostics.record(category: "clipboard", event: "sent", fields: fields)
+                    completion?(true)
+                } else {
+                    completion?(false)
                 }
             }
-            return true
         }
-        do {
-            try session.sendClipboard(content, pasting: false)
-            syncedClipboardChangeCount = changeCount
-            lastRemoteClipboard = content
-            var fields = Self.clipboardDiagnosticFields(content)
-            fields["pasting"] = "false"
-            Diagnostics.record(category: "clipboard", event: "sent", fields: fields)
-            return true
-        } catch {
-            alert = AlertState(String(localized: "Clipboard Sync Failed"), error: error)
-            return false
+        if pasting {
+            inputDispatchQueue.async {
+                do {
+                    try session.sendClipboard(content, pasting: true)
+                    finish(nil)
+                } catch {
+                    finish(error)
+                }
+            }
+        } else {
+            clipboardQueue.async {
+                do {
+                    try session.sendClipboard(content, pasting: false)
+                    finish(nil)
+                } catch {
+                    finish(error)
+                }
+            }
         }
     }
 
@@ -3139,9 +3364,12 @@ final class SessionController: Identifiable {
             if touchesNatively, !isSystemPointerOverPicture, !isPointerLocked {
                 hidePointerForTouch()
             }
-        } else if isControlling, !remotePointerVisible {
-            remotePointerVisible = true
-            pipeline.setCursorPosition(pointerPosition, visible: true)
+        } else {
+            screen?.cancelActiveInput()
+            if isControlling, !remotePointerVisible {
+                remotePointerVisible = true
+                pipeline.setCursorPosition(pointerPosition, visible: true)
+            }
         }
         #endif
         rememberState()
@@ -3179,7 +3407,7 @@ final class SessionController: Identifiable {
         }
         guard !holdsPointer else { return }
         pipeline.noteUserInput()
-        sendPointer(at: clamped, buttons: pointerButtons)
+        sendPointerMove(at: clamped, buttons: pointerButtons)
     }
 
     private func updateCursorAfterMotion() {
@@ -3197,9 +3425,79 @@ final class SessionController: Identifiable {
         pipeline.setCursorPosition(pointerPosition, visible: false)
     }
 
+    private func takePendingPointerMove() -> PendingPointerMove? {
+        pendingPointerMove.withLock { state in
+            guard let move = state.move else { return nil }
+            state.move = nil
+            state.generation &+= 1
+            return move
+        }
+    }
+
+    private func discardPendingPointerMove() {
+        pendingPointerMove.withLock { state in
+            state.move = nil
+            state.generation &+= 1
+        }
+    }
+
+    private func flushPendingPointerMoveNow() {
+        guard let flushedMove = takePendingPointerMove() else { return }
+        inputDispatchQueue.async {
+            flushedMove.session.sendPointer(
+                x: flushedMove.x, y: flushedMove.y, buttons: flushedMove.buttons, clickCount: flushedMove.clickCount)
+        }
+    }
+
+    private func sendPointerMove(at position: CGPoint, buttons: PointerButtons) {
+        guard !holdsPointer, let session else { return }
+        let x = Int(position.x.rounded(.down))
+        let y = Int(position.y.rounded(.down))
+        let move = PendingPointerMove(session: session, x: x, y: y, buttons: buttons, clickCount: clickCount)
+        if pastingClipboard {
+            pendingPointerMove.withLock { state in
+                state.move = move
+                state.generation &+= 1
+            }
+            return
+        }
+        let scheduledGeneration = pendingPointerMove.withLock { state -> UInt64? in
+            let wasEmpty = state.move == nil
+            state.move = move
+            if wasEmpty {
+                state.generation &+= 1
+                return state.generation
+            }
+            return nil
+        }
+        if let scheduledGeneration {
+            let pendingState = pendingPointerMove
+            inputDispatchQueue.async {
+                let pending = pendingState.withLock { state -> PendingPointerMove? in
+                    guard state.generation == scheduledGeneration, let move = state.move else { return nil }
+                    state.move = nil
+                    return move
+                }
+                if let pending {
+                    pending.session.sendPointer(
+                        x: pending.x, y: pending.y, buttons: pending.buttons, clickCount: pending.clickCount)
+                }
+            }
+        }
+    }
+
     private func dispatchInput(_ action: @escaping @Sendable (any RemoteSession) -> Void) {
         guard let session else { return }
+        let flushedMove = takePendingPointerMove()
+        if pastingClipboard {
+            deferredInputsAfterPaste.append((move: flushedMove, action: action))
+            return
+        }
         inputDispatchQueue.async {
+            if let flushedMove {
+                flushedMove.session.sendPointer(
+                    x: flushedMove.x, y: flushedMove.y, buttons: flushedMove.buttons, clickCount: flushedMove.clickCount)
+            }
             action(session)
         }
     }
@@ -3746,8 +4044,8 @@ final class SessionController: Identifiable {
         guard info.dialect == .apple else {
             let typable = capabilities.contains(.unicodeText) || inBasicPlane
             let typed = typable ? text : String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.value <= 0xffff }))
-            if !typed.isEmpty, let session {
-                inputDispatchQueue.async { [weak self] in
+            if !typed.isEmpty, session != nil {
+                dispatchInput { [weak self] session in
                     do {
                         try session.sendText(typed)
                     } catch {
@@ -3772,8 +4070,8 @@ final class SessionController: Identifiable {
             dispatchInput { session in
                 try? session.sendText(text)
             }
-        } else if let session {
-            inputDispatchQueue.async { [weak self] in
+        } else if session != nil {
+            dispatchInput { [weak self] session in
                 do {
                     try session.pasteText(text)
                 } catch {
@@ -4086,6 +4384,10 @@ final class SessionController: Identifiable {
 
     func releaseAllKeys() {
         stopRepeat()
+        keyboardSourceTimeout?.cancel()
+        keyboardSourceTimeout = nil
+        keyboardSourceRequest = nil
+        queuedKeyboardSource = nil
         let keys = pressedKeys.values.sorted { lhs, rhs in !lhs.isModifier && rhs.isModifier }
         pressedKeys.removeAll()
         for key in keys where info.platform != .pc || ModifierKey(keysym: key.keysym) == nil {
@@ -4101,8 +4403,15 @@ final class SessionController: Identifiable {
             send(.capsLock, down: false)
         }
         capsLockPressedAt = nil
+        nativeTouchIDs.removeAll()
         if !pointerButtons.isEmpty {
             release(pointerButtons)
+        }
+        if !pointerModifiers.isEmpty {
+            for modifier in ModifierKey.allCases.reversed() where pointerModifiers.contains(modifier) {
+                send(modifier.macKey, down: false)
+            }
+            pointerModifiers = []
         }
         for modifier in lockedModifiers.union(pressedModifiers) {
             send(modifier.macKey, down: false)
@@ -4355,6 +4664,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     private let lock = NSLock()
     private weak var controller: SessionController?
     private let pipeline: DisplayPipeline
+    private let sessionGeneration: UInt64
     private let debugInfo: DebugInfoMonitor
     private var detached = false
     private var decoder: VideoDecoder!
@@ -4365,9 +4675,10 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     weak var session: (any RemoteSession)?
 
     @MainActor
-    init(controller: SessionController, pipeline: DisplayPipeline) {
+    init(controller: SessionController, pipeline: DisplayPipeline, sessionGeneration: UInt64) {
         self.controller = controller
         self.pipeline = pipeline
+        self.sessionGeneration = sessionGeneration
         debugInfo = controller.debugInfo
         decoder = VideoDecoder(
             output: { [weak self] frame in self?.sessionDecodedVideo(frame) },
@@ -4416,6 +4727,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     private func onMain(_ body: @escaping @MainActor (SessionController) -> Void) {
+        guard !isDetached else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isDetached, let controller = self.controller else { return }
             body(controller)
@@ -4428,18 +4740,21 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionPhaseChanged(_ phase: SessionPhase) {
+        guard !isDetached else { return }
         onMain { $0.handle(phase: phase) }
     }
 
     func sessionNeedsFramebuffer(width: Int, height: Int) throws -> Framebuffer? {
         guard !isDetached else { return nil }
         let framebuffer = try Framebuffer(width: width, height: height)
-        pipeline.attachFramebuffer(framebuffer)
         lock.lock()
+        let isDetachedNow = detached
         let video = isVideo
         lock.unlock()
+        guard !isDetachedNow else { return nil }
+        pipeline.attachFramebuffer(framebuffer, generation: sessionGeneration)
         if video {
-            pipeline.beginVideo()
+            pipeline.beginVideo(generation: sessionGeneration)
         }
         onMain { $0.handle(screenWidth: width, height: height, video: video, resized: true) }
         return framebuffer
@@ -4448,7 +4763,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     func sessionFramebufferUpdated(_ dirtyRect: CGRect, arrival: CFTimeInterval) {
         guard !isDetached else { return }
         do {
-            if let picture = try pipeline.updateFramebuffer(dirtyRect) {
+            if let picture = try pipeline.updateFramebuffer(dirtyRect, generation: sessionGeneration) {
                 pictureReady(picture, arrival: arrival, capture: nil, composed: nil)
             }
         } catch {
@@ -4459,7 +4774,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     func sessionFramebufferUpdated(_ dirtyRects: [CGRect], arrival: CFTimeInterval) {
         guard !isDetached else { return }
         do {
-            if let picture = try pipeline.updateFramebuffer(dirtyRects) {
+            if let picture = try pipeline.updateFramebuffer(dirtyRects, generation: sessionGeneration) {
                 pictureReady(picture, arrival: arrival, capture: nil, composed: nil)
             }
         } catch {
@@ -4468,30 +4783,39 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionVideoFormatChanged(_ format: VideoFormat) {
+        guard !isDetached else { return }
         decoder.setFormat(format)
         sessionVideoStarted()
     }
 
     func sessionVideoStarted() {
         lock.lock()
+        if detached {
+            lock.unlock()
+            return
+        }
         let started = !isVideo
         isVideo = true
         lock.unlock()
         guard started else { return }
-        pipeline.beginVideo()
+        pipeline.beginVideo(generation: sessionGeneration)
         let size = pipeline.screenSize
         onMain { $0.handle(screenWidth: size.width, height: size.height, video: true, resized: false) }
     }
 
     func sessionVideoStopped(failure: MediaFailure?) {
-        decoder.reset()
         lock.lock()
+        if detached {
+            lock.unlock()
+            return
+        }
         isVideo = false
         let player = audioPlayer
         audioPlayer = nil
         lock.unlock()
+        decoder.reset()
         player?.stop()
-        pipeline.endVideo()
+        pipeline.endVideo(generation: sessionGeneration)
         let size = pipeline.screenSize
         onMain { controller in
             controller.handle(screenWidth: size.width, height: size.height, video: false, resized: false)
@@ -4502,18 +4826,20 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionReceivedVideo(_ unit: VideoAccessUnit) {
+        guard !isDetached else { return }
         decoder.decode(unit)
     }
 
     func sessionDecodedVideo(_ frame: DecodedVideoFrame) {
         guard !isDetached else { return }
         let timing = frame.timing
-        pipeline.setVideoFrame(frame) { [weak self] picture in
+        pipeline.setVideoFrame(frame, generation: sessionGeneration) { [weak self] picture in
             self?.pictureReady(picture, arrival: timing.arrival, capture: timing.capture, composed: timing.composed)
         }
     }
 
     func sessionAudioFormatChanged(_ format: AudioFormat) {
+        guard !isDetached else { return }
         let player: AudioPlayer?
         do {
             player = try AudioPlayer(
@@ -4526,6 +4852,11 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
             onMain { $0.audioFailed(error) }
         }
         lock.lock()
+        if detached {
+            lock.unlock()
+            player?.stop()
+            return
+        }
         let previous = audioPlayer
         audioPlayer = player
         player?.setInBackground(sceneInBackground)
@@ -4534,26 +4865,33 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionMicrophoneChanged(_ format: AudioFormat?) {
+        guard !isDetached else { return }
         onMain { $0.handle(microphone: format) }
     }
 
     func sessionReceivedAudio(_ unit: AudioAccessUnit) {
         lock.lock()
-        let player = audioPlayer
+        guard !detached, let player = audioPlayer else {
+            lock.unlock()
+            return
+        }
         lock.unlock()
-        player?.enqueue(unit)
+        player.enqueue(unit)
     }
 
     func sessionDisplaysChanged(_ displays: [RemoteDisplay], selection: DisplaySelection) {
+        guard !isDetached else { return }
         onMain { $0.handle(displays: displays, selection: selection) }
     }
 
     func sessionScreenLockChanged(_ locked: Bool) {
+        guard !isDetached else { return }
         onMain { $0.handle(screenLocked: locked) }
     }
 
     func sessionCursorChanged(_ cursor: CursorShape?) {
-        pipeline.setCursor(cursor)
+        guard !isDetached else { return }
+        pipeline.setCursor(cursor, generation: sessionGeneration)
         let kind = cursor?.kind
         let unknownSummary: (key: UInt64, width: Int, height: Int, hotspotX: Int, hotspotY: Int)?
         if let cursor, kind == nil {
@@ -4585,50 +4923,62 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionModeChanged(_ mode: SessionMode) {
+        guard !isDetached else { return }
         onMain { $0.handle(mode: mode) }
     }
 
     func sessionCapabilitiesChanged(_ capabilities: SessionCapabilities) {
+        guard !isDetached else { return }
         onMain { $0.handle(capabilities: capabilities) }
     }
 
     func sessionClipboardReceived(_ content: ClipboardContent) {
+        guard !isDetached else { return }
         onMain { $0.handle(clipboard: content) }
     }
 
     func sessionCursorMoved(x: Int, y: Int) {
+        guard !isDetached else { return }
         onMain { $0.handle(cursorMovedTo: CGPoint(x: x, y: y)) }
     }
 
     func sessionKeyboardSourceChanged(_ source: String?, secureInput: Bool) {
+        guard !isDetached else { return }
         onMain { $0.handle(keyboardSource: source, secureInput: secureInput) }
     }
 
     func sessionEvent(_ event: SessionEvent) {
+        guard !isDetached else { return }
         onMain { $0.handle(event: event) }
     }
 
     func sessionFileTransferProgress(id: Int64, transferred: Int64, total: Int64) {
+        guard !isDetached else { return }
         onMain { $0.handleTransferProgress(id: id, transferred: transferred, total: total) }
     }
 
     func sessionFileTransferFinished(id: Int64, name: String?, error: FileTransferError?) {
+        guard !isDetached else { return }
         onMain { $0.handleTransferFinished(id: id, name: name, error: error) }
     }
 
     func sessionDeviceInfo(_ device: DeviceInfo) {
+        guard !isDetached else { return }
         onMain { $0.handle(device: device) }
     }
 
     func sessionDropDestination(id: Int64, path: String) {
+        guard !isDetached else { return }
         onMain { $0.handleDropDestination(id: id, path: path) }
     }
 
     func sessionRemoteDragChanged(_ items: [RemoteDragItem], image: Data?) {
+        guard !isDetached else { return }
         onMain { $0.handleRemoteDrag(items, image: image) }
     }
 
     func sessionInfoChanged(_ info: SessionInfo) {
+        guard !isDetached else { return }
         onMain { $0.info = info }
     }
 }

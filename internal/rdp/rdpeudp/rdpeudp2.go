@@ -158,11 +158,22 @@ func (c *Conn) receiveAckPayload(wire uint16, gap byte, now time.Time) {
 		return
 	}
 	c.peerBase = max(c.peerBase, seq+1)
-	newest := c.acknowledge(func(p *outgoing) bool { return p.order <= seq })
+	acknowledged := func(p *outgoing) bool { return p.order <= seq }
+	newest := c.acknowledge(acknowledged)
+	if len(c.lost) > 0 {
+		c.lost = slices.DeleteFunc(c.lost, acknowledged)
+		if len(c.lost) == 0 {
+			c.lost = nil
+		}
+	}
 	if newest != nil && newest.order == seq && gap != invalidAckTimeGap {
 		c.sample(max(now.Sub(newest.sent)-time.Duration(gap)*time.Millisecond, 0))
 	}
 	c.detectLoss(now)
+}
+
+type seqSpan struct {
+	low, high uint64
 }
 
 func (c *Conn) receiveAckVector(wireBase uint16, vector []byte, gap byte, now time.Time) {
@@ -170,29 +181,59 @@ func (c *Conn) receiveAckVector(wireBase uint16, vector []byte, gap byte, now ti
 	if base > c.nextOrder {
 		return
 	}
-	var received []uint64
+	var spansBuf [128]seqSpan
+	spans := spansBuf[:0]
+	appendSpan := func(lo, hi uint64) {
+		if n := len(spans); n > 0 && spans[n-1].high+1 == lo {
+			spans[n-1].high = hi
+		} else {
+			spans = append(spans, seqSpan{low: lo, high: hi})
+		}
+	}
 	seq := base
 	for _, entry := range vector {
 		if entry&0x80 != 0 {
 			length := uint64(entry & 0x3f)
-			for i := range length {
-				if entry&0x40 != 0 {
-					received = append(received, seq+i)
-				}
+			if entry&0x40 != 0 && length > 0 {
+				appendSpan(seq, seq+length-1)
 			}
 			seq += length
 			continue
 		}
 		for i := range uint64(bitmapLength) {
 			if entry>>i&1 != 0 {
-				received = append(received, seq+i)
+				appendSpan(seq+i, seq+i)
 			}
 		}
 		seq += bitmapLength
 	}
 	c.peerBase = max(c.peerBase, base)
-	newest := c.acknowledge(func(p *outgoing) bool { return p.order < base || slices.Contains(received, p.order) })
-	if newest != nil && len(received) > 0 && newest.order == received[len(received)-1] && gap != invalidAckTimeGap {
+	spanIdx := 0
+	matchSorted := func(p *outgoing) bool {
+		if p.order < base {
+			return true
+		}
+		for spanIdx < len(spans) && spans[spanIdx].high < p.order {
+			spanIdx++
+		}
+		return spanIdx < len(spans) && p.order >= spans[spanIdx].low
+	}
+	newest := c.acknowledge(matchSorted)
+	if len(c.lost) > 0 {
+		spanIdx = 0
+		var prev uint64
+		c.lost = slices.DeleteFunc(c.lost, func(p *outgoing) bool {
+			if p.order < prev {
+				spanIdx = 0
+			}
+			prev = p.order
+			return matchSorted(p)
+		})
+		if len(c.lost) == 0 {
+			c.lost = nil
+		}
+	}
+	if newest != nil && len(spans) > 0 && newest.order == spans[len(spans)-1].high && gap != invalidAckTimeGap {
 		c.sample(max(now.Sub(newest.sent)-time.Duration(gap)*time.Millisecond, 0))
 	}
 	c.detectLoss(now)
@@ -208,14 +249,17 @@ func (c *Conn) receiveLowerBound(wire uint16) {
 		c.missedPackets += seq - 1 - c.receiveHighest
 		c.receiveState = c.receiveState[:0]
 		c.receiveHighest = seq - 1
+		c.receiveBase = seq
 	} else {
-		c.receiveState = c.receiveState[seq-c.receiveBase:]
+		c.advanceReceiveState(seq - c.receiveBase)
 	}
-	c.receiveBase = seq
 	c.arrivals = slices.DeleteFunc(c.arrivals, func(a arrival) bool { return a.seq < seq })
 }
 
 func (c *Conn) receiveDataPayload(wireSeq uint16, wireChannelSeq uint16, payload []byte, dummy bool, now time.Time) {
+	if !dummy && wireChannelSeq == 0 {
+		return
+	}
 	seq := reconstruct(uint64(wireSeq), 16, c.receiveHighest)
 	if seq < c.receiveBase {
 		return
@@ -336,8 +380,7 @@ func (c *Conn) acknowledgment(now time.Time, ackDst []byte, vecDst []byte) (ack 
 		c.arrivals = c.arrivals[:0]
 		return ack, nil
 	}
-	c.receiveState = c.receiveState[missing:]
-	c.receiveBase += uint64(missing)
+	c.advanceReceiveState(uint64(missing))
 	c.arrivals = c.arrivals[:0]
 	var entriesBuf [maxAckVector]byte
 	entries, complete := ackVectorEntries(c.receiveState, entriesBuf[:0])

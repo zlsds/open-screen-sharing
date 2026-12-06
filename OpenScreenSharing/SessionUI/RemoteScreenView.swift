@@ -115,6 +115,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
                 self?.takeKeyFocus()
             }
         } else {
+            input.cancelActiveInput()
             keyboardVisibilityGeneration &+= 1
             keyboardVisible = false
             presenter.stop()
@@ -192,9 +193,14 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         return aligned
     }
 
+    func cancelActiveInput() {
+        input.cancelActiveInput()
+    }
+
     func backgroundStateDidChange() {
         keyboardVisibilityGeneration &+= 1
         if controller.sceneInBackground {
+            input.cancelActiveInput()
             keyboardVisible = false
             presenter.pause()
         } else {
@@ -331,6 +337,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private func clampCenter() {
         guard let center = viewportCenter else { return }
         let scale = displayScale
+        guard scale > 0 else { return }
         let area = fitArea
         func clamp(_ center: CGFloat, image: CGFloat, area: ClosedRange<CGFloat>, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
@@ -356,12 +363,14 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private func currentCenter() -> CGPoint {
         let rect = imageRect.offsetBy(dx: 0, dy: keyboardLift)
         let scale = displayScale
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
     }
 
     func imagePoint(for viewPoint: CGPoint) -> CGPoint {
         let rect = imageRect
         let scale = displayScale
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (viewPoint.x - rect.minX) / scale, y: (viewPoint.y - rect.minY) / scale)
     }
 
@@ -408,6 +417,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     func setZoom(_ newZoom: CGFloat, keeping imageAnchor: CGPoint, at viewAnchor: CGPoint) {
         zoom = min(max(newZoom, Self.minimumZoom), maximumZoom)
         let scale = displayScale
+        guard scale > 0 else { return }
         viewportCenter = CGPoint(
             x: imageAnchor.x + (bounds.midX - viewAnchor.x) / scale,
             y: imageAnchor.y + (bounds.midY - viewAnchor.y - keyboardLift) / scale
@@ -441,6 +451,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
         guard shift != .zero else { return }
         let scale = displayScale
+        guard scale > 0 else { return }
         let current = currentCenter()
         viewportCenter = CGPoint(x: current.x + shift.x / scale, y: current.y + shift.y / scale)
         clampCenter()
@@ -449,6 +460,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     func panViewport(by delta: CGPoint) {
         let scale = displayScale
+        guard scale > 0 else { return }
         let current = currentCenter()
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
@@ -543,6 +555,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     @objc private func sceneWillDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
+        input.cancelActiveInput()
         controller.releaseAllKeys()
     }
 

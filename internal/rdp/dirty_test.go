@@ -48,3 +48,43 @@ func TestRDPDirtyRegionMultiRect(t *testing.T) {
 		t.Fatalf("len(DirtyRects) = %d, want 2: %v", len(got.DirtyRects), got.DirtyRects)
 	}
 }
+
+func TestRDPDirtyRegionTwoCluster20Rect4K(t *testing.T) {
+	var r dirtyRegion
+	var inputs []image.Rectangle
+	for i := range 10 {
+		a := image.Rect(i*24, 10, i*24+16, 26)
+		b := image.Rect(3500+i*24, 2100, 3500+i*24+16, 2116)
+		inputs = append(inputs, a, b)
+		r.add(a)
+		r.add(b)
+	}
+	rects := r.finish()
+	if len(rects) < 2 || len(rects) > maxDirtyRects {
+		t.Fatalf("len(rects) = %d, want 2..%d: %v", len(rects), maxDirtyRects, rects)
+	}
+	var totalArea int64
+	for i, a := range rects {
+		totalArea += rectArea(a)
+		for j := i + 1; j < len(rects); j++ {
+			if a.Overlaps(rects[j]) {
+				t.Fatalf("overlapping rects %v and %v", a, rects[j])
+			}
+		}
+	}
+	if totalArea*20 >= rectArea(r.bounds) {
+		t.Fatalf("2-cluster merged area %d too large vs bounds %d", totalArea, rectArea(r.bounds))
+	}
+	for _, in := range inputs {
+		covered := false
+		for _, out := range rects {
+			if in.In(out) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Fatalf("input %v not covered by %v", in, rects)
+		}
+	}
+}

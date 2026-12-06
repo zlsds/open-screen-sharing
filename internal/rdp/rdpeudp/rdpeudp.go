@@ -99,7 +99,8 @@ func (c *Conn) receiveAck(sourceAck uint32, vector []byte, delayed bool, now tim
 	}
 	lowest := c.oldestSource()
 	type span struct{ low, high uint64 }
-	var received []span
+	var receivedBuf [maxVectorEntries]span
+	received := receivedBuf[:0]
 	top := highest
 	for _, element := range vector {
 		if top < lowest {
@@ -120,7 +121,12 @@ func (c *Conn) receiveAck(sourceAck uint32, vector []byte, delayed bool, now tim
 		return slices.ContainsFunc(received, func(s span) bool { return p.seq >= s.low && p.seq <= s.high })
 	}
 	newest := c.acknowledge(acknowledged)
-	c.lost = slices.DeleteFunc(c.lost, acknowledged)
+	if len(c.lost) > 0 {
+		c.lost = slices.DeleteFunc(c.lost, acknowledged)
+		if len(c.lost) == 0 {
+			c.lost = nil
+		}
+	}
 	if newest != nil && newest.transmits == 1 && !delayed {
 		c.sample(now.Sub(newest.sent))
 	}
@@ -152,8 +158,7 @@ func (c *Conn) receiveAckOfAcks(wire uint32) {
 	if reset > c.receiveHighest || reset < c.receiveBase {
 		return
 	}
-	c.receiveState = c.receiveState[reset+1-c.receiveBase:]
-	c.receiveBase = reset + 1
+	c.advanceReceiveState(reset + 1 - c.receiveBase)
 }
 
 func (c *Conn) receiveData(sourceStart uint32, payload []byte, now time.Time) {
@@ -203,8 +208,7 @@ func (c *Conn) receiveData(sourceStart uint32, payload []byte, now time.Time) {
 		for released < extra && c.receiveState[released] {
 			released++
 		}
-		c.receiveState = c.receiveState[released:]
-		c.receiveBase += uint64(released)
+		c.advanceReceiveState(uint64(released))
 	}
 	c.deliver(seq, payload)
 }

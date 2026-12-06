@@ -19,7 +19,13 @@ const (
 	replayWindowSize  = replayWindowWords * 64
 )
 
-var errAuthentication = E.New("media: SRTP authentication failed")
+var (
+	errAuthentication = E.New("media: SRTP authentication failed")
+	errSRTPShort      = E.New("media: SRTP packet too short")
+	errSRTPReplay     = E.New("media: SRTP packet is replayed or too old")
+	errSRTCPShort     = E.New("media: SRTCP packet too short")
+	errSRTCPReplay    = E.New("media: SRTCP packet is replayed or too old")
+)
 
 type sessionKeys struct {
 	block    cipher.Block
@@ -77,9 +83,10 @@ func (k *sessionKeys) rtpTag(packet []byte, rollover uint32) []byte {
 }
 
 type replayState struct {
-	started bool
-	highest uint64
-	window  [replayWindowWords]uint64
+	started  bool
+	highest  uint64
+	lastSeen uint64
+	window   [replayWindowWords]uint64
 }
 
 func (r *replayState) check(index uint64) bool {
@@ -142,11 +149,16 @@ func (r *replayState) estimateIndex(sequence uint16) uint64 {
 	return rollover<<16 | uint64(sequence)
 }
 
+type srtpReplaySlot struct {
+	ssrc   uint32
+	replay *replayState
+}
+
 type srtpReceiver struct {
-	keys       *sessionKeys
-	replays    map[uint32]*replayState
-	lastSSRC   uint32
-	lastReplay *replayState
+	keys        *sessionKeys
+	replays     map[uint32]*replayState
+	replayCache [4]srtpReplaySlot
+	clock       uint64
 }
 
 func newSRTPReceiver(master []byte) *srtpReceiver {
@@ -155,37 +167,59 @@ func newSRTPReceiver(master []byte) *srtpReceiver {
 
 func (r *srtpReceiver) unprotect(datagram []byte) (rtpPacket, error) {
 	if len(datagram) < 12+authTagLength {
-		return rtpPacket{}, E.New("media: SRTP packet of ", len(datagram), " bytes is shorter than ", 12+authTagLength)
+		return rtpPacket{}, errSRTPShort
 	}
 	body := datagram[:len(datagram)-authTagLength]
 	packet, err := parseRTPHeader(body)
 	if err != nil {
 		return rtpPacket{}, err
 	}
-	replay := r.lastReplay
-	if replay == nil || r.lastSSRC != packet.ssrc {
+	slot := &r.replayCache[packet.ssrc&3]
+	replay := slot.replay
+	if replay == nil || slot.ssrc != packet.ssrc {
 		replay = r.replays[packet.ssrc]
 		if replay != nil {
-			r.lastSSRC = packet.ssrc
-			r.lastReplay = replay
+			slot.ssrc = packet.ssrc
+			slot.replay = replay
 		}
 	}
 	index := uint64(packet.sequence)
 	if replay != nil {
 		index = replay.estimateIndex(packet.sequence)
 		if !replay.check(index) {
-			return rtpPacket{}, E.New("media: SRTP packet ", index, " of SSRC ", packet.ssrc, " is replayed or too old")
+			return rtpPacket{}, errSRTPReplay
 		}
 	}
 	if subtle.ConstantTimeCompare(r.keys.rtpTag(body, uint32(index>>16)), datagram[len(body):]) != 1 {
 		return rtpPacket{}, errAuthentication
 	}
 	if replay == nil {
+		if len(r.replays) >= maxTrackedVideoSSRC {
+			var evictSSRC uint32
+			var oldest uint64
+			first := true
+			for ssrc, state := range r.replays {
+				if first || state.lastSeen < oldest {
+					evictSSRC = ssrc
+					oldest = state.lastSeen
+					first = false
+				}
+			}
+			if !first {
+				delete(r.replays, evictSSRC)
+				evictSlot := &r.replayCache[evictSSRC&3]
+				if evictSlot.ssrc == evictSSRC {
+					*evictSlot = srtpReplaySlot{}
+				}
+			}
+		}
 		replay = &replayState{}
 		r.replays[packet.ssrc] = replay
-		r.lastSSRC = packet.ssrc
-		r.lastReplay = replay
+		slot.ssrc = packet.ssrc
+		slot.replay = replay
 	}
+	r.clock++
+	replay.lastSeen = r.clock
 	replay.accept(index)
 	r.keys.xorKeyStream(packet.ssrc, index, body[packet.payloadOffset:])
 	return parseRTPPayload(body, packet)
@@ -194,6 +228,7 @@ func (r *srtpReceiver) unprotect(datagram []byte) (rtpPacket, error) {
 type srtcpReceiver struct {
 	keys    *sessionKeys
 	replays map[uint32]*replayState
+	clock   uint64
 }
 
 func newSRTCPReceiver(master []byte) *srtcpReceiver {
@@ -202,7 +237,7 @@ func newSRTCPReceiver(master []byte) *srtcpReceiver {
 
 func (r *srtcpReceiver) unprotect(datagram []byte) ([]byte, error) {
 	if len(datagram) < 8+4+authTagLength {
-		return nil, E.New("media: SRTCP packet of ", len(datagram), " bytes is shorter than ", 8+4+authTagLength)
+		return nil, errSRTCPShort
 	}
 	end := len(datagram) - authTagLength
 	if subtle.ConstantTimeCompare(r.keys.tag(datagram[:end]), datagram[end:]) != 1 {
@@ -212,16 +247,30 @@ func (r *srtcpReceiver) unprotect(datagram []byte) ([]byte, error) {
 	word := binary.BigEndian.Uint32(datagram[end-4:])
 	index := word & 0x7fffffff
 	replay := r.replays[ssrc]
+	if replay != nil && !replay.check(uint64(index)) {
+		return nil, errSRTCPReplay
+	}
 	if replay == nil {
 		if len(r.replays) >= maxTrackedVideoSSRC {
-			clear(r.replays)
+			var evictSSRC uint32
+			var oldest uint64
+			first := true
+			for id, state := range r.replays {
+				if first || state.lastSeen < oldest {
+					evictSSRC = id
+					oldest = state.lastSeen
+					first = false
+				}
+			}
+			if !first {
+				delete(r.replays, evictSSRC)
+			}
 		}
 		replay = &replayState{}
 		r.replays[ssrc] = replay
 	}
-	if !replay.check(uint64(index)) {
-		return nil, E.New("media: SRTCP packet ", index, " of SSRC ", ssrc, " is replayed or too old")
-	}
+	r.clock++
+	replay.lastSeen = r.clock
 	replay.accept(uint64(index))
 	packet := datagram[:end-4]
 	if word&0x80000000 != 0 {

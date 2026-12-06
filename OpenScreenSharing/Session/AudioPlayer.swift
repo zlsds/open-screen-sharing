@@ -229,13 +229,22 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
                 cancelPendingRetry()
             } else {
                 let isRecentlyAudible = CACurrentMediaTime() - lastSound < Self.quietLimit
-                let shouldResume = isRecentlyAudible && (resumeAfterInterruption || (hasReceivedAudio && !started))
+                let engineStopped = started && engine?.isRunning != true
+                if engineStopped {
+                    quietTimer?.cancel()
+                    quietTimer = nil
+                    teardownEngine()
+                    #if os(iOS)
+                    RemoteAudioSession.releasePlayback(token: sessionToken)
+                    #endif
+                }
+                let shouldResume = isRecentlyAudible && (resumeAfterInterruption || engineStopped || (hasReceivedAudio && !started))
                 resumeAfterInterruption = false
                 interrupted = false
                 blocked = false
                 guard !stoppedAtomic.load(ordering: .relaxed), !started, shouldResume else { return }
                 cancelPendingRetry()
-                ring.flushRequested.store(true, ordering: .relaxed)
+                ring.requestFlush()
                 attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
             }
         }
@@ -291,7 +300,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
                 self.engine = created
                 engine = created
             }
-            output.resetWhileStopped()
+            ring.requestFlush()
             try engine.start()
             cancelPendingRetry()
             blocked = false
@@ -350,21 +359,37 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     private func restart(for observedEngine: AVAudioEngine) {
         queue.async { [self, weak observedEngine] in
-            guard !stoppedAtomic.load(ordering: .relaxed), foreground, !interrupted else { return }
-            guard let observedEngine, self.engine === observedEngine, retryWork == nil else { return }
-            let wasActive = started || blocked || hasReceivedAudio
-            guard wasActive else { return }
-            if !started, !blocked, CACurrentMediaTime() - lastSound >= Self.quietLimit {
+            guard !stoppedAtomic.load(ordering: .relaxed) else { return }
+            guard let observedEngine, self.engine === observedEngine else { return }
+            let wasStarted = started
+            let wasActive = wasStarted || blocked || (hasReceivedAudio && CACurrentMediaTime() - lastSound < Self.quietLimit)
+            quietTimer?.cancel()
+            quietTimer = nil
+            // AVAudioEngineConfigurationChange can arrive while the engine still reports running, although its documentation
+            // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
+            started = false
+            playingAtomic.store(false, ordering: .relaxed)
+            ring.requestFlush()
+            teardownEngine()
+            if !foreground || interrupted {
+                resumeAfterInterruption = resumeAfterInterruption || wasActive
+                #if os(iOS)
+                RemoteAudioSession.releasePlayback(token: sessionToken)
+                #endif
+                stopped()
+                return
+            }
+            guard retryWork == nil, wasActive else {
+                #if os(iOS)
+                RemoteAudioSession.releasePlayback(token: sessionToken)
+                #endif
+                if wasStarted {
+                    stopped()
+                }
                 return
             }
             blocked = false
-            // AVAudioEngineConfigurationChange can arrive while the engine still reports running, although its documentation
-            // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
-            observedEngine.stop()
-            started = false
-            playingAtomic.store(false, ordering: .relaxed)
-            ring.flushRequested.store(true, ordering: .relaxed)
-            attemptPlay(nextRetryIndex: 0, rebuildEngine: false)
+            attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
         }
     }
 
@@ -375,7 +400,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             blocked = true
             cancelPendingRetry()
             guard started else { return }
-            ring.flushRequested.store(true, ordering: .relaxed)
+            ring.requestFlush()
             halt()
         }
     }
@@ -389,7 +414,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             blocked = false
             guard !stoppedAtomic.load(ordering: .relaxed), foreground, !started, shouldRecover else { return }
             cancelPendingRetry()
-            ring.flushRequested.store(true, ordering: .relaxed)
+            ring.requestFlush()
             attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
         }
     }
@@ -410,7 +435,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             #if os(iOS)
             RemoteAudioSession.releasePlayback(token: sessionToken)
             #endif
-            ring.flushRequested.store(true, ordering: .relaxed)
+            ring.requestFlush()
             guard !stoppedAtomic.load(ordering: .relaxed), foreground, wasActive else { return }
             scheduleRecovery(retryIndex: 0)
         }
@@ -421,7 +446,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             guard !stoppedAtomic.load(ordering: .relaxed), foreground, !interrupted, blocked, hasReceivedAudio else { return }
             cancelPendingRetry()
             blocked = false
-            ring.flushRequested.store(true, ordering: .relaxed)
+            ring.requestFlush()
             attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
         }
     }
@@ -432,6 +457,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         quietTimer = nil
         playingAtomic.store(false, ordering: .relaxed)
         let wasStarted = started
+        ring.requestFlush()
         if wasStarted {
             engine?.stop()
             started = false
@@ -622,7 +648,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     private func write(_ buffer: AVAudioPCMBuffer, frames: Int) {
         if !ring.write(buffer, frames: frames) {
-            ring.flushRequested.store(true, ordering: .relaxed)
+            ring.requestFlush()
         }
     }
 
@@ -801,7 +827,27 @@ nonisolated final class AudioRing: @unchecked Sendable {
     let written = ManagedAtomic<Int>(0)
     let read = ManagedAtomic<Int>(0)
     let target = ManagedAtomic<Int>(0)
-    let flushRequested = ManagedAtomic<Bool>(false)
+    let flushTarget = ManagedAtomic<Int64>(-1)
+
+    func currentWritten() -> Int64 {
+        Int64(written.load(ordering: .acquiring))
+    }
+
+    func requestFlush() {
+        let target = currentWritten()
+        var current = flushTarget.load(ordering: .acquiring)
+        while current < target {
+            let (exchanged, original) = flushTarget.compareExchange(
+                expected: current,
+                desired: target,
+                ordering: .acquiringAndReleasing
+            )
+            if exchanged {
+                return
+            }
+            current = original
+        }
+    }
 
     private static let history = 4
 
@@ -917,7 +963,7 @@ nonisolated final class AudioOutput: @unchecked Sendable {
 
     func resetWhileStopped() {
         let written = ring.written.load(ordering: .acquiring)
-        ring.flushRequested.store(false, ordering: .relaxed)
+        ring.flushTarget.store(-1, ordering: .releasing)
         position = written
         phase = 0
         playing = false
@@ -931,18 +977,28 @@ nonisolated final class AudioOutput: @unchecked Sendable {
     }
 
     func render(_ count: Int, into list: UnsafeMutableAudioBufferListPointer) -> Bool {
-        if ring.flushRequested.exchange(false, ordering: .acquiringAndReleasing) {
-            position = ring.written.load(ordering: .acquiring)
+        let flushTarget = ring.flushTarget.load(ordering: .acquiring)
+        let written = ring.written.load(ordering: .acquiring)
+        if flushTarget >= 0 {
+            let clampedTarget = min(Int(flushTarget), written)
+            let currentRead = ring.read.load(ordering: .acquiring)
+            let nextPosition = min(max(max(position, currentRead), clampedTarget), written)
+            position = nextPosition
             phase = 0
             playing = false
             fastResumeAllowed = false
             stableFramesSinceResume = 0
             fadeIn = 0
             smoothedSlack = 0
+            adjusting = false
             smoothedSlackMicroseconds.store(0, ordering: .relaxed)
-            ring.read.store(position, ordering: .releasing)
+            ring.read.store(nextPosition, ordering: .releasing)
+            _ = ring.flushTarget.compareExchange(
+                expected: flushTarget,
+                desired: -1,
+                ordering: .acquiringAndReleasing
+            )
         }
-        let written = ring.written.load(ordering: .acquiring)
         let target = Double(ring.target.load(ordering: .relaxed))
         let reserve = Double(fadeFrames + Self.lookahead)
         var slack = Double(written - position) - phase - Double(count) - reserve
@@ -1231,47 +1287,48 @@ nonisolated extension AVAudioEngine {
 
 #if os(iOS)
 nonisolated enum RemoteAudioSession {
-    private nonisolated struct State {
-        var recorders = 0
+    private nonisolated final class Storage: @unchecked Sendable {
+        var recordingConsumers: Set<UUID> = []
         var playbackConsumers: Set<UUID> = []
     }
 
-    private static let state = LockedState(initialState: State())
+    private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio-session", qos: .userInitiated)
+    private static let storage = Storage()
 
     static func activate() throws {
-        try state.withLock { state in
-            try configure(recording: state.recorders > 0)
+        try queue.sync {
+            try configure(recording: !storage.recordingConsumers.isEmpty)
         }
     }
 
     static func acquirePlayback(token: UUID) throws {
-        try state.withLock { state in
-            try configure(recording: state.recorders > 0)
-            state.playbackConsumers.insert(token)
+        try queue.sync {
+            try configure(recording: !storage.recordingConsumers.isEmpty)
+            storage.playbackConsumers.insert(token)
         }
     }
 
     static func releasePlayback(token: UUID) {
-        state.withLock { state in
-            guard state.playbackConsumers.remove(token) != nil else { return }
-            if state.playbackConsumers.isEmpty && state.recorders == 0 {
+        queue.async {
+            guard storage.playbackConsumers.remove(token) != nil else { return }
+            if storage.playbackConsumers.isEmpty && storage.recordingConsumers.isEmpty {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
     }
 
-    static func beginRecording() throws {
-        try state.withLock { state in
+    static func beginRecording(token: UUID) throws {
+        try queue.sync {
             try configure(recording: true)
-            state.recorders += 1
+            storage.recordingConsumers.insert(token)
         }
     }
 
-    static func endRecording() {
-        state.withLock { state in
-            state.recorders = max(0, state.recorders - 1)
-            if state.recorders == 0 {
-                if state.playbackConsumers.isEmpty {
+    static func endRecording(token: UUID) {
+        queue.async {
+            guard storage.recordingConsumers.remove(token) != nil else { return }
+            if storage.recordingConsumers.isEmpty {
+                if storage.playbackConsumers.isEmpty {
                     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 } else {
                     try? configure(recording: false)

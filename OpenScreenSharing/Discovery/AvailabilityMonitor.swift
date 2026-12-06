@@ -3,6 +3,73 @@ import Network
 import Perception
 import dnssd
 
+nonisolated struct NetworkPathSnapshot: Equatable, Sendable {
+    var isSatisfied: Bool
+    var interfaceSignature: [String]
+}
+
+final class NetworkPathMonitor {
+    static let shared = NetworkPathMonitor()
+
+    private nonisolated static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.path-monitor", qos: .utility)
+
+    private(set) var currentPath: NetworkPathSnapshot?
+    private var monitor: NWPathMonitor?
+    private var monitorGeneration: UInt64 = 0
+    private var observers: [UUID: (NetworkPathSnapshot, NetworkPathSnapshot?) -> Void] = [:]
+
+    var isSatisfied: Bool {
+        currentPath?.isSatisfied ?? true
+    }
+
+    @discardableResult
+    func addObserver(_ handler: @escaping (NetworkPathSnapshot, NetworkPathSnapshot?) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = handler
+        startIfNeeded()
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+        if observers.isEmpty {
+            monitorGeneration &+= 1
+            monitor?.cancel()
+            monitor = nil
+            currentPath = nil
+        }
+    }
+
+    private func startIfNeeded() {
+        guard monitor == nil else { return }
+        monitorGeneration &+= 1
+        let generation = monitorGeneration
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let snapshot = Self.snapshot(for: path)
+            Task { @MainActor in
+                guard let self, self.monitorGeneration == generation else { return }
+                let previous = self.currentPath
+                guard previous != snapshot else { return }
+                self.currentPath = snapshot
+                for observer in Array(self.observers.values) {
+                    observer(snapshot, previous)
+                }
+            }
+        }
+        self.monitor = monitor
+        monitor.start(queue: Self.queue)
+    }
+
+    private nonisolated static func snapshot(for path: NWPath) -> NetworkPathSnapshot {
+        let signature = path.availableInterfaces.map { "\($0.index):\($0.name)" }
+        return NetworkPathSnapshot(
+            isSatisfied: path.status == .satisfied,
+            interfaceSignature: signature
+        )
+    }
+}
+
 nonisolated enum ComputerAvailability: Hashable, Sendable {
     case available
     case unavailable
@@ -20,16 +87,26 @@ final class AvailabilityMonitor {
     @PerceptionIgnored private var probes: [ComputerAddress: Task<Void, Never>] = [:]
     @PerceptionIgnored private var activeClients = 0
     @PerceptionIgnored private var pingedServers: Set<String>
+    @PerceptionIgnored nonisolated(unsafe) private var pathObserverID: UUID?
     private static let pingedServersKey = "availabilityPingedServers"
     private static let refreshInterval: TimeInterval = 1
     private static let maxRefreshInterval: TimeInterval = 5
+    private static let maxOfflinePrivateRefreshInterval: TimeInterval = 30
     private static let remoteRefreshInterval: TimeInterval = 5
     private static let maxRemoteRefreshInterval: TimeInterval = 45
-    private static let nearbySteadyInterval: TimeInterval = 5
+    private static let nearbySteadyInterval: TimeInterval = 30
 
     init(nearby: NearbyBrowser) {
         self.nearby = nearby
         pingedServers = Set(PreferenceStore.shared.value([String].self, for: Self.pingedServersKey) ?? [])
+    }
+
+    deinit {
+        if let pathObserverID {
+            Task { @MainActor in
+                NetworkPathMonitor.shared.removeObserver(pathObserverID)
+            }
+        }
     }
 
     func availability(of computer: Computer) -> ComputerAvailability? {
@@ -60,6 +137,10 @@ final class AvailabilityMonitor {
     func start() {
         activeClients += 1
         guard activeClients == 1 else { return }
+        pathObserverID = NetworkPathMonitor.shared.addObserver { [weak self] snapshot, previous in
+            guard let self, previous != nil else { return }
+            self.handleNetworkPathChange(snapshot)
+        }
         for address in servers.keys {
             probe(address)
         }
@@ -68,9 +149,20 @@ final class AvailabilityMonitor {
     func stop() {
         activeClients = max(0, activeClients - 1)
         guard activeClients == 0 else { return }
+        if let id = pathObserverID {
+            pathObserverID = nil
+            NetworkPathMonitor.shared.removeObserver(id)
+        }
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
         availability.removeAll()
+    }
+
+    private func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
+        guard activeClients > 0, snapshot.isSatisfied else { return }
+        for address in servers.keys {
+            probe(address)
+        }
     }
 
     func update(servers: [ComputerAddress: RemoteProtocol]) {
@@ -94,7 +186,6 @@ final class AvailabilityMonitor {
         let serverKey = address.serverKey
         let isPrivate = address.kind == .privateNetwork
         let baseInterval = isPrivate ? Self.refreshInterval : Self.remoteRefreshInterval
-        let maxInterval = isPrivate ? Self.maxRefreshInterval : Self.maxRemoteRefreshInterval
         probes[address] = Task {
             var currentInterval = baseInterval
             var lastResult: ComputerAvailability?
@@ -112,7 +203,13 @@ final class AvailabilityMonitor {
                     hasSample = true
                     sleepInterval = Self.nearbySteadyInterval
                 } else {
-                    if hasSample, outcome.result != nil, outcome.result == lastResult {
+                    let maxInterval: TimeInterval =
+                        if isPrivate {
+                            outcome.result == .available ? Self.maxRefreshInterval : Self.maxOfflinePrivateRefreshInterval
+                        } else {
+                            Self.maxRemoteRefreshInterval
+                        }
+                    if hasSample, outcome.result == lastResult {
                         currentInterval = min(maxInterval, currentInterval * 2)
                     } else {
                         currentInterval = baseInterval

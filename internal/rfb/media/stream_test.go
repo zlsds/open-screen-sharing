@@ -515,12 +515,12 @@ func TestAudioReorderWaitOWRDAdaptive(t *testing.T) {
 			t.Fatalf("LAN RTT without OWRD audioOWRD() = %v, want 0", got)
 		}
 		s.owrd.Store(int64(22 * time.Millisecond))
-		s.owrdUpdatedAt.Store(time.Now().UnixNano())
+		s.owrdUpdatedAt.Store(s.monoNano(time.Now()))
 		if got := s.audioOWRD(); got != 22*time.Millisecond {
 			t.Fatalf("fresh video OWRD audioOWRD() = %v, want 22ms", got)
 		}
 		s.SetRoundTrip(40 * time.Millisecond)
-		s.owrdUpdatedAt.Store(time.Now().Add(-3 * time.Second).UnixNano())
+		s.owrdUpdatedAt.Store(s.monoNano(time.Now().Add(-3 * time.Second)))
 		if got := s.audioOWRD(); got >= 0 {
 			t.Fatalf("stale video OWRD on WAN audioOWRD() = %v, want < 0", got)
 		}

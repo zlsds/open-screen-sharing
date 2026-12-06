@@ -4,23 +4,45 @@ import CoreVideo
 import Foundation
 import ImageIO
 
+nonisolated enum FramebufferError: Error, LocalizedError, Sendable {
+    case lockFailed(CVReturn)
+    case missingBaseAddress
+
+    var errorDescription: String? {
+        switch self {
+        case .lockFailed(let status):
+            "CVPixelBufferLockBaseAddress failed (\(status))"
+        case .missingBaseAddress:
+            "CVPixelBufferGetBaseAddress returned no address"
+        }
+    }
+}
+
 nonisolated final class Framebuffer: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer
     let width: Int
     let height: Int
     let bytesPerRow: Int
-    let baseAddress: UnsafeMutableRawPointer
+    private let keepLocked: Bool
+    private let lockedBaseAddress: UnsafeMutableRawPointer?
 
-    convenience init(width: Int, height: Int) throws {
-        try self.init(width: width, height: height, clear: true)
+    var baseAddress: UnsafeMutableRawPointer {
+        guard let lockedBaseAddress else {
+            preconditionFailure("Framebuffer.baseAddress is only available when keepLocked == true")
+        }
+        return lockedBaseAddress
+    }
+
+    convenience init(width: Int, height: Int, keepLocked: Bool = true) throws {
+        try self.init(width: width, height: height, clear: true, keepLocked: keepLocked)
     }
 
     convenience init(copying source: Framebuffer) throws {
-        try self.init(width: source.width, height: source.height, clear: false)
-        copy(source.bounds, from: source)
+        try self.init(width: source.width, height: source.height, clear: false, keepLocked: false)
+        try copy(source.bounds, from: source)
     }
 
-    private init(width: Int, height: Int, clear: Bool) throws {
+    private init(width: Int, height: Int, clear: Bool, keepLocked: Bool) throws {
         guard width > 0, height > 0 else { throw MessageError("framebuffer size \(width)x\(height)") }
         let attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
@@ -31,19 +53,34 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &buffer)
         guard status == kCVReturnSuccess, let buffer else { throw MessageError("CVPixelBufferCreate", status: status) }
-        let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
-        guard lockStatus == kCVReturnSuccess else { throw MessageError("CVPixelBufferLockBaseAddress", status: lockStatus) }
-        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
-            CVPixelBufferUnlockBaseAddress(buffer, [])
-            throw MessageError("CVPixelBufferGetBaseAddress returned no address")
-        }
         pixelBuffer = buffer
         self.width = width
         self.height = height
-        bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-        baseAddress = address
-        if clear {
-            memset(address, 0, bytesPerRow * height)
+        self.keepLocked = keepLocked
+        if keepLocked {
+            let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
+            guard lockStatus == kCVReturnSuccess else { throw MessageError("CVPixelBufferLockBaseAddress", status: lockStatus) }
+            guard let address = CVPixelBufferGetBaseAddress(buffer) else {
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                throw MessageError("CVPixelBufferGetBaseAddress returned no address")
+            }
+            bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+            lockedBaseAddress = address
+            if clear {
+                memset(address, 0, bytesPerRow * height)
+            }
+        } else {
+            bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+            lockedBaseAddress = nil
+            if clear {
+                let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
+                guard lockStatus == kCVReturnSuccess else { throw MessageError("CVPixelBufferLockBaseAddress", status: lockStatus) }
+                defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                guard let address = CVPixelBufferGetBaseAddress(buffer) else {
+                    throw MessageError("CVPixelBufferGetBaseAddress returned no address")
+                }
+                memset(address, 0, bytesPerRow * height)
+            }
         }
     }
 
@@ -51,15 +88,36 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         CGRect(x: 0, y: 0, width: width, height: height)
     }
 
-    func copy(_ rect: CGRect, from source: Framebuffer) {
+    private func withLockedBaseAddress<T>(readOnly: Bool, _ body: (UnsafeMutableRawPointer) throws -> T) throws -> T {
+        if let lockedBaseAddress {
+            return try body(lockedBaseAddress)
+        }
+        let flags: CVPixelBufferLockFlags = readOnly ? .readOnly : []
+        let status = CVPixelBufferLockBaseAddress(pixelBuffer, flags)
+        guard status == kCVReturnSuccess else {
+            throw FramebufferError.lockFailed(status)
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, flags) }
+        guard let address = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            throw FramebufferError.missingBaseAddress
+        }
+        return try body(address)
+    }
+
+    private func copyRect(
+        _ rect: CGRect,
+        destinationBase: UnsafeMutableRawPointer,
+        sourceBase: UnsafeMutableRawPointer,
+        source: Framebuffer
+    ) {
         let rect = rect.intersection(bounds).intersection(source.bounds)
-        guard !rect.isEmpty, self !== source else { return }
+        guard !rect.isEmpty else { return }
         let offset = Int(rect.minX) * 4
         let firstRow = Int(rect.minY)
         let rows = Int(rect.maxY) - firstRow
         guard rows > 0 else { return }
-        let destination = baseAddress + firstRow * bytesPerRow + offset
-        let input = source.baseAddress + firstRow * source.bytesPerRow + offset
+        let destination = destinationBase + firstRow * bytesPerRow + offset
+        let input = sourceBase + firstRow * source.bytesPerRow + offset
         if offset == 0, rect.width == CGFloat(width), width == source.width, bytesPerRow == source.bytesPerRow {
             memcpy(destination, input, rows * bytesPerRow)
             return
@@ -70,15 +128,32 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         }
     }
 
-    func copy(_ rects: [CGRect], from source: Framebuffer) {
+    func copy(_ rect: CGRect, from source: Framebuffer) throws {
         guard self !== source else { return }
-        for rect in rects {
-            copy(rect, from: source)
+        let clipped = rect.intersection(bounds).intersection(source.bounds)
+        guard !clipped.isEmpty else { return }
+        try withLockedBaseAddress(readOnly: false) { dst in
+            try source.withLockedBaseAddress(readOnly: true) { src in
+                copyRect(clipped, destinationBase: dst, sourceBase: src, source: source)
+            }
+        }
+    }
+
+    func copy(_ rects: [CGRect], from source: Framebuffer) throws {
+        guard self !== source, !rects.isEmpty else { return }
+        try withLockedBaseAddress(readOnly: false) { dst in
+            try source.withLockedBaseAddress(readOnly: true) { src in
+                for rect in rects {
+                    copyRect(rect, destinationBase: dst, sourceBase: src, source: source)
+                }
+            }
         }
     }
 
     deinit {
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        if keepLocked {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        }
     }
 }
 
@@ -180,10 +255,10 @@ nonisolated struct DirtyRegion: Sendable {
         return false
     }
 
-    func copy(into destination: Framebuffer, from source: Framebuffer) {
+    func copy(into destination: Framebuffer, from source: Framebuffer) throws {
         guard !isEmpty else { return }
         if collapsed || rects.count <= 1 {
-            destination.copy(bounds, from: source)
+            try destination.copy(bounds, from: source)
             return
         }
         let boundsArea = bounds.width * bounds.height
@@ -192,9 +267,9 @@ nonisolated struct DirtyRegion: Sendable {
             totalArea += rect.width * rect.height
         }
         if boundsArea > 0 && totalArea * Self.collapseAreaDenominator > boundsArea * Self.collapseAreaNumerator {
-            destination.copy(bounds, from: source)
+            try destination.copy(bounds, from: source)
         } else {
-            destination.copy(rects, from: source)
+            try destination.copy(rects, from: source)
         }
     }
 }
@@ -208,16 +283,15 @@ nonisolated enum PixelBufferImage {
         thumbnail(of: CIImage(cvPixelBuffer: pixelBuffer))
     }
 
-    static func makeThumbnail(strips: [CVPixelBuffer?], stripHeight: Int, canvasHeight: Int) -> Data? {
+    static func makeThumbnail(strips: [CVPixelBuffer], stripHeight: Int, canvasHeight: Int) -> Data? {
         guard let image = composed(strips: strips, stripHeight: stripHeight, canvasHeight: canvasHeight) else { return nil }
         return thumbnail(of: image)
     }
 
-    private static func composed(strips: [CVPixelBuffer?], stripHeight: Int, canvasHeight: Int) -> CIImage? {
-        guard let width = strips.compactMap({ $0 }).first.map(CVPixelBufferGetWidth), stripHeight > 0, canvasHeight > 0 else { return nil }
+    private static func composed(strips: [CVPixelBuffer], stripHeight: Int, canvasHeight: Int) -> CIImage? {
+        guard let width = strips.first.map(CVPixelBufferGetWidth), stripHeight > 0, canvasHeight > 0 else { return nil }
         var image = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: width, height: canvasHeight))
         for (band, strip) in strips.enumerated() {
-            guard let strip else { continue }
             let top = band * stripHeight
             let placed = CIImage(cvPixelBuffer: strip).transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(canvasHeight - top - stripHeight)))
             image = placed.composited(over: image)

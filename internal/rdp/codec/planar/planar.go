@@ -232,7 +232,11 @@ func decodeRow(src []byte, cur []byte, previous []byte) (int, error) {
 			}
 		} else {
 			above := previous[x:end]
-			head, headAbove := segment[:raw], above[:raw]
+			head, headAbove := segment[:len(values)], above[:len(values)]
+			if len(values) > 0 {
+				_ = head[len(values)-1]
+				_ = headAbove[len(values)-1]
+			}
 			for i, value := range values {
 				last = value>>1 ^ -(value & 1)
 				head[i] = headAbove[i] + last
@@ -249,18 +253,39 @@ func decodeRow(src []byte, cur []byte, previous []byte) (int, error) {
 }
 
 func writeRGB(out []byte, red []byte, green []byte, blue []byte, alpha []byte) {
-	red = red[:len(out)/4]
-	green = green[:len(red)]
-	blue = blue[:len(red)]
-	alpha = alpha[:len(red)]
+	n := len(out) / 4
+	if n == 0 {
+		return
+	}
+	red = red[:n]
+	green = green[:n]
+	blue = blue[:n]
+	alpha = alpha[:n]
+	out = out[:n*4]
+	_ = green[n-1]
+	_ = blue[n-1]
+	_ = alpha[n-1]
+	_ = out[n*4-1]
 	for x, r := range red {
 		binary.LittleEndian.PutUint32(out[x*4:x*4+4], uint32(blue[x])|uint32(green[x])<<8|uint32(r)<<16|uint32(alpha[x])<<24)
 	}
 }
 
 func writeYCoCg(out []byte, luma []byte, orange []byte, green []byte, alpha []byte, shift uint8, chromaShift uint, negate int32) {
-	luma = luma[:len(out)/4]
-	alpha = alpha[:len(luma)]
+	n := len(out) / 4
+	if n == 0 {
+		return
+	}
+	luma = luma[:n]
+	alpha = alpha[:n]
+	out = out[:n*4]
+	chromaLen := (n-1)>>chromaShift + 1
+	orange = orange[:chromaLen]
+	green = green[:chromaLen]
+	_ = alpha[n-1]
+	_ = orange[chromaLen-1]
+	_ = green[chromaLen-1]
+	_ = out[n*4-1]
 	for x, l := range luma {
 		cx := x >> chromaShift
 		y := int32(l)

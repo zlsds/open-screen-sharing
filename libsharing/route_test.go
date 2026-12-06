@@ -460,3 +460,114 @@ func TestLookupQuad100AFallsBackToIPv6MagicDNS(t *testing.T) {
 		t.Fatal("case 2: expected fallback query to IPv6 MagicDNS")
 	}
 }
+
+func TestExchangeDNSServerInstantCancel(t *testing.T) {
+	// Blackhole UDP listener that never answers.
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(40*time.Millisecond, cancel)
+
+	start := time.Now()
+	_, ok, responded := exchangeDNSServer(ctx, conn.LocalAddr().String(), "test.tailnet.ts.net.", dnsmessage.TypeA)
+	elapsed := time.Since(start)
+	if ok || responded {
+		t.Fatalf("expected canceled exchange to fail, got ok=%v responded=%v", ok, responded)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("exchangeDNSServer took %v after ctx cancel (want instant unblock < 250ms, not %v timeout)", elapsed, quad100DNSTimeout)
+	}
+}
+
+func TestSuggestTailscaleAddressesPreResolvesInParallelAndBounded(t *testing.T) {
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+	})
+
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	var inFlight, maxInFlight atomic.Int32
+	go func() {
+		var buf [1500]byte
+		for {
+			n, addr, err := conn.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			packet := append([]byte(nil), buf[:n]...)
+			go func() {
+				var req dnsmessage.Message
+				if err := req.Unpack(packet); err != nil || len(req.Questions) == 0 {
+					return
+				}
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(80 * time.Millisecond)
+				inFlight.Add(-1)
+				q := req.Questions[0]
+				var answers []dnsmessage.Resource
+				if q.Type == dnsmessage.TypeA {
+					ip := netip.MustParseAddr("100.64.0.10")
+					answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{
+							Name:  q.Name,
+							Type:  dnsmessage.TypeA,
+							Class: dnsmessage.ClassINET,
+							TTL:   60,
+						},
+						Body: &dnsmessage.AResource{A: ip.As4()},
+					}}
+				}
+				resp := dnsmessage.Message{
+					Header: dnsmessage.Header{
+						ID:            req.ID,
+						Response:      true,
+						Authoritative: true,
+						RCode:         dnsmessage.RCodeSuccess,
+					},
+					Questions: req.Questions,
+					Answers:   answers,
+				}
+				if wire, err := resp.Pack(); err == nil {
+					_, _ = conn.WriteTo(wire, addr)
+				}
+			}()
+		}
+	}()
+	quad100DNSAddr = conn.LocalAddr().String()
+	quad100IPv6DNSAddr = conn.LocalAddr().String()
+
+	var hosts []string
+	for i := range 12 {
+		hosts = append(hosts, "host"+strconv.Itoa(i)+".tailnet.ts.net")
+	}
+
+	req := NewProbeRequest()
+	defer req.Cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	req.ctx = ctx
+	_ = req.SuggestTailscaleAddresses(ProtocolRFB, 5900, "test", strings.Join(hosts, "\n"), "", "", "", "")
+	peak := maxInFlight.Load()
+	if peak < 2 {
+		t.Fatalf("expected parallel pre-resolution of existing .ts.net hosts, max concurrent = %d", peak)
+	}
+	if peak > magicDNSMaxConcurrency {
+		t.Fatalf("expected bounded concurrency <= %d, got peak %d", magicDNSMaxConcurrency, peak)
+	}
+}

@@ -40,18 +40,28 @@ nonisolated struct SessionRoute: Codable, Hashable, Identifiable, Sendable {
 }
 
 enum WindowCredentials {
-    private static var credentials: [UUID: SessionCredentials] = [:]
+    private static let ttl: TimeInterval = 30
+    private static var credentials: [UUID: (value: SessionCredentials, expiresAt: TimeInterval)] = [:]
 
     static func send(_ route: SessionRoute) -> SessionRoute {
+        let now = ProcessInfo.processInfo.systemUptime
+        credentials = credentials.filter { $0.value.expiresAt > now }
         var route = route
-        credentials[route.id] = route.credentials
+        if let value = route.credentials {
+            credentials[route.id] = (value: value, expiresAt: now + ttl)
+        } else {
+            credentials.removeValue(forKey: route.id)
+        }
         route.credentials = nil
         return route
     }
 
     static func receive(_ route: SessionRoute) -> SessionRoute {
+        let now = ProcessInfo.processInfo.systemUptime
         var route = route
-        route.credentials = credentials.removeValue(forKey: route.id)
+        if let entry = credentials.removeValue(forKey: route.id), entry.expiresAt > now {
+            route.credentials = entry.value
+        }
         return route
     }
 }

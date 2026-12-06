@@ -23,6 +23,9 @@ final class DiagnosticsServer {
     @PerceptionIgnored private var shouldRun = false
     @PerceptionIgnored private var isListenerActive = false
     @PerceptionIgnored private var generation: UInt64 = 0
+    #if os(iOS)
+    @PerceptionIgnored private var foregroundRestartDeadline: TimeInterval = 0
+    #endif
     @PerceptionIgnored private let core: ListenerCore
 
     private nonisolated static let logger = Logger(
@@ -108,6 +111,9 @@ final class DiagnosticsServer {
     private func stopListener() {
         generation &+= 1
         isListenerActive = false
+        #if os(iOS)
+        foregroundRestartDeadline = 0
+        #endif
         core.stop()
         if isRunning {
             isRunning = false
@@ -126,6 +132,9 @@ final class DiagnosticsServer {
             isRunning = true
             isListenerActive = true
             lastError = nil
+            #if os(iOS)
+            foregroundRestartDeadline = 0
+            #endif
             Diagnostics.shared.isLiveServerRunning = true
             refreshAddresses()
             Diagnostics.record(category: "diagnostics", event: "server_ready", fields: ["port": "\(boundPort)"])
@@ -137,6 +146,12 @@ final class DiagnosticsServer {
             lastError = message
             Diagnostics.shared.isLiveServerRunning = false
             Diagnostics.record(category: "diagnostics", event: "server_failed", fields: ["error": message])
+            #if os(iOS)
+            if shouldRun && ProcessInfo.processInfo.systemUptime <= foregroundRestartDeadline {
+                foregroundRestartDeadline = 0
+                startListener()
+            }
+            #endif
         case .cancelled:
             isRunning = false
             isListenerActive = false
@@ -147,8 +162,12 @@ final class DiagnosticsServer {
     #if os(iOS)
     private func handleWillEnterForeground() {
         refreshAddresses()
-        if shouldRun && !isRunning {
+        guard shouldRun else { return }
+        if !isListenerActive {
+            foregroundRestartDeadline = 0
             startListener()
+        } else {
+            foregroundRestartDeadline = ProcessInfo.processInfo.systemUptime + 5.0
         }
     }
     #endif
@@ -243,6 +262,7 @@ final class DiagnosticsServer {
         private static let maxRequestBytes = 8192
         private static let maxConcurrentConnections = 16
         private static let idleTimeoutSeconds: TimeInterval = 5
+        private static let closeGraceSeconds: TimeInterval = 0.25
         private static let headerDelimiterCRLF = Data("\r\n\r\n".utf8)
         private static let headerDelimiterLF = Data("\n\n".utf8)
 
@@ -665,10 +685,38 @@ final class DiagnosticsServer {
                 content: payload,
                 contentContext: .finalMessage,
                 isComplete: true,
-                completion: .contentProcessed { [weak self] _ in
-                    self?.closeConnection(id: id)
+                completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    if error != nil {
+                        self.closeConnection(id: id)
+                        return
+                    }
+                    self.scheduleGracefulClose(id: id)
                 }
             )
+        }
+
+        private func scheduleGracefulClose(id: ObjectIdentifier) {
+            guard let state = connections[id] else { return }
+            state.timeoutItem?.cancel()
+            let grace = DispatchWorkItem { [weak self] in
+                self?.closeConnection(id: id)
+            }
+            state.timeoutItem = grace
+            queue.asyncAfter(deadline: .now() + Self.closeGraceSeconds, execute: grace)
+            waitForPeerEOF(id: id)
+        }
+
+        private func waitForPeerEOF(id: ObjectIdentifier) {
+            guard let state = connections[id] else { return }
+            state.connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] _, _, isComplete, error in
+                guard let self, self.connections[id] != nil else { return }
+                if isComplete || error != nil {
+                    self.closeConnection(id: id)
+                } else {
+                    self.waitForPeerEOF(id: id)
+                }
+            }
         }
 
         private func closeConnection(id: ObjectIdentifier) {

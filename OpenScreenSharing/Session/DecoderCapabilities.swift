@@ -4,7 +4,51 @@ import Foundation
 import VideoToolbox
 
 nonisolated struct DecoderCapabilities: Sendable {
-    static let current = DecoderCapabilities()
+    private struct CacheState {
+        var capabilities: DecoderCapabilities?
+        var isTransientFailure = false
+        var lastProbeTime: TimeInterval = -.infinity
+    }
+
+    private static let retryCooldown: TimeInterval = 5.0
+    private static let cacheState = LockedState(initialState: CacheState())
+    private static let probeLock = NSLock()
+
+    static var current: DecoderCapabilities {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cacheState.withLock({ state -> DecoderCapabilities? in
+            guard let capabilities = state.capabilities else { return nil }
+            if !state.isTransientFailure || now - state.lastProbeTime < Self.retryCooldown {
+                return capabilities
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        probeLock.lock()
+        defer { probeLock.unlock() }
+
+        let checkNow = ProcessInfo.processInfo.systemUptime
+        if let cached = cacheState.withLock({ state -> DecoderCapabilities? in
+            guard let capabilities = state.capabilities else { return nil }
+            if !state.isTransientFailure || checkNow - state.lastProbeTime < Self.retryCooldown {
+                return capabilities
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let (probed, transient) = Self.probe()
+        let finishedAt = ProcessInfo.processInfo.systemUptime
+        cacheState.withLock { state in
+            state.capabilities = probed
+            state.isTransientFailure = transient
+            state.lastProbeTime = finishedAt
+        }
+        return probed
+    }
 
     private static let cacheKey = "io.nekohasekai.screensharing.decoderCapabilities.v1"
     private static let hardwareSpecification = ["RequireHardwareAcceleratedVideoDecoder": true]
@@ -63,23 +107,20 @@ nonisolated struct DecoderCapabilities: Sendable {
     let supportsHDR: Bool
     let maximumPixelRate: Int64
 
-    private init() {
+    private static func probe() -> (capabilities: DecoderCapabilities, transient: Bool) {
         let fingerprint = Self.cacheFingerprint()
         if let fingerprint, let cached = Self.loadCached(fingerprint: fingerprint) {
-            supportsHEVC = cached.supportsHEVC
-            supportsH264 = cached.supportsH264
-            supportsFullChroma = cached.supportsFullChroma
-            supportsHDR = cached.supportsHDR
-            maximumPixelRate = cached.maximumPixelRate
-            return
+            return (cached, false)
         }
 
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         let h264 = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
-        supportsHEVC = hevc
-        supportsH264 = h264
 
-        var canCache = true
+        let fullChroma: Bool
+        let hdr: Bool
+        let maximumPixelRate: Int64
+        let transient: Bool
+        let canCache: Bool
         if hevc {
             // Run the three independent VideoToolbox hardware probes concurrently on cold miss.
             let results = LockedState(initialState: (fullChroma: false, fullChromaTransient: false, hdr: false, hdrTransient: false))
@@ -110,26 +151,40 @@ nonisolated struct DecoderCapabilities: Sendable {
             group.wait()
 
             let probed = results.withLock { $0 }
-            supportsFullChroma = probed.fullChroma
-            supportsHDR = probed.hdr
+            fullChroma = probed.fullChroma
+            hdr = probed.hdr
             maximumPixelRate = pixelRateProbe.rate
-            canCache = !probed.fullChromaTransient && !probed.hdrTransient && !pixelRateProbe.transientFailure && maximumPixelRate > 0
+            transient = probed.fullChromaTransient || probed.hdrTransient || pixelRateProbe.transientFailure
+            canCache = !transient && maximumPixelRate > 0
         } else {
-            supportsFullChroma = false
-            supportsHDR = false
+            fullChroma = false
+            hdr = false
             maximumPixelRate = 0
+            transient = false
+            canCache = true
         }
 
         if canCache, let fingerprint {
             Self.saveCached(
                 fingerprint: fingerprint,
-                hevc: supportsHEVC,
-                h264: supportsH264,
-                fullChroma: supportsFullChroma,
-                hdr: supportsHDR,
+                hevc: hevc,
+                h264: h264,
+                fullChroma: fullChroma,
+                hdr: hdr,
                 maxPixelRate: maximumPixelRate
             )
         }
+
+        return (
+            DecoderCapabilities(
+                supportsHEVC: hevc,
+                supportsH264: h264,
+                supportsFullChroma: fullChroma,
+                supportsHDR: hdr,
+                maximumPixelRate: maximumPixelRate
+            ),
+            transient
+        )
     }
 
     private init(supportsHEVC: Bool, supportsH264: Bool, supportsFullChroma: Bool, supportsHDR: Bool, maximumPixelRate: Int64) {

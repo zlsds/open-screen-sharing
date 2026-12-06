@@ -42,8 +42,10 @@ final class NearbyBrowser {
     @PerceptionIgnored private var serviceModels: [String: String] = [:]
     @PerceptionIgnored private var activeClients = 0
     @PerceptionIgnored private var restart: Task<Void, Never>?
+    @PerceptionIgnored private var windowsRestart: Task<Void, Never>?
     @PerceptionIgnored private var search: Task<Void, Never>?
     @PerceptionIgnored private var isReady = false
+    @PerceptionIgnored private var isWindowsReady = false
     @PerceptionIgnored private var isFixed = false
     @PerceptionIgnored private var lookupIndex = LookupIndex()
     private var currentResults: Set<RemoteProtocol> = []
@@ -151,11 +153,12 @@ final class NearbyBrowser {
     // Windows advertises Delivery Optimization's peer cache on _dosvc._tcp by default, never Remote Desktop
     // (observed on Windows 11 26100 and 26200).
     private func browseWindows(using parameters: NWParameters) {
+        isWindowsReady = false
         let browser = NWBrowser(for: .bonjour(type: "_dosvc._tcp", domain: "local."), using: parameters)
         browser.stateUpdateHandler = { [weak self, weak browser] newState in
             Task { @MainActor in
                 guard let self, let browser, self.windowsBrowser === browser else { return }
-                self.handle(newState)
+                self.handleWindows(newState)
             }
         }
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
@@ -216,6 +219,8 @@ final class NearbyBrowser {
             windowsProbes[name] = nil
             let index = computers.firstIndex { $0.remoteProtocol == .rdp && $0.name == name }
             guard answer != .nothing else {
+                windowsResolvers.removeValue(forKey: name)?.cancel()
+                windowsAddresses.removeValue(forKey: name)
                 if let index {
                     var updated = computers
                     updated.remove(at: index)
@@ -249,6 +254,8 @@ final class NearbyBrowser {
         guard activeClients == 0 else { return }
         restart?.cancel()
         restart = nil
+        windowsRestart?.cancel()
+        windowsRestart = nil
         search?.cancel()
         search = nil
         cancelBrowsing()
@@ -261,17 +268,39 @@ final class NearbyBrowser {
         setComputers([])
         browser?.cancel()
         browser = nil
-        windowsBrowser?.cancel()
-        windowsBrowser = nil
+        cancelWindowsBrowsing()
         resolvers.values.forEach { $0.cancel() }
         resolvers.removeAll()
+        models.removeAll()
+        serviceModels.removeAll()
+    }
+
+    private func cancelWindowsBrowsing() {
+        windowsRestart?.cancel()
+        windowsRestart = nil
+        isWindowsReady = false
+        currentResults.remove(.rdp)
+        windowsBrowser?.cancel()
+        windowsBrowser = nil
         windowsResolvers.values.forEach { $0.cancel() }
         windowsResolvers.removeAll()
         windowsProbes.values.forEach { $0.cancel() }
         windowsProbes.removeAll()
         windowsAddresses.removeAll()
-        models.removeAll()
-        serviceModels.removeAll()
+    }
+
+    private func restartWindowsBrowsing() {
+        windowsRestart?.cancel()
+        windowsRestart = Task {
+            try? await Task.sleep(seconds: Self.restartDelay)
+            guard !Task.isCancelled, activeClients > 0, browser != nil else { return }
+            cancelWindowsBrowsing()
+            let updated = computers.filter { $0.remoteProtocol != .rdp }
+            setComputers(updated)
+            let parameters = NWParameters.tcp
+            parameters.includePeerToPeer = false
+            browseWindows(using: parameters)
+        }
     }
 
     private func restartBrowsing() {
@@ -357,6 +386,20 @@ final class NearbyBrowser {
         case .ready:
             isReady = true
             state = .browsing
+        default:
+            break
+        }
+    }
+
+    private func handleWindows(_ newState: NWBrowser.State) {
+        switch newState {
+        case .failed(.dns(let code))
+        where isWindowsReady && (code == kDNSServiceErr_DefunctConnection || code == kDNSServiceErr_ServiceNotRunning):
+            restartWindowsBrowsing()
+        case .ready:
+            isWindowsReady = true
+        case .failed, .waiting, .cancelled:
+            isWindowsReady = false
         default:
             break
         }
@@ -461,6 +504,7 @@ final class ServiceResolver {
         private var reference: DNSServiceRef?
         private var addressReference: DNSServiceRef?
         private var modelReference: DNSServiceRef?
+        private var modelTimeoutWork: DispatchWorkItem?
         private var addressHost: String?
         private var addresses: Set<Data> = []
         private var lastResolvedHost: String?
@@ -549,8 +593,7 @@ final class ServiceResolver {
                     guard !ServiceResolver.isPeerToPeerInterface(interfaceIndex) else { return }
                     guard errorCode == kDNSServiceErr_NoError else {
                         ServiceResolver.logger.error("Model query failed: \(errorCode)")
-                        if let reference = core.modelReference { DNSServiceRefDeallocate(reference) }
-                        core.modelReference = nil
+                        core.cancelModelLookupOnQueue()
                         return
                     }
                     guard flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0, let data else { return }
@@ -558,8 +601,7 @@ final class ServiceResolver {
                     guard let value = TXTRecordGetValuePtr(length, data, "model", &valueLength), valueLength > 0 else { return }
                     let model = String(decoding: UnsafeRawBufferPointer(start: value, count: Int(valueLength)), as: UTF8.self)
                     // A device's hardware model does not change while browsing; stop the TXT query once answered.
-                    if let reference = core.modelReference { DNSServiceRefDeallocate(reference) }
-                    core.modelReference = nil
+                    core.cancelModelLookupOnQueue()
                     core.onModel?(model)
                 }, context)
             guard error == kDNSServiceErr_NoError, let serviceReference else {
@@ -572,7 +614,24 @@ final class ServiceResolver {
                 ServiceResolver.logger.error("Model query dispatch failed: \(dispatchError)")
                 DNSServiceRefDeallocate(serviceReference)
                 modelReference = nil
+                return
             }
+            modelTimeoutWork?.cancel()
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, !self.cancelled else { return }
+                self.cancelModelLookupOnQueue()
+            }
+            modelTimeoutWork = timeout
+            ServiceResolver.queue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        }
+
+        private func cancelModelLookupOnQueue() {
+            modelTimeoutWork?.cancel()
+            modelTimeoutWork = nil
+            if let reference = modelReference {
+                DNSServiceRefDeallocate(reference)
+            }
+            modelReference = nil
         }
 
         private func lookUpAddressesOnQueue(of host: String) {
@@ -591,6 +650,12 @@ final class ServiceResolver {
                     guard let context else { return }
                     let core = Unmanaged<Core>.fromOpaque(context).takeUnretainedValue()
                     guard !core.cancelled else { return }
+                    if errorCode == kDNSServiceErr_NoSuchRecord {
+                        if flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) == 0 {
+                            core.onAddresses?(core.addresses)
+                        }
+                        return
+                    }
                     guard errorCode == kDNSServiceErr_NoError else {
                         ServiceResolver.logger.error("Address query failed: \(errorCode)")
                         if let reference = core.addressReference { DNSServiceRefDeallocate(reference) }
@@ -646,10 +711,7 @@ final class ServiceResolver {
                 DNSServiceRefDeallocate(addressReference)
             }
             addressReference = nil
-            if let modelReference {
-                DNSServiceRefDeallocate(modelReference)
-            }
-            modelReference = nil
+            cancelModelLookupOnQueue()
             activeKeepAlive = nil
         }
     }

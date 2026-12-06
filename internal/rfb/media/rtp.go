@@ -6,6 +6,16 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+var (
+	errRTPShort              = E.New("media: RTP packet shorter than 12 bytes")
+	errRTPVersion            = E.New("media: unsupported RTP version")
+	errRTCPUnexpected        = E.New("media: unexpected RTCP packet where RTP was expected")
+	errRTPExtensionTruncated = E.New("media: RTP header extension exceeds packet length")
+	errRTPHeaderTruncated    = E.New("media: RTP header exceeds packet length")
+	errRTPPaddingEmpty       = E.New("media: padded RTP packet has no payload")
+	errRTPPaddingInvalid     = E.New("media: invalid RTP padding length")
+)
+
 type rtpPacket struct {
 	marker        bool
 	payloadType   uint8
@@ -22,13 +32,13 @@ func isRTCP(datagram []byte) bool {
 
 func parseRTPHeader(data []byte) (rtpPacket, error) {
 	if len(data) < 12 {
-		return rtpPacket{}, E.New("media: RTP packet of ", len(data), " bytes is shorter than 12")
+		return rtpPacket{}, errRTPShort
 	}
 	if data[0]>>6 != 2 {
-		return rtpPacket{}, E.New("media: RTP version ", data[0]>>6, ", expected 2")
+		return rtpPacket{}, errRTPVersion
 	}
 	if isRTCP(data) {
-		return rtpPacket{}, E.New("media: RTCP packet type ", data[1], " where RTP was expected")
+		return rtpPacket{}, errRTCPUnexpected
 	}
 	packet := rtpPacket{
 		marker:      data[1]&0x80 != 0,
@@ -40,12 +50,12 @@ func parseRTPHeader(data []byte) (rtpPacket, error) {
 	offset := 12 + 4*int(data[0]&0x0f)
 	if data[0]&0x10 != 0 {
 		if len(data) < offset+4 {
-			return rtpPacket{}, E.New("media: RTP header extension at offset ", offset, " exceeds the ", len(data), "-byte packet")
+			return rtpPacket{}, errRTPExtensionTruncated
 		}
 		offset += 4 + 4*int(binary.BigEndian.Uint16(data[offset+2:]))
 	}
 	if offset > len(data) {
-		return rtpPacket{}, E.New("media: RTP header of ", offset, " bytes exceeds the ", len(data), "-byte packet")
+		return rtpPacket{}, errRTPHeaderTruncated
 	}
 	packet.payloadOffset = offset
 	return packet, nil
@@ -55,11 +65,11 @@ func parseRTPPayload(data []byte, packet rtpPacket) (rtpPacket, error) {
 	end := len(data)
 	if data[0]&0x20 != 0 {
 		if end == packet.payloadOffset {
-			return rtpPacket{}, E.New("media: padded RTP packet has no payload")
+			return rtpPacket{}, errRTPPaddingEmpty
 		}
 		padding := int(data[end-1])
 		if padding == 0 || padding > end-packet.payloadOffset {
-			return rtpPacket{}, E.New("media: RTP padding of ", padding, " bytes for a ", end-packet.payloadOffset, "-byte payload")
+			return rtpPacket{}, errRTPPaddingInvalid
 		}
 		end -= padding
 	}

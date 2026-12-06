@@ -166,7 +166,7 @@ func TestOutboxPriorityPreemptsBulk(t *testing.T) {
 	go func() { bulk1Done <- box.PushWait([]byte{0xB1}) }()
 	for {
 		box.access.Lock()
-		n := len(box.bulk)
+		n := box.bulkLen()
 		box.access.Unlock()
 		if n == 1 {
 			break
@@ -179,7 +179,7 @@ func TestOutboxPriorityPreemptsBulk(t *testing.T) {
 	go func() { bulk2Done <- box.PushWait([]byte{0xB2}) }()
 	for {
 		box.access.Lock()
-		n := len(box.bulk)
+		n := box.bulkLen()
 		box.access.Unlock()
 		if n == 2 {
 			break
@@ -213,7 +213,7 @@ func TestOutboxPriorityPreemptsBulk(t *testing.T) {
 	// Wait for writer to take bulk1 and block writing it; then push another interactive event.
 	for {
 		box.access.Lock()
-		n := len(box.bulk)
+		n := box.bulkLen()
 		box.access.Unlock()
 		if n == 1 {
 			break
@@ -257,7 +257,7 @@ func TestOutboxCloseDrainsPriorityAndBulk(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		box.access.Lock()
-		n := len(box.bulk)
+		n := box.bulkLen()
 		box.access.Unlock()
 		if n == 1 {
 			break
@@ -297,7 +297,7 @@ func TestOutboxAbortUnblocksBulkWaiters(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		box.access.Lock()
-		n := len(box.bulk)
+		n := box.bulkLen()
 		box.access.Unlock()
 		if n == 1 {
 			break
@@ -316,5 +316,64 @@ func TestOutboxAbortUnblocksBulkWaiters(t *testing.T) {
 	}
 	if err := box.PushWait([]byte{1}); err != io.ErrClosedPipe {
 		t.Fatalf("PushWait after Abort err = %v, want io.ErrClosedPipe", err)
+	}
+}
+
+func TestOutboxBulkHeadCompactionAndAbort(t *testing.T) {
+	box := New()
+	// Enqueue 4 bulk items directly through PushWait goroutines and dequeue via take().
+	const n = 4
+	errs := make([]chan error, n)
+	for i := range n {
+		errs[i] = make(chan error, 1)
+		msg := []byte{byte(i + 1)}
+		go func(ch chan error, m []byte) { ch <- box.PushWait(m) }(errs[i], msg)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		box.access.Lock()
+		queued := box.bulkLen()
+		box.access.Unlock()
+		if queued == n {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk items did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Dequeue 2 items: bulkHead should advance O(1) to 2 and zero consumed slots.
+	var got []byte
+	for range 2 {
+		msgs, waiters, _, _ := box.take(nil, nil)
+		if len(msgs) != 1 || len(waiters) != 1 {
+			t.Fatalf("take() = (%d msgs, %d waiters), want (1, 1)", len(msgs), len(waiters))
+		}
+		got = append(got, msgs[0][0])
+		waiters[0] <- nil
+	}
+	box.access.Lock()
+	if box.bulkHead != 2 || box.bulk[0] != nil || box.bulk[1] != nil || box.bulkWaiters[0] != nil || box.bulkWaiters[1] != nil {
+		box.access.Unlock()
+		t.Fatalf("expected bulkHead=2 with nil cleared slots, got head=%d", box.bulkHead)
+	}
+	box.access.Unlock()
+
+	// Abort remaining 2 items: must wake only the 2 remaining waiters without panicking.
+	box.Abort(io.ErrUnexpectedEOF)
+	var okCount, errCount int
+	for _, ch := range errs {
+		err := <-ch
+		if err == nil {
+			okCount++
+		} else if err == io.ErrUnexpectedEOF {
+			errCount++
+		} else {
+			t.Fatalf("unexpected waiter err %v", err)
+		}
+	}
+	if okCount != 2 || errCount != 2 || len(got) != 2 {
+		t.Fatalf("ok=%d err=%d got=%v, want 2/2", okCount, errCount, got)
 	}
 }

@@ -74,6 +74,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static let maxLogs = 512
     private static let maxFieldLength = 512
     private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
+    private static let maxQueuedPersistenceLines = 2048
     private static let sensitiveKeyFragments = [
         "password",
         "secret",
@@ -168,9 +169,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     private let enabledFlag = ManagedAtomic<Bool>(false)
     private let liveServerFlag = ManagedAtomic<Bool>(false)
+    private let queuedPersistenceLines = ManagedAtomic<Int>(0)
     private let launchUptime = ProcessInfo.processInfo.systemUptime
     private let state = LockedState(initialState: State())
     private let ioQueue = DispatchQueue(label: "io.nekohasekai.screensharing.diagnostics.io", qos: .utility)
+    private var ioEncoder: JSONEncoder?
+    private var ioFileHandle: FileHandle?
+    private var ioFileSize: UInt64 = 0
+    private var ioDirectoryCreated = false
 
     private init() {}
 
@@ -204,18 +210,18 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let now = Date()
         let collectEnabled = isEnabled
         let liveServerRunning = isLiveServerRunning
-        let (sessions, events, logs) = state.withLock { state -> ([DiagnosticSessionMetrics], [DiagnosticEvent], [DiagnosticLogEntry]) in
-            let sortedSessions = state.sessions.values.sorted { lhs, rhs in
-                if lhs.title != rhs.title {
-                    return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
-                }
-                return lhs.sessionID < rhs.sessionID
-            }
-            return (
-                sortedSessions,
+        let (rawSessions, events, logs) = state.withLock { state -> ([DiagnosticSessionMetrics], [DiagnosticEvent], [DiagnosticLogEntry]) in
+            (
+                Array(state.sessions.values),
                 state.events.recent(limit: Self.maxEvents),
                 state.logs.recent(limit: Self.maxLogs)
             )
+        }
+        let sessions = rawSessions.sorted { lhs, rhs in
+            if lhs.title != rhs.title {
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+            return lhs.sessionID < rhs.sessionID
         }
         return DiagnosticSnapshot(
             generatedAt: now,
@@ -404,7 +410,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.events.removeAll()
             state.logs.removeAll()
         }
-        ioQueue.async {
+        ioQueue.async { [self] in
+            self.closeIOFileHandle()
             let fileManager = FileManager.default
             try? fileManager.removeItem(at: Self.currentLogURL)
             try? fileManager.removeItem(at: Self.backupLogURL)
@@ -450,10 +457,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             event: entry.event,
             fields: entry.fields
         )
-        ioQueue.async { [self] in
-            guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
-            Self.appendJSONLine(line)
-        }
+        enqueuePersistence(line, clearGeneration: clearGeneration)
     }
 
     private func recordLogEntry(level: Int32, message: String) {
@@ -481,9 +485,19 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             level: entry.level,
             message: entry.message
         )
+        enqueuePersistence(line, clearGeneration: clearGeneration)
+    }
+
+    private func enqueuePersistence<T: Encodable & Sendable>(_ line: T, clearGeneration: UInt64) {
+        let queued = queuedPersistenceLines.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        if queued > Self.maxQueuedPersistenceLines {
+            queuedPersistenceLines.wrappingDecrement(ordering: .releasing)
+            return
+        }
         ioQueue.async { [self] in
+            defer { self.queuedPersistenceLines.wrappingDecrement(ordering: .releasing) }
             guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
-            Self.appendJSONLine(line)
+            self.appendJSONLineOnIOQueue(line)
         }
     }
 
@@ -535,37 +549,73 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
     }
 
-    private static func appendJSONLine<T: Encodable>(_ value: T) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
+    private func closeIOFileHandle() {
+        if let handle = ioFileHandle {
+            try? handle.close()
+            ioFileHandle = nil
+        }
+        ioFileSize = 0
+    }
+
+    private func appendJSONLineOnIOQueue<T: Encodable>(_ value: T) {
+        let encoder: JSONEncoder
+        if let existing = ioEncoder {
+            encoder = existing
+        } else {
+            let created = JSONEncoder()
+            created.dateEncodingStrategy = .iso8601
+            created.outputFormatting = [.sortedKeys]
+            ioEncoder = created
+            encoder = created
+        }
         guard var data = try? encoder.encode(value) else { return }
         data.append(0x0A)
 
         let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: directoryURL.path) {
-            try? fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        if !ioDirectoryCreated {
+            if !fileManager.fileExists(atPath: Self.directoryURL.path) {
+                try? fileManager.createDirectory(at: Self.directoryURL, withIntermediateDirectories: true)
+            }
+            ioDirectoryCreated = true
         }
 
-        if let attributes = try? fileManager.attributesOfItem(atPath: currentLogURL.path),
-            let fileSize = attributes[.size] as? NSNumber,
-            fileSize.uint64Value + UInt64(data.count) > maxFileBytes
-        {
-            try? fileManager.removeItem(at: backupLogURL)
-            try? fileManager.moveItem(at: currentLogURL, to: backupLogURL)
+        if ioFileHandle == nil {
+            if !fileManager.fileExists(atPath: Self.currentLogURL.path) {
+                fileManager.createFile(atPath: Self.currentLogURL.path, contents: nil)
+            }
+            guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
+                ioDirectoryCreated = false
+                return
+            }
+            do {
+                ioFileSize = try handle.seekToEnd()
+                ioFileHandle = handle
+            } catch {
+                try? handle.close()
+                return
+            }
         }
 
-        if !fileManager.fileExists(atPath: currentLogURL.path) {
-            fileManager.createFile(atPath: currentLogURL.path, contents: nil)
+        let lineBytes = UInt64(data.count)
+        if ioFileSize + lineBytes > Self.maxFileBytes {
+            closeIOFileHandle()
+            try? fileManager.removeItem(at: Self.backupLogURL)
+            try? fileManager.moveItem(at: Self.currentLogURL, to: Self.backupLogURL)
+            fileManager.createFile(atPath: Self.currentLogURL.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
+                ioDirectoryCreated = false
+                return
+            }
+            ioFileHandle = handle
+            ioFileSize = 0
         }
 
-        guard let handle = try? FileHandle(forWritingTo: currentLogURL) else { return }
-        defer { try? handle.close() }
         do {
-            _ = try handle.seekToEnd()
-            try handle.write(contentsOf: data)
+            try ioFileHandle?.write(contentsOf: data)
+            ioFileSize += lineBytes
         } catch {
-            // Best-effort diagnostics persistence; never interrupt app execution.
+            closeIOFileHandle()
+            ioDirectoryCreated = false
         }
     }
 

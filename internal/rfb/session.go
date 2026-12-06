@@ -47,14 +47,14 @@ func (c *Client) selectSession() error {
 		return err
 	}
 	length := int(binary.BigEndian.Uint16(prompt))
+	if length < 13 {
+		return E.New("rfb: session selection of ", length, " bytes, want at least 13")
+	}
 	rest, err := c.stream.bytes(length - 2)
 	if err != nil {
 		return err
 	}
 	prompt = append(prompt, rest...)
-	if len(prompt) < 13 {
-		return E.New("rfb: session selection of ", len(prompt), " bytes, want at least 13")
-	}
 	flags := binary.BigEndian.Uint32(prompt[4:])
 	consoleUser, _, _ := strings.Cut(string(prompt[12:]), "\x00")
 	request := SessionRequest{ConsoleUser: consoleUser}

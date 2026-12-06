@@ -27,7 +27,9 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
     }
 
     init?(matching area: CGSize, screenScale: CGFloat, resolutionScale: CGFloat = 1) {
-        guard area.width >= 1, area.height >= 1 else { return nil }
+        guard area.width.isFinite, area.height.isFinite, area.width >= 1, area.height >= 1,
+            screenScale.isFinite, resolutionScale.isFinite, resolutionScale > 0
+        else { return nil }
         // ScreenSharing's -[SSSessionView setDynamicSize:] requests two pixels per point (ScreenSharing 776.27,
         // macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50, -[SSSessionView setDynamicSize:]
         // 0x1cc0a3788..0x1cc0a37f0).
@@ -35,9 +37,14 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
         let points = CGSize(width: area.width * resolutionScale, height: area.height * resolutionScale)
         let grow = max(
             1, Self.minimumLongSide / max(points.width, points.height), Self.minimumShortSide / min(points.width, points.height))
+        let rawWidth = (points.width * grow + 0.001).rounded(.down)
+        let rawHeight = (points.height * grow + 0.001).rounded(.down)
+        guard rawWidth.isFinite, rawHeight.isFinite, rawWidth >= 1, rawHeight >= 1,
+            rawWidth < CGFloat(Int.max), rawHeight < CGFloat(Int.max)
+        else { return nil }
         self.init(
-            width: Int((points.width * grow + 0.001).rounded(.down)),
-            height: Int((points.height * grow + 0.001).rounded(.down)),
+            width: Int(rawWidth),
+            height: Int(rawHeight),
             density: density
         )
     }
@@ -51,10 +58,18 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
     }
 
     func aligned(toWidthMultiple multiple: Int) -> VirtualDisplayMode {
-        var mode = self
-        while mode.pixelWidth % multiple != 0 {
-            mode.width -= 1
+        guard multiple > 1, width > 0, density > 0 else { return self }
+        var a = multiple
+        var b = density
+        while b != 0 {
+            let remainder = a % b
+            a = b
+            b = remainder
         }
+        let step = multiple / a
+        guard step > 1 else { return self }
+        var mode = self
+        mode.width -= mode.width % step
         return mode
     }
 }

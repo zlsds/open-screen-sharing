@@ -6,6 +6,10 @@ import Foundation
 nonisolated final class MicrophoneSender: @unchecked Sendable {
     let format: AudioFormat
     private let queue = DispatchQueue(label: "MicrophoneSender", qos: .userInitiated)
+    private let sendQueue = DispatchQueue(label: "io.nekohasekai.screensharing.microphone-send", qos: .userInitiated)
+    #if os(iOS)
+    private let sessionToken = UUID()
+    #endif
     private var engine = AVAudioEngine()
     private let monoFormat: AVAudioFormat
     private let send: @Sendable (Data) -> Void
@@ -71,6 +75,9 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
             NotificationCenter.default.removeObserver(observer)
         }
         engine.stopForRelease()
+        #if os(iOS)
+        RemoteAudioSession.endRecording(token: sessionToken)
+        #endif
     }
 
     func start() {
@@ -78,7 +85,7 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
             guard !running else { return }
             do {
                 #if os(iOS)
-                try RemoteAudioSession.beginRecording()
+                try RemoteAudioSession.beginRecording(token: sessionToken)
                 #endif
                 running = true
                 interrupted = false
@@ -97,11 +104,12 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
         queue.async { [self] in
             cancelPendingRetry()
             interrupted = false
-            guard running else { return }
-            running = false
-            pauseEngine()
+            if running {
+                running = false
+                pauseEngine()
+            }
             #if os(iOS)
-            RemoteAudioSession.endRecording()
+            RemoteAudioSession.endRecording(token: sessionToken)
             #endif
         }
     }
@@ -117,6 +125,7 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
             monoFormat: monoFormat,
             outputSampleRate: format.sampleRate,
             outputChannels: max(1, Int(format.channels)),
+            sendQueue: sendQueue,
             send: send
         )
         tapProcessor?.invalidate()
@@ -207,6 +216,10 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
                 scheduleRecovery(retryIndex: nextRetryIndex)
             } else {
                 cancelPendingRetry()
+                running = false
+                #if os(iOS)
+                RemoteAudioSession.endRecording(token: sessionToken)
+                #endif
                 failed(self, error)
             }
         }
@@ -235,7 +248,7 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
             guard running else { return }
             interrupted = false
             cancelPendingRetry()
-            attemptRestart(nextRetryIndex: 0, recreate: false)
+            attemptRestart(nextRetryIndex: 0, recreate: true)
         }
     }
 
@@ -254,6 +267,97 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
     #endif
 }
 
+private nonisolated final class PCMChunkRing: @unchecked Sendable {
+    let slotCount: Int
+    let slotCapacity: Int
+    private let mask: Int
+    private let storage: UnsafeMutableRawPointer
+    private let lengths: UnsafeMutablePointer<Int>
+    private let slotStates: [ManagedAtomic<Int>]
+    private let head = ManagedAtomic<Int>(0)
+    private let tail = ManagedAtomic<Int>(0)
+
+    init(slotCount: Int, slotCapacity: Int) {
+        var count = 1
+        while count < max(2, slotCount) {
+            count <<= 1
+        }
+        self.slotCount = count
+        self.mask = count - 1
+        let alignedCapacity = (max(4, slotCapacity) + 3) & ~3
+        self.slotCapacity = alignedCapacity
+        self.storage = .allocate(byteCount: count * alignedCapacity, alignment: 16)
+        self.lengths = .allocate(capacity: count)
+        self.lengths.initialize(repeating: 0, count: count)
+        self.slotStates = (0..<count).map { _ in ManagedAtomic<Int>(0) }
+    }
+
+    deinit {
+        storage.deallocate()
+        lengths.deallocate()
+    }
+
+    @inline(__always)
+    func reserveWriteSlot() -> UnsafeMutableRawPointer? {
+        let w = tail.load(ordering: .relaxed)
+        var h = head.load(ordering: .acquiring)
+        while w &- h >= slotCount {
+            let (exchanged, original) = head.compareExchange(
+                expected: h,
+                desired: h &+ 1,
+                ordering: .acquiringAndReleasing
+            )
+            if exchanged {
+                slotStates[h & mask].store(0, ordering: .relaxed)
+                break
+            }
+            h = original
+        }
+        let idx = w & mask
+        guard slotStates[idx].load(ordering: .acquiring) == 0 else { return nil }
+        return storage.advanced(by: idx &* slotCapacity)
+    }
+
+    @inline(__always)
+    func commitWriteSlot(byteCount: Int) {
+        let w = tail.load(ordering: .relaxed)
+        let idx = w & mask
+        lengths[idx] = byteCount
+        slotStates[idx].store(1, ordering: .releasing)
+        tail.store(w &+ 1, ordering: .releasing)
+    }
+
+    func pop(into data: inout Data) -> Bool {
+        while true {
+            let h = head.load(ordering: .acquiring)
+            let t = tail.load(ordering: .acquiring)
+            if h == t { return false }
+            let (exchanged, _) = head.compareExchange(
+                expected: h,
+                desired: h &+ 1,
+                ordering: .acquiringAndReleasing
+            )
+            if exchanged {
+                let idx = h & mask
+                let count = lengths[idx]
+                let src = storage.advanced(by: idx &* slotCapacity)
+                if count > 0 {
+                    data.count = count
+                    data.withUnsafeMutableBytes { raw in
+                        if let dst = raw.baseAddress {
+                            dst.copyMemory(from: src, byteCount: count)
+                        }
+                    }
+                } else {
+                    data.count = 0
+                }
+                slotStates[idx].store(0, ordering: .releasing)
+                return count > 0
+            }
+        }
+    }
+}
+
 private nonisolated final class TapProcessor: @unchecked Sendable {
     private enum Mode {
         case directMono
@@ -266,6 +370,9 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
     private let monoFormat: AVAudioFormat
     private let outputSampleRate: Double
     private let outputChannels: Int
+    private let slotMaxFrames: Int
+    private let ring: PCMChunkRing
+    private let drainSource: DispatchSourceUserDataOr
     private let send: @Sendable (Data) -> Void
 
     // Reused exclusively on CoreAudio's serial tap callback queue (no locking required).
@@ -274,13 +381,16 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
     private var floatCapacity: Int
     private var int16Scratch: UnsafeMutablePointer<Int16>?
     private var int16Capacity: Int
-    private var outputData: Data
+
+    // Reused exclusively on sendQueue.
+    private var drainData: Data
 
     init(
         inputFormat: AVAudioFormat,
         monoFormat: AVAudioFormat,
         outputSampleRate: Double,
         outputChannels: Int,
+        sendQueue: DispatchQueue,
         send: @escaping @Sendable (Data) -> Void
     ) throws {
         self.monoFormat = monoFormat
@@ -306,29 +416,49 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
             self.monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(initialFrames))
         }
 
+        let slotFrames = max(4096, initialFrames)
+        let frameBytes = outputChannels * MemoryLayout<Int16>.size
+        self.slotMaxFrames = slotFrames
+        self.ring = PCMChunkRing(slotCount: 32, slotCapacity: slotFrames * frameBytes)
+        self.drainData = Data(capacity: slotFrames * frameBytes)
+
         self.floatCapacity = initialFrames
         self.floatScratch = .allocate(capacity: initialFrames)
         if outputChannels > 1 {
-            self.int16Capacity = initialFrames
-            self.int16Scratch = .allocate(capacity: initialFrames)
+            self.int16Capacity = slotFrames
+            self.int16Scratch = .allocate(capacity: slotFrames)
         } else {
             self.int16Capacity = 0
             self.int16Scratch = nil
         }
-        self.outputData = Data(count: initialFrames * outputChannels * MemoryLayout<Int16>.size)
+
+        let source = DispatchSource.makeUserDataOrSource(queue: sendQueue)
+        self.drainSource = source
+        source.setEventHandler { [weak self] in
+            self?.drain()
+        }
+        source.resume()
     }
 
     deinit {
+        drainSource.cancel()
         floatScratch.deallocate()
         int16Scratch?.deallocate()
     }
 
     func invalidate() {
-        active.store(false, ordering: .relaxed)
+        active.store(false, ordering: .releasing)
+        drainSource.cancel()
+    }
+
+    private func drain() {
+        while active.load(ordering: .acquiring), ring.pop(into: &drainData) {
+            send(drainData)
+        }
     }
 
     func process(_ buffer: AVAudioPCMBuffer) {
-        guard active.load(ordering: .relaxed) else { return }
+        guard active.load(ordering: .acquiring) else { return }
         let inputFrames = Int(buffer.frameLength)
         guard inputFrames > 0 else { return }
 
@@ -386,37 +516,37 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
         vDSP_vclip(samples, 1, &negOne, &posOne, floatScratch, 1, count)
         vDSP_vsmul(floatScratch, 1, &scale, floatScratch, 1, count)
 
-        let byteCount = frames * outputChannels * MemoryLayout<Int16>.size
-        if outputData.count != byteCount {
-            outputData.count = byteCount
-        }
         let channels = outputChannels
-        if channels == 1 {
-            outputData.withUnsafeMutableBytes { raw in
-                guard let base = raw.baseAddress else { return }
+        let frameBytes = channels * MemoryLayout<Int16>.size
+        var frameOffset = 0
+        var produced = false
+        while frameOffset < frames {
+            let chunkFrames = min(slotMaxFrames, frames - frameOffset)
+            let chunkBytes = chunkFrames * frameBytes
+            guard let base = ring.reserveWriteSlot() else { break }
+            let srcFloats = floatScratch.advanced(by: frameOffset)
+            let chunkCount = vDSP_Length(chunkFrames)
+            if channels == 1 {
                 let out = base.assumingMemoryBound(to: Int16.self)
-                vDSP_vfix16(floatScratch, 1, out, 1, count)
+                vDSP_vfix16(srcFloats, 1, out, 1, chunkCount)
                 #if _endian(big)
-                for i in 0..<frames {
+                for i in 0..<chunkFrames {
                     out[i] = out[i].littleEndian
                 }
                 #endif
-            }
-        } else {
-            ensureInt16Capacity(frames)
-            guard let int16 = int16Scratch else { return }
-            vDSP_vfix16(floatScratch, 1, int16, 1, count)
-            outputData.withUnsafeMutableBytes { raw in
-                guard let base = raw.baseAddress else { return }
+            } else {
+                ensureInt16Capacity(chunkFrames)
+                guard let int16 = int16Scratch else { break }
+                vDSP_vfix16(srcFloats, 1, int16, 1, chunkCount)
                 if channels == 2, Int(bitPattern: base) & 3 == 0 {
                     let out32 = base.assumingMemoryBound(to: UInt32.self)
                     #if _endian(big)
-                    for i in 0..<frames {
+                    for i in 0..<chunkFrames {
                         let s = UInt32(UInt16(bitPattern: int16[i].littleEndian))
                         out32[i] = (s << 16) | s
                     }
                     #else
-                    for i in 0..<frames {
+                    for i in 0..<chunkFrames {
                         let s = UInt32(UInt16(bitPattern: int16[i]))
                         out32[i] = s | (s << 16)
                     }
@@ -424,7 +554,7 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
                 } else {
                     let out = base.assumingMemoryBound(to: Int16.self)
                     var outIndex = 0
-                    for i in 0..<frames {
+                    for i in 0..<chunkFrames {
                         let sample = int16[i].littleEndian
                         for _ in 0..<channels {
                             out[outIndex] = sample
@@ -433,8 +563,13 @@ private nonisolated final class TapProcessor: @unchecked Sendable {
                     }
                 }
             }
+            ring.commitWriteSlot(byteCount: chunkBytes)
+            produced = true
+            frameOffset += chunkFrames
         }
-        send(outputData)
+        if produced {
+            drainSource.or(data: 1)
+        }
     }
 
     @inline(__always)
