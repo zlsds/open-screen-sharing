@@ -2,9 +2,28 @@ package rdpeudp
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"syscall"
 	"testing"
 )
+
+func TestIsTransientUDPError(t *testing.T) {
+	for _, err := range []error{
+		syscall.ENOBUFS, syscall.EHOSTUNREACH, syscall.ENETUNREACH,
+		syscall.ENETDOWN, syscall.EHOSTDOWN, syscall.ECONNRESET, syscall.EINTR,
+		fmt.Errorf("wrapped: %w", syscall.ENOBUFS),
+	} {
+		if !isTransientUDPError(err) {
+			t.Errorf("isTransientUDPError(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, syscall.ECONNREFUSED, syscall.EBADF, syscall.EINVAL} {
+		if isTransientUDPError(err) {
+			t.Errorf("isTransientUDPError(%v) = true, want false", err)
+		}
+	}
+}
 
 func TestReorderedPayloadSurvivesReceiveBufferReuse(t *testing.T) {
 	c := &Conn{version: version3, nextDelivery: 65535, reorder: make(map[uint64][]byte)}

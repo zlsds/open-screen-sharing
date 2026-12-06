@@ -932,7 +932,17 @@ func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty
-	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{X: int32(dirty.X), Y: int32(dirty.Y), Width: int32(dirty.Width), Height: int32(dirty.Height)})
+	var packed []byte
+	if len(update.DirtyRects) > 1 {
+		packed = packDirtyRects(nil, update.DirtyRects)
+	}
+	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{
+		X:          int32(dirty.X),
+		Y:          int32(dirty.Y),
+		Width:      int32(dirty.Width),
+		Height:     int32(dirty.Height),
+		DirtyRects: packed,
+	})
 }
 
 func (e *sessionEvents) CursorChanged(cursor *rfb.Cursor) {

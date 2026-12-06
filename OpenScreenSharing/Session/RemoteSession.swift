@@ -3,6 +3,24 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
+nonisolated protocol RemoteSessionFramebufferSink: AnyObject {
+    func sessionFramebufferUpdated(_ dirtyRect: CGRect, arrival: CFTimeInterval)
+    func sessionFramebufferUpdated(_ dirtyRects: [CGRect], arrival: CFTimeInterval)
+}
+
+nonisolated extension RemoteSessionFramebufferSink {
+    func sessionFramebufferUpdated(_ dirtyRects: [CGRect], arrival: CFTimeInterval) {
+        guard let first = dirtyRects.first else { return }
+        var union = first
+        for rect in dirtyRects.dropFirst() {
+            union = union.union(rect)
+        }
+        sessionFramebufferUpdated(union, arrival: arrival)
+    }
+}
+
+nonisolated extension SessionEventSink: RemoteSessionFramebufferSink {}
+
 nonisolated protocol RemoteSession: AnyObject, Sendable {
     var displayWidthMultiple: Int { get }
 

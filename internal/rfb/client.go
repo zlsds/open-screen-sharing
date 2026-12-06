@@ -73,8 +73,9 @@ type Handler interface {
 }
 
 type Update struct {
-	Dirty   Rectangle
-	Largest Rectangle
+	Dirty      Rectangle
+	DirtyRects []image.Rectangle
+	Largest    Rectangle
 }
 
 type Client struct {
@@ -91,6 +92,7 @@ type Client struct {
 	cancel  context.CancelCauseFunc
 
 	decoders     decoders
+	dirty        dirtyRegion
 	cursors      map[uint32]*Cursor
 	pendingRekey bool
 	rekeyKeys    recordKeys
@@ -674,6 +676,7 @@ func (c *Client) afterUpdate() error {
 
 func (c *Client) receiveRectangles(count int) (Update, error) {
 	var update Update
+	c.dirty.reset()
 	for i := 0; i < count; i++ {
 		header := c.stream.scratch[:12]
 		err := c.stream.readFull(header)
@@ -690,19 +693,31 @@ func (c *Client) receiveRectangles(count int) (Update, error) {
 		if rectangle.Encoding == EncodingLastRect {
 			break
 		}
+		prevFramebuffer := c.framebuffer
 		err = c.receiveRectangle(rectangle)
 		if err != nil {
 			return update, E.Cause(err, "read ", rectangle.Encoding, " rectangle ", rectangle)
 		}
+		if c.framebuffer != prevFramebuffer {
+			// A DesktopSize / ExtendedDesktopSize / DisplayInfo rectangle replaced the
+			// framebuffer mid-update; drop pre-resize dirty coordinates so they cannot be
+			// applied against the new dimensions.
+			update = Update{}
+			c.dirty.reset()
+		}
 		if rectangle.Encoding.carriesPixels() && !rectangle.Empty() {
 			bounds := image.Rect(rectangle.X, rectangle.Y, rectangle.X+rectangle.Width, rectangle.Y+rectangle.Height).Intersect(c.framebuffer.Bounds())
-			clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
-			update.Dirty = update.Dirty.Union(clipped)
-			if clipped.Width*clipped.Height > update.Largest.Width*update.Largest.Height {
-				update.Largest = clipped
+			if !bounds.Empty() {
+				clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
+				update.Dirty = update.Dirty.Union(clipped)
+				c.dirty.add(bounds)
+				if clipped.Width*clipped.Height > update.Largest.Width*update.Largest.Height {
+					update.Largest = clipped
+				}
 			}
 		}
 	}
+	update.DirtyRects = slices.Clone(c.dirty.finish())
 	return update, nil
 }
 

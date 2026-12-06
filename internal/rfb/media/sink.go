@@ -4,8 +4,10 @@ import "time"
 
 type Sink interface {
 	VideoFormat(format VideoFormat)
+	// VideoAccessUnit borrows unit.Data for the duration of the call; copy it if retained.
 	VideoAccessUnit(unit VideoAccessUnit)
 	AudioFormat(format AudioFormat)
+	// AudioPacket borrows packet.Data for the duration of the call; copy it if retained.
 	AudioPacket(packet AudioPacket)
 	StreamStopped(err error)
 }

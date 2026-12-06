@@ -2,6 +2,8 @@ package libsharing
 
 import (
 	"bytes"
+	"encoding/binary"
+	"image"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
 	"github.com/sagernet/sing/common"
@@ -252,6 +254,7 @@ type DisplayList struct {
 	Current          int64
 	FramebufferWidth int32
 	DesktopWidth     int32
+	ScreenLocked     bool
 
 	displays []*Display
 }
@@ -269,6 +272,7 @@ func newDisplayList(layout *rfb.DisplayLayout) *DisplayList {
 		Current:          int64(layout.Current),
 		FramebufferWidth: int32(layout.FramebufferWidth),
 		DesktopWidth:     int32(layout.DesktopWidth),
+		ScreenLocked:     layout.ScreenLocked(),
 		displays: common.Map(layout.Displays, func(display rfb.Display) *Display {
 			return &Display{
 				DisplayID:     int64(display.ID),
@@ -291,6 +295,30 @@ type FramebufferUpdate struct {
 	Width           int32
 	Height          int32
 	HoldNanoseconds int64
+	// DirtyRects packs little-endian int32 (x, y, width, height) quads when
+	// an update has multiple disjoint dirty rectangles. Nil for single-rect
+	// updates so the common case has zero extra FFI overhead.
+	DirtyRects []byte
+}
+
+func packDirtyRects(buffer []byte, rects []image.Rectangle) []byte {
+	if len(rects) <= 1 {
+		return nil
+	}
+	needed := len(rects) * 16
+	if cap(buffer) < needed {
+		buffer = make([]byte, needed)
+	} else {
+		buffer = buffer[:needed]
+	}
+	for i, rect := range rects {
+		offset := i * 16
+		binary.LittleEndian.PutUint32(buffer[offset:], uint32(int32(rect.Min.X)))
+		binary.LittleEndian.PutUint32(buffer[offset+4:], uint32(int32(rect.Min.Y)))
+		binary.LittleEndian.PutUint32(buffer[offset+8:], uint32(int32(rect.Dx())))
+		binary.LittleEndian.PutUint32(buffer[offset+12:], uint32(int32(rect.Dy())))
+	}
+	return buffer
 }
 
 type CursorImage struct {

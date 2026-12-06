@@ -1,7 +1,10 @@
 package media
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -110,5 +113,144 @@ func TestVideoAssemblerReorderFloors(t *testing.T) {
 	singleBandDeadline := singleBand.giveUpAt(2400, since, true)
 	if wait := time.Duration(singleBandDeadline - since); wait != newerSingleBandReorderWait {
 		t.Fatalf("1-band newer reorder wait = %v, want %v", wait, newerSingleBandReorderWait)
+	}
+}
+
+func TestIsTransientUDPError(t *testing.T) {
+	transient := []error{
+		syscall.ENOBUFS,
+		syscall.EHOSTUNREACH,
+		syscall.ENETUNREACH,
+		syscall.ENETDOWN,
+		syscall.EHOSTDOWN,
+		syscall.ECONNRESET,
+		syscall.EINTR,
+		fmt.Errorf("wrapped: %w", syscall.EHOSTUNREACH),
+	}
+	for _, err := range transient {
+		if !isTransientUDPError(err) {
+			t.Errorf("isTransientUDPError(%v) = false, want true", err)
+		}
+	}
+	nonTransient := []error{
+		nil,
+		syscall.ECONNREFUSED,
+		syscall.EBADF,
+		syscall.EINVAL,
+	}
+	for _, err := range nonTransient {
+		if isTransientUDPError(err) {
+			t.Errorf("isTransientUDPError(%v) = true, want false", err)
+		}
+	}
+}
+
+type poolCheckSink struct {
+	Sink
+	count    int
+	lastData []byte
+}
+
+func (s *poolCheckSink) VideoAccessUnit(unit VideoAccessUnit) {
+	s.count++
+	s.lastData = append(s.lastData[:0], unit.Data...)
+}
+
+func TestVideoAssemblerUnitBufferPool(t *testing.T) {
+	sink := &poolCheckSink{}
+	assembler := newVideoAssembler(CodecHEVC, 1, true, sink, &senderClock{}, func() {})
+	var seq uint16
+	for frame := range 100 {
+		ts := uint32(frame * 400)
+		payload := []byte{19 << 1, 1, byte(frame), 0x02}
+		assembler.push(rtpPacket{
+			marker:      true,
+			payloadType: payloadTypeHEVC,
+			sequence:    seq,
+			timestamp:   ts,
+			ssrc:        1,
+			payload:     payload,
+		}, int64(frame+1)*int64(time.Millisecond))
+		seq++
+		want := []byte{0, 0, 0, 4, 19 << 1, 1, byte(frame), 0x02}
+		if !bytes.Equal(sink.lastData, want) {
+			t.Fatalf("frame %d data = %x, want %x", frame, sink.lastData, want)
+		}
+	}
+	if sink.count != 100 {
+		t.Fatalf("delivered = %d, want 100", sink.count)
+	}
+	if len(assembler.unitPool) == 0 || len(assembler.unitPool) > maxPooledUnitBuffers {
+		t.Fatalf("unitPool len = %d, want 1..%d", len(assembler.unitPool), maxPooledUnitBuffers)
+	}
+}
+
+type audioCheckSink struct {
+	Sink
+	packets [][]byte
+	lost    []int
+}
+
+func (s *audioCheckSink) AudioFormat(AudioFormat) {}
+func (s *audioCheckSink) AudioPacket(packet AudioPacket) {
+	s.packets = append(s.packets, bytes.Clone(packet.Data))
+	s.lost = append(s.lost, packet.Lost)
+}
+
+func TestAudioReceiverInOrderAndReordered(t *testing.T) {
+	sink := &audioCheckSink{}
+	receiver := &audioReceiver{sink: sink}
+	now := time.Unix(10, 0)
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 1, timestamp: 480, ssrc: 7, payload: []byte("a1")}, now)
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 3, timestamp: 1440, ssrc: 7, payload: []byte("a3")}, now)
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 2, timestamp: 960, ssrc: 7, payload: []byte("a2")}, now)
+	if len(sink.packets) != 3 {
+		t.Fatalf("packets = %d, want 3", len(sink.packets))
+	}
+	for i, want := range []string{"a1", "a2", "a3"} {
+		if string(sink.packets[i]) != want || sink.lost[i] != 0 {
+			t.Fatalf("packet[%d] = (%q, lost=%d), want (%q, 0)", i, sink.packets[i], sink.lost[i], want)
+		}
+	}
+	if len(receiver.spare) != 1 {
+		t.Fatalf("spare len = %d, want 1 recycled buffer", len(receiver.spare))
+	}
+}
+
+func BenchmarkVideoAssemblerPooled(b *testing.B) {
+	const fragments, payloadSize = 48, 1200
+	var packets [fragments]rtpPacket
+	for i := range packets {
+		payload := make([]byte, payloadSize)
+		payload[0], payload[1], payload[2] = hevcNALFragment<<1, 1, 19
+		if i == 0 {
+			payload[2] |= 0x80
+		}
+		if i == fragments-1 {
+			payload[2] |= 0x40
+			payload[payloadSize-1] = 0x02
+		}
+		packets[i] = rtpPacket{
+			marker:      i == fragments-1,
+			payloadType: payloadTypeHEVC,
+			ssrc:        1,
+			payload:     payload,
+		}
+	}
+	sink := &poolCheckSink{}
+	assembler := newVideoAssembler(CodecHEVC, 1, true, sink, &senderClock{}, func() {})
+	var seq uint16
+	var ts uint32
+	b.SetBytes(fragments * payloadSize)
+	for b.Loop() {
+		now := int64(ts) * int64(time.Microsecond)
+		for i := range packets {
+			pkt := packets[i]
+			pkt.sequence = seq + uint16(i)
+			pkt.timestamp = ts
+			assembler.push(pkt, now)
+		}
+		seq += fragments
+		ts += 3000
 	}
 }

@@ -67,6 +67,7 @@ type videoLoopbackSink struct {
 }
 
 func (s videoLoopbackSink) VideoAccessUnit(unit VideoAccessUnit) {
+	unit.Data = bytes.Clone(unit.Data)
 	s.units <- unit
 }
 

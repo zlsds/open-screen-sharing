@@ -56,6 +56,7 @@ type audioReceiver struct {
 	haveSequence bool
 	next         uint16
 	held         map[uint16]rtpPacket
+	spare        [][]byte
 	heldSince    time.Time
 	timestamps   timestampExtender
 }
@@ -89,7 +90,6 @@ func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 	}
 	switch {
 	case packet.sequence == r.next:
-		packet.payload = append([]byte(nil), packet.payload...)
 		r.deliver(packet, 0)
 		r.drain(arrival)
 	case sequenceNewer(packet.sequence, r.next):
@@ -99,11 +99,27 @@ func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 		if len(r.held) == 0 {
 			r.heldSince = arrival
 		}
-		packet.payload = append([]byte(nil), packet.payload...)
+		packet.payload = r.keep(packet.payload)
 		r.held[packet.sequence] = packet
 		if len(r.held) > maxHeldAudio {
 			r.skip(arrival, false)
 		}
+	}
+}
+
+func (r *audioReceiver) keep(payload []byte) []byte {
+	var buf []byte
+	if last := len(r.spare) - 1; last >= 0 {
+		buf = r.spare[last]
+		r.spare[last] = nil
+		r.spare = r.spare[:last]
+	}
+	return append(buf[:0], payload...)
+}
+
+func (r *audioReceiver) recycle(payload []byte) {
+	if len(r.spare) < maxHeldAudio && cap(payload) <= 4096 {
+		r.spare = append(r.spare, payload[:0])
 	}
 }
 
@@ -126,6 +142,7 @@ func (r *audioReceiver) skip(now time.Time, all bool) {
 		held := r.held[lowest]
 		delete(r.held, lowest)
 		r.deliver(held, int(lowest-r.next))
+		r.recycle(held.payload)
 		r.drain(now)
 		if !all {
 			return
@@ -142,6 +159,7 @@ func (r *audioReceiver) drain(now time.Time) {
 		}
 		delete(r.held, r.next)
 		r.deliver(held, 0)
+		r.recycle(held.payload)
 	}
 }
 

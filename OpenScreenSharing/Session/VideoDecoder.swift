@@ -24,7 +24,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var incompleteBaseSince: CFTimeInterval?
     private var lastSubmittedFrameID: Int64?
     private var lastSubmissionEnded = true
+    private var lastSyncRequest: CFTimeInterval = 0
     private var rejections = 0
+    private var transientResets = 0
     private var reportedUnsupported = false
     private let completions = LockedState(initialState: [Completion]())
     private var completionBatch: [Completion] = []
@@ -35,7 +37,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private static let maxInFlight = 16
     private static let maxPendingFrames = 4
     private static let rejectionLimit = 10
+    private static let transientResetLimit = 20
     private static let partialRefreshTimeout: CFTimeInterval = 0.25
+    private static let syncRetryInterval: CFTimeInterval = 0.35
 
     private struct Submission {
         var frameID: Int64
@@ -80,6 +84,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     func reset() {
         queue.sync {
             invalidateSession()
+            lastSyncRequest = 0
             formatDescription = nil
             parameterSets = []
             codec = nil
@@ -94,9 +99,11 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             guard changed || formatDescription == nil else { return }
             if changed {
                 rejections = 0
+                transientResets = 0
                 reportedUnsupported = false
             }
             invalidateSession()
+            lastSyncRequest = 0
             formatDescription = nil
             parameterSets = format.parameterSets
             codec = format.codec
@@ -120,6 +127,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             self.suspended = suspended
             if suspended {
                 invalidateSession()
+                lastSyncRequest = 0
             }
         }
     }
@@ -135,7 +143,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         }
         if waitingForSync {
             guard unit.isSync else {
-                if unit.discontinuity { failure() }
+                let now = CACurrentMediaTime()
+                if unit.discontinuity || now - lastSyncRequest >= Self.syncRetryInterval {
+                    requestSyncKeyframe(now: now)
+                }
                 return
             }
         }
@@ -151,6 +162,12 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         if session == nil {
             do {
                 try createSession()
+            } catch SessionCreateError.status(let status) where Self.isTransientSessionReset(status) {
+                rejected(status)
+                return
+            } catch SessionCreateError.status(let status) {
+                reportUnsupported(MessageError("VTDecompressionSessionCreate", status: status))
+                return
             } catch {
                 reportUnsupported(error)
                 return
@@ -167,7 +184,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 return
             }
             guard inFlight.count < Self.maxInFlight else {
-                recover()
+                recover(invalidate: true)
                 return
             }
         }
@@ -211,6 +228,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         inFlight[ticket] = Submission(frameID: unit.frameID, band: unit.band)
         if waitingForSync {
             waitingForSync = false
+            lastSyncRequest = 0
             base = Array(repeating: nil, count: bands)
             incompleteBaseSince = bands > 1 ? CACurrentMediaTime() : nil
         }
@@ -244,7 +262,6 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 recover()
                 continue
             }
-            rejections = 0
             pending[index].remaining -= 1
             if pending[index].latestTickets[submission.band] == completion.ticket {
                 pending[index].strips[submission.band] = pixelBuffer
@@ -269,6 +286,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     recover()
                     return
                 }
+                rejections = 0
+                transientResets = 0
                 output(DecodedVideoFrame(pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing))
                 continue
             }
@@ -283,26 +302,57 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     recover()
                     return
                 }
+                rejections = 0
+                transientResets = 0
                 output(DecodedVideoFrame(pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing))
             } else if let since = incompleteBaseSince {
                 let now = CACurrentMediaTime()
                 if now - since >= Self.partialRefreshTimeout {
                     incompleteBaseSince = now
-                    failure()
+                    requestSyncKeyframe(now: now)
                 }
             }
         }
     }
 
-    private func recover() {
-        invalidateSession()
+    private static func requiresSessionInvalidation(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr
+            || status == kVTVideoDecoderMalfunctionErr
+            || status == kVTVideoDecoderNotAvailableNowErr
+            || status == kVTFormatDescriptionChangeNotSupportedErr
+    }
+
+    private static func isTransientSessionReset(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr || status == kVTVideoDecoderNotAvailableNowErr
+    }
+
+    private func requestSyncKeyframe(now: CFTimeInterval = CACurrentMediaTime()) {
+        lastSyncRequest = now
         failure()
+    }
+
+    private func recover(invalidate: Bool = false) {
+        if invalidate {
+            invalidateSession()
+        } else {
+            resetForDiscontinuity()
+        }
+        requestSyncKeyframe()
     }
 
     private func rejected(_ status: OSStatus) {
         LibsharingLog.logger.error("VideoToolbox rejected a frame: OSStatus \(status, privacy: .public)")
+        if Self.isTransientSessionReset(status) {
+            transientResets += 1
+            recover(invalidate: true)
+            if transientResets >= Self.transientResetLimit {
+                reportUnsupported(MessageError("VTDecompressionSessionDecodeFrame", status: status))
+            }
+            return
+        }
         rejections += 1
-        recover()
+        let invalidate = rejections >= 2 || Self.requiresSessionInvalidation(status)
+        recover(invalidate: invalidate)
         if rejections >= Self.rejectionLimit {
             reportUnsupported(MessageError("VTDecompressionSessionDecodeFrame", status: status))
         }
@@ -372,6 +422,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         kCVPixelFormatType_64RGBAHalf,
     ]
 
+    private enum SessionCreateError: Error {
+        case status(OSStatus)
+    }
+
     private func createSession() throws {
         guard let formatDescription else { return }
         let attributes: [CFString: Any] = [
@@ -384,7 +438,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             allocator: nil, formatDescription: formatDescription, decoderSpecification: nil,
             imageBufferAttributes: attributes as CFDictionary, outputCallback: nil, decompressionSessionOut: &created
         )
-        guard status == noErr, let created else { throw MessageError("VTDecompressionSessionCreate", status: status) }
+        guard status == noErr, let created else { throw SessionCreateError.status(status) }
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         session = created
     }

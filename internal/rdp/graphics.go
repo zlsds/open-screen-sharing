@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"image"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -144,6 +145,7 @@ type graphics struct {
 	fragmenting  bool
 	inFrame      bool
 	dirty        image.Rectangle
+	dirtyRegion  dirtyRegion
 	received     time.Time
 	frameStart   time.Time
 }
@@ -214,6 +216,7 @@ func (g *graphics) resize(width, height int) error {
 	g.framebuffer = framebuffer
 	g.framebufferAccess.Unlock()
 	g.dirty = image.Rectangle{}
+	g.dirtyRegion.reset()
 	g.inFrame = false
 	return nil
 }
@@ -255,15 +258,24 @@ func (g *graphics) endFrame() {
 	if g.inFrame {
 		start = g.frameStart
 	}
+	var dirtyRects []image.Rectangle
+	if !dirty.Empty() {
+		dirtyRects = slices.Clone(g.dirtyRegion.finish())
+	}
 	g.dirty, g.inFrame = image.Rectangle{}, false
 	if !dirty.Empty() {
 		g.frames.Add(1)
-		g.events.FramebufferUpdated(Update{Rectangle: dirty, Hold: time.Since(start)})
+		g.events.FramebufferUpdated(Update{Rectangle: dirty, DirtyRects: dirtyRects, Hold: time.Since(start)})
 	}
+	g.dirtyRegion.reset()
 }
 
 func (g *graphics) updated(rect image.Rectangle) {
+	if g.dirty.Empty() {
+		g.dirtyRegion.reset()
+	}
 	g.dirty = g.dirty.Union(rect)
+	g.dirtyRegion.add(rect)
 	if !g.inFrame {
 		g.endFrame()
 	}
@@ -450,6 +462,10 @@ func (g *graphics) processBitmapUpdate(r *reader) error {
 	if count > r.remaining()/bitmapDataSize {
 		return E.New("rdp: bitmap update lists ", count, " rectangles in ", r.remaining(), " bytes")
 	}
+	batch := !g.inFrame && count > 1
+	if batch {
+		g.beginFrame()
+	}
 	for range count {
 		left, top := int(r.u16()), int(r.u16())
 		right, bottom := int(r.u16())+1, int(r.u16())+1
@@ -462,6 +478,9 @@ func (g *graphics) processBitmapUpdate(r *reader) error {
 		}
 		payload := r.take(length)
 		if r.err != nil {
+			if batch {
+				g.endFrame()
+			}
 			return r.err
 		}
 		rect := image.Rect(left, top, right, bottom)
@@ -482,8 +501,14 @@ func (g *graphics) processBitmapUpdate(r *reader) error {
 			})
 		}
 		if err != nil {
+			if batch {
+				g.endFrame()
+			}
 			return err
 		}
+	}
+	if batch {
+		g.endFrame()
 	}
 	return nil
 }
@@ -567,8 +592,15 @@ func (g *graphics) processSurfaceBits(r *reader) error {
 			return nil
 		}
 		g.encoding.Store(uint32(encodingRemoteFX))
+		batch := !g.inFrame && len(updates) > 1
+		if batch {
+			g.beginFrame()
+		}
 		for _, update := range updates {
 			g.updated(update.Add(rect.Min))
+		}
+		if batch {
+			g.endFrame()
 		}
 		return nil
 	default:

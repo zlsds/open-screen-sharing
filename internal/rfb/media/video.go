@@ -41,6 +41,8 @@ const (
 	playoutSlewDivisor         = 10
 	playoutQuantile            = 0.9
 	playoutAllowance           = 4 * time.Millisecond
+	maxPooledUnitBuffers       = 16
+	maxPooledUnitBytes         = 4 << 20
 )
 
 type videoAssembler struct {
@@ -91,6 +93,7 @@ type videoAssembler struct {
 	targetAnchorAt  int64
 	clockTimestamp  int64
 	outbox          []videoOutput
+	unitPool        [][]byte
 	playoutDelay    int64
 	offsets         []int64
 	windowSince     int64
@@ -145,6 +148,28 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 	a.height = answer.Height
 }
 
+func (a *videoAssembler) takeUnitBuffer(minCap int) []byte {
+	if n := len(a.unitPool); n > 0 {
+		buf := a.unitPool[n-1]
+		a.unitPool[n-1] = nil
+		a.unitPool = a.unitPool[:n-1]
+		if cap(buf) >= minCap {
+			return buf[:0]
+		}
+	}
+	if minCap > 0 {
+		return make([]byte, 0, minCap)
+	}
+	return nil
+}
+
+func (a *videoAssembler) recycleUnitBuffer(buf []byte) {
+	if cap(buf) == 0 || cap(buf) > maxPooledUnitBytes || len(a.unitPool) >= maxPooledUnitBuffers {
+		return
+	}
+	a.unitPool = append(a.unitPool, buf[:0])
+}
+
 func (a *videoAssembler) push(packet rtpPacket, now int64) {
 	a.now = now
 	if a.haveExpected && packet.ssrc-a.expectedBase >= uint32(a.bands) {
@@ -156,6 +181,7 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 			a.forgetOldestSSRC()
 		}
 		depacketizer = newSSRCDepacketizer(a.codec, a.decodeOrders, packet.ssrc, a.accept)
+		depacketizer.takeUnit = a.takeUnitBuffer
 		a.depacketizers[packet.ssrc] = depacketizer
 	}
 	a.lastSeen[packet.ssrc] = now
@@ -256,6 +282,7 @@ func (a *videoAssembler) flush(now int64) {
 			a.sink.VideoFormat(*output.format)
 		} else {
 			a.sink.VideoAccessUnit(output.unit)
+			a.recycleUnitBuffer(output.unit.Data)
 		}
 		sent++
 	}
@@ -294,6 +321,9 @@ func (a *videoAssembler) requestSync() {
 	a.awaitingSync = true
 	a.recovering = true
 	a.stalledSince = 0
+	for _, held := range a.held {
+		a.recycleUnitBuffer(held.data)
+	}
 	clear(a.held)
 	a.held = a.held[:0]
 	a.frameActive = false
@@ -325,16 +355,19 @@ func (a *videoAssembler) inGroup(ssrc uint32) bool {
 
 func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 	if a.pendingReset {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	a.received++
 	if a.haveExpected && unit.ssrc-a.expectedBase >= uint32(a.bands) {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	if a.decodeOrders && unit.decodeOrder == decodeOrderAbsent {
 		damaged = true
 	}
 	if damaged {
+		a.recycleUnitBuffer(unit.data)
 		if a.awaitingSync {
 			a.recovering = true
 		} else if a.inGroup(unit.ssrc) {
@@ -359,6 +392,7 @@ func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 	}
 	order := uint16(unit.decodeOrder)
 	if order != a.nextOrder && !orderNewer(order, a.nextOrder) {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	a.hold(unit)
@@ -402,6 +436,9 @@ func (a *videoAssembler) startChain(unit accessUnit) {
 	a.recovering = false
 	a.stalledSince = 0
 	if !a.decodeOrders {
+		for _, held := range a.held {
+			a.recycleUnitBuffer(held.data)
+		}
 		clear(a.held)
 		a.held = a.held[:0]
 		a.deliver(&unit)
@@ -414,6 +451,8 @@ func (a *videoAssembler) startChain(unit accessUnit) {
 			orderNewer(uint16(held.decodeOrder), origin) &&
 			(held.timestamp == unit.timestamp || timestampNewer(held.timestamp, unit.timestamp)) {
 			kept = append(kept, held)
+		} else {
+			a.recycleUnitBuffer(held.data)
 		}
 	}
 	clear(a.held[len(kept):])
@@ -430,10 +469,12 @@ func (a *videoAssembler) hold(unit accessUnit) {
 	if slices.ContainsFunc(a.held, func(held accessUnit) bool {
 		return held.ssrc == unit.ssrc && held.decodeOrder == unit.decodeOrder && held.timestamp == unit.timestamp
 	}) {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	if len(a.held) >= maxHeldUnits {
 		if !a.awaitingSync && a.inGroup(unit.ssrc) {
+			a.recycleUnitBuffer(unit.data)
 			a.lose()
 			return
 		}
@@ -443,6 +484,7 @@ func (a *videoAssembler) hold(unit accessUnit) {
 		}); idx >= 0 {
 			evict = idx
 		}
+		a.recycleUnitBuffer(a.held[evict].data)
 		a.held = slices.Delete(a.held, evict, evict+1)
 	}
 	a.held = append(a.held, unit)
@@ -478,6 +520,7 @@ func (a *videoAssembler) release() {
 
 func (a *videoAssembler) deliver(unit *accessUnit) {
 	if a.err != nil {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	if len(unit.parameterSets) > 0 && !slices.EqualFunc(unit.parameterSets, a.parameterSets, bytes.Equal) {
@@ -487,6 +530,7 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 	if a.formatPending && len(a.parameterSets) > 0 {
 		color, err := parseColor(a.codec, a.parameterSets)
 		if err != nil {
+			a.recycleUnitBuffer(unit.data)
 			a.err = err
 			return
 		}
@@ -505,9 +549,11 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 	}
 	frameEnd, hasPicture := unit.frameEnd(a.codec)
 	if len(unit.data) == 0 || !hasPicture {
+		a.recycleUnitBuffer(unit.data)
 		return
 	}
 	if a.frameActive && unit.timestamp != a.frameTimestamp {
+		a.recycleUnitBuffer(unit.data)
 		a.lose()
 		return
 	}

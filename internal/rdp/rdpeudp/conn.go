@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"math"
 	"net"
@@ -306,6 +307,16 @@ func (c *Conn) write(datagram []byte) {
 	}
 }
 
+func isTransientUDPError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EINTR)
+}
+
 func (c *Conn) receive() {
 	batch, ok := udpbatch.New(c.socket, receivePacketSize, receiveBatchSize)
 	if !ok {
@@ -316,6 +327,7 @@ func (c *Conn) receive() {
 	for {
 		datagrams, err := batch.Read()
 		now := time.Now()
+		transient := err != nil && isTransientUDPError(err)
 		c.access.Lock()
 		received, flushPending := false, false
 		for _, datagram := range datagrams {
@@ -332,7 +344,7 @@ func (c *Conn) receive() {
 				}
 			}
 		}
-		if err != nil {
+		if err != nil && !transient {
 			c.fail(err)
 		}
 		if received && c.err == nil {
@@ -347,6 +359,13 @@ func (c *Conn) receive() {
 		if closed {
 			return
 		}
+		if transient {
+			select {
+			case <-c.done:
+				return
+			case <-time.After(ackDelayMinimum):
+			}
+		}
 	}
 }
 
@@ -355,11 +374,12 @@ func (c *Conn) receiveSingle() {
 	for {
 		n, err := c.socket.Read(buffer)
 		now := time.Now()
+		transient := err != nil && isTransientUDPError(err)
 		c.access.Lock()
-		if err != nil {
+		if err != nil && !transient {
 			c.fail(err)
 		}
-		if c.err == nil && c.receiveOne(buffer[:n], now) {
+		if c.err == nil && err == nil && c.receiveOne(buffer[:n], now) {
 			c.flush(now)
 			c.arm(now)
 		}
@@ -367,6 +387,13 @@ func (c *Conn) receiveSingle() {
 		c.access.Unlock()
 		if closed {
 			return
+		}
+		if transient {
+			select {
+			case <-c.done:
+				return
+			case <-time.After(ackDelayMinimum):
+			}
 		}
 	}
 }

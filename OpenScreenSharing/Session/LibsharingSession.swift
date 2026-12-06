@@ -656,10 +656,36 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     }
 
     func onFramebufferUpdate(_ update: LibsharingFramebufferUpdate?) {
-        guard let update else { return }
-        delegate?.sessionFramebufferUpdated(
+        guard let update, let delegate else { return }
+        let arrival = CACurrentMediaTime() - Double(max(update.holdNanoseconds, 0)) / 1_000_000_000
+        if let packed = update.dirtyRects, packed.count >= 32, packed.count % 16 == 0 {
+            let count = packed.count / 16
+            var rects: [CGRect] = []
+            rects.reserveCapacity(count)
+            packed.withUnsafeBytes { raw in
+                for index in 0..<count {
+                    let offset = index * 16
+                    let x = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int32.self)))
+                    let y = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self)))
+                    let width = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: Int32.self)))
+                    let height = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 12, as: Int32.self)))
+                    if width > 0, height > 0 {
+                        rects.append(CGRect(x: x, y: y, width: width, height: height))
+                    }
+                }
+            }
+            if rects.count > 1 {
+                delegate.sessionFramebufferUpdated(rects, arrival: arrival)
+                return
+            }
+            if let single = rects.first {
+                delegate.sessionFramebufferUpdated(single, arrival: arrival)
+                return
+            }
+        }
+        delegate.sessionFramebufferUpdated(
             CGRect(x: Int(update.x), y: Int(update.y), width: Int(update.width), height: Int(update.height)),
-            arrival: CACurrentMediaTime() - Double(max(update.holdNanoseconds, 0)) / 1_000_000_000)
+            arrival: arrival)
     }
 
     func onDisplays(_ displays: LibsharingDisplayList?) {
@@ -699,6 +725,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
         result.sort { lhs, rhs in lhs.isMain && !rhs.isMain }
         let selection: DisplaySelection = displays.current == LibsharingAllDisplays ? .all : .display(displays.current)
         delegate?.sessionDisplaysChanged(result, selection: selection)
+        delegate?.sessionScreenLockChanged(displays.screenLocked)
     }
 
     func setCursorAssets(_ assets: MacCursorAssets?) {

@@ -41,8 +41,9 @@ type AudioFormat struct {
 }
 
 type Update struct {
-	Rectangle image.Rectangle
-	Hold      time.Duration
+	Rectangle  image.Rectangle
+	DirtyRects []image.Rectangle
+	Hold       time.Duration
 }
 
 type Events interface {

@@ -251,16 +251,29 @@ func blitGray(framebuffer *bgra.Image, x, y, width, height int, data []byte, row
 	}
 }
 
+func rgb555ToBGRA(value uint32) uint32 {
+	channels := (value&0x7c00)<<9 | (value&0x03e0)<<6 | (value&0x001f)<<3
+	return 0xff000000 | channels | (channels>>5)&0x070707
+}
+
 func blitThousands(framebuffer *bgra.Image, x, y, width, height int, data []byte) {
 	clipped := image.Rect(x, y, x+width, y+height).Intersect(framebuffer.Bounds())
 	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
 		row := data[((line-y)*width+clipped.Min.X-x)*2:][:clipped.Dx()*2]
 		target := framebuffer.Pix[framebuffer.Offset(clipped.Min.X, line):][:clipped.Dx()*4]
+		for len(row) >= 8 {
+			_ = target[15]
+			w := binary.BigEndian.Uint64(row)
+			p0 := rgb555ToBGRA(uint32(w >> 48))
+			p1 := rgb555ToBGRA(uint32((w >> 32) & 0xffff))
+			p2 := rgb555ToBGRA(uint32((w >> 16) & 0xffff))
+			p3 := rgb555ToBGRA(uint32(w & 0xffff))
+			binary.LittleEndian.PutUint64(target, uint64(p0)|uint64(p1)<<32)
+			binary.LittleEndian.PutUint64(target[8:], uint64(p2)|uint64(p3)<<32)
+			row, target = row[8:], target[16:]
+		}
 		for len(row) >= 2 {
-			value := uint32(binary.BigEndian.Uint16(row))
-			channels := (value&0x7c00)<<9 | (value&0x03e0)<<6 | (value&0x001f)<<3
-			pixel := 0xff000000 | channels | (channels>>5)&0x070707
-			binary.LittleEndian.PutUint32(target, pixel)
+			binary.LittleEndian.PutUint32(target, rgb555ToBGRA(uint32(binary.BigEndian.Uint16(row))))
 			row, target = row[2:], target[4:]
 		}
 	}
@@ -397,6 +410,17 @@ func (d *decoders) decodeZRLE(framebuffer *bgra.Image, x, y, width, height int, 
 					return err
 				}
 				target := pixels
+				for len(raw) >= 12 {
+					_ = raw[11]
+					_ = target[15]
+					p0 := uint64(raw[0]) | uint64(raw[1])<<8 | uint64(raw[2])<<16 | 0xff<<24
+					p1 := uint64(raw[3]) | uint64(raw[4])<<8 | uint64(raw[5])<<16 | 0xff<<24
+					p2 := uint64(raw[6]) | uint64(raw[7])<<8 | uint64(raw[8])<<16 | 0xff<<24
+					p3 := uint64(raw[9]) | uint64(raw[10])<<8 | uint64(raw[11])<<16 | 0xff<<24
+					binary.LittleEndian.PutUint64(target, p0|p1<<32)
+					binary.LittleEndian.PutUint64(target[8:], p2|p3<<32)
+					raw, target = raw[12:], target[16:]
+				}
 				for len(raw) >= 3 {
 					_ = target[3]
 					target[0], target[1], target[2], target[3] = raw[0], raw[1], raw[2], 0xff
@@ -418,16 +442,59 @@ func (d *decoders) decodeZRLE(framebuffer *bgra.Image, x, y, width, height int, 
 				if err != nil {
 					return err
 				}
-				mask := byte(1<<bitsPerIndex - 1)
-				for line := 0; line < tileHeight; line++ {
-					row := packed[line*rowBytes:][:rowBytes]
-					target := pixels[line*tileWidth*4:][:tileWidth*4]
-					for _, value := range row {
-						count := min(len(target)/4, 8/bitsPerIndex)
-						for shift := 8 - bitsPerIndex; count > 0; shift, count = shift-bitsPerIndex, count-1 {
-							index := value >> shift & mask
-							binary.LittleEndian.PutUint32(target, palette[index])
-							target = target[4:]
+				switch bitsPerIndex {
+				case 1:
+					p0, p1 := uint64(palette[0]), uint64(palette[1])
+					pairs := [4]uint64{p0 | p0<<32, p0 | p1<<32, p1 | p0<<32, p1 | p1<<32}
+					for line := 0; line < tileHeight; line++ {
+						row := packed[line*rowBytes:][:rowBytes]
+						target := pixels[line*tileWidth*4:][:tileWidth*4]
+						for _, value := range row {
+							if len(target) >= 32 {
+								_ = target[31]
+								binary.LittleEndian.PutUint64(target[0:], pairs[value>>6&3])
+								binary.LittleEndian.PutUint64(target[8:], pairs[value>>4&3])
+								binary.LittleEndian.PutUint64(target[16:], pairs[value>>2&3])
+								binary.LittleEndian.PutUint64(target[24:], pairs[value&3])
+								target = target[32:]
+							} else {
+								for shift := 7; len(target) >= 4; shift-- {
+									binary.LittleEndian.PutUint32(target, palette[value>>shift&1])
+									target = target[4:]
+								}
+							}
+						}
+					}
+				case 2:
+					for line := 0; line < tileHeight; line++ {
+						row := packed[line*rowBytes:][:rowBytes]
+						target := pixels[line*tileWidth*4:][:tileWidth*4]
+						for _, value := range row {
+							if len(target) >= 16 {
+								_ = target[15]
+								binary.LittleEndian.PutUint64(target[0:], uint64(palette[value>>6&3])|uint64(palette[value>>4&3])<<32)
+								binary.LittleEndian.PutUint64(target[8:], uint64(palette[value>>2&3])|uint64(palette[value&3])<<32)
+								target = target[16:]
+							} else {
+								for shift := 6; len(target) >= 4; shift -= 2 {
+									binary.LittleEndian.PutUint32(target, palette[value>>shift&3])
+									target = target[4:]
+								}
+							}
+						}
+					}
+				default:
+					for line := 0; line < tileHeight; line++ {
+						row := packed[line*rowBytes:][:rowBytes]
+						target := pixels[line*tileWidth*4:][:tileWidth*4]
+						for _, value := range row {
+							if len(target) >= 8 {
+								binary.LittleEndian.PutUint64(target, uint64(palette[value>>4])|uint64(palette[value&0x0f])<<32)
+								target = target[8:]
+							} else if len(target) >= 4 {
+								binary.LittleEndian.PutUint32(target, palette[value>>4])
+								target = target[4:]
+							}
 						}
 					}
 				}
@@ -466,10 +533,22 @@ func (d *decoders) decodeZRLE(framebuffer *bgra.Image, x, y, width, height int, 
 					if filled+run > count {
 						return E.New("rfb: ZRLE run of ", run, " pixels at pixel ", filled, " passes the ", count, "-pixel tile")
 					}
-					for i := filled; i < filled+run; i++ {
-						binary.LittleEndian.PutUint32(pixels[i*4:], pixel)
+					end := filled + run
+					if run >= 4 {
+						pair := uint64(pixel) | uint64(pixel)<<32
+						i := filled
+						for ; i+2 <= end; i += 2 {
+							binary.LittleEndian.PutUint64(pixels[i*4:], pair)
+						}
+						if i < end {
+							binary.LittleEndian.PutUint32(pixels[i*4:], pixel)
+						}
+					} else {
+						for i := filled; i < end; i++ {
+							binary.LittleEndian.PutUint32(pixels[i*4:], pixel)
+						}
 					}
-					filled += run
+					filled = end
 				}
 			}
 			blitPixelsWithAlpha(framebuffer, tileX, tileY, tileWidth, tileHeight, pixels)

@@ -212,12 +212,17 @@ func (e *rdpSessionEvents) ResizeFramebuffer(width, height int) (*bgra.Image, er
 }
 
 func (e *rdpSessionEvents) FramebufferUpdated(update rdp.Update) {
+	var packed []byte
+	if len(update.DirtyRects) > 1 {
+		packed = packDirtyRects(nil, update.DirtyRects)
+	}
 	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{
 		X:               int32(update.Rectangle.Min.X),
 		Y:               int32(update.Rectangle.Min.Y),
 		Width:           int32(update.Rectangle.Dx()),
 		Height:          int32(update.Rectangle.Dy()),
 		HoldNanoseconds: int64(update.Hold),
+		DirtyRects:      packed,
 	})
 }
 

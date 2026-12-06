@@ -49,7 +49,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     private struct Copy {
         var framebuffer: Framebuffer
-        var stale: CGRect
+        var stale = DirtyRegion()
     }
 
     private struct Shown: Equatable {
@@ -196,10 +196,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     func beginVideo() {
+        copyLock.lock()
+        defer { copyLock.unlock() }
+        copies.removeAll()
         update {
             presentationEpoch &+= 1
             resetPresentation()
             hold(.videoStart)
+            presented = nil
             isVideo = true
             videoFrame = nil
             strips = []
@@ -381,25 +385,42 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     func updateFramebuffer(_ dirty: CGRect) throws -> Int? {
+        try updateFramebuffer { $0.formUnion(dirty) }
+    }
+
+    func updateFramebuffer(_ dirtyRects: [CGRect]) throws -> Int? {
+        try updateFramebuffer { $0.formUnion(dirtyRects) }
+    }
+
+    private func updateFramebuffer(_ markDirty: (inout DirtyRegion) -> Void) throws -> Int? {
         copyLock.lock()
         defer { copyLock.unlock() }
         for index in copies.indices {
-            copies[index].stale = copies[index].stale.union(dirty)
+            markDirty(&copies[index].stale)
         }
         lock.lock()
         let framebuffer = isVideo ? nil : framebuffer
         lock.unlock()
         guard let framebuffer else { return nil }
+        var bestFree: Int?
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for index in copies.indices where isKnownUniquelyReferenced(&copies[index].framebuffer) {
+            let area = copies[index].stale.estimatedArea
+            if bestFree == nil || area < bestArea {
+                bestFree = index
+                bestArea = area
+            }
+        }
         let target: Int
-        if let free = copies.indices.first(where: { isKnownUniquelyReferenced(&copies[$0].framebuffer) }) {
+        if let free = bestFree {
             target = free
         } else {
-            copies.append(Copy(framebuffer: try Framebuffer(copying: framebuffer), stale: .null))
+            copies.append(Copy(framebuffer: try Framebuffer(copying: framebuffer)))
             target = copies.endIndex - 1
         }
         let picture = copies[target].framebuffer
-        picture.copy(copies[target].stale, from: framebuffer)
-        copies[target].stale = .null
+        copies[target].stale.copy(into: picture, from: framebuffer)
+        copies[target].stale.removeAll(keepingCapacity: true)
         var taken: Int?
         update {
             presented = picture

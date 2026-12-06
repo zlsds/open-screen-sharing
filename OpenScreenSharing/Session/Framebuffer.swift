@@ -70,8 +70,132 @@ nonisolated final class Framebuffer: @unchecked Sendable {
         }
     }
 
+    func copy(_ rects: [CGRect], from source: Framebuffer) {
+        guard self !== source else { return }
+        for rect in rects {
+            copy(rect, from: source)
+        }
+    }
+
     deinit {
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+    }
+}
+
+nonisolated struct DirtyRegion: Sendable {
+    static let maxRects = 16
+    private static let collapseAreaNumerator: CGFloat = 65
+    private static let collapseAreaDenominator: CGFloat = 100
+
+    private(set) var bounds: CGRect = .null
+    private var rects: [CGRect] = []
+    private var collapsed = false
+
+    var isEmpty: Bool {
+        bounds.isNull || bounds.isEmpty
+    }
+
+    var estimatedArea: CGFloat {
+        guard !isEmpty else { return 0 }
+        if collapsed || rects.count <= 1 {
+            return bounds.width * bounds.height
+        }
+        var total: CGFloat = 0
+        for rect in rects {
+            total += rect.width * rect.height
+        }
+        return total
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = true) {
+        bounds = .null
+        rects.removeAll(keepingCapacity: keepingCapacity)
+        collapsed = false
+    }
+
+    mutating func formUnion(_ rect: CGRect) {
+        guard !rect.isNull, !rect.isEmpty else { return }
+        let normalized = rect.standardized
+        if bounds.isNull {
+            bounds = normalized
+            rects.removeAll(keepingCapacity: true)
+            rects.append(normalized)
+            collapsed = false
+            return
+        }
+        bounds = bounds.union(normalized)
+        guard !collapsed else { return }
+        insert(normalized)
+    }
+
+    mutating func formUnion(_ incoming: [CGRect]) {
+        for rect in incoming {
+            formUnion(rect)
+        }
+    }
+
+    private mutating func insert(_ incoming: CGRect) {
+        var candidate = incoming
+        var merged = true
+        while merged {
+            merged = false
+            var index = 0
+            while index < rects.count {
+                let existing = rects[index]
+                if existing.contains(candidate) {
+                    return
+                }
+                if candidate.contains(existing) {
+                    rects.swapAt(index, rects.count - 1)
+                    rects.removeLast()
+                    continue
+                }
+                if Self.shouldCoalesce(candidate, existing) {
+                    candidate = candidate.union(existing)
+                    rects.swapAt(index, rects.count - 1)
+                    rects.removeLast()
+                    merged = true
+                    break
+                }
+                index += 1
+            }
+        }
+        rects.append(candidate)
+        if rects.count > Self.maxRects {
+            collapsed = true
+            rects.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private static func shouldCoalesce(_ a: CGRect, _ b: CGRect) -> Bool {
+        if a.intersects(b) {
+            return true
+        }
+        if a.minX == b.minX && a.maxX == b.maxX && (a.maxY == b.minY || b.maxY == a.minY) {
+            return true
+        }
+        if a.minY == b.minY && a.maxY == b.maxY && (a.maxX == b.minX || b.maxX == a.minX) {
+            return true
+        }
+        return false
+    }
+
+    func copy(into destination: Framebuffer, from source: Framebuffer) {
+        guard !isEmpty else { return }
+        if collapsed || rects.count <= 1 {
+            destination.copy(bounds, from: source)
+            return
+        }
+        let boundsArea = bounds.width * bounds.height
+        var totalArea: CGFloat = 0
+        for rect in rects {
+            totalArea += rect.width * rect.height
+        }
+        if boundsArea > 0 && totalArea * Self.collapseAreaDenominator > boundsArea * Self.collapseAreaNumerator {
+            destination.copy(bounds, from: source)
+        } else {
+            destination.copy(rects, from: source)
+        }
     }
 }
 

@@ -125,7 +125,8 @@ type ssrcDepacketizer struct {
 	inFragment    bool
 	avcC          [][]byte
 
-	emit func(unit accessUnit, damaged bool)
+	emit     func(unit accessUnit, damaged bool)
+	takeUnit func(minCap int) []byte
 }
 
 type heldPacket struct {
@@ -321,6 +322,11 @@ func (d *ssrcDepacketizer) finish() {
 
 func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
 	if !d.haveParams {
+		if d.takeUnit != nil {
+			unit.data = d.nalUnits
+			d.nalUnits = d.takeUnit(0)
+			return
+		}
 		unit.data = bytes.Clone(d.nalUnits)
 		return
 	}
@@ -337,7 +343,11 @@ func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
 	if size == 0 {
 		return
 	}
-	unit.data = make([]byte, 0, size)
+	if d.takeUnit != nil {
+		unit.data = d.takeUnit(size)
+	} else {
+		unit.data = make([]byte, 0, size)
+	}
 	for rest := d.nalUnits; len(rest) > 0; {
 		var nal []byte
 		nal, rest = nextNAL(rest)

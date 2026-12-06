@@ -256,6 +256,16 @@ func (s *Stream) send(target *leg, packet []byte) {
 	s.refused(target, err)
 }
 
+func isTransientUDPError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EINTR)
+}
+
 func (s *Stream) refused(target *leg, err error) bool {
 	if !errors.Is(err, syscall.ECONNREFUSED) {
 		return false
@@ -402,7 +412,13 @@ func (s *Stream) receiveVideo(video *leg) {
 			if s.isDone() {
 				return
 			}
-			if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(video, err) {
+			if isTransientUDPError(err) {
+				select {
+				case <-s.done:
+					return
+				case <-time.After(receiveTick):
+				}
+			} else if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(video, err) {
 				s.stop(E.Cause(err, "media: read video leg"))
 				return
 			}
@@ -682,7 +698,9 @@ func (s *Stream) handleReports(target *leg, datagram []byte, now time.Time) bool
 func (s *Stream) receiveAudio(audio *leg) {
 	defer s.wg.Done()
 	receiver := &audioReceiver{sink: s.config.Sink}
+	const audioTransientDeadline = 5 * time.Second
 	var deadline time.Time
+	var transientSince time.Time
 	var batch [audioBatchSize]receivedRTP
 	for {
 		updateReadDeadline(audio.conn, &deadline, 0)
@@ -692,10 +710,24 @@ func (s *Stream) receiveAudio(audio *leg) {
 			if s.isDone() {
 				return
 			}
-			if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(audio, err) {
+			if isTransientUDPError(err) {
+				if transientSince.IsZero() {
+					transientSince = now
+				} else if now.Sub(transientSince) >= audioTransientDeadline {
+					s.stop(E.Cause(err, "media: audio leg stalled on transient UDP errors"))
+					return
+				}
+				select {
+				case <-s.done:
+					return
+				case <-time.After(receiveTick):
+				}
+			} else if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(audio, err) {
 				s.stop(E.Cause(err, "media: read audio leg"))
 				return
 			}
+		} else {
+			transientSince = time.Time{}
 		}
 		for remaining := datagrams; len(remaining) > 0; {
 			if datagram := remaining[0]; isRTCP(datagram) {

@@ -12,6 +12,7 @@ final class ScreenRenderer {
         struct QuadVertex {
             float4 position [[position]];
             float2 textureCoordinate;
+            float4 uvBounds [[flat]];
         };
 
         static float3 sRGBToPQ(float3 encoded) {
@@ -61,10 +62,59 @@ final class ScreenRenderer {
             QuadVertex out;
             out.position = float4(mix(quad.rect.xy, quad.rect.zw, corner), 0, 1);
             out.textureCoordinate = mix(quad.textureRect.xy, quad.textureRect.zw, corner);
+            out.uvBounds = float4(min(quad.textureRect.xy, quad.textureRect.zw), max(quad.textureRect.xy, quad.textureRect.zw));
             return out;
         }
 
+        static inline float2 clampUV(float2 uv, float4 bounds, float2 texSize) {
+            float2 halfTexel = 0.5 / max(texSize, float2(1.0));
+            float2 lo = bounds.xy + halfTexel;
+            float2 hi = bounds.zw - halfTexel;
+            return select(clamp(uv, lo, hi), 0.5 * (bounds.xy + bounds.zw), lo > hi);
+        }
+
+        static inline float3 ycbcrToLinearDisplayP3(float y, float2 cbcr, constant YCbCrUniforms &params) {
+            float3 rgb = params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y;
+            if (params.flags.x == 1u) {
+                float3 linear2020 = pqToLinear(saturate(rgb));
+                float3x3 bt2020ToDisplayP3 = float3x3(
+                    float3(1.34357825, -0.06529745, 0.00282179),
+                    float3(-0.28217967, 1.07578792, -0.01959849),
+                    float3(-0.06139858, -0.01049046, 1.01677671));
+                return max(bt2020ToDisplayP3 * linear2020, 0.0);
+            } else if (params.flags.x == 2u) {
+                float3 linear2020 = hlgToLinear10000(rgb, float3(0.2627, 0.6780, 0.0593));
+                float3x3 bt2020ToDisplayP3 = float3x3(
+                    float3(1.34357825, -0.06529745, 0.00282179),
+                    float3(-0.28217967, 1.07578792, -0.01959849),
+                    float3(-0.06139858, -0.01049046, 1.01677671));
+                return max(bt2020ToDisplayP3 * linear2020, 0.0);
+            } else {
+                float3 linearP3 = hlgToLinear10000(rgb, float3(0.22897456, 0.69173852, 0.07928691));
+                return max(linearP3, 0.0);
+            }
+        }
+
         fragment float4 screenFragment(QuadVertex in [[stage_in]], texture2d<float> texture [[texture(0)]], sampler textureSampler [[sampler(0)]]) {
+            float2 dx = dfdx(in.textureCoordinate);
+            float2 dy = dfdy(in.textureCoordinate);
+            float2 texSize = float2(texture.get_width(), texture.get_height());
+            float footprint = max(length(dx * texSize), length(dy * texSize));
+            if (footprint > 1.25) {
+                float2 ox = 0.25 * dx;
+                float2 oy = 0.25 * dy;
+                float2 uv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, texSize);
+                float2 uv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, texSize);
+                float2 uv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, texSize);
+                float2 uv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, texSize);
+                float3 rgb = 0.25 * (
+                    texture.sample(textureSampler, uv0).rgb +
+                    texture.sample(textureSampler, uv1).rgb +
+                    texture.sample(textureSampler, uv2).rgb +
+                    texture.sample(textureSampler, uv3).rgb
+                );
+                return float4(rgb, 1);
+            }
             return float4(texture.sample(textureSampler, in.textureCoordinate).rgb, 1);
         }
 
@@ -76,29 +126,51 @@ final class ScreenRenderer {
             sampler chromaSampler [[sampler(1)]],
             constant YCbCrUniforms &params [[buffer(0)]]
         ) {
+            float2 dx = dfdx(in.textureCoordinate);
+            float2 dy = dfdy(in.textureCoordinate);
+            float2 lumaSize = float2(lumaTexture.get_width(), lumaTexture.get_height());
+            float2 chromaSize = float2(chromaTexture.get_width(), chromaTexture.get_height());
+            float footprint = max(length(dx * lumaSize), length(dy * lumaSize));
+            if (footprint > 1.25) {
+                float2 ox = 0.25 * dx;
+                float2 oy = 0.25 * dy;
+                float2 luv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, lumaSize);
+                float2 luv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, lumaSize);
+                float2 luv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, lumaSize);
+                float2 luv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, lumaSize);
+                float2 cuv0 = clampUV(in.textureCoordinate - ox - oy, in.uvBounds, chromaSize);
+                float2 cuv1 = clampUV(in.textureCoordinate + ox - oy, in.uvBounds, chromaSize);
+                float2 cuv2 = clampUV(in.textureCoordinate - ox + oy, in.uvBounds, chromaSize);
+                float2 cuv3 = clampUV(in.textureCoordinate + ox + oy, in.uvBounds, chromaSize);
+                float2 chromaOffset = float2(params.col1.w, params.col2.w);
+                if (params.flags.x != 0u) {
+                    float3 lin0 = ycbcrToLinearDisplayP3(lumaTexture.sample(lumaSampler, luv0).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset, params);
+                    float3 lin1 = ycbcrToLinearDisplayP3(lumaTexture.sample(lumaSampler, luv1).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv1).rg - chromaOffset, params);
+                    float3 lin2 = ycbcrToLinearDisplayP3(lumaTexture.sample(lumaSampler, luv2).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv2).rg - chromaOffset, params);
+                    float3 lin3 = ycbcrToLinearDisplayP3(lumaTexture.sample(lumaSampler, luv3).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv3).rg - chromaOffset, params);
+                    return float4(linearToPQ(0.25 * (lin0 + lin1 + lin2 + lin3)), 1.0);
+                }
+                float y = 0.25 * (
+                    lumaTexture.sample(lumaSampler, luv0).r +
+                    lumaTexture.sample(lumaSampler, luv1).r +
+                    lumaTexture.sample(lumaSampler, luv2).r +
+                    lumaTexture.sample(lumaSampler, luv3).r
+                ) - params.col0.w;
+                float2 cbcr = 0.25 * (
+                    chromaTexture.sample(chromaSampler, cuv0).rg +
+                    chromaTexture.sample(chromaSampler, cuv1).rg +
+                    chromaTexture.sample(chromaSampler, cuv2).rg +
+                    chromaTexture.sample(chromaSampler, cuv3).rg
+                ) - chromaOffset;
+                float3 rgb = saturate(params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y);
+                return float4(rgb, 1.0);
+            }
             float y = lumaTexture.sample(lumaSampler, in.textureCoordinate).r - params.col0.w;
             float2 cbcr = chromaTexture.sample(chromaSampler, in.textureCoordinate).rg - float2(params.col1.w, params.col2.w);
-            float3 rgb = params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y;
-            if (params.flags.x == 1u) {
-                float3 linear2020 = pqToLinear(saturate(rgb));
-                float3x3 bt2020ToDisplayP3 = float3x3(
-                    float3(1.34357825, -0.06529745, 0.00282179),
-                    float3(-0.28217967, 1.07578792, -0.01959849),
-                    float3(-0.06139858, -0.01049046, 1.01677671));
-                rgb = linearToPQ(max(bt2020ToDisplayP3 * linear2020, 0.0));
-            } else if (params.flags.x == 2u) {
-                float3 linear2020 = hlgToLinear10000(rgb, float3(0.2627, 0.6780, 0.0593));
-                float3x3 bt2020ToDisplayP3 = float3x3(
-                    float3(1.34357825, -0.06529745, 0.00282179),
-                    float3(-0.28217967, 1.07578792, -0.01959849),
-                    float3(-0.06139858, -0.01049046, 1.01677671));
-                rgb = linearToPQ(max(bt2020ToDisplayP3 * linear2020, 0.0));
-            } else if (params.flags.x == 3u) {
-                float3 linearP3 = hlgToLinear10000(rgb, float3(0.22897456, 0.69173852, 0.07928691));
-                rgb = linearToPQ(max(linearP3, 0.0));
-            } else {
-                rgb = saturate(rgb);
+            if (params.flags.x != 0u) {
+                return float4(linearToPQ(ycbcrToLinearDisplayP3(y, cbcr, params)), 1.0);
             }
+            float3 rgb = saturate(params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y);
             return float4(rgb, 1.0);
         }
 
@@ -213,7 +285,31 @@ final class ScreenRenderer {
         let isSubsampledChroma: Bool
     }
 
+    private struct ColorAttachments {
+        var pixelFormat: OSType = 0
+        var matrix: CFString?
+        var transfer: CFString?
+        var primaries: CFString?
+        var hasCustomColorAttachments = false
+
+        static func == (lhs: ColorAttachments, rhs: ColorAttachments) -> Bool {
+            lhs.pixelFormat == rhs.pixelFormat
+                && cfEqual(lhs.matrix, rhs.matrix)
+                && cfEqual(lhs.transfer, rhs.transfer)
+                && cfEqual(lhs.primaries, rhs.primaries)
+        }
+
+        private static func cfEqual(_ lhs: CFString?, _ rhs: CFString?) -> Bool {
+            switch (lhs, rhs) {
+            case (nil, nil): true
+            case let (a?, b?): a === b || CFEqual(a, b)
+            default: false
+            }
+        }
+    }
+
     private static let textureCacheFlushInterval = 60
+    private static let maxCachedCursorTextures = 16
     private static let fullTexture = SIMD4<Float>(0, 0, 1, 1)
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let displayP3PQ = CGColorSpace(name: CGColorSpace.displayP3_PQ)
@@ -224,6 +320,9 @@ final class ScreenRenderer {
     private var isHDR = false
     private var colorSpaceName: CFString?
     private var colorSpaceBuffer: CVPixelBuffer?
+    private var cachedLayerColorAttachments: ColorAttachments?
+    private var cachedYCbCrAttachments: ColorAttachments?
+    private var cachedYCbCrUniforms: YCbCrUniforms?
     private var didConfigureColorSpace = false
     private let linearSampler: MTLSamplerState
     private let nearestSampler: MTLSamplerState
@@ -360,11 +459,21 @@ final class ScreenRenderer {
         }
         guard let commandBuffer = commandQueue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return false }
         let attachment = renderPass.colorAttachments[0]!
+        let coversDrawable =
+            screenTexture != nil
+            && frame.imageRect.minX <= 0
+            && frame.imageRect.minY <= 0
+            && frame.imageRect.maxX >= frame.viewSize.width
+            && frame.imageRect.maxY >= frame.viewSize.height
+        attachment.loadAction = coversDrawable ? .dontCare : .clear
         attachment.texture = drawable.texture
         let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPass)
         attachment.texture = nil
         guard let encoder = renderEncoder else { return false }
         let sampler = self.sampler(pixelsPerTexel: frame.pixelsPerImagePixel)
+        var boundScreenMode = 0 // 0 = none, 1 = RGB, 2 = YCbCr
+        var boundYCbCr: YCbCrUniforms?
+        var boundChromaSubsampled: Bool?
         func setQuad(_ rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
             var quad = QuadUniforms(rect: ndc(rect, in: frame.viewSize), textureRect: textureRect)
             encoder.setVertexBytes(&quad, length: MemoryLayout<QuadUniforms>.size, index: 0)
@@ -372,16 +481,30 @@ final class ScreenRenderer {
         func drawImage(_ image: ImageTexture, rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
             setQuad(rect, textureRect: textureRect)
             if let chromaTexture = image.chromaTexture, var ycbcr = image.ycbcr {
-                encoder.setRenderPipelineState(pipelines.screenYCbCr)
+                if boundScreenMode != 2 {
+                    encoder.setRenderPipelineState(pipelines.screenYCbCr)
+                    encoder.setFragmentSamplerState(sampler, index: 0)
+                    boundScreenMode = 2
+                    boundChromaSubsampled = nil
+                    boundYCbCr = nil
+                }
+                if boundChromaSubsampled != image.isSubsampledChroma {
+                    encoder.setFragmentSamplerState(image.isSubsampledChroma ? linearSampler : sampler, index: 1)
+                    boundChromaSubsampled = image.isSubsampledChroma
+                }
+                if boundYCbCr != ycbcr {
+                    encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.size, index: 0)
+                    boundYCbCr = ycbcr
+                }
                 encoder.setFragmentTexture(image.lumaTexture, index: 0)
                 encoder.setFragmentTexture(chromaTexture, index: 1)
-                encoder.setFragmentSamplerState(sampler, index: 0)
-                encoder.setFragmentSamplerState(image.isSubsampledChroma ? linearSampler : sampler, index: 1)
-                encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.size, index: 0)
             } else {
-                encoder.setRenderPipelineState(pipelines.screen)
+                if boundScreenMode != 1 {
+                    encoder.setRenderPipelineState(pipelines.screen)
+                    encoder.setFragmentSamplerState(sampler, index: 0)
+                    boundScreenMode = 1
+                }
                 encoder.setFragmentTexture(image.lumaTexture, index: 0)
-                encoder.setFragmentSamplerState(sampler, index: 0)
             }
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
@@ -405,6 +528,7 @@ final class ScreenRenderer {
                 }
             }
             guard drawsCursor, let drawnCursor else { return }
+            boundScreenMode = 0
             setQuad(drawnCursor.rect.offsetBy(dx: dx, dy: dy))
             encoder.setFragmentTexture(drawnCursor.texture, index: 0)
             encoder.setFragmentSamplerState(drawnCursor.sampler, index: 0)
@@ -441,6 +565,7 @@ final class ScreenRenderer {
                     x: Int((loupe.frame.minX * pixelsPerPoint).rounded()), y: Int((loupe.frame.minY * pixelsPerPoint).rounded()),
                     width: Int((loupe.frame.width * pixelsPerPoint).rounded()), height: Int((loupe.frame.height * pixelsPerPoint).rounded())))
             setQuad(loupe.frame)
+            boundScreenMode = 0
             encoder.setRenderPipelineState(pipelines.black)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             drawContent(dx: loupe.frame.minX - loupe.source.minX, dy: loupe.frame.minY - loupe.source.minY, drawsCursor: true)
@@ -497,22 +622,43 @@ final class ScreenRenderer {
         return unsafeDowncast(value, to: CFString.self)
     }
 
-    private static func isHDRPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> Bool {
-        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_64RGBAHalf {
+    private static func readColorAttachments(_ pixelBuffer: CVPixelBuffer) -> ColorAttachments {
+        let hasCustom = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferICCProfileKey, nil) != nil
+            || CVBufferCopyAttachment(pixelBuffer, kCVImageBufferGammaLevelKey, nil) != nil
+        return ColorAttachments(
+            pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer),
+            matrix: copyAttachmentString(pixelBuffer, key: kCVImageBufferYCbCrMatrixKey),
+            transfer: copyAttachmentString(pixelBuffer, key: kCVImageBufferTransferFunctionKey),
+            primaries: copyAttachmentString(pixelBuffer, key: kCVImageBufferColorPrimariesKey),
+            hasCustomColorAttachments: hasCustom
+        )
+    }
+
+    private static func isHDR(_ attachments: ColorAttachments) -> Bool {
+        if attachments.pixelFormat == kCVPixelFormatType_64RGBAHalf {
             return true
         }
-        guard let transfer = copyAttachmentString(pixelBuffer, key: kCVImageBufferTransferFunctionKey) else {
-            return false
-        }
+        guard let transfer = attachments.transfer else { return false }
         return CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
             || CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
     }
 
     private func configure(_ layer: CAMetalLayer, for pixelBuffer: CVPixelBuffer?) {
         guard !didConfigureColorSpace || colorSpaceBuffer !== pixelBuffer else { return }
+        let attachedColorSpace = pixelBuffer.flatMap { CVImageBufferGetColorSpace($0)?.takeUnretainedValue() }
+        let attachments = pixelBuffer.map(Self.readColorAttachments)
+        if didConfigureColorSpace, attachedColorSpace == nil,
+            let attachments, !attachments.hasCustomColorAttachments,
+            let cached = cachedLayerColorAttachments, !cached.hasCustomColorAttachments,
+            cached == attachments
+        {
+            colorSpaceBuffer = pixelBuffer
+            return
+        }
         didConfigureColorSpace = true
         colorSpaceBuffer = pixelBuffer
-        let hdr = pixelBuffer.map(Self.isHDRPixelBuffer) ?? false
+        cachedLayerColorAttachments = (attachedColorSpace == nil && attachments?.hasCustomColorAttachments == false) ? attachments : nil
+        let hdr = attachments.map(Self.isHDR) ?? false
         if hdr != isHDR {
             isHDR = hdr
             layer.pixelFormat = hdr ? .rgba16Float : .bgra8Unorm
@@ -524,10 +670,10 @@ final class ScreenRenderer {
         let colorSpace: CGColorSpace?
         if hdr {
             colorSpace = Self.displayP3PQ
-        } else if let pixelBuffer, let attached = CVImageBufferGetColorSpace(pixelBuffer)?.takeUnretainedValue() {
-            colorSpace = attached
-        } else if let pixelBuffer, let attachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate),
-            let derived = CVImageBufferCreateColorSpaceFromAttachments(attachments)?.takeRetainedValue()
+        } else if let attachedColorSpace {
+            colorSpace = attachedColorSpace
+        } else if let pixelBuffer, let rawAttachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate),
+            let derived = CVImageBufferCreateColorSpaceFromAttachments(rawAttachments)?.takeRetainedValue()
         {
             colorSpace = derived
         } else {
@@ -619,7 +765,7 @@ final class ScreenRenderer {
         }
     }
 
-    private static func makeYCbCrUniforms(for pixelBuffer: CVPixelBuffer, format: BiPlanarFormat) -> YCbCrUniforms {
+    private static func makeYCbCrUniforms(for attachments: ColorAttachments, format: BiPlanarFormat) -> YCbCrUniforms {
         let yOffset: Float
         let yScale: Float
         let cOffset: Float
@@ -652,7 +798,7 @@ final class ScreenRenderer {
         let gCb: Float
         let gCr: Float
         let bCb: Float
-        if let matrix = copyAttachmentString(pixelBuffer, key: kCVImageBufferYCbCrMatrixKey) {
+        if let matrix = attachments.matrix {
             if CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020) {
                 rCr = 1.4746
                 gCb = -0.16455313
@@ -683,9 +829,8 @@ final class ScreenRenderer {
         }
 
         var transferMode: UInt32 = 0
-        if let transfer = copyAttachmentString(pixelBuffer, key: kCVImageBufferTransferFunctionKey) {
-            let primaries = copyAttachmentString(pixelBuffer, key: kCVImageBufferColorPrimariesKey)
-            let isBT2020 = primaries.map { CFEqual($0, kCVImageBufferColorPrimaries_ITU_R_2020) } ?? false
+        if let transfer = attachments.transfer {
+            let isBT2020 = attachments.primaries.map { CFEqual($0, kCVImageBufferColorPrimaries_ITU_R_2020) } ?? false
             if CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) {
                 transferMode = isBT2020 ? 1 : 0
             } else if CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG) {
@@ -732,7 +877,15 @@ final class ScreenRenderer {
                 nil, textureCache, pixelBuffer, nil, format.chromaFormat, chromaWidth, chromaHeight, 1, &chromaRef
             )
             guard chromaStatus == kCVReturnSuccess, let chromaRef, let chromaTexture = CVMetalTextureGetTexture(chromaRef) else { return nil }
-            let uniforms = Self.makeYCbCrUniforms(for: pixelBuffer, format: format)
+            let attachments = Self.readColorAttachments(pixelBuffer)
+            let uniforms: YCbCrUniforms
+            if let cachedAttachments = cachedYCbCrAttachments, cachedAttachments == attachments, let cached = cachedYCbCrUniforms {
+                uniforms = cached
+            } else {
+                uniforms = Self.makeYCbCrUniforms(for: attachments, format: format)
+                cachedYCbCrAttachments = attachments
+                cachedYCbCrUniforms = uniforms
+            }
             return ImageTexture(
                 buffer: pixelBuffer,
                 lumaReference: lumaRef,
@@ -767,8 +920,13 @@ final class ScreenRenderer {
     }
 
     private func texture(for image: CGImage, mipmapped: Bool) -> MTLTexture? {
-        if let cached = cursorTextures.first(where: { $0.image === image && (!mipmapped || $0.texture.mipmapLevelCount > 1) }) {
-            return cached.texture
+        if let index = cursorTextures.firstIndex(where: { $0.image === image && (!mipmapped || $0.texture.mipmapLevelCount > 1) }) {
+            let entry = cursorTextures[index]
+            if index != cursorTextures.count - 1 {
+                cursorTextures.remove(at: index)
+                cursorTextures.append(entry)
+            }
+            return entry.texture
         }
         let width = image.width
         let height = image.height
@@ -796,7 +954,7 @@ final class ScreenRenderer {
             blit.endEncoding()
             commandBuffer.commit()
         }
-        if cursorTextures.count == 2 { cursorTextures.removeFirst() }
+        if cursorTextures.count >= Self.maxCachedCursorTextures { cursorTextures.removeFirst() }
         cursorTextures.append((image, texture))
         return texture
     }
