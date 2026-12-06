@@ -32,6 +32,8 @@ final class AppLaunch {
     init() {
         Task.detached(priority: .userInitiated) { _ = DecoderCapabilities.current }
         _ = AppDatabase.shared
+        Diagnostics.shared.isEnabled = AppSettings.shared.collectDiagnostics
+        DiagnosticsServer.shared.syncWithSettings()
         nearby = Demo.current?.nearby ?? NearbyBrowser()
         availabilityMonitor = AvailabilityMonitor(nearby: nearby)
         #if (DEBUG || DEMO) && os(iOS)

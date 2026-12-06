@@ -16,6 +16,36 @@ nonisolated enum StandardCursor: Equatable, Sendable {
     case zoomOut
     case resize(ResizeDirections)
 
+    var isTextInput: Bool {
+        self == .iBeam || self == .verticalIBeam
+    }
+
+    var isNonTextPointer: Bool {
+        switch self {
+        case .arrow, .pointingHand, .openHand, .closedHand: true
+        default: false
+        }
+    }
+
+    var diagnosticName: String {
+        switch self {
+        case .arrow: "arrow"
+        case .contextualMenu: "contextualMenu"
+        case .pointingHand: "pointingHand"
+        case .openHand: "openHand"
+        case .closedHand: "closedHand"
+        case .dragLink: "dragLink"
+        case .dragCopy: "dragCopy"
+        case .operationNotAllowed: "operationNotAllowed"
+        case .iBeam: "iBeam"
+        case .verticalIBeam: "verticalIBeam"
+        case .crosshair: "crosshair"
+        case .zoomIn: "zoomIn"
+        case .zoomOut: "zoomOut"
+        case .resize: "resize"
+        }
+    }
+
     nonisolated struct ResizeDirections: OptionSet, Hashable, Sendable {
         let rawValue: UInt8
 
@@ -178,6 +208,9 @@ nonisolated enum StandardCursor: Equatable, Sendable {
             let middle = (breadth - 1) / 2
             let endDepth = max(1, length / 8)
             let shaftInset = length / 4
+            // Allow anti-aliased white outlines on Retina / Electron / Chrome / Terminal I-beams
+            // (shaft up to 3/5 of serif breadth) while keeping the shaft centered and narrower than serifs.
+            let maxShaftSpan = max((breadth + 1) / 2, (breadth * 3) / 5)
             // Both ends must reach both sides early. Pointed resize arrows flare farther in.
             var firstSerif = false
             var lastSerif = false
@@ -198,7 +231,9 @@ nonisolated enum StandardCursor: Equatable, Sendable {
                 let span = right - left + 1
                 if (i == 0 || i == length - 1), hasCenter, span < (breadth + 1) / 2 { return nil }
                 if inShaft {
-                    guard hasCenter, span <= (breadth + 1) / 2 else { return nil }
+                    guard hasCenter, span <= maxShaftSpan,
+                        abs((left + right) - (breadth - 1)) <= max(2, breadth / 3)
+                    else { return nil }
                 } else if left <= breadth / 4, right >= breadth - 1 - breadth / 4 {
                     if nearStart { firstSerif = true }
                     if nearEnd { lastSerif = true }

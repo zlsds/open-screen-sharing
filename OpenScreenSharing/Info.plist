@@ -41,6 +41,8 @@
 	</array>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Authenticate with Face ID to unlock your Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Open Screen Sharing discovers computers on your local network and can optionally share live diagnostic telemetry on your local network or Tailscale.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -1,11 +1,22 @@
+import Foundation
 import Perception
 import SwiftUI
-#if os(macOS)
+#if os(iOS)
+import UIKit
+#else
 import AppKit
 #endif
 
 struct SettingsView: View {
     private static let sourceCode = URL(string: "https://github.com/nekohasekai/open-screen-sharing")!
+
+    private let settings = AppSettings.shared
+    private let themes = CursorThemeStore.shared
+    private let diagnosticsServer = DiagnosticsServer.shared
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var clipboardSetting: ClipboardAccess.Setting? = ClipboardAccess.shared.setting
+    #endif
 
     private var offersPictureSettings: Bool {
         #if os(iOS)
@@ -15,15 +26,27 @@ struct SettingsView: View {
         #endif
     }
 
+    private static var clipboardSymbol: String {
+        if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
+    }
+
+    private static var debugOverlaySymbol: String {
+        if #available(iOS 17, *) { "gauge.with.dots.needle.67percent" } else { "gauge" }
+    }
+
+    private static var appVersionText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if let build, !build.isEmpty, build != version {
+            return "\(version) (\(build))"
+        }
+        return version
+    }
+
     var body: some View {
         WithPerceptionTracking {
             Form {
-                Section {
-                    NavigationLink {
-                        AppSettingsView()
-                    } label: {
-                        Label("App", systemImage: "app")
-                    }
+                Section("Display & Input") {
                     if offersPictureSettings {
                         NavigationLink {
                             PictureSettingsView()
@@ -44,14 +67,79 @@ struct SettingsView: View {
                     NavigationLink {
                         ControlSettingsView()
                     } label: {
-                        Label("Control", systemImage: "slider.horizontal.3")
+                        LabeledContentCompat {
+                            cursorStyleSummary
+                        } label: {
+                            Label("Control & Cursor", systemImage: "slider.horizontal.3")
+                        }
                     }
                 }
+
+                #if os(iOS)
+                Section {
+                    if BiometricUnlock.canAuthenticate {
+                        biometricUnlockRow
+                    }
+                    LabeledContentCompat {
+                        clipboardStatusText
+                    } label: {
+                        Label("Clipboard Sync", systemImage: Self.clipboardSymbol)
+                    }
+                    Button {
+                        ClipboardAccess.shared.resetAskState()
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
+                    }
+                } header: {
+                    Text("Unlock & Clipboard")
+                } footer: {
+                    Text("Set Paste from Other Apps to Allow for seamless clipboard sync.")
+                }
+                #else
+                if BiometricUnlock.canAuthenticate {
+                    Section("Unlock") {
+                        biometricUnlockRow
+                    }
+                }
+                #endif
+
+                Section("Diagnostics & Debug") {
+                    NavigationLink {
+                        DiagnosticsView()
+                    } label: {
+                        LabeledContentCompat {
+                            diagnosticsStatusBadge
+                        } label: {
+                            Label("Diagnostics & Logs", systemImage: "waveform.path.ecg")
+                        }
+                    }
+                    Toggle(isOn: Binding(get: { settings.showsDebugInfo }, set: { settings.showsDebugInfo = $0 })) {
+                        Label("Show Performance Overlay", systemImage: Self.debugOverlaySymbol)
+                    }
+                }
+
+                Section("General") {
+                    NavigationLink {
+                        AppSettingsView()
+                    } label: {
+                        Label("App Settings", systemImage: "gearshape")
+                    }
+                }
+
                 Section("About") {
                     Link(destination: Self.sourceCode) {
                         Label("Source Code", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
                     .formRowButtonStyleCompat()
+                    LabeledContentCompat {
+                        Text(verbatim: Self.appVersionText)
+                            .monospacedDigit()
+                    } label: {
+                        Label("Version", systemImage: "info.circle")
+                    }
                 }
             }
             #if os(macOS)
@@ -59,7 +147,159 @@ struct SettingsView: View {
             .unboundedFormWidth()
             #endif
             .navigationTitle("Settings")
+            #if os(iOS)
+            .onAppear {
+                clipboardSetting = ClipboardAccess.shared.setting
+            }
+            .onChangeCompat(of: scenePhase) { phase in
+                if phase == .active {
+                    clipboardSetting = ClipboardAccess.shared.setting
+                }
+            }
+            #endif
         }
+    }
+
+    @ViewBuilder
+    private var cursorStyleSummary: some View {
+        switch settings.cursorStyle {
+        case .system: Text(CursorStyleView.systemStyleName)
+        case .remote: Text("Remote Style")
+        case .theme(let id): Text(verbatim: themes.theme(id: id)?.name ?? "")
+        }
+    }
+
+    private var biometricUnlockRow: some View {
+        let biometry = BiometricUnlock.biometryKind
+        return NavigationLink {
+            BiometricUnlockSettingsView()
+        } label: {
+            LabeledContentCompat {
+                if !settings.biometricUnlock {
+                    Text("Off")
+                } else if settings.biometricAutoUnlock {
+                    Text("Auto")
+                } else {
+                    Text("On")
+                }
+            } label: {
+                Label(String(localized: biometry.settingTitle), systemImage: biometry.systemImage)
+            }
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var clipboardStatusText: some View {
+        switch clipboardSetting {
+        case .allow:
+            Text("Allowed")
+                .foregroundStyle(.green)
+        case .ask:
+            Text("Ask")
+                .foregroundStyle(.orange)
+        case nil:
+            Text("System Default")
+        }
+    }
+    #endif
+
+    @ViewBuilder
+    private var diagnosticsStatusBadge: some View {
+        if diagnosticsServer.isRunning {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(.green)
+                    .frame(width: 8, height: 8)
+                Text("Live")
+                    .foregroundStyle(.green)
+            }
+        } else if settings.collectDiagnostics {
+            Text("On")
+        } else {
+            Text("Off")
+        }
+    }
+}
+
+private struct BiometricUnlockSettingsView: View {
+    private let settings = AppSettings.shared
+    @State private var savedPasswordCount = BiometricUnlock.savedUnlockPasswordCount()
+    @State private var alert: AlertState?
+
+    var body: some View {
+        WithPerceptionTracking {
+            let biometry = BiometricUnlock.biometryKind
+            Form {
+                Section {
+                    Toggle(isOn: Binding(get: { settings.biometricUnlock }, set: { settings.biometricUnlock = $0 })) {
+                        Label(String(localized: biometry.settingTitle), systemImage: biometry.systemImage)
+                    }
+                    if settings.biometricUnlock {
+                        Toggle(isOn: Binding(get: { settings.biometricAutoUnlock }, set: { settings.biometricAutoUnlock = $0 })) {
+                            Label("Auto-Unlock on Connect", systemImage: "lock.open")
+                        }
+                    }
+                } footer: {
+                    if settings.biometricUnlock {
+                        Text("Automatically unlocks your Mac when connecting to the lock screen, with a one-tap unlock banner as fallback.")
+                    } else {
+                        Text("Shows an unlock prompt on the Mac lock screen.")
+                    }
+                }
+
+                Section {
+                    LabeledContentCompat {
+                        Text("\(savedPasswordCount)")
+                            .monospacedDigit()
+                    } label: {
+                        Label("Saved Unlock Passwords", systemImage: "key")
+                    }
+                    if savedPasswordCount > 0 {
+                        Button(role: .destructive) {
+                            confirmClearPasswords()
+                        } label: {
+                            Label {
+                                Text("Clear Saved Unlock Passwords")
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .formRowButtonStyleCompat()
+                    }
+                } header: {
+                    Text("Saved Passwords")
+                } footer: {
+                    Text("Unlock passwords are stored in the device Keychain and are never logged or exported.")
+                }
+            }
+            #if os(macOS)
+            .formStyle(.grouped)
+            .unboundedFormWidth()
+            #else
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .navigationTitle(String(localized: biometry.settingTitle))
+            .alert($alert)
+            .onAppear {
+                savedPasswordCount = BiometricUnlock.savedUnlockPasswordCount()
+            }
+        }
+    }
+
+    private func confirmClearPasswords() {
+        alert = AlertState(
+            title: String(localized: "Clear Saved Unlock Passwords?"),
+            message: String(localized: "Removes unlock passwords saved separately in Keychain. Saved computer login passwords can still be managed in each computer’s settings."),
+            actions: [
+                AlertState.Action(label: String(localized: "Cancel"), role: .cancel) {},
+                AlertState.Action(label: String(localized: "Clear"), role: .destructive) {
+                    BiometricUnlock.deleteAllSavedUnlockPasswords()
+                    savedPasswordCount = BiometricUnlock.savedUnlockPasswordCount()
+                },
+            ]
+        )
     }
 }
 
@@ -93,30 +333,29 @@ private struct ControlSettingsView: View {
                     Toggle(isOn: Binding(get: { settings.autoShowKeyboard }, set: { settings.autoShowKeyboard = $0 })) {
                         Label("Auto-Show Keyboard", systemImage: "keyboard")
                     }
+                    if settings.autoShowKeyboard {
+                        Toggle(isOn: Binding(get: { settings.autoHideKeyboard }, set: { settings.autoHideKeyboard = $0 })) {
+                            Label("Auto-Hide Keyboard", systemImage: "keyboard.chevron.compact.down")
+                        }
+                    }
                 } header: {
                     Text("Behavior")
                 } footer: {
-                    Text("Automatically opens the on-screen keyboard when tapping a text field.")
-                }
-                #endif
-                if BiometricUnlock.canAuthenticate {
-                    let biometry = BiometricUnlock.biometryKind
-                    Section {
-                        Toggle(isOn: Binding(get: { settings.biometricUnlock }, set: { settings.biometricUnlock = $0 })) {
-                            Label(String(localized: biometry.settingTitle), systemImage: biometry.systemImage)
-                        }
-                    } header: {
-                        Text("Unlock")
-                    } footer: {
-                        Text("Shows an unlock prompt on the Mac lock screen.")
+                    if settings.autoShowKeyboard {
+                        Text("Automatically opens the on-screen keyboard when tapping a text field, and hides it when tapping outside.")
+                    } else {
+                        Text("Automatically opens the on-screen keyboard when tapping a text field.")
                     }
                 }
+                #endif
             }
             #if os(macOS)
             .formStyle(.grouped)
             .unboundedFormWidth()
+            #else
+            .navigationBarTitleDisplayMode(.inline)
             #endif
-            .navigationTitle("Control")
+            .navigationTitle("Control & Cursor")
         }
     }
 }
@@ -174,6 +413,8 @@ private struct PictureSettingsView: View {
             #if os(macOS)
             .formStyle(.grouped)
             .unboundedFormWidth()
+            #else
+            .navigationBarTitleDisplayMode(.inline)
             #endif
             .navigationTitle("Picture")
         }
@@ -261,7 +502,7 @@ private struct AppSettingsView: View {
         #else
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .navigationTitle("App")
+        .navigationTitle("App Settings")
         .alert($alert)
         #if os(iOS)
         .fullScreenCover(isPresented: Binding(get: { !replayedTutorials.isEmpty }, set: { if !$0 { replayedTutorials = [] } })) {

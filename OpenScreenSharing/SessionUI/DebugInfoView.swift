@@ -107,14 +107,11 @@ struct DebugInfoView: View {
             .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
             .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .combine)
-            .task {
-                let monitor = controller.debugInfo
-                monitor.start()
-                while !Task.isCancelled {
-                    controller.sampleDebugInfo()
-                    try? await Task.sleep(seconds: 1)
-                }
-                monitor.stop()
+            .onAppear {
+                controller.setDebugOverlayVisible(true)
+            }
+            .onDisappear {
+                controller.setDebugOverlayVisible(false)
             }
         }
     }

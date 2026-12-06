@@ -47,6 +47,8 @@ final class DebugInfoMonitor {
     private(set) var stutters = 0
 
     nonisolated let isRunning = ManagedAtomic<Bool>(false)
+    @PerceptionIgnored var sessionID: String
+    @PerceptionIgnored var sessionTitle: String
     @PerceptionIgnored private var run = 0
     @PerceptionIgnored private var startedAt: CFTimeInterval = 0
     @PerceptionIgnored private var lastPicture: Int?
@@ -76,6 +78,19 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var previous: SessionStatistics?
 
     var presentationRun: Int? { isRunning.load(ordering: .relaxed) ? run : nil }
+
+    init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
+        self.sessionID = sessionID
+        self.sessionTitle = sessionTitle
+    }
+
+    func configureDiagnostics(sessionID: String, title: String) {
+        if self.sessionID != sessionID {
+            Diagnostics.removeSessionMetrics(sessionID: self.sessionID)
+        }
+        self.sessionID = sessionID
+        self.sessionTitle = title
+    }
 
     func start() {
         run &+= 1
@@ -141,6 +156,7 @@ final class DebugInfoMonitor {
         lateness = nil
         hitches = 0
         previous = nil
+        Diagnostics.removeSessionMetrics(sessionID: sessionID)
     }
 
     func pictureReady(_ picture: Int, arrival: CFTimeInterval, capture: CFTimeInterval?, composed: CFTimeInterval?) {
@@ -277,11 +293,18 @@ final class DebugInfoMonitor {
             lossy: statistics.packets != nil,
             loss: loss
         )
+        var figuresUpdated = false
         if figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
             figures = nextFigures
             lastFiguresPublish = now
+            figuresUpdated = true
         }
-        guard measured, timelineRing.count == Self.spans else { return }
+        guard measured, timelineRing.count == Self.spans else {
+            if figuresUpdated {
+                publishDiagnosticsMetrics(nextFigures)
+            }
+            return
+        }
 
         var spanAdded = false
         let currentIndex: Int
@@ -332,6 +355,29 @@ final class DebugInfoMonitor {
             timelineDirty = false
             lastTimelinePublish = now
         }
+        if figuresUpdated {
+            publishDiagnosticsMetrics(nextFigures)
+        }
+    }
+
+    private func publishDiagnosticsMetrics(_ figures: Figures) {
+        guard Diagnostics.shared.isEnabled else { return }
+        Diagnostics.updateSessionMetrics(
+            DiagnosticSessionMetrics(
+                sessionID: sessionID,
+                title: sessionTitle,
+                updatedAt: Date(),
+                readyFPS: figures.readyPerSecond,
+                shownFPS: figures.shownPerSecond,
+                bitsPerSecond: figures.bitsPerSecond,
+                encoding: figures.encoding,
+                networkMs: figures.networkMilliseconds,
+                remoteMs: figures.remoteMilliseconds,
+                deviceMs: figures.deviceMilliseconds,
+                loss: figures.loss,
+                stutters: runningStutters
+            )
+        )
     }
 
     private func publishTimeline() {

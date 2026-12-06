@@ -258,7 +258,7 @@ struct SessionCommandView: View {
             Menu { QuickInputItems(controller: controller) } label: { label }
         case .unlockWithBiometrics:
             Button {
-                controller.unlockMacWithBiometrics()
+                controller.unlockMacWithBiometrics(fromMenu: style == .menuItem)
             } label: { label }
         case .clipboard:
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }

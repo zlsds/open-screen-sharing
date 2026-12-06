@@ -43,6 +43,21 @@ nonisolated enum BiometryKind: Equatable, Sendable {
         case .none: "Biometric Unlock"
         }
     }
+
+    var diagnosticName: String {
+        switch self {
+        case .faceID: "faceID"
+        case .touchID: "touchID"
+        case .opticID: "opticID"
+        case .none: "none"
+        }
+    }
+}
+
+nonisolated enum BiometricAuthResult: Equatable, Sendable {
+    case success
+    case cancelled
+    case failed(code: Int, message: String)
 }
 
 nonisolated enum BiometricUnlock {
@@ -54,6 +69,7 @@ nonisolated enum BiometricUnlock {
     private struct CapabilityCache: Sendable {
         var canAuthenticate: Bool
         var biometryKind: BiometryKind
+        var probedAt: TimeInterval
     }
 
     private static let cachedCapabilities = LockedState<CapabilityCache?>(initialState: nil)
@@ -64,8 +80,13 @@ nonisolated enum BiometricUnlock {
     }
 
     private static func currentCapabilities() -> CapabilityCache {
+        let now = ProcessInfo.processInfo.systemUptime
         if let cached = cachedCapabilities.withLock({ $0 }) {
-            return cached
+            // Never permanently stick on `.none` or `!canAuthenticate` (e.g. pre-permission or early launch);
+            // re-probe after a brief 1s throttle window so SwiftUI layout stays cheap.
+            if (cached.canAuthenticate && cached.biometryKind != .none) || now - cached.probedAt < 1.0 {
+                return cached
+            }
         }
         let capabilities = probeCapabilities()
         cachedCapabilities.withLock { $0 = capabilities }
@@ -79,8 +100,10 @@ nonisolated enum BiometricUnlock {
 
         var bioError: NSError?
         let canBiometrics = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &bioError)
+        let bioCode = (bioError as? LAError)?.code
+        let biometricsUnavailable = bioCode == .biometryNotEnrolled || bioCode == .passcodeNotSet
         let kind: BiometryKind
-        if canBiometrics || (bioError as? LAError)?.code == .biometryLockout {
+        if canBiometrics || (!biometricsUnavailable && context.biometryType != .none) {
             switch context.biometryType {
             case .faceID:
                 kind = .faceID
@@ -96,7 +119,7 @@ nonisolated enum BiometricUnlock {
         } else {
             kind = .none
         }
-        return CapabilityCache(canAuthenticate: canAuth, biometryKind: kind)
+        return CapabilityCache(canAuthenticate: canAuth, biometryKind: kind, probedAt: ProcessInfo.processInfo.systemUptime)
     }
 
     static var canAuthenticate: Bool {
@@ -107,17 +130,142 @@ nonisolated enum BiometricUnlock {
         currentCapabilities().biometryKind
     }
 
-    static func authenticate(reason: String) async -> Bool {
-        let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            return false
+    private static func recordDiagnostic(event: String, fields: [String: String]) {
+        Diagnostics.record(category: "biometric", event: event, fields: fields)
+    }
+
+    static func authenticate(reason: String, delayBeforePrompt: TimeInterval = 0) async -> BiometricAuthResult {
+        if delayBeforePrompt > 0 {
+            try? await Task.sleep(seconds: delayBeforePrompt)
+            if Task.isCancelled {
+                return .cancelled
+            }
         }
-        do {
-            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-        } catch {
-            return false
+        refreshCapabilities()
+        let kindName = biometryKind.diagnosticName
+        recordDiagnostic(
+            event: "auth_start",
+            fields: [
+                "biometry": kindName,
+                "delayMs": "\(Int((delayBeforePrompt * 1000).rounded()))",
+            ]
+        )
+
+        for attempt in 0...1 {
+            let retried = attempt > 0
+            if retried {
+                try? await Task.sleep(seconds: 0.25)
+                if Task.isCancelled {
+                    recordDiagnostic(
+                        event: "auth_cancelled",
+                        fields: ["biometry": kindName, "retried": "true", "reason": "task_cancelled"]
+                    )
+                    return .cancelled
+                }
+            }
+
+            let context = LAContext()
+            var error: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+                let code = error?.code ?? LAError.Code.biometryNotAvailable.rawValue
+                let message = error?.localizedDescription ?? String(localized: "Biometric authentication is unavailable.")
+                recordDiagnostic(
+                    event: "auth_failed",
+                    fields: [
+                        "biometry": kindName,
+                        "code": "\(code)",
+                        "stage": "can_evaluate",
+                        "retried": retried ? "true" : "false",
+                    ]
+                )
+                return .failed(code: code, message: message)
+            }
+
+            do {
+                let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+                if ok {
+                    recordDiagnostic(
+                        event: "auth_success",
+                        fields: ["biometry": kindName, "retried": retried ? "true" : "false"]
+                    )
+                    return .success
+                }
+                recordDiagnostic(
+                    event: "auth_failed",
+                    fields: [
+                        "biometry": kindName,
+                        "code": "\(LAError.Code.authenticationFailed.rawValue)",
+                        "stage": "evaluate_false",
+                        "retried": retried ? "true" : "false",
+                    ]
+                )
+                return .failed(
+                    code: LAError.Code.authenticationFailed.rawValue,
+                    message: String(localized: "Authentication failed.")
+                )
+            } catch let laError as LAError {
+                switch laError.code {
+                case .systemCancel, .appCancel:
+                    if !retried {
+                        recordDiagnostic(
+                            event: "auth_retry",
+                            fields: ["biometry": kindName, "code": "\(laError.errorCode)"]
+                        )
+                        continue
+                    }
+                    recordDiagnostic(
+                        event: "auth_failed",
+                        fields: ["biometry": kindName, "code": "\(laError.errorCode)", "retried": "true"]
+                    )
+                    return .failed(code: laError.errorCode, message: laError.localizedDescription)
+                case .userCancel, .userFallback:
+                    recordDiagnostic(
+                        event: "auth_cancelled",
+                        fields: [
+                            "biometry": kindName,
+                            "code": "\(laError.errorCode)",
+                            "retried": retried ? "true" : "false",
+                        ]
+                    )
+                    return .cancelled
+                default:
+                    recordDiagnostic(
+                        event: "auth_failed",
+                        fields: [
+                            "biometry": kindName,
+                            "code": "\(laError.errorCode)",
+                            "retried": retried ? "true" : "false",
+                        ]
+                    )
+                    return .failed(code: laError.errorCode, message: laError.localizedDescription)
+                }
+            } catch {
+                let nsError = error as NSError
+                recordDiagnostic(
+                    event: "auth_failed",
+                    fields: [
+                        "biometry": kindName,
+                        "code": "\(nsError.code)",
+                        "retried": retried ? "true" : "false",
+                    ]
+                )
+                return .failed(code: nsError.code, message: nsError.localizedDescription)
+            }
         }
+        return .cancelled
+    }
+
+    private static func serviceQuery(dataProtection: Bool) -> [CFString: Any] {
+        var query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: keychainService,
+        ]
+        #if os(macOS)
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain] = true
+        }
+        #endif
+        return query
     }
 
     private static func baseQuery(for computerID: UUID, dataProtection: Bool) -> [CFString: Any] {
@@ -213,5 +361,46 @@ nonisolated enum BiometricUnlock {
         #else
         _ = status
         #endif
+    }
+
+    static func savedUnlockPasswordCount() -> Int {
+        func count(dataProtection: Bool) -> (OSStatus, Int) {
+            var query = serviceQuery(dataProtection: dataProtection)
+            query[kSecMatchLimit] = kSecMatchLimitAll
+            query[kSecReturnAttributes] = true
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound {
+                return (errSecSuccess, 0)
+            }
+            guard status == errSecSuccess else {
+                return (status, 0)
+            }
+            if let items = result as? [[String: Any]] {
+                return (errSecSuccess, items.count)
+            }
+            return (errSecSuccess, result != nil ? 1 : 0)
+        }
+        let (status, total) = count(dataProtection: true)
+        #if os(macOS)
+        if status == errSecMissingEntitlement {
+            return count(dataProtection: false).1
+        }
+        #else
+        _ = status
+        #endif
+        return total
+    }
+
+    static func deleteAllSavedUnlockPasswords() {
+        let status = SecItemDelete(serviceQuery(dataProtection: true) as CFDictionary)
+        #if os(macOS)
+        if status == errSecMissingEntitlement || status == errSecItemNotFound {
+            SecItemDelete(serviceQuery(dataProtection: false) as CFDictionary)
+        }
+        #else
+        _ = status
+        #endif
+        recordDiagnostic(event: "clear_all_saved", fields: [:])
     }
 }

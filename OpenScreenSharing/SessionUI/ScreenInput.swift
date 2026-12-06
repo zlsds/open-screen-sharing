@@ -294,7 +294,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             nativeTouches[touch] = nil
         }
         if let completedTapLocation, nativeTouches.isEmpty {
-            controller.handleNativeTouchTap(at: completedTapLocation)
+            controller.handleNativeTouchTap(
+                at: completedTapLocation,
+                imagePoint: view.imagePoint(for: completedTapLocation)
+            )
         }
     }
 

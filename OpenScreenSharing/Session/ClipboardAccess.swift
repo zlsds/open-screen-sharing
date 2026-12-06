@@ -43,6 +43,24 @@ final class ClipboardAccess {
         store.set(Self.changeCount, for: Key.ownChangeCount)
     }
 
+    private static let suppressedSyncChangeCount = LockedState<Int?>(initialState: nil)
+
+    static func isSyncSuppressed(for changeCount: Int) -> Bool {
+        suppressedSyncChangeCount.withLock { $0 == changeCount }
+    }
+
+    func writeSensitiveLocal(_ text: String) {
+        #if os(iOS)
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
+        let count = Self.changeCount
+        Self.suppressedSyncChangeCount.withLock { $0 = count }
+        noteOwnWrite()
+    }
+
     func write(_ text: String) {
         #if os(iOS)
         UIPasteboard.general.string = text
@@ -69,7 +87,7 @@ final class ClipboardAccess {
                     converted[UTType.utf8PlainText.identifier] = text
                 }
                 return converted
-            })
+            }, options: [.localOnly: true])
         #else
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects(
