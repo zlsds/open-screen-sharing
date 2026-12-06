@@ -62,6 +62,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private struct PresentationProfile {
         var activeMaxJitter: TimeInterval
         var passiveMaxJitter: TimeInterval
+        var scrollMaxJitter: TimeInterval
         var maxFrameHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
@@ -74,33 +75,35 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            activeMaxJitter: 0.020,
-            passiveMaxJitter: 0.032,
-            maxFrameHold: 0.044,
-            maxLateSkip: 0.065,
+            activeMaxJitter: 0.025,
+            passiveMaxJitter: 0.036,
+            scrollMaxJitter: 0.044,
+            maxFrameHold: 0.056,
+            maxLateSkip: 0.085,
             maxScheduled: 8,
             jitterQuantile: 0.88,
             ringCapacity: 60,
-            attackSlewRate: 0.12,
+            attackSlewRate: 0.14,
             decaySlewRate: 0.05,
-            maxAttackStep: 0.0025,
-            maxDecayStep: 0.0010,
-            idleResetInterval: 2.0
+            maxAttackStep: 0.003,
+            maxDecayStep: 0.001,
+            idleResetInterval: 6.0
         )
 
         static let internet = PresentationProfile(
             activeMaxJitter: 0.032,
             passiveMaxJitter: 0.060,
-            maxFrameHold: 0.080,
-            maxLateSkip: 0.085,
+            scrollMaxJitter: 0.072,
+            maxFrameHold: 0.092,
+            maxLateSkip: 0.100,
             maxScheduled: 8,
             jitterQuantile: 0.90,
             ringCapacity: 90,
-            attackSlewRate: 0.12,
+            attackSlewRate: 0.14,
             decaySlewRate: 0.04,
-            maxAttackStep: 0.003,
+            maxAttackStep: 0.0035,
             maxDecayStep: 0.001,
-            idleResetInterval: 4.0
+            idleResetInterval: 6.0
         )
     }
 
@@ -169,9 +172,37 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
     private let droppedFrames = ManagedAtomic<Int>(0)
     private let lastUserInputBits = ManagedAtomic<UInt64>(0)
+    private let lastScrollActivityBits = ManagedAtomic<UInt64>(0)
+    private let scrollGlideUntilBits = ManagedAtomic<UInt64>(0)
 
     func noteUserInput() {
         lastUserInputBits.store(CACurrentMediaTime().bitPattern, ordering: .relaxed)
+        scrollGlideUntilBits.store(0, ordering: .relaxed)
+    }
+
+    func noteScrollActivity(gliding: Bool = false, glideDuration: TimeInterval = 0) {
+        let now = CACurrentMediaTime()
+        lastScrollActivityBits.store(now.bitPattern, ordering: .relaxed)
+        if gliding {
+            let duration = min(max(glideDuration, 0.25), 3.0)
+            scrollGlideUntilBits.store((now + duration).bitPattern, ordering: .relaxed)
+        } else {
+            scrollGlideUntilBits.store(0, ordering: .relaxed)
+        }
+    }
+
+    func stopScrollActivity() {
+        scrollGlideUntilBits.store(0, ordering: .relaxed)
+    }
+
+    var isSmoothPursuitActive: Bool {
+        currentScrollBlend(at: CACurrentMediaTime()) > 0.5
+    }
+
+    var scheduledVideoCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return scheduled.count
     }
 
     var sourceFrameInterval: TimeInterval {
@@ -335,13 +366,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     func hasBurstBacklog(through time: CFTimeInterval) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return scheduled.count >= 2 && scheduled[0].due <= time
-    }
-
-    func hasQueuedVideoFrame(through time: CFTimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return scheduled.first.map { $0.due <= time } ?? false
+        // Require at least 2 frames already due (not merely buffered for jitterHold),
+        // so steady-state 60fps streaming with jitterHold > 16.67ms never breaks parity lock.
+        return scheduled.count >= 2 && scheduled[1].due <= time
     }
 
     func nextDueTime() -> CFTimeInterval? {
@@ -422,17 +449,52 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return 1.0 - (inputAge - 0.60) / 1.50
     }
 
+    private func currentScrollBlend(at now: CFTimeInterval) -> Double {
+        let lastScroll = Double(bitPattern: lastScrollActivityBits.load(ordering: .relaxed))
+        let glideUntil = Double(bitPattern: scrollGlideUntilBits.load(ordering: .relaxed))
+        let gliding = glideUntil > now
+        if gliding {
+            return 1.0
+        }
+        let scrollReference = max(lastScroll, glideUntil)
+        let lastDiscrete = Double(bitPattern: lastUserInputBits.load(ordering: .relaxed))
+        if lastDiscrete > scrollReference + 0.05 {
+            return 0.0
+        }
+        guard scrollReference > 0 else { return 0.0 }
+        let age = max(now - scrollReference, 0)
+        if age <= 0.45 {
+            return 1.0
+        }
+        if age >= 1.25 {
+            return 0.0
+        }
+        return 1.0 - (age - 0.45) / 0.80
+    }
+
     private func presentationDue(capture: CFTimeInterval, at now: CFTimeInterval) -> CFTimeInterval {
         let offset = now - capture
         let elapsedSinceUpdate = max(now - lastPresentationUpdate, 0)
+        let scrollBlend = currentScrollBlend(at: now)
+        let activeBlend = currentActiveBlend(at: now)
+        let nonScrollMaxJitter =
+            presentationProfile.passiveMaxJitter * (1.0 - activeBlend)
+            + presentationProfile.activeMaxJitter * activeBlend
+        let effectiveMaxJitter =
+            nonScrollMaxJitter * (1.0 - scrollBlend)
+            + presentationProfile.scrollMaxJitter * scrollBlend
         let shouldIdleReseed = elapsedSinceUpdate >= presentationProfile.idleResetInterval && scheduled.isEmpty
+        let isIdleReseed =
+            shouldIdleReseed
+            && presentationLatency != nil
+            && abs(offset - (presentationLatency ?? offset)) <= Self.maxPresentationSkew
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew, !shouldIdleReseed {
             let elapsed = elapsedSinceUpdate
             if elapsed >= presentationProfile.idleResetInterval {
                 jitterRingHead = 0
                 jitterRingCount = 0
                 jitterSamplesSinceQuantile = 0
-                cachedJitterQuantile = 0
+                cachedJitterQuantile = min(cachedJitterQuantile * 0.75, effectiveMaxJitter)
                 for index in 0..<Self.baselineBucketCount {
                     baselineBuckets[index] = .infinity
                 }
@@ -468,11 +530,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             }
             baselineOffset = base
 
-            let activeBlend = currentActiveBlend(at: now)
-            let effectiveMaxJitter =
-                presentationProfile.passiveMaxJitter * (1.0 - activeBlend)
-                + presentationProfile.activeMaxJitter * activeBlend
-
             let ringCap = min(presentationProfile.ringCapacity, Self.maxJitterRingCapacity)
             jitterRing[jitterRingHead] = offset
             jitterRingHead = (jitterRingHead + 1) % ringCap
@@ -491,12 +548,37 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             let target = base + appliedQuantile + Self.presentationAllowance
             let delta = target - latency
             if elapsed > 0 {
-                let maxStep = delta >= 0
-                    ? min(elapsed * presentationProfile.attackSlewRate, presentationProfile.maxAttackStep)
-                    : min(elapsed * presentationProfile.decaySlewRate, presentationProfile.maxDecayStep)
+                let maxStep: TimeInterval
+                if delta > 0 {
+                    let attackRate = scrollBlend > 0.5
+                        ? presentationProfile.attackSlewRate * 1.6
+                        : presentationProfile.attackSlewRate
+                    let attackCap = scrollBlend > 0.5
+                        ? presentationProfile.maxAttackStep * 1.5
+                        : presentationProfile.maxAttackStep
+                    maxStep = min(elapsed * attackRate, attackCap)
+                } else {
+                    maxStep = min(elapsed * presentationProfile.decaySlewRate, presentationProfile.maxDecayStep)
+                }
                 presentationLatency = latency + min(max(delta, -maxStep), maxStep)
             }
             lastPresentationUpdate = now
+        } else if isIdleReseed {
+            let retainedJitter = min(cachedJitterQuantile * 0.75, effectiveMaxJitter)
+            presentationLatency = offset + retainedJitter + Self.presentationAllowance
+            baselineOffset = offset
+            lastQuantileBase = offset
+            lastPresentationUpdate = now
+            for index in 0..<Self.baselineBucketCount {
+                baselineBuckets[index] = .infinity
+            }
+            baselineBuckets[0] = offset
+            baselineBucketIndex = 0
+            baselineBucketStart = now
+            jitterRingHead = 0
+            jitterRingCount = 0
+            jitterSamplesSinceQuantile = 0
+            cachedJitterQuantile = retainedJitter
         } else {
             presentationLatency = offset + Self.presentationAllowance
             baselineOffset = offset
@@ -537,7 +619,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             jitterScratch[j] = value
         }
         let index = Int(Double(count - 1) * presentationProfile.jitterQuantile)
-        cachedJitterQuantile = jitterScratch[index]
+        let computed = jitterScratch[index]
+        cachedJitterQuantile = count < Self.minWarmupSamples ? max(cachedJitterQuantile, computed) : computed
         jitterSamplesSinceQuantile = 0
     }
 
@@ -563,6 +646,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         smoothedSourceFrameInterval = 1.0 / 60.0
         sourceFrameIntervalMicroseconds.store(16_667, ordering: .relaxed)
         jitterHoldMicroseconds.store(0, ordering: .relaxed)
+        lastScrollActivityBits.store(0, ordering: .relaxed)
+        scrollGlideUntilBits.store(0, ordering: .relaxed)
     }
 
     private func dueCount(upTo time: CFTimeInterval, now: CFTimeInterval) -> Int {
@@ -586,9 +671,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let lateDrop = stale > 0 ? min(stale + 1, due) : min(1, due)
         let activeBlend = currentActiveBlend(at: now)
+        let scrollBlend = currentScrollBlend(at: now)
         let activeDrop =
-            (scheduled.count >= 4 && activeBlend > 0.5 && now - scheduled[0].due > 0.045)
-            ? (scheduled.count - 1)
+            (scrollBlend <= 0.5 && scheduled.count >= 6 && activeBlend > 0.5 && now - scheduled[0].due > 0.080)
+            ? (scheduled.count - 2)
             : 0
         return max(activeDrop, lateDrop, overflow)
     }

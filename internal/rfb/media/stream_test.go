@@ -33,7 +33,8 @@ func TestStreamSilenceRecoveryAndStop(t *testing.T) {
 			return true
 		}})
 		key := make([]byte, 32+sessionSaltLength)
-		video := &leg{reports: newSRTCPReceiver(key), heard: true, lastHeardAt: now}
+		video := &leg{reports: newSRTCPReceiver(key), lastHeardAt: now}
+		video.heard.Store(true)
 		sender := newSRTCPSender(key)
 		sr := make([]byte, 28)
 		copy(sr, []byte{0x80, rtcpSenderReport, 0, 6, 0, 0, 0, 1})
@@ -60,7 +61,8 @@ func TestStreamSilenceRecoveryAndStop(t *testing.T) {
 			restarts++
 			return true
 		}})
-		video := &leg{heard: true, lastHeardAt: now.Add(-2 * restartLimit)}
+		video := &leg{lastHeardAt: now.Add(-2 * restartLimit)}
+		video.heard.Store(true)
 		assembler := &videoAssembler{awaitingSync: true}
 		stream.firstKeyframeRequest = now
 
@@ -77,7 +79,8 @@ func TestStreamSilenceRecoveryAndStop(t *testing.T) {
 			return true
 		}})
 		now := time.Unix(100, 0)
-		video := &leg{heard: true, heardSenderReport: true, lastHeardAt: now.Add(-time.Minute)}
+		video := &leg{heardSenderReport: true, lastHeardAt: now.Add(-time.Minute)}
+		video.heard.Store(true)
 
 		if stream.checkVideoSilence(video, nil, now) {
 			t.Fatal("stopped on first restart attempt")
@@ -391,8 +394,8 @@ func TestStreamAsyncCoalescedLTRAcknowledgment(t *testing.T) {
 		localSSRC: 0x11223344,
 		sender:    newSRTCPSender(key),
 		sources:   make(map[uint32]*receptionStats),
-		heard:     true,
 	}
+	s.video.heard.Store(true)
 
 	// Queue multiple LTR-ACKs before feedback() starts to verify coalescing to the latest order.
 	assembler := &videoAssembler{}
@@ -466,29 +469,240 @@ func TestAudioReceiverInOrderAndReordered(t *testing.T) {
 	}
 }
 
-func TestAudioReorderWaitCellularTolerance(t *testing.T) {
-	if audioReorderWait != 45*time.Millisecond {
-		t.Fatalf("audioReorderWait = %v, want 45ms", audioReorderWait)
+func TestAudioReorderWaitOWRDAdaptive(t *testing.T) {
+	t.Run("scales reorderWait from 18ms LAN floor with OWRD and clamps at 65ms", func(t *testing.T) {
+		var owrd time.Duration
+		receiver := &audioReceiver{
+			sink:      &audioCheckSink{},
+			owrdDelay: func() time.Duration { return owrd },
+		}
+		tests := []struct {
+			owrd time.Duration
+			want time.Duration
+		}{
+			{0, minAudioReorderWait},
+			{-10 * time.Millisecond, defaultAudioReorderWait},
+			{10 * time.Millisecond, 28 * time.Millisecond},
+			{25 * time.Millisecond, 43 * time.Millisecond},
+			{47 * time.Millisecond, maxAudioReorderWait},
+			{100 * time.Millisecond, maxAudioReorderWait},
+		}
+		for _, tc := range tests {
+			owrd = tc.owrd
+			if got := receiver.reorderWait(); got != tc.want {
+				t.Errorf("owrd=%v: reorderWait() = %v, want %v", tc.owrd, got, tc.want)
+			}
+		}
+
+		// Nil owrdDelay defaults safely to defaultAudioReorderWait (45ms).
+		plain := &audioReceiver{sink: &audioCheckSink{}}
+		if got := plain.reorderWait(); got != defaultAudioReorderWait {
+			t.Fatalf("nil owrdDelay reorderWait() = %v, want %v", got, defaultAudioReorderWait)
+		}
+
+		// Stream audioOWRD falls back to -1 (45ms) when OWRD is absent/stale on WAN,
+		// shrinks to 0 (18ms) on known LAN RTT (<15ms), and tracks fresh video OWRD.
+		s := NewStream(StreamConfig{})
+		if got := s.audioOWRD(); got >= 0 {
+			t.Fatalf("unknown OWRD/RTT audioOWRD() = %v, want < 0", got)
+		}
+		s.SetRoundTrip(40 * time.Millisecond)
+		if got := s.audioOWRD(); got >= 0 {
+			t.Fatalf("WAN RTT without OWRD audioOWRD() = %v, want < 0", got)
+		}
+		s.SetRoundTrip(5 * time.Millisecond)
+		if got := s.audioOWRD(); got != 0 {
+			t.Fatalf("LAN RTT without OWRD audioOWRD() = %v, want 0", got)
+		}
+		s.owrd.Store(int64(22 * time.Millisecond))
+		s.owrdUpdatedAt.Store(time.Now().UnixNano())
+		if got := s.audioOWRD(); got != 22*time.Millisecond {
+			t.Fatalf("fresh video OWRD audioOWRD() = %v, want 22ms", got)
+		}
+		s.SetRoundTrip(40 * time.Millisecond)
+		s.owrdUpdatedAt.Store(time.Now().Add(-3 * time.Second).UnixNano())
+		if got := s.audioOWRD(); got >= 0 {
+			t.Fatalf("stale video OWRD on WAN audioOWRD() = %v, want < 0", got)
+		}
+	})
+
+	t.Run("clean LAN skips missing packet at 18ms and counts losses and late arrivals", func(t *testing.T) {
+		sink := &audioCheckSink{}
+		receiver := &audioReceiver{
+			sink:      sink,
+			owrdDelay: func() time.Duration { return 0 },
+		}
+		t0 := time.Unix(10, 0)
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 1, timestamp: 480, ssrc: 7, payload: []byte("a1")}, t0)
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 3, timestamp: 1440, ssrc: 7, payload: []byte("a3")}, t0)
+		if got := receiver.nextDeadline(); !got.Equal(t0.Add(minAudioReorderWait)) {
+			t.Fatalf("nextDeadline = %v, want %v", got, t0.Add(minAudioReorderWait))
+		}
+		receiver.tick(t0.Add(17 * time.Millisecond))
+		if len(sink.packets) != 1 {
+			t.Fatalf("prematurely skipped at 17ms: delivered %d packets, want 1", len(sink.packets))
+		}
+		receiver.tick(t0.Add(18 * time.Millisecond))
+		if len(sink.packets) != 2 || sink.lost[1] != 1 {
+			t.Fatalf("expected skip at 18ms: packets=%d lost=%v", len(sink.packets), sink.lost)
+		}
+		// Late arrival of skipped seq 2 is ignored and counted in receiver.late.
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 2, timestamp: 960, ssrc: 7, payload: []byte("a2")}, t0.Add(25*time.Millisecond))
+		if receiver.losses != 1 || receiver.late != 1 {
+			t.Fatalf("receiver stats = (losses=%d, late=%d), want (1, 1)", receiver.losses, receiver.late)
+		}
+	})
+
+	t.Run("cellular OWRD expands wait so 35ms HARQ jitter arrives cleanly", func(t *testing.T) {
+		sink := &audioCheckSink{}
+		receiver := &audioReceiver{
+			sink:      sink,
+			owrdDelay: func() time.Duration { return 25 * time.Millisecond }, // 18 + 25 = 43ms
+		}
+		t0 := time.Unix(10, 0)
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 1, timestamp: 480, ssrc: 7, payload: []byte("a1")}, t0)
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 3, timestamp: 1440, ssrc: 7, payload: []byte("a3")}, t0)
+		receiver.tick(t0.Add(35 * time.Millisecond))
+		if len(sink.packets) != 1 {
+			t.Fatalf("prematurely skipped at 35ms under 25ms OWRD: delivered %d packets, want 1", len(sink.packets))
+		}
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 2, timestamp: 960, ssrc: 7, payload: []byte("a2")}, t0.Add(35*time.Millisecond))
+		if len(sink.packets) != 3 || sink.lost[1] != 0 || sink.lost[2] != 0 {
+			t.Fatalf("reordered packet within 43ms adaptive wait failed: packets=%d lost=%v", len(sink.packets), sink.lost)
+		}
+		// Missing packet still absent at 43ms is skipped cleanly.
+		receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 5, timestamp: 2400, ssrc: 7, payload: []byte("a5")}, t0.Add(40*time.Millisecond))
+		receiver.tick(t0.Add(40*time.Millisecond + 43*time.Millisecond))
+		if len(sink.packets) != 4 || sink.lost[3] != 1 {
+			t.Fatalf("expected skip after 43ms adaptive wait: packets=%d lost=%v", len(sink.packets), sink.lost)
+		}
+	})
+}
+
+func TestReceiveAudioAuthFailuresLossesAndNoGlobalLockContention(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	sink := &audioCheckSink{}
-	receiver := &audioReceiver{sink: sink}
-	t0 := time.Unix(10, 0)
-	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 1, timestamp: 480, ssrc: 7, payload: []byte("a1")}, t0)
-	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 3, timestamp: 1440, ssrc: 7, payload: []byte("a3")}, t0)
-	// Delayed packet arriving at 35ms (typical cellular HARQ jitter) must not be skipped.
-	receiver.tick(t0.Add(35 * time.Millisecond))
-	if len(sink.packets) != 1 {
-		t.Fatalf("prematurely skipped at 35ms: delivered %d packets, want 1", len(sink.packets))
+	defer server.Close()
+	conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
 	}
-	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 2, timestamp: 960, ssrc: 7, payload: []byte("a2")}, t0.Add(35*time.Millisecond))
-	if len(sink.packets) != 3 || sink.lost[1] != 0 || sink.lost[2] != 0 {
-		t.Fatalf("reordered packet within 45ms grace failed: packets=%d lost=%v", len(sink.packets), sink.lost)
+	defer conn.Close()
+	reader, ok := udpbatch.New(conn, maxDatagram, audioBatchSize)
+	if !ok {
+		t.Skip("requires batched UDP reader")
 	}
-	// Missing packet still absent at 45ms is skipped cleanly.
-	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 5, timestamp: 2400, ssrc: 7, payload: []byte("a5")}, t0.Add(40*time.Millisecond))
-	receiver.tick(t0.Add(40*time.Millisecond + audioReorderWait))
-	if len(sink.packets) != 4 || sink.lost[3] != 1 {
-		t.Fatalf("expected skip after 45ms wait: packets=%d lost=%v", len(sink.packets), sink.lost)
+
+	master := [masterKeyLength]byte{19}
+	keys := deriveSessionKeys(master[:], 0)
+	sink := asyncAudioSink{packets: make(chan AudioPacket, 16)}
+	s := NewStream(StreamConfig{Offer: &Offer{}, Sink: sink})
+	s.audio = &leg{
+		conn:      conn,
+		reader:    reader,
+		localSSRC: 0x77778888,
+		srtp:      newSRTPReceiver(master[:]),
+		reports:   newSRTCPReceiver(master[:]),
+		sender:    newSRTCPSender(master[:]),
+		sources:   make(map[uint32]*receptionStats),
+	}
+	s.wg.Add(1)
+	go s.receiveAudio(s.audio)
+	defer s.Close()
+
+	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	buildAudio := func(seq uint16, ts uint32, body string) []byte {
+		pkt := make([]byte, 12+len(body), 12+len(body)+authTagLength)
+		pkt[0], pkt[1] = 0x80, payloadTypeAudio
+		binary.BigEndian.PutUint16(pkt[2:], seq)
+		binary.BigEndian.PutUint32(pkt[4:], ts)
+		binary.BigEndian.PutUint32(pkt[8:], 99)
+		copy(pkt[12:], body)
+		keys.xorKeyStream(99, uint64(seq), pkt[12:])
+		return append(pkt, keys.rtpTag(pkt, 0)...)
+	}
+	sendWire := func(wire []byte) {
+		if _, err := server.WriteToUDPAddrPort(wire, local); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Hold global s.access.Lock() while audio RTP packets (valid + forged) arrive:
+	// receiveAudio MUST process and deliver them without ever blocking on s.access.
+	s.access.Lock()
+	forged := buildAudio(1, 480, "bad")
+	forged[len(forged)-1] ^= 0xff
+	sendWire(forged)
+	sendWire(forged)
+	valid1 := buildAudio(1, 480, "one")
+	sendWire(valid1)
+	select {
+	case got := <-sink.packets:
+		if string(got.Data) != "one" || got.Lost != 0 {
+			s.access.Unlock()
+			t.Fatalf("first audio = (%q, lost=%d), want (one, 0)", got.Data, got.Lost)
+		}
+	case <-time.After(time.Second):
+		s.access.Unlock()
+		t.Fatal("receiveAudio blocked on global s.access.Lock()")
+	}
+	s.access.Unlock()
+
+	// Skip seq 2 so adaptive 18ms LAN wait triggers a loss, then deliver late seq 2.
+	valid3 := buildAudio(3, 1440, "three")
+	sendWire(valid3)
+	select {
+	case got := <-sink.packets:
+		if string(got.Data) != "three" || got.Lost != 1 {
+			t.Fatalf("skipped audio = (%q, lost=%d), want (three, 1)", got.Data, got.Lost)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for adaptive audio skip")
+	}
+
+	valid2Late := buildAudio(2, 960, "two")
+	sendWire(valid2Late)
+	// Send seq 4 to guarantee valid2Late has been processed by receiveAudio.
+	valid4 := buildAudio(4, 1920, "four")
+	sendWire(valid4)
+	select {
+	case got := <-sink.packets:
+		if string(got.Data) != "four" || got.Lost != 0 {
+			t.Fatalf("fourth audio = (%q, lost=%d), want (four, 0)", got.Data, got.Lost)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for seq 4 audio")
+	}
+
+	// Exercise sendReports concurrently with audio.sourceAccess to verify race safety.
+	s.sendReports()
+
+	wantBytes := uint64(len(valid1) + len(valid3) + len(valid2Late) + len(valid4))
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var stats StreamStats
+	for {
+		stats = s.Stats()
+		if stats.AudioBytes == wantBytes && stats.AuthFailures == 2 && stats.AudioLosses == 1 && stats.AudioLatePackets == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if stats.AudioBytes != wantBytes {
+		t.Fatalf("AudioBytes = %d, want %d", stats.AudioBytes, wantBytes)
+	}
+	if stats.AuthFailures != 2 {
+		t.Fatalf("AuthFailures = %d, want 2", stats.AuthFailures)
+	}
+	if stats.AudioLosses != 1 {
+		t.Fatalf("AudioLosses = %d, want 1", stats.AudioLosses)
+	}
+	if stats.AudioLatePackets != 1 {
+		t.Fatalf("AudioLatePackets = %d, want 1", stats.AudioLatePackets)
 	}
 }
 
@@ -741,8 +955,8 @@ func TestReportScheduleRapidStartupPunch(t *testing.T) {
 				localSSRC: 0x12345678,
 				sender:    newSRTCPSender(key),
 				sources:   make(map[uint32]*receptionStats),
-				heard:     heard,
 			}
+			s.video.heard.Store(heard)
 			s.wg.Add(1)
 			go s.feedback()
 			defer s.Close()
@@ -836,17 +1050,24 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 		}
 
 		t0 := time.Unix(300, 0)
+		s.access.Lock()
+		s.lastVideoPacket = t0
+		s.access.Unlock()
 		if !s.requestKeyframeAt(video, t0) {
 			t.Fatal("first FIR was not sent")
 		}
+		// Consecutive FIR #2 uses 1.25x backoff on 600ms base => 750ms while video packets are active.
+		s.access.Lock()
+		s.lastVideoPacket = t0.Add(700 * time.Millisecond)
+		s.access.Unlock()
 		if s.requestKeyframeAt(video, t0.Add(300*time.Millisecond)) {
-			t.Fatal("FIR at +300ms bypassed 2*owrd-backed 600ms interval")
+			t.Fatal("FIR at +300ms bypassed 2*owrd-backed interval")
 		}
-		if s.requestKeyframeAt(video, t0.Add(599*time.Millisecond)) {
-			t.Fatal("FIR at +599ms bypassed 2*owrd-backed 600ms interval")
+		if s.requestKeyframeAt(video, t0.Add(749*time.Millisecond)) {
+			t.Fatal("FIR at +749ms bypassed 2*owrd-backed 750ms consecutive interval")
 		}
-		if !s.requestKeyframeAt(video, t0.Add(600*time.Millisecond)) {
-			t.Fatal("FIR at +600ms was unexpectedly throttled")
+		if !s.requestKeyframeAt(video, t0.Add(750*time.Millisecond)) {
+			t.Fatal("FIR at +750ms was unexpectedly throttled")
 		}
 	})
 
@@ -867,7 +1088,7 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 		receiver := newSRTCPReceiver(key)
 
 		s := NewStream(StreamConfig{})
-		s.SetRoundTrip(500 * time.Millisecond) // effective interval = 750ms
+		s.SetRoundTrip(500 * time.Millisecond) // base interval = 750ms; 1st retry = 937.5ms
 		video := &leg{
 			conn:      conn,
 			localSSRC: 0x22223333,
@@ -876,17 +1097,23 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 		}
 
 		t0 := time.Unix(200, 0)
+		s.access.Lock()
+		s.lastVideoPacket = t0
+		s.access.Unlock()
 		if !s.requestKeyframeAt(video, t0) {
 			t.Fatal("first FIR was not sent immediately")
 		}
+		s.access.Lock()
+		s.lastVideoPacket = t0.Add(900 * time.Millisecond)
+		s.access.Unlock()
 		if s.requestKeyframeAt(video, t0.Add(350*time.Millisecond)) {
-			t.Fatal("decoder retry at +350ms bypassed 750ms RTT-scaled interval")
+			t.Fatal("decoder retry at +350ms bypassed RTT-scaled interval")
 		}
-		if s.requestKeyframeAt(video, t0.Add(749*time.Millisecond)) {
-			t.Fatal("FIR at +749ms bypassed 750ms RTT-scaled interval")
+		if s.requestKeyframeAt(video, t0.Add(937*time.Millisecond)) {
+			t.Fatal("FIR at +937ms bypassed 937.5ms consecutive interval")
 		}
-		if !s.requestKeyframeAt(video, t0.Add(750*time.Millisecond)) {
-			t.Fatal("FIR at +750ms was unexpectedly throttled")
+		if !s.requestKeyframeAt(video, t0.Add(938*time.Millisecond)) {
+			t.Fatal("FIR at +938ms was unexpectedly throttled")
 		}
 		if !s.requestKeyframeAt(video, t0.Add(5*time.Second)) {
 			t.Fatal("stale FIR at +5s was unexpectedly throttled")
@@ -984,6 +1211,185 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 		}
 		if got := s.Stats().KeyframeRequests; got != 1 {
 			t.Fatalf("KeyframeRequests = %d, want 1", got)
+		}
+	})
+}
+
+func TestFIRConsecutiveBackoffAndCongestionSlopeHoldoff(t *testing.T) {
+	newTestLeg := func(t *testing.T) (*leg, func()) {
+		t.Helper()
+		server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			_ = server.Close()
+			t.Fatal(err)
+		}
+		key := make([]byte, masterKeyLength)
+		key[0] = 43
+		video := &leg{
+			conn:      conn,
+			localSSRC: 0x66667777,
+			sender:    newSRTCPSender(key),
+			sources:   make(map[uint32]*receptionStats),
+		}
+		return video, func() {
+			_ = conn.Close()
+			_ = server.Close()
+		}
+	}
+
+	t.Run("bounded consecutive-FIR backoff scales 1.0x..1.75x and caps at 1200ms", func(t *testing.T) {
+		tests := []struct {
+			base        time.Duration
+			consecutive int
+			want        time.Duration
+		}{
+			{250 * time.Millisecond, 0, 250 * time.Millisecond},
+			{250 * time.Millisecond, 1, 312500 * time.Microsecond},
+			{250 * time.Millisecond, 2, 375 * time.Millisecond},
+			{250 * time.Millisecond, 3, 437500 * time.Microsecond},
+			{250 * time.Millisecond, 7, 437500 * time.Microsecond},
+			{750 * time.Millisecond, 1, 937500 * time.Microsecond},
+			{750 * time.Millisecond, 2, 1125 * time.Millisecond},
+			{750 * time.Millisecond, 3, 1200 * time.Millisecond},
+			{time.Second, 1, 1200 * time.Millisecond},
+			{time.Second, 3, 1200 * time.Millisecond},
+		}
+		for _, tc := range tests {
+			if got := consecutiveKeyframeInterval(tc.base, tc.consecutive); got != tc.want {
+				t.Errorf("consecutiveKeyframeInterval(%v, %d) = %v, want %v", tc.base, tc.consecutive, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("first FIR is never deferred even when OWRD is rising", func(t *testing.T) {
+		video, cleanup := newTestLeg(t)
+		defer cleanup()
+
+		s := NewStream(StreamConfig{})
+		t0 := time.Unix(400, 0)
+		s.access.Lock()
+		s.observeOWRDTrendLocked(20*time.Millisecond, t0)
+		s.observeOWRDTrendLocked(90*time.Millisecond, t0.Add(150*time.Millisecond))
+		s.lastVideoPacket = t0.Add(140 * time.Millisecond)
+		s.access.Unlock()
+		s.owrd.Store(int64(90 * time.Millisecond))
+
+		if !s.requestKeyframeAt(video, t0.Add(150*time.Millisecond)) {
+			t.Fatal("first FIR was unexpectedly deferred during rising OWRD")
+		}
+	})
+
+	t.Run("OWRD rising holdoff extends consecutive FIR cooldown and bypasses on silence or >=1800ms", func(t *testing.T) {
+		video, cleanup := newTestLeg(t)
+		defer cleanup()
+
+		s := NewStream(StreamConfig{})
+		t0 := time.Unix(500, 0)
+		// Base interval at RTT=0, OWRD=80ms: effectiveRTT=160ms => 240ms clamped to 250ms.
+		// Consecutive #1 backoff: 250ms * 1.25 = 312.5ms.
+		// Rising OWRD (80ms > 45ms, 80-30=50ms > 12ms) + active packets (<250ms) + elapsed <1800ms
+		// adds min(150ms, 80ms) = 80ms => total cooldown = 392.5ms.
+		s.access.Lock()
+		s.observeOWRDTrendLocked(30*time.Millisecond, t0.Add(-200*time.Millisecond))
+		s.observeOWRDTrendLocked(80*time.Millisecond, t0)
+		s.lastVideoPacket = t0
+		s.access.Unlock()
+		s.owrd.Store(int64(80 * time.Millisecond))
+
+		if !s.requestKeyframeAt(video, t0) {
+			t.Fatal("FIR #1 failed")
+		}
+		// Keep packets arriving within 250ms window.
+		s.access.Lock()
+		s.lastVideoPacket = t0.Add(350 * time.Millisecond)
+		s.access.Unlock()
+		if s.requestKeyframeAt(video, t0.Add(350*time.Millisecond)) {
+			t.Fatal("FIR #2 bypassed congestion-slope holdoff at +350ms (want >=392.5ms)")
+		}
+		if s.requestKeyframeAt(video, t0.Add(392*time.Millisecond)) {
+			t.Fatal("FIR #2 bypassed congestion-slope holdoff at +392ms (want >=392.5ms)")
+		}
+		if !s.requestKeyframeAt(video, t0.Add(393*time.Millisecond)) {
+			t.Fatal("FIR #2 throttled at +393ms after holdoff expired")
+		}
+
+		// Silence bypass: when video packets stop (>=250ms ago), both consecutive backoff and
+		// congestion holdoff bypass back to base interval (250ms) so silent legs retry quickly.
+		t2 := t0.Add(393 * time.Millisecond)
+		s.access.Lock()
+		s.lastVideoPacket = t2 // silent for 250ms by t2+250ms
+		s.access.Unlock()
+		if s.requestKeyframeAt(video, t2.Add(249*time.Millisecond)) {
+			t.Fatal("FIR #3 bypassed 250ms base interval")
+		}
+		if !s.requestKeyframeAt(video, t2.Add(250*time.Millisecond)) {
+			t.Fatal("FIR #3 was wrongly held off on a silent link")
+		}
+
+		// Safety margin bypass: once elapsed >= 1800ms since firstKeyframeRequest, holdoff must NOT trigger
+		// even if OWRD is rising and packets are arriving.
+		// Consecutive #3 backoff: 250ms * 1.75 = 437.5ms (no +80ms holdoff).
+		t3 := t0.Add(1500 * time.Millisecond)
+		s.access.Lock()
+		s.lastKeyframeRequest = t3
+		s.lastVideoPacket = t3.Add(430 * time.Millisecond)
+		s.access.Unlock()
+		if !s.requestKeyframeAt(video, t3.Add(438*time.Millisecond)) {
+			t.Fatal("FIR #4 was wrongly held off after >=1800ms safety margin")
+		}
+
+		// Recovery resets consecutiveFIRs to 0 so the next loss episode starts at 1.0x (250ms).
+		assembler := &videoAssembler{awaitingSync: false}
+		s.finishVideoCycle(video, assembler, nil, 0, t3.Add(450*time.Millisecond))
+		s.access.Lock()
+		gotConsecutive := s.consecutiveFIRs
+		s.lastVideoPacket = t3.Add(690 * time.Millisecond)
+		s.access.Unlock()
+		if gotConsecutive != 0 {
+			t.Fatalf("consecutiveFIRs after sync recovery = %d, want 0", gotConsecutive)
+		}
+		if !s.requestKeyframeAt(video, t3.Add(438*time.Millisecond+250*time.Millisecond)) {
+			t.Fatal("post-recovery FIR did not return to 1.0x (250ms) base interval")
+		}
+	})
+
+	t.Run("OWRD trend stays rising across 200ms boundary and clears on plateau, descent, or idle", func(t *testing.T) {
+		s := NewStream(StreamConfig{})
+		t0 := time.Unix(600, 0)
+		s.observeOWRDTrendLocked(20*time.Millisecond, t0)
+		s.observeOWRDTrendLocked(55*time.Millisecond, t0.Add(200*time.Millisecond))
+		// Right after 200ms boundary, baseline is still previous window (20ms), so 58ms is rising.
+		s.observeOWRDTrendLocked(58*time.Millisecond, t0.Add(210*time.Millisecond))
+		if !s.owrdRisingLocked(58*time.Millisecond, t0.Add(210*time.Millisecond)) {
+			t.Fatal("owrdRisingLocked dropped falsely at 200ms boundary")
+		}
+		// Descending from window peak (90ms -> 75ms) clears rising even while still > owrdPrev.
+		s.observeOWRDTrendLocked(90*time.Millisecond, t0.Add(260*time.Millisecond))
+		s.observeOWRDTrendLocked(75*time.Millisecond, t0.Add(280*time.Millisecond))
+		if s.owrdRisingLocked(75*time.Millisecond, t0.Add(280*time.Millisecond)) {
+			t.Fatal("owrdRisingLocked remained true while OWRD was descending (90ms -> 75ms)")
+		}
+		// Plateau at 58ms for a full 200ms epoch clears rising.
+		s.observeOWRDTrendLocked(58*time.Millisecond, t0.Add(410*time.Millisecond))
+		s.observeOWRDTrendLocked(58*time.Millisecond, t0.Add(620*time.Millisecond))
+		if s.owrdRisingLocked(58*time.Millisecond, t0.Add(620*time.Millisecond)) {
+			t.Fatal("owrdRisingLocked remained true after 200ms plateau")
+		}
+		// Below 45ms floor is never rising even with >12ms jump.
+		s.observeOWRDTrendLocked(10*time.Millisecond, t0.Add(830*time.Millisecond))
+		s.observeOWRDTrendLocked(10*time.Millisecond, t0.Add(1040*time.Millisecond))
+		s.observeOWRDTrendLocked(40*time.Millisecond, t0.Add(1100*time.Millisecond))
+		if s.owrdRisingLocked(40*time.Millisecond, t0.Add(1100*time.Millisecond)) {
+			t.Fatal("owrdRisingLocked = true for 40ms <= 45ms floor")
+		}
+		// After >=2s idle gap, first sample resets baseline and is not rising.
+		s.observeOWRDTrendLocked(90*time.Millisecond, t0.Add(3500*time.Millisecond))
+		if s.owrdRisingLocked(90*time.Millisecond, t0.Add(3500*time.Millisecond)) {
+			t.Fatal("owrdRisingLocked = true immediately after >=2s idle reset")
 		}
 	})
 }

@@ -5,7 +5,19 @@ import Foundation
 import QuartzCore
 
 nonisolated final class AudioPlayer: @unchecked Sendable {
+    nonisolated struct Telemetry: Equatable, Sendable {
+        var targetMilliseconds: Double
+        var slackMilliseconds: Double
+        var underrunCount: Int
+        var skipCount: Int
+        var concealCount: Int
+        var lostPackets: Int
+    }
+
     private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio", qos: .userInteractive)
+    #if os(iOS)
+    private let sessionToken = UUID()
+    #endif
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var sourceActive: ManagedAtomic<Bool>?
@@ -23,6 +35,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private let fadeFrames: Int
     private let playingAtomic = ManagedAtomic<Bool>(false)
     private let stoppedAtomic = ManagedAtomic<Bool>(false)
+    private let hasReceivedAudioAtomic = ManagedAtomic<Bool>(false)
+    private let targetMicrosecondsAtomic = ManagedAtomic<Int>(Int((AudioPlayer.minimumTarget * 1_000_000).rounded()))
+    private let concealCountAtomic = ManagedAtomic<Int>(0)
+    private let lostPacketsAtomic = ManagedAtomic<Int>(0)
     private var started = false
     private var foreground = false
     private var blocked = false
@@ -52,11 +68,11 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private let failed: @Sendable (any Error) -> Void
     private let stopped: @Sendable () -> Void
 
-    private static let minimumTarget = 0.015
+    private static let minimumTarget = 0.018
     private static let maximumTarget = 0.25
-    private static let lagWindow = 450
+    private static let lagWindow = 1000
     private static let reviewInterval = 25
-    private static let targetDecay = 0.025
+    private static let targetDecay = 0.008
     private static let recoveryRetryDelays: [TimeInterval] = [0.15, 0.40, 0.80]
     private static let maximumFilledLoss = 0.11
     private static let fadedPackets = 3
@@ -143,6 +159,53 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
         sourceActive?.store(false, ordering: .releasing)
         engine?.stopForRelease()
+        #if os(iOS)
+        RemoteAudioSession.releasePlayback(token: sessionToken)
+        #endif
+    }
+
+    func reset() {
+        hasReceivedAudioAtomic.store(false, ordering: .relaxed)
+        targetMicrosecondsAtomic.store(Int((Self.minimumTarget * 1_000_000).rounded()), ordering: .relaxed)
+        concealCountAtomic.store(0, ordering: .relaxed)
+        lostPacketsAtomic.store(0, ordering: .relaxed)
+        output.resetTelemetry()
+    }
+
+    var audioTargetMilliseconds: Double {
+        Double(targetMicrosecondsAtomic.load(ordering: .relaxed)) / 1000.0
+    }
+
+    var audioSlackMilliseconds: Double {
+        Double(output.smoothedSlackMicroseconds.load(ordering: .relaxed)) / 1000.0
+    }
+
+    var audioUnderrunCount: Int {
+        output.underrunCount.load(ordering: .relaxed)
+    }
+
+    var audioSkipCount: Int {
+        output.skipCount.load(ordering: .relaxed)
+    }
+
+    var audioConcealCount: Int {
+        concealCountAtomic.load(ordering: .relaxed)
+    }
+
+    var audioLostPackets: Int {
+        lostPacketsAtomic.load(ordering: .relaxed)
+    }
+
+    func telemetrySnapshot() -> Telemetry? {
+        guard hasReceivedAudioAtomic.load(ordering: .relaxed) else { return nil }
+        return Telemetry(
+            targetMilliseconds: audioTargetMilliseconds,
+            slackMilliseconds: audioSlackMilliseconds,
+            underrunCount: audioUnderrunCount,
+            skipCount: audioSkipCount,
+            concealCount: audioConcealCount,
+            lostPackets: audioLostPackets
+        )
     }
 
     func stop() {
@@ -165,7 +228,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             if background {
                 cancelPendingRetry()
             } else {
-                let shouldResume = resumeAfterInterruption || (hasReceivedAudio && !started)
+                let isRecentlyAudible = CACurrentMediaTime() - lastSound < Self.quietLimit
+                let shouldResume = isRecentlyAudible && (resumeAfterInterruption || (hasReceivedAudio && !started))
                 resumeAfterInterruption = false
                 interrupted = false
                 blocked = false
@@ -188,7 +252,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
         do {
             #if os(iOS)
-            try RemoteAudioSession.activate()
+            try RemoteAudioSession.acquirePlayback(token: sessionToken)
             #endif
             let engine: AVAudioEngine
             if let existing = self.engine {
@@ -236,8 +300,11 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             stopWhenQuiet()
         } catch {
             playingAtomic.store(false, ordering: .relaxed)
+            teardownEngine()
+            #if os(iOS)
+            RemoteAudioSession.releasePlayback(token: sessionToken)
+            #endif
             if nextRetryIndex < Self.recoveryRetryDelays.count {
-                teardownEngine()
                 scheduleRecovery(retryIndex: nextRetryIndex)
             } else {
                 cancelPendingRetry()
@@ -340,6 +407,9 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             quietTimer?.cancel()
             quietTimer = nil
             teardownEngine()
+            #if os(iOS)
+            RemoteAudioSession.releasePlayback(token: sessionToken)
+            #endif
             ring.flushRequested.store(true, ordering: .relaxed)
             guard !stoppedAtomic.load(ordering: .relaxed), foreground, wasActive else { return }
             scheduleRecovery(retryIndex: 0)
@@ -361,10 +431,17 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         quietTimer?.cancel()
         quietTimer = nil
         playingAtomic.store(false, ordering: .relaxed)
-        guard started else { return }
-        engine?.stop()
-        started = false
-        stopped()
+        let wasStarted = started
+        if wasStarted {
+            engine?.stop()
+            started = false
+        }
+        #if os(iOS)
+        RemoteAudioSession.releasePlayback(token: sessionToken)
+        #endif
+        if wasStarted {
+            stopped()
+        }
     }
 
     private func stopWhenQuiet() {
@@ -389,6 +466,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             guard !stoppedAtomic.load(ordering: .relaxed) else { return }
             measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
             hasReceivedAudio = true
+            hasReceivedAudioAtomic.store(true, ordering: .relaxed)
+            if unit.lost > 0 {
+                lostPacketsAtomic.wrappingIncrement(by: unit.lost, ordering: .relaxed)
+            }
             if !started && (!foreground || blocked || interrupted) {
                 hasPrevious = false
                 undecoded = 0
@@ -396,8 +477,12 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
                 return
             }
             let lost = unit.lost + undecoded
+            if lost > 0, !shouldFillLoss(lost) {
+                needsConverterReset = true
+            }
             guard let pcm = decode(unit.data) else {
                 undecoded = lost + 1
+                needsConverterReset = true
                 return
             }
             undecoded = 0
@@ -463,6 +548,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             target = max(wanted, target - decay)
         }
         ring.target.store(Int(target * sampleRate), ordering: .relaxed)
+        targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
     }
 
     private func restartMeasuring(at arrival: CFTimeInterval, timestamp: Int64) {
@@ -476,6 +562,12 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         unreviewed = 0
         target = Self.minimumTarget
         ring.target.store(Int(target * sampleRate), ordering: .relaxed)
+        targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
+    }
+
+    private func shouldFillLoss(_ lost: Int) -> Bool {
+        let lostFrames = lost * packetFrames
+        return Double(lostFrames) / sampleRate <= max(Self.maximumFilledLoss, target)
     }
 
     private func conceal(_ lost: Int, before next: AVAudioPCMBuffer) {
@@ -485,10 +577,11 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         let length = Int(previous.frameLength)
         guard length > 1 else { return }
         let lostFrames = lost * packetFrames
-        let filled = Double(lostFrames) / sampleRate <= max(Self.maximumFilledLoss, target) ? lostFrames : 0
+        let filled = shouldFillLoss(lost) ? lostFrames : 0
         let joined = min(fadeFrames, Int(next.frameLength))
         let total = filled + joined
         guard total > 0 else { return }
+        concealCountAtomic.wrappingIncrement(ordering: .relaxed)
         let filler: AVAudioPCMBuffer
         if let existing = concealBuffer, Int(existing.frameCapacity) >= total {
             filler = existing
@@ -776,14 +869,24 @@ nonisolated final class AudioOutput: @unchecked Sendable {
     private let sampleRate: Double
     private let fadeFrames: Int
     private let skipFrames: Double
+    private let resumeCushionFrames: Double
+    private let fastResumeRearmFrames: Int
     private var position = 0
     private var phase = 0.0
     private var playing = false
+    private var fastResumeAllowed = false
+    private var stableFramesSinceResume = 0
     private var fadeIn = 0
     private var smoothedSlack = 0.0
     private var adjusting = false
 
+    let smoothedSlackMicroseconds = ManagedAtomic<Int>(0)
+    let underrunCount = ManagedAtomic<Int>(0)
+    let skipCount = ManagedAtomic<Int>(0)
+
     private static let fadeDuration = 0.005
+    private static let resumeCushionDuration = 0.025
+    private static let fastResumeRearmDuration = 2.0
     private static let lookahead = 3
     private static let slackSmoothing = 0.5
     private static let rateGain = 0.25
@@ -802,6 +905,14 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         self.sampleRate = sampleRate
         fadeFrames = Self.fadeFrames(sampleRate: sampleRate)
         skipFrames = Self.skipThreshold * sampleRate
+        resumeCushionFrames = Self.resumeCushionDuration * sampleRate
+        fastResumeRearmFrames = Int((Self.fastResumeRearmDuration * sampleRate).rounded())
+    }
+
+    func resetTelemetry() {
+        smoothedSlackMicroseconds.store(0, ordering: .relaxed)
+        underrunCount.store(0, ordering: .relaxed)
+        skipCount.store(0, ordering: .relaxed)
     }
 
     func resetWhileStopped() {
@@ -810,9 +921,12 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         position = written
         phase = 0
         playing = false
+        fastResumeAllowed = false
+        stableFramesSinceResume = 0
         fadeIn = 0
         smoothedSlack = 0
         adjusting = false
+        smoothedSlackMicroseconds.store(0, ordering: .relaxed)
         ring.read.store(written, ordering: .releasing)
     }
 
@@ -821,7 +935,11 @@ nonisolated final class AudioOutput: @unchecked Sendable {
             position = ring.written.load(ordering: .acquiring)
             phase = 0
             playing = false
+            fastResumeAllowed = false
+            stableFramesSinceResume = 0
             fadeIn = 0
+            smoothedSlack = 0
+            smoothedSlackMicroseconds.store(0, ordering: .relaxed)
             ring.read.store(position, ordering: .releasing)
         }
         let written = ring.written.load(ordering: .acquiring)
@@ -829,16 +947,21 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         let reserve = Double(fadeFrames + Self.lookahead)
         var slack = Double(written - position) - phase - Double(count) - reserve
         if !playing {
-            guard slack >= target else {
+            let resumeThreshold = fastResumeAllowed ? min(target, resumeCushionFrames) : target
+            guard slack >= resumeThreshold else {
+                smoothedSlackMicroseconds.store(Int((max(0, slack) / sampleRate * 1_000_000).rounded()), ordering: .relaxed)
                 silence(list, from: 0, to: count)
                 return true
             }
+            let usedFastResume = fastResumeAllowed && resumeThreshold < target
             if slack - target > skipFrames {
                 let skipped = Int(slack - target)
                 position += skipped
                 slack -= Double(skipped)
             }
             playing = true
+            fastResumeAllowed = !usedFastResume
+            stableFramesSinceResume = 0
             fadeIn = fadeFrames
             smoothedSlack = slack
             adjusting = false
@@ -848,7 +971,9 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         if (smoothedSlack - target) > skipFrames, slack - target > Double(fadeFrames) {
             skip = Int(slack - target)
             smoothedSlack -= Double(skip)
+            skipCount.wrappingIncrement(ordering: .relaxed)
         }
+        smoothedSlackMicroseconds.store(Int((max(0, smoothedSlack) / sampleRate * 1_000_000).rounded()), ordering: .relaxed)
         let error = (smoothedSlack - target) / sampleRate
         if adjusting {
             adjusting = abs(error) >= Self.driftSettled
@@ -1051,7 +1176,17 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         phase = fraction
         ring.read.store(position, ordering: .releasing)
         if runningDry {
+            if playing {
+                underrunCount.wrappingIncrement(ordering: .relaxed)
+            }
             playing = false
+            stableFramesSinceResume = 0
+            smoothedSlackMicroseconds.store(0, ordering: .relaxed)
+        } else if !fastResumeAllowed {
+            stableFramesSinceResume += frames
+            if stableFramesSinceResume >= fastResumeRearmFrames {
+                fastResumeAllowed = true
+            }
         }
         return frames == 0
     }
@@ -1096,24 +1231,51 @@ nonisolated extension AVAudioEngine {
 
 #if os(iOS)
 nonisolated enum RemoteAudioSession {
-    private static let recorders = LockedState(initialState: 0)
+    private nonisolated struct State {
+        var recorders = 0
+        var playbackConsumers: Set<UUID> = []
+    }
+
+    private static let state = LockedState(initialState: State())
 
     static func activate() throws {
-        try recorders.withLock { try configure(recording: $0 > 0) }
+        try state.withLock { state in
+            try configure(recording: state.recorders > 0)
+        }
+    }
+
+    static func acquirePlayback(token: UUID) throws {
+        try state.withLock { state in
+            try configure(recording: state.recorders > 0)
+            state.playbackConsumers.insert(token)
+        }
+    }
+
+    static func releasePlayback(token: UUID) {
+        state.withLock { state in
+            guard state.playbackConsumers.remove(token) != nil else { return }
+            if state.playbackConsumers.isEmpty && state.recorders == 0 {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 
     static func beginRecording() throws {
-        try recorders.withLock { recorders in
+        try state.withLock { state in
             try configure(recording: true)
-            recorders += 1
+            state.recorders += 1
         }
     }
 
     static func endRecording() {
-        recorders.withLock { recorders in
-            recorders -= 1
-            if recorders == 0 {
-                try? configure(recording: false)
+        state.withLock { state in
+            state.recorders = max(0, state.recorders - 1)
+            if state.recorders == 0 {
+                if state.playbackConsumers.isEmpty {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                } else {
+                    try? configure(recording: false)
+                }
             }
         }
     }
@@ -1126,6 +1288,8 @@ nonisolated enum RemoteAudioSession {
         } else {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         }
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.010)
         try session.setActive(true)
     }
 }

@@ -28,6 +28,12 @@ final class DebugInfoMonitor {
         var jitterHoldMs: Double?
         var drawableWaitMs: Double?
         var droppedFrames: Int?
+        var audioTargetMs: Double? = nil
+        var audioSlackMs: Double? = nil
+        var audioUnderruns: Int? = nil
+        var audioSkips: Int? = nil
+        var audioConceals: Int? = nil
+        var audioLostPackets: Int? = nil
     }
 
     struct Span: Equatable {
@@ -500,7 +506,13 @@ final class DebugInfoMonitor {
                 drawableWaitMs: context?.drawableWaitMs,
                 droppedFrames: context?.droppedFrames,
                 judderCount: hasCadenceSamples ? figures.judderCount : nil,
-                cadenceHitPercent: hasCadenceSamples ? figures.cadenceHitPercent : nil
+                cadenceHitPercent: hasCadenceSamples ? figures.cadenceHitPercent : nil,
+                audioTargetMs: context?.audioTargetMs,
+                audioSlackMs: context?.audioSlackMs,
+                audioUnderruns: context?.audioUnderruns,
+                audioSkips: context?.audioSkips,
+                audioConceals: context?.audioConceals,
+                audioLostPackets: context?.audioLostPackets
             )
         )
     }

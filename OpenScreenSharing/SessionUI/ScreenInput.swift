@@ -15,6 +15,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private static let wheelPointsPerZoomDoubling: CGFloat = 100
     // Height of the I-beam of macOS 27.0.1 26A434, SkyLight CursorAsset IBeam and IBeamS.
     private static let iBeamPoints: CGFloat = 18
+    private static let scrollCoalesceInterval: CFTimeInterval = 0.0155
+    private static let scrollDeferredTargetInterval: CFTimeInterval = 0.016
+    private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
 
     private unowned let view: RemoteScreenUIView
     private unowned let controller: SessionController
@@ -96,7 +99,20 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         windowTouches.touchBegan = { [weak self] touch in self?.windowTouchBegan(touch) }
     }
 
+    deinit {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                twoFingerScroll.cancelFlush()
+                hardwareScroll.cancelFlush()
+            }
+        }
+    }
+
     func windowDidChange() {
+        if view.window == nil {
+            twoFingerScroll.cancelFlush()
+            hardwareScroll.cancelFlush()
+        }
         for recognizer in [systemPointerHover, windowTouches] {
             recognizer.view?.removeGestureRecognizer(recognizer)
             view.window?.addGestureRecognizer(recognizer)
@@ -173,6 +189,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !drag.isDragging else { return }
+        flushAllPendingScrolls()
         controller.stopScrollMomentum()
         view.takeKeyFocus()
         var began: [RemoteTouch] = []
@@ -483,17 +500,55 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
 
+    private nonisolated enum ScrollStreamKind: Sendable {
+        case twoFinger
+        case hardware
+    }
+
     private struct ScrollStream {
         var usesPhases = false
         var started = false
         var remainder = CGPoint.zero
+        var pendingDelta = CGPoint.zero
+        var lastFlushTime: CFTimeInterval = 0
+        var flushWork: DispatchWorkItem?
+
+        mutating func cancelFlush() {
+            flushWork?.cancel()
+            flushWork = nil
+        }
     }
 
-    private func scroll(_ stream: inout ScrollStream, by delta: CGPoint) {
+    private func scroll(_ stream: inout ScrollStream, kind: ScrollStreamKind?, by delta: CGPoint) {
         let scale = view.displayScale
+        guard scale > 0 else { return }
         if stream.usesPhases {
-            controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: stream.started ? .changed : .began)
-            stream.started = true
+            let now = CACurrentMediaTime()
+            if !stream.started {
+                stream.cancelFlush()
+                stream.pendingDelta = .zero
+                stream.lastFlushTime = now
+                stream.started = true
+                controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: .began)
+                return
+            }
+            stream.pendingDelta.x += delta.x
+            stream.pendingDelta.y += delta.y
+            let elapsed = now - stream.lastFlushTime
+            if elapsed >= Self.scrollCoalesceInterval {
+                let flushed = stream.pendingDelta
+                stream.pendingDelta = .zero
+                stream.lastFlushTime = now
+                stream.cancelFlush()
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            } else if stream.flushWork == nil, let kind {
+                let delay = max(Self.scrollDeferredTargetInterval - elapsed, Self.scrollMinimumDeferredInterval)
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredScroll(kind)
+                }
+                stream.flushWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
             return
         }
         stream.remainder.x += delta.x
@@ -506,18 +561,60 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         controller.scroll(byPixels: CGPoint(x: sendX / scale, y: sendY / scale))
     }
 
+    private func flushDeferredScroll(_ kind: ScrollStreamKind) {
+        switch kind {
+        case .twoFinger:
+            flushPendingScroll(&twoFingerScroll)
+        case .hardware:
+            flushPendingScroll(&hardwareScroll)
+        }
+    }
+
+    private func flushPendingScroll(_ stream: inout ScrollStream) {
+        stream.cancelFlush()
+        guard stream.started, stream.pendingDelta != .zero else { return }
+        let scale = view.displayScale
+        let flushed = stream.pendingDelta
+        stream.pendingDelta = .zero
+        guard scale > 0 else { return }
+        stream.lastFlushTime = CACurrentMediaTime()
+        controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+    }
+
+    private func flushAllPendingScrolls() {
+        flushPendingScroll(&hardwareScroll)
+        flushPendingScroll(&twoFingerScroll)
+    }
+
     private func endScroll(_ stream: inout ScrollStream, velocity: CGPoint, cancelled: Bool) {
-        guard stream.started else { return }
+        stream.cancelFlush()
+        guard stream.started else {
+            stream.pendingDelta = .zero
+            return
+        }
+        if !cancelled, stream.pendingDelta != .zero {
+            let scale = view.displayScale
+            let flushed = stream.pendingDelta
+            stream.pendingDelta = .zero
+            if scale > 0 {
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            }
+        } else {
+            stream.pendingDelta = .zero
+        }
         stream.started = false
         controller.scroll(byPixels: .zero, phase: cancelled ? .cancelled : .ended)
         if !cancelled {
             let scale = view.displayScale
-            controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            if scale > 0 {
+                controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            }
         }
     }
 
 
     @objc private func handleSecondaryTap(_ gesture: UITapGestureRecognizer) {
+        flushAllPendingScrolls()
         controller.click(.secondary)
     }
 
@@ -525,8 +622,13 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushPendingScroll(&hardwareScroll)
+            if twoFingerScroll.started {
+                endScroll(&twoFingerScroll, velocity: .zero, cancelled: true)
+            }
             twoFingerTranslation = .zero
             twoFingerPansView = !controller.isControlling
+            twoFingerScroll.cancelFlush()
             twoFingerScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
             fallthrough
         case .changed:
@@ -536,7 +638,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             if twoFingerPansView {
                 view.panViewport(by: delta)
             } else {
-                scroll(&twoFingerScroll, by: delta)
+                scroll(&twoFingerScroll, kind: .twoFinger, by: delta)
             }
         case .ended:
             endScroll(&twoFingerScroll, velocity: gesture.velocity(in: view), cancelled: false)
@@ -576,6 +678,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private func handleMacPinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             macPinchStarted = false
             previousPinchScale = 1
             fallthrough
@@ -598,6 +701,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     @objc private func handleRotation(_ gesture: UIRotationGestureRecognizer) {
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             macRotationStarted = false
             previousRotation = 0
         case .changed:
@@ -624,17 +728,23 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushPendingScroll(&twoFingerScroll)
+            if hardwareScroll.started {
+                endScroll(&hardwareScroll, velocity: .zero, cancelled: true)
+            }
             hardwareScrollTranslation = .zero
             hardwareScrollPansView = controller.isZoomModeOn
+            hardwareScroll.cancelFlush()
             hardwareScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
             fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - hardwareScrollTranslation.x, y: translation.y - hardwareScrollTranslation.y)
+            guard delta != .zero else { return }
             hardwareScrollTranslation = translation
             if hardwareScrollPansView {
                 view.panViewport(by: delta)
             } else {
-                scroll(&hardwareScroll, by: delta)
+                scroll(&hardwareScroll, kind: .hardware, by: delta)
             }
         case .ended:
             endScroll(&hardwareScroll, velocity: gesture.velocity(in: view), cancelled: false)
@@ -647,6 +757,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             wheelTranslation = .zero
             wheelScroll = ScrollStream()
             wheelZoomsView = controller.isZoomModeOn
@@ -660,7 +771,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                 let factor = pow(2, delta.y / Self.wheelPointsPerZoomDoubling)
                 view.setZoom(view.zoom * factor, keeping: view.imagePoint(for: location), at: location)
             } else {
-                scroll(&wheelScroll, by: delta)
+                scroll(&wheelScroll, kind: nil, by: delta)
             }
         default:
             break
@@ -719,6 +830,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func lockedMouseMoved(by counts: CGPoint) {
         guard isPointerLocked, counts.x.isFinite, counts.y.isFinite else { return }
+        if hardwareScroll.flushWork != nil || twoFingerScroll.flushWork != nil {
+            flushAllPendingScrolls()
+        }
         let delta = CGPoint(x: counts.x / Self.mouseCountsPerPoint, y: counts.y / Self.mouseCountsPerPoint)
         let now = CACurrentMediaTime()
         let interval = min(max(now - lastLockedMoveTime, 0.001), 0.1)
@@ -729,6 +843,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func lockedMouseButton(_ button: PointerButtons, pressed: Bool) {
         guard isPointerLocked else { return }
+        flushAllPendingScrolls()
         if pressed {
             controller.stopScrollMomentum()
             view.takeKeyFocus()

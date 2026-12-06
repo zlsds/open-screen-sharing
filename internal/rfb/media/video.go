@@ -58,6 +58,7 @@ type videoAssembler struct {
 	onLoss       func()
 	owrdDelay    func() time.Duration
 	deliverOut   func(videoOutput)
+	onSync       func()
 	deferFlush   bool
 	immediate    bool
 
@@ -538,9 +539,13 @@ func (a *videoAssembler) startChain(unit accessUnit) {
 	} else {
 		a.base = unit.ssrc
 	}
+	wasAwaitingSync := a.awaitingSync
 	a.awaitingSync = false
 	a.recovering = false
 	a.stalledSince = 0
+	if wasAwaitingSync && a.onSync != nil {
+		a.onSync()
+	}
 	if !a.decodeOrders {
 		for _, held := range a.held {
 			a.recycleUnitBuffer(held.data)

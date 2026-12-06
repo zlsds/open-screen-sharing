@@ -51,6 +51,7 @@ func audioFormat() AudioFormat {
 
 type audioReceiver struct {
 	sink         Sink
+	owrdDelay    func() time.Duration
 	announced    bool
 	ssrc         uint32
 	haveSequence bool
@@ -59,12 +60,30 @@ type audioReceiver struct {
 	spare        [][]byte
 	heldSince    time.Time
 	timestamps   timestampExtender
+	losses       uint64
+	late         uint64
 }
 
 const (
-	audioReorderWait = 45 * time.Millisecond
-	maxHeldAudio     = 32
+	defaultAudioReorderWait = 45 * time.Millisecond
+	minAudioReorderWait     = 18 * time.Millisecond
+	maxAudioReorderWait     = 65 * time.Millisecond
+	maxHeldAudio            = 32
 )
+
+func (r *audioReceiver) reorderWait() time.Duration {
+	if r.owrdDelay == nil {
+		return defaultAudioReorderWait
+	}
+	owrd := r.owrdDelay()
+	if owrd < 0 {
+		return defaultAudioReorderWait
+	}
+	if owrd == 0 {
+		return minAudioReorderWait
+	}
+	return min(max(minAudioReorderWait+owrd, minAudioReorderWait), maxAudioReorderWait)
+}
 
 func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 	if packet.payloadType != payloadTypeAudio || len(packet.payload) == 0 {
@@ -104,6 +123,8 @@ func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 		if len(r.held) > maxHeldAudio {
 			r.skip(arrival, false)
 		}
+	default:
+		r.late++
 	}
 }
 
@@ -127,11 +148,11 @@ func (r *audioReceiver) nextDeadline() time.Time {
 	if len(r.held) == 0 {
 		return time.Time{}
 	}
-	return r.heldSince.Add(audioReorderWait)
+	return r.heldSince.Add(r.reorderWait())
 }
 
 func (r *audioReceiver) tick(now time.Time) {
-	if len(r.held) > 0 && now.Sub(r.heldSince) >= audioReorderWait {
+	if len(r.held) > 0 && now.Sub(r.heldSince) >= r.reorderWait() {
 		r.skip(now, false)
 	}
 }
@@ -172,6 +193,9 @@ func (r *audioReceiver) drain(now time.Time) {
 
 func (r *audioReceiver) deliver(packet rtpPacket, lost int) {
 	r.next = packet.sequence + 1
+	if lost > 0 {
+		r.losses += uint64(lost)
+	}
 	r.sink.AudioPacket(AudioPacket{
 		Data:      packet.payload,
 		Timestamp: r.timestamps.extend(packet.timestamp),

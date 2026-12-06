@@ -215,9 +215,12 @@ func (c *Client) SendScroll(x, y int, deltaX, deltaY float64) error {
 }
 
 type scrollEvent struct {
-	phase      GesturePhase
-	momentum   uint32
-	continuous bool
+	phase          GesturePhase
+	momentum       uint32
+	continuous     bool
+	overridePoints bool
+	pointX         int32
+	pointY         int32
 }
 
 const scrollWheelMessageSize = 8 + 50
@@ -250,8 +253,13 @@ func writeScrollWheelMessage(message []byte, x, y int, deltaX, deltaY float64, e
 	binary.BigEndian.PutUint16(body[2:], whole(deltaY))
 	binary.BigEndian.PutUint32(body[6:], fixed(deltaX))
 	binary.BigEndian.PutUint32(body[10:], fixed(deltaY))
-	binary.BigEndian.PutUint32(body[18:], rounded(deltaX))
-	binary.BigEndian.PutUint32(body[22:], rounded(deltaY))
+	if event.overridePoints {
+		binary.BigEndian.PutUint32(body[18:], uint32(event.pointX))
+		binary.BigEndian.PutUint32(body[22:], uint32(event.pointY))
+	} else {
+		binary.BigEndian.PutUint32(body[18:], rounded(deltaX))
+		binary.BigEndian.PutUint32(body[22:], rounded(deltaY))
+	}
 	binary.BigEndian.PutUint32(body[30:], uint32(event.phase))
 	binary.BigEndian.PutUint32(body[34:], event.momentum)
 	binary.BigEndian.PutUint32(body[38:], count)

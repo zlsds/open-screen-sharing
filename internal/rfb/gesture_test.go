@@ -17,6 +17,10 @@ type parsedWireEvent struct {
 	msgType  uint8
 	subtype  uint16
 	momentum uint32
+	fixedX   int32
+	fixedY   int32
+	pointX   int32
+	pointY   int32
 }
 
 func parseRFBWireEvents(t *testing.T, data []byte) []parsedWireEvent {
@@ -36,10 +40,23 @@ func parseRFBWireEvents(t *testing.T, data []byte) []parsedWireEvent {
 			}
 			subtype := binary.BigEndian.Uint16(data[6:8])
 			var momentum uint32
+			var fixedX, fixedY, pointX, pointY int32
 			if subtype == eventScrollWheel && total >= 8+38 {
+				fixedX = int32(binary.BigEndian.Uint32(data[8+6 : 8+10]))
+				fixedY = int32(binary.BigEndian.Uint32(data[8+10 : 8+14]))
+				pointX = int32(binary.BigEndian.Uint32(data[8+18 : 8+22]))
+				pointY = int32(binary.BigEndian.Uint32(data[8+22 : 8+26]))
 				momentum = binary.BigEndian.Uint32(data[8+34 : 8+38])
 			}
-			events = append(events, parsedWireEvent{msgType: msgType, subtype: subtype, momentum: momentum})
+			events = append(events, parsedWireEvent{
+				msgType:  msgType,
+				subtype:  subtype,
+				momentum: momentum,
+				fixedX:   fixedX,
+				fixedY:   fixedY,
+				pointX:   pointX,
+				pointY:   pointY,
+			})
 			data = data[total:]
 		case messageHIDReport:
 			if len(data) < hidDigitizerMessageSize {
@@ -256,4 +273,177 @@ func TestScrollMomentumConcurrentRaceSafety(t *testing.T) {
 	cancel(io.EOF)
 	box.Abort(io.EOF)
 	<-writerDone
+}
+
+func TestScrollMomentumSubPixelTailAndZeroSuppression(t *testing.T) {
+	t.Run("sub-pixel tail emits smooth monotonic fixed-point deltas without zero-delta continues", func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		box := outbox.New()
+		writer := outbox.NewWriter(clientConn)
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			_ = writer.Run(ctx, box)
+		}()
+
+		readDone := make(chan []byte, 1)
+		go func() {
+			var all []byte
+			buf := make([]byte, 4096)
+			for {
+				n, err := serverConn.Read(buf)
+				if n > 0 {
+					all = append(all, buf[:n]...)
+				}
+				if err != nil {
+					readDone <- all
+					return
+				}
+			}
+		}()
+
+		client := &Client{
+			logger:     slog.New(slog.DiscardHandler),
+			conn:       clientConn,
+			outbox:     box,
+			writer:     writer,
+			writerDone: writerDone,
+			ctx:        ctx,
+			cancel:     cancel,
+			info:       acceptCommands(messageHIDReport, 0x17),
+			mode:       ModeControl,
+			scale:      1,
+			inputReady: true,
+			layout: &DisplayLayout{
+				Current:  1,
+				Displays: []Display{{ID: 1, Backing: Rectangle{Width: 1000, Height: 1000}}},
+			},
+		}
+		client.size.Store(uint64(1000)<<32 | 1000)
+
+		// 24 pt/s => 0.4 pt/frame (< 1 pt/frame so integer rounding used to emit 0,1,0,1...).
+		if err := client.StartScrollMomentum(100, 200, 0, 24); err != nil {
+			t.Fatalf("StartScrollMomentum failed: %v", err)
+		}
+		client.access.Lock()
+		momentum := client.gestures.momentum
+		client.access.Unlock()
+		if momentum == nil {
+			t.Fatal("expected active momentum")
+		}
+
+		select {
+		case <-momentum.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("momentum did not finish naturally")
+		}
+
+		box.Close(nil)
+		<-writerDone
+		_ = clientConn.Close()
+		wire := <-readDone
+
+		events := parseRFBWireEvents(t, wire)
+		if len(events) < 4 {
+			t.Fatalf("got %d events (%+v), want begin + multiple smooth continues + end", len(events), events)
+		}
+		if events[0].momentum != momentumBegin {
+			t.Fatalf("event[0].momentum = %d, want momentumBegin", events[0].momentum)
+		}
+		// 0.4 / 10 * 65536 = 2621
+		if events[0].fixedY < 2600 || events[0].fixedY > 2650 {
+			t.Fatalf("begin fixedY = %d, want ~2621 for 0.4pt sub-pixel delta", events[0].fixedY)
+		}
+
+		prevFixedY := events[0].fixedY
+		continueCount := 0
+		sumPointY := events[0].pointY
+		for i := 1; i < len(events)-1; i++ {
+			ev := events[i]
+			if ev.momentum != momentumContinue {
+				t.Fatalf("event[%d].momentum = %d, want momentumContinue", i, ev.momentum)
+			}
+			if ev.fixedX == 0 && ev.fixedY == 0 {
+				t.Fatalf("event[%d] emitted zero-delta momentumContinue", i)
+			}
+			if ev.fixedY <= 0 || ev.fixedY >= prevFixedY {
+				t.Fatalf("event[%d].fixedY = %d not smoothly decaying from %d", i, ev.fixedY, prevFixedY)
+			}
+			prevFixedY = ev.fixedY
+			sumPointY += ev.pointY
+			continueCount++
+		}
+		if continueCount < 5 {
+			t.Fatalf("continueCount = %d, want >= 5 smooth tail ticks", continueCount)
+		}
+		if sumPointY < 2 {
+			t.Fatalf("sumPointY = %d, want >= 2 accumulated integer points across sub-pixel tail", sumPointY)
+		}
+		last := events[len(events)-1]
+		if last.momentum != momentumEnd || last.fixedX != 0 || last.fixedY != 0 {
+			t.Fatalf("last event = %+v, want zero-delta momentumEnd", last)
+		}
+	})
+
+	t.Run("zero fixed-point motion is suppressed", func(t *testing.T) {
+		if scrollWheelHasMotion(0, 0) {
+			t.Fatal("scrollWheelHasMotion(0, 0) = true, want false")
+		}
+		if scrollWheelHasMotion(0.0001, -0.0001) {
+			t.Fatal("scrollWheelHasMotion(0.0001, -0.0001) = true, want false")
+		}
+		if !scrollWheelHasMotion(0, 0.01) {
+			t.Fatal("scrollWheelHasMotion(0, 0.01) = false, want true")
+		}
+
+		conn := &writeRecordConn{writes: make(chan []byte, 32)}
+		box := outbox.New()
+		writer := outbox.NewWriter(conn)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			_ = writer.Run(ctx, box)
+		}()
+
+		client := &Client{
+			logger:     slog.New(slog.DiscardHandler),
+			conn:       conn,
+			outbox:     box,
+			writer:     writer,
+			writerDone: writerDone,
+			ctx:        ctx,
+			cancel:     cancel,
+			info:       acceptCommands(0x17),
+			mode:       ModeControl,
+			scale:      1,
+			inputReady: true,
+			layout: &DisplayLayout{
+				Current:  1,
+				Displays: []Display{{ID: 1, Backing: Rectangle{Width: 1000, Height: 1000}}},
+			},
+		}
+		client.size.Store(uint64(1000)<<32 | 1000)
+
+		// Direct runMomentum with zero fixed-point motion must emit only momentumEnd, never a zero-delta continue.
+		momentum := &scrollMomentum{stop: make(chan struct{}), done: make(chan struct{}), x: 100, y: 200}
+		client.runMomentum(momentum, 0, 0.001, 0, 0)
+
+		box.Close(nil)
+		<-writerDone
+		close(conn.writes)
+		var wire []byte
+		for chunk := range conn.writes {
+			wire = append(wire, chunk...)
+		}
+		events := parseRFBWireEvents(t, wire)
+		if len(events) != 1 || events[0].momentum != momentumEnd {
+			t.Fatalf("events = %+v, want single momentumEnd with zero continue packets", events)
+		}
+	})
 }

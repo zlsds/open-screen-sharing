@@ -1144,6 +1144,7 @@ final class ScreenPresenter {
     private var lastVideoCommitTime: CFTimeInterval = 0
     private var lastDrawableWaitSeconds: CFTimeInterval = 0
     private var lastCommitWasVideo = false
+    private var parityFramesSinceBurstDrain = 2
     private var lastPresentedGeneration: Int?
     private var lastPresentedEpoch = 0
     private nonisolated let lastPresentedVideoTimeBits = ManagedAtomic<UInt64>(0)
@@ -1212,6 +1213,7 @@ final class ScreenPresenter {
         lastDrawableWaitSeconds = 0
         lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
         lastCommitWasVideo = false
+        parityFramesSinceBurstDrain = 2
     }
 
     func stop() {
@@ -1226,6 +1228,7 @@ final class ScreenPresenter {
         lastDrawableWaitSeconds = 0
         lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
         lastCommitWasVideo = false
+        parityFramesSinceBurstDrain = 2
     }
 
     func setRefreshRate(_ rate: Int) {
@@ -1248,6 +1251,7 @@ final class ScreenPresenter {
         lastDrawableWaitSeconds = 0
         lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
         lastCommitWasVideo = false
+        parityFramesSinceBurstDrain = 2
     }
 
     func setNeedsRender() {
@@ -1257,6 +1261,14 @@ final class ScreenPresenter {
 
     private var idleThreshold: Int {
         max(refreshRate / 4, 10)
+    }
+
+    private func canBurstDrain(isSmoothPursuit: Bool, parityStreak: Int, scheduledCount: Int) -> Bool {
+        if isSmoothPursuit {
+            return parityStreak >= 2 || (parityStreak >= 1 && scheduledCount >= 5)
+        } else {
+            return parityStreak >= 1 || scheduledCount >= 4
+        }
     }
 
     fileprivate func tick() {
@@ -1284,15 +1296,23 @@ final class ScreenPresenter {
                     lastVideoPresentTarget = 0
                     lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
                     lastCommitWasVideo = false
+                    parityFramesSinceBurstDrain = 2
                 }
                 let sourceInterval = pipeline.sourceFrameInterval
-                let cadenceStep: CFTimeInterval =
-                    (sourceInterval >= 0.012 && sourceInterval <= 0.022) ? (2 * duration) : duration
+                let cadenceStep: CFTimeInterval = (sourceInterval >= 0.012) ? (2 * duration) : duration
                 let pullInTarget = target + duration * 0.45
+                let isSmoothPursuit = pipeline.isSmoothPursuitActive
                 let isParityTick =
                     lastVideoPresentTarget == 0
                     || (target - lastVideoPresentTarget) >= cadenceStep - duration * 0.40
-                let isBurstDrain = !isParityTick && pipeline.hasBurstBacklog(through: pullInTarget)
+                let isBurstDrain =
+                    !isParityTick
+                    && pipeline.hasBurstBacklog(through: pullInTarget)
+                    && canBurstDrain(
+                        isSmoothPursuit: isSmoothPursuit,
+                        parityStreak: parityFramesSinceBurstDrain,
+                        scheduledCount: pipeline.scheduledVideoCount
+                    )
 
                 if !isParityTick && !isBurstDrain {
                     // Off-parity vsync: never advance a new video frame; only redraw cursor/overlay changes.
@@ -1334,8 +1354,12 @@ final class ScreenPresenter {
                 }
                 let currentSnapshot = snapshot ?? lastSnapshot
                 let isNewVideoFrame: Bool
-                if let gen = currentSnapshot?.pictureGeneration, let epoch = currentSnapshot?.presentationEpoch {
-                    isNewVideoFrame = gen != lastPresentedGeneration || epoch != lastPresentedEpoch
+                if let currentSnapshot,
+                    currentSnapshot.framebuffer == nil,
+                    currentSnapshot.pixelBuffer != nil || !currentSnapshot.strips.isEmpty,
+                    let gen = currentSnapshot.pictureGeneration
+                {
+                    isNewVideoFrame = gen != lastPresentedGeneration || currentSnapshot.presentationEpoch != lastPresentedEpoch
                 } else {
                     isNewVideoFrame = false
                 }
@@ -1344,11 +1368,18 @@ final class ScreenPresenter {
                 #if os(iOS)
                 let lastPresentedVideoTime = CFTimeInterval(bitPattern: lastPresentedVideoTimeBits.load(ordering: .relaxed))
                 let recentVideoTime = max(lastPresentedVideoTime, lastVideoCommitTime)
-                let hasFollowUpBurstFrame = pipeline.hasQueuedVideoFrame(through: target + duration * 1.45)
+                let nextParityStreak = isBurstDrain ? 0 : min(parityFramesSinceBurstDrain + 1, 4)
+                let willBurstDrainNextTick =
+                    pipeline.hasBurstBacklog(through: target + duration * 1.45)
+                    && canBurstDrain(
+                        isSmoothPursuit: isSmoothPursuit,
+                        parityStreak: nextParityStreak,
+                        scheduledCount: pipeline.scheduledVideoCount
+                    )
                 let minDuration: CFTimeInterval?
                 if isNewVideoFrame,
                     !isBurstDrain,
-                    !hasFollowUpBurstFrame,
+                    !willBurstDrainNextTick,
                     lastCommitWasVideo,
                     cadenceStep >= duration * 1.5,
                     lastVideoPresentTarget > 0,
@@ -1367,6 +1398,11 @@ final class ScreenPresenter {
                 needsRender = !didRender
                 if didRender && isNewVideoFrame {
                     lastVideoPresentTarget = target
+                    if isBurstDrain {
+                        parityFramesSinceBurstDrain = 0
+                    } else {
+                        parityFramesSinceBurstDrain = min(parityFramesSinceBurstDrain + 1, 4)
+                    }
                 }
                 return
             }
@@ -1374,6 +1410,7 @@ final class ScreenPresenter {
             lastVideoCommitTime = 0
             lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
             lastCommitWasVideo = false
+            parityFramesSinceBurstDrain = 2
             let immediateCutoff = displayLink.timestamp + min(duration * 0.35, 0.004)
             if pipeline.hasDueFrame(through: immediateCutoff) || needsRender {
                 presentationTimer?.schedule(deadline: .distantFuture)
@@ -1478,6 +1515,7 @@ final class ScreenPresenter {
         lastDrawableWaitSeconds = 0
         lastPresentedVideoTimeBits.store(0, ordering: .relaxed)
         lastCommitWasVideo = false
+        parityFramesSinceBurstDrain = 2
         if pipeline.hasPendingWork {
             wake()
         }
@@ -1624,6 +1662,7 @@ final class ScreenPresenter {
         // UUID 2F6224C2-91DC-30A3-A132-806F887DD1D8, CA::OGL::MetalContext::calculate_average_luma block
         // 0x18460876c..0x1846087b8).
         if !controller.isPointerLocked,
+            !pipeline.isSmoothPursuitActive,
             snapshot.cursorVisible,
             let cursor, cursor.shape.material != nil,
             !cursor.shownBySystem || loupe != nil
@@ -1655,7 +1694,9 @@ final class ScreenPresenter {
         #endif
         let committed = CACurrentMediaTime()
         let commit = commits &+ 1
-        let isNewVideo = generation != nil && (generation != lastPresentedGeneration || epoch != lastPresentedEpoch)
+        let isVideoSnapshot = snapshot.framebuffer == nil && (snapshot.pixelBuffer != nil || !snapshot.strips.isEmpty)
+        let isNewPicture = generation != nil && (generation != lastPresentedGeneration || epoch != lastPresentedEpoch)
+        let isNewVideo = isVideoSnapshot && isNewPicture
         let wantsTelemetry = run != nil && generation != nil
         #if os(macOS)
         let commitTimestamp = displayLink?.timestamp ?? committed
@@ -1758,11 +1799,17 @@ final class ScreenPresenter {
             commits = commit
             commitsSinceWake &+= 1
             lastCommitTime = committed
-            lastCommitWasVideo = isNewVideo
             if isNewVideo {
+                lastCommitWasVideo = true
                 lastVideoCommitTime = committed
                 lastPresentedGeneration = generation
                 lastPresentedEpoch = epoch
+            } else {
+                lastCommitWasVideo = false
+                if isNewPicture {
+                    lastPresentedGeneration = generation
+                    lastPresentedEpoch = epoch
+                }
             }
         }
         return rendered

@@ -258,24 +258,47 @@ const (
 	momentumStopVelocity = 10
 )
 
+func scrollWheelFixedDelta(points float64) int32 {
+	const pointsPerLine = 10
+	return int32(clampFloat(points/pointsPerLine*65536, math.MinInt32, math.MaxInt32))
+}
+
+func scrollWheelHasMotion(deltaX, deltaY float64) bool {
+	return scrollWheelFixedDelta(deltaX) != 0 || scrollWheelFixedDelta(deltaY) != 0
+}
+
+func takeScrollPoints(delta float64, remainder *float64) int32 {
+	*remainder += delta
+	whole := math.Trunc(*remainder)
+	*remainder -= whole
+	return int32(clampFloat(whole, math.MinInt32, math.MaxInt32))
+}
+
 func (c *Client) StartScrollMomentum(x, y int, velocityX, velocityY float64) error {
 	c.access.Lock()
 	stopped := c.stopScrollMomentumLocked()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	speed := math.Hypot(velocityX, velocityY)
-	if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) || speed < momentumStopVelocity {
+	seconds := momentumFrame.Seconds()
+	deltaX := velocityX * seconds
+	deltaY := velocityY * seconds
+	if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) || speed < momentumStopVelocity || !scrollWheelHasMotion(deltaX, deltaY) {
 		c.access.Unlock()
 		if stopped != nil {
 			close(stopped.stop)
 		}
 		return err
 	}
-	seconds := momentumFrame.Seconds()
-	deltaX := math.Round(velocityX * seconds)
-	deltaY := math.Round(velocityY * seconds)
-	remainderX := velocityX*seconds - deltaX
-	remainderY := velocityY*seconds - deltaY
-	if err := c.sendInputLocked(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{momentum: momentumBegin, continuous: true}), false); err != nil {
+	var remX, remY float64
+	pointX := takeScrollPoints(deltaX, &remX)
+	pointY := takeScrollPoints(deltaY, &remY)
+	if err := c.sendInputLocked(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{
+		momentum:       momentumBegin,
+		continuous:     true,
+		overridePoints: true,
+		pointX:         pointX,
+		pointY:         pointY,
+	}), false); err != nil {
 		c.access.Unlock()
 		if stopped != nil {
 			close(stopped.stop)
@@ -294,7 +317,7 @@ func (c *Client) StartScrollMomentum(x, y int, velocityX, velocityY float64) err
 	if stopped != nil {
 		close(stopped.stop)
 	}
-	go c.runMomentum(momentum, velocityX*decay, velocityY*decay, remainderX, remainderY)
+	go c.runMomentum(momentum, velocityX*decay, velocityY*decay, remX, remY)
 	return nil
 }
 
@@ -330,14 +353,16 @@ func (c *Client) abortScrollMomentum() {
 	}
 }
 
-func (c *Client) runMomentum(momentum *scrollMomentum, velocityX, velocityY, remainderX, remainderY float64) {
+func (c *Client) runMomentum(momentum *scrollMomentum, velocityX, velocityY, remX, remY float64) {
 	defer close(momentum.done)
 	ticker := time.NewTicker(momentumFrame)
 	defer ticker.Stop()
 	decay := math.Pow(momentumDecayPerMs, float64(momentumFrame)/float64(time.Millisecond))
 	seconds := momentumFrame.Seconds()
 	for {
-		stopped := math.Hypot(velocityX, velocityY) < momentumStopVelocity
+		deltaX := velocityX * seconds
+		deltaY := velocityY * seconds
+		stopped := math.Hypot(velocityX, velocityY) < momentumStopVelocity || !scrollWheelHasMotion(deltaX, deltaY)
 		if !stopped {
 			select {
 			case <-momentum.stop:
@@ -357,11 +382,15 @@ func (c *Client) runMomentum(momentum *scrollMomentum, velocityX, velocityY, rem
 			c.access.Unlock()
 			return
 		}
-		deltaX := math.Round(velocityX*seconds + remainderX)
-		deltaY := math.Round(velocityY*seconds + remainderY)
-		remainderX += velocityX*seconds - deltaX
-		remainderY += velocityY*seconds - deltaY
-		message := scrollWheelMessage(momentum.x, momentum.y, deltaX, deltaY, scrollEvent{momentum: momentumContinue, continuous: true})
+		pointX := takeScrollPoints(deltaX, &remX)
+		pointY := takeScrollPoints(deltaY, &remY)
+		message := scrollWheelMessage(momentum.x, momentum.y, deltaX, deltaY, scrollEvent{
+			momentum:       momentumContinue,
+			continuous:     true,
+			overridePoints: true,
+			pointX:         pointX,
+			pointY:         pointY,
+		})
 		c.access.Lock()
 		if momentum.ended {
 			c.access.Unlock()

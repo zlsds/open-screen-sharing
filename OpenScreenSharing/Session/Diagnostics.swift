@@ -46,6 +46,12 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var droppedFrames: Int? = nil
     var judderCount: Int? = nil
     var cadenceHitPercent: Double? = nil
+    var audioTargetMs: Double? = nil
+    var audioSlackMs: Double? = nil
+    var audioUnderruns: Int? = nil
+    var audioSkips: Int? = nil
+    var audioConceals: Int? = nil
+    var audioLostPackets: Int? = nil
 }
 
 nonisolated struct DiagnosticSnapshot: Codable, Sendable {
@@ -326,6 +332,24 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let cadenceHitPercent = session.cadenceHitPercent {
                     parts.append(String(format: "cadence=%.1f%%", cadenceHitPercent))
                 }
+                if let audioTargetMs = session.audioTargetMs {
+                    parts.append(String(format: "atgt=%.1fms", audioTargetMs))
+                }
+                if let audioSlackMs = session.audioSlackMs {
+                    parts.append(String(format: "aslk=%.1fms", audioSlackMs))
+                }
+                if let audioUnderruns = session.audioUnderruns {
+                    parts.append("aund=\(audioUnderruns)")
+                }
+                if let audioSkips = session.audioSkips {
+                    parts.append("askp=\(audioSkips)")
+                }
+                if let audioConceals = session.audioConceals {
+                    parts.append("acnc=\(audioConceals)")
+                }
+                if let audioLostPackets = session.audioLostPackets {
+                    parts.append("alost=\(audioLostPackets)")
+                }
                 parts.append("updated=\(formatter.string(from: session.updatedAt))")
                 lines.append(parts.joined(separator: " "))
             }
@@ -491,7 +515,13 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             drawableWaitMs: Self.finite(metrics.drawableWaitMs),
             droppedFrames: metrics.droppedFrames,
             judderCount: metrics.judderCount,
-            cadenceHitPercent: Self.finite(metrics.cadenceHitPercent)
+            cadenceHitPercent: Self.finite(metrics.cadenceHitPercent),
+            audioTargetMs: Self.finite(metrics.audioTargetMs),
+            audioSlackMs: Self.finite(metrics.audioSlackMs),
+            audioUnderruns: metrics.audioUnderruns,
+            audioSkips: metrics.audioSkips,
+            audioConceals: metrics.audioConceals,
+            audioLostPackets: metrics.audioLostPackets
         )
         state.withLock { state in
             state.sessions[sanitized.sessionID] = sanitized

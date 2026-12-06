@@ -3386,7 +3386,7 @@ final class SessionController: Identifiable {
 
     func scroll(byPixels delta: CGPoint, phase: GesturePhase) {
         guard sendsGesturesToMac else { return }
-        pipeline.noteUserInput()
+        pipeline.noteScrollActivity(gliding: false)
         isScrollGliding = false
         let direction: CGFloat = reversesScrolling ? -1 : 1
         let directed = CGPoint(x: delta.x * direction, y: delta.y * direction)
@@ -3404,8 +3404,12 @@ final class SessionController: Identifiable {
     }
 
     func startScrollMomentum(pixelsPerSecond velocity: CGPoint) {
-        guard sendsGesturesToMac, hypot(velocity.x, velocity.y) > 50 else { return }
+        let speed = Double(hypot(velocity.x, velocity.y))
+        guard sendsGesturesToMac, speed > 50 else { return }
         isScrollGliding = true
+        // Match Go rfb.runMomentum decay (0.994/ms down to 10 pt/s) plus display arrival cushion.
+        let glideDuration = (log(max(speed, 10.0) / 10.0) / -log(0.994)) / 1000.0 + 0.15
+        pipeline.noteScrollActivity(gliding: true, glideDuration: glideDuration)
         let direction: Double = reversesScrolling ? -1 : 1
         let x = Int(pointerPosition.x)
         let y = Int(pointerPosition.y)
@@ -3417,6 +3421,7 @@ final class SessionController: Identifiable {
     }
 
     func stopScrollMomentum() {
+        pipeline.stopScrollActivity()
         guard isScrollGliding else { return }
         isScrollGliding = false
         dispatchInput { session in
@@ -3442,7 +3447,7 @@ final class SessionController: Identifiable {
 
     func scroll(byPixels delta: CGPoint) {
         guard isControlling else { return }
-        pipeline.noteUserInput()
+        pipeline.noteScrollActivity(gliding: false)
         let direction: Double = reversesScrolling ? -1 : 1
         let x = Int(pointerPosition.x)
         let y = Int(pointerPosition.y)
@@ -4268,6 +4273,7 @@ final class SessionController: Identifiable {
         let videoMode: String? = usesHighPerformance
             ? (network.usesCoreDevice ? "coreDevice" : "remoteDesktop")
             : nil
+        let audio = sink?.audioTelemetry
         let context = DebugInfoMonitor.SampleContext(
             videoCodec: isVideo ? info.videoCodec : nil,
             pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
@@ -4276,7 +4282,13 @@ final class SessionController: Identifiable {
             bands: isVideo ? network.bands : nil,
             jitterHoldMs: isVideo ? pipeline.jitterHoldMilliseconds : nil,
             drawableWaitMs: pipeline.drawableWaitMilliseconds,
-            droppedFrames: isVideo ? pipeline.droppedFrameCount : nil
+            droppedFrames: isVideo ? pipeline.droppedFrameCount : nil,
+            audioTargetMs: audio?.targetMilliseconds,
+            audioSlackMs: audio?.slackMilliseconds,
+            audioUnderruns: audio?.underrunCount,
+            audioSkips: audio?.skipCount,
+            audioConceals: audio?.concealCount,
+            audioLostPackets: audio?.lostPackets
         )
         debugInfo.sample(statistics, context: context)
     }
@@ -4386,6 +4398,13 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         let player = audioPlayer
         lock.unlock()
         return player?.isPlaying ?? false
+    }
+
+    var audioTelemetry: AudioPlayer.Telemetry? {
+        lock.lock()
+        let player = audioPlayer
+        lock.unlock()
+        return player?.telemetrySnapshot()
     }
 
     private func onMain(_ body: @escaping @MainActor (SessionController) -> Void) {
