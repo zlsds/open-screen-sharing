@@ -106,13 +106,14 @@ type Stream struct {
 	answer       *Answer
 	latestAnswer atomic.Pointer[Answer]
 	video        *leg
-	audio    *leg
-	stopOnce sync.Once
-	done     chan struct{}
-	wg       sync.WaitGroup
-	keyframe chan struct{}
+	audio        *leg
+	stopOnce     sync.Once
+	done         chan struct{}
+	wg           sync.WaitGroup
+	keyframe     chan struct{}
 
 	rate                 rateFeedback
+	owrd                 atomic.Int64
 	rtt                  time.Duration
 	firstKeyframeRequest time.Time
 	lastKeyframeRequest  time.Time
@@ -169,6 +170,7 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 			s.restartExpected = false
 			s.rate.restart()
 			s.stats.OneWayDelay = 0
+			s.owrd.Store(0)
 			s.awaitPacketsLocked()
 			s.answeredAt = time.Now()
 			s.access.Unlock()
@@ -359,11 +361,16 @@ func (s *Stream) refreshRoundTrip() {
 	}
 }
 
-func effectiveKeyframeInterval(rtt time.Duration) time.Duration {
-	if rtt <= 0 {
+func (s *Stream) currentOWRD() time.Duration {
+	return time.Duration(s.owrd.Load())
+}
+
+func effectiveKeyframeInterval(rtt, owrd time.Duration) time.Duration {
+	effectiveRTT := max(rtt, 2*owrd)
+	if effectiveRTT <= 0 {
 		return keyframeInterval
 	}
-	return min(max(rtt*3/2, keyframeInterval), maxKeyframeInterval)
+	return min(max(effectiveRTT*3/2, keyframeInterval), maxKeyframeInterval)
 }
 
 func (s *Stream) Stats() StreamStats {
@@ -566,7 +573,9 @@ func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures
 			s.stats.VideoPacketsExpected += uint64(target.source(packet.ssrc).record(packet.sequence, packet.timestamp, videoClockRate, now))
 			s.rate.record(packet.ssrc, packet.sequence, packet.timestamp, now)
 		}
-		s.stats.OneWayDelay = time.Duration(s.rate.delay.value * float64(time.Second))
+		owrd := max(time.Duration(s.rate.delay.value*float64(time.Second)), 0)
+		s.stats.OneWayDelay = owrd
+		s.owrd.Store(int64(owrd))
 	} else {
 		for _, received := range packets {
 			packet := received.packet
@@ -727,6 +736,7 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 	assembler := newVideoAssembler(codec, bands, s.config.Offer.options.ImmediatePlayout, s.config.Sink, &video.clock, func() {
 		s.requestKeyframe(video)
 	})
+	assembler.owrdDelay = s.currentOWRD
 	if answer != nil && answer.SSRC != 0 {
 		assembler.expectAnswer(answer)
 	}
@@ -740,7 +750,7 @@ func (s *Stream) requestKeyframe(video *leg) bool {
 
 func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
 	s.access.Lock()
-	interval := effectiveKeyframeInterval(s.rtt)
+	interval := effectiveKeyframeInterval(s.rtt, s.currentOWRD())
 	if !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < interval {
 		s.access.Unlock()
 		return false

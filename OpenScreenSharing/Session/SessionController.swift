@@ -4158,7 +4158,8 @@ final class SessionController: Identifiable {
             videoMode: videoMode,
             bands: isVideo ? network.bands : nil,
             jitterHoldMs: isVideo ? pipeline.jitterHoldMilliseconds : nil,
-            drawableWaitMs: pipeline.drawableWaitMilliseconds
+            drawableWaitMs: pipeline.drawableWaitMilliseconds,
+            droppedFrames: isVideo ? pipeline.droppedFrameCount : nil
         )
         debugInfo.sample(statistics, context: context)
     }

@@ -62,7 +62,7 @@ type audioReceiver struct {
 }
 
 const (
-	audioReorderWait = 20 * time.Millisecond
+	audioReorderWait = 45 * time.Millisecond
 	maxHeldAudio     = 32
 )
 

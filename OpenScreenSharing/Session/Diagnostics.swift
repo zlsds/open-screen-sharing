@@ -43,6 +43,7 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var owrdMs: Double? = nil
     var jitterHoldMs: Double? = nil
     var drawableWaitMs: Double? = nil
+    var droppedFrames: Int? = nil
 }
 
 nonisolated struct DiagnosticSnapshot: Codable, Sendable {
@@ -314,6 +315,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let drawableWaitMs = session.drawableWaitMs {
                     parts.append(String(format: "dwait=%.2fms", drawableWaitMs))
                 }
+                if let droppedFrames = session.droppedFrames {
+                    parts.append("dropped=\(droppedFrames)")
+                }
                 parts.append("updated=\(formatter.string(from: session.updatedAt))")
                 lines.append(parts.joined(separator: " "))
             }
@@ -476,7 +480,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             videoLatePackets: metrics.videoLatePackets,
             owrdMs: Self.finite(metrics.owrdMs),
             jitterHoldMs: Self.finite(metrics.jitterHoldMs),
-            drawableWaitMs: Self.finite(metrics.drawableWaitMs)
+            drawableWaitMs: Self.finite(metrics.drawableWaitMs),
+            droppedFrames: metrics.droppedFrames
         )
         state.withLock { state in
             state.sessions[sanitized.sessionID] = sanitized

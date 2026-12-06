@@ -35,7 +35,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
 
     private static let maxInFlight = 16
-    private static let maxPendingFrames = 4
+    private static let maxPendingFrames = 6
     private static let rejectionLimit = 10
     private static let transientResetLimit = 20
     private static let partialRefreshTimeout: CFTimeInterval = 0.25
@@ -141,6 +141,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         if unit.discontinuity {
             resetForDiscontinuity()
         }
+        drainCompletions()
+        guard !suspended else { return }
         if waitingForSync {
             guard unit.isSync else {
                 let now = CACurrentMediaTime()
@@ -173,17 +175,18 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 return
             }
         }
-        guard let session else { return }
+        guard let session = self.session else { return }
         let epoch = generation
-        if inFlight.count >= Self.maxInFlight || lastSubmittedFrameID != unit.frameID && pending.count >= Self.maxPendingFrames {
+        let maxInFlight = max(Self.maxInFlight, Self.maxPendingFrames * max(bands, 1))
+        if inFlight.count >= maxInFlight || lastSubmittedFrameID != unit.frameID && pending.count >= Self.maxPendingFrames {
             let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
             drainCompletions()
-            guard generation == epoch else { return }
+            guard generation == epoch, self.session != nil, !suspended else { return }
             guard status == noErr else {
                 rejected(status)
                 return
             }
-            guard inFlight.count < Self.maxInFlight else {
+            guard inFlight.count < maxInFlight else {
                 recover(invalidate: true)
                 return
             }

@@ -25,6 +25,7 @@ final class DebugInfoMonitor {
         var bands: Int?
         var jitterHoldMs: Double?
         var drawableWaitMs: Double?
+        var droppedFrames: Int?
     }
 
     struct Span: Equatable {
@@ -213,7 +214,9 @@ final class DebugInfoMonitor {
                 if delay > late {
                     late = delay
                 }
-                newest = waited
+                if newest == nil || waited.picture > newest!.picture {
+                    newest = waited
+                }
                 if keptCount == 0 {
                     newHead = readIndex
                 } else {
@@ -396,7 +399,8 @@ final class DebugInfoMonitor {
                 videoLatePackets: statistics.video?.videoLatePackets,
                 owrdMs: statistics.video?.oneWayDelayMilliseconds,
                 jitterHoldMs: context?.jitterHoldMs,
-                drawableWaitMs: context?.drawableWaitMs
+                drawableWaitMs: context?.drawableWaitMs,
+                droppedFrames: context?.droppedFrames
             )
         )
     }

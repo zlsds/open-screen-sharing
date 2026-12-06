@@ -468,8 +468,13 @@ final class ScreenRenderer {
         onDrawableWait?(drawableWaitMs)
         guard let drawable else { return false }
         let attachment = renderPass.colorAttachments[0]!
+        let stripsCoverCanvas =
+            !stripTextures.isEmpty
+            && frame.canvasHeight > 0
+            && frame.stripHeight > 0
+            && stripTextures.count * frame.stripHeight >= frame.canvasHeight
         let coversDrawable =
-            screenTexture != nil
+            (screenTexture != nil || stripsCoverCanvas)
             && frame.imageRect.minX <= 0
             && frame.imageRect.minY <= 0
             && frame.imageRect.maxX >= frame.viewSize.width
@@ -983,7 +988,9 @@ protocol RemoteScreen: AnyObject {
 
 final class ScreenPresenter {
     private static let backdropSampleSize: CGFloat = 19
+    #if os(macOS)
     private static let presentationProbeInterval = 60
+    #endif
 
     private unowned let screen: any RemoteScreen
     private unowned let controller: SessionController
@@ -999,11 +1006,14 @@ final class ScreenPresenter {
     private var commits = 0
     private var commitsSinceWake = 0
     private var lastCommitTime: CFTimeInterval = 0
+    #if os(macOS)
     private var drainedThrough = 0
     private var presentationDepth = 1
     private var excessDepth = 0
+    private var lowerDepthStreak = 0
     private var drained = false
     private var drainsNext = false
+    #endif
     private var idleFrames = 0
     private var lastSnapshot: DisplayPipeline.Snapshot?
     private var refreshRate = 0
@@ -1066,7 +1076,7 @@ final class ScreenPresenter {
         guard rate > 0, rate != refreshRate else { return }
         refreshRate = rate
         let maximum = Float(rate)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, maximum), maximum: maximum, preferred: maximum)
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
         controller.screenRefreshRateDidChange(rate)
     }
 
@@ -1094,12 +1104,46 @@ final class ScreenPresenter {
             pause()
             return
         }
+        #if os(macOS)
+        if drainsNext {
+            drainsNext = false
+            presentationTimer?.schedule(deadline: .distantFuture)
+            return
+        }
+        #endif
         if let displayLink, pipeline.isSchedulingPresentation {
-            let duration = displayLink.duration > 0 ? displayLink.duration : max(displayLink.targetTimestamp - displayLink.timestamp, 0)
+            let target = displayLink.targetTimestamp
+            let interval = target - displayLink.timestamp
+            let duration = interval > 0 ? interval : displayLink.duration
+            if duration > 0 && duration <= 0.010 {
+                presentationTimer?.schedule(deadline: .distantFuture)
+                if pipeline.hasDueFrame(through: target) || needsRender {
+                    let snapshot = pipeline.consume(through: target, now: CACurrentMediaTime())
+                    if let snapshot {
+                        lastSnapshot = snapshot
+                    }
+                    guard snapshot != nil || needsRender else {
+                        idleFrames += 1
+                        if idleFrames >= idleThreshold { pauseIfIdle() }
+                        return
+                    }
+                    idleFrames = 0
+                    renderedThisFrame = true
+                    needsRender = !render()
+                    return
+                }
+                if pipeline.hasPendingWork {
+                    idleFrames = 0
+                } else {
+                    idleFrames += 1
+                    if idleFrames >= idleThreshold { pauseIfIdle() }
+                }
+                return
+            }
             let immediateCutoff = displayLink.timestamp + min(duration * 0.35, 0.004)
             if pipeline.hasDueFrame(through: immediateCutoff) || needsRender {
                 presentationTimer?.schedule(deadline: .distantFuture)
-                let snapshot = pipeline.consume(through: displayLink.targetTimestamp)
+                let snapshot = pipeline.consume(through: target, now: CACurrentMediaTime())
                 if let snapshot {
                     lastSnapshot = snapshot
                 }
@@ -1114,7 +1158,6 @@ final class ScreenPresenter {
                 return
             }
 
-            let target = displayLink.targetTimestamp
             let nextDue = pipeline.nextDueTime()
             if let nextDue, nextDue > target {
                 presentationTimer?.schedule(deadline: .distantFuture)
@@ -1147,7 +1190,8 @@ final class ScreenPresenter {
             timer.schedule(deadline: .now() + delay, leeway: .microseconds(100))
             return
         }
-        let snapshot = pipeline.consume(through: displayLink?.timestamp ?? CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        let snapshot = pipeline.consume(through: displayLink?.timestamp ?? now, now: now)
         if let snapshot {
             lastSnapshot = snapshot
         }
@@ -1168,7 +1212,13 @@ final class ScreenPresenter {
             pause()
             return
         }
-        let snapshot = pipeline.consume(through: presentationTick)
+        #if os(macOS)
+        if drainsNext {
+            drainsNext = false
+            return
+        }
+        #endif
+        let snapshot = pipeline.consume(through: presentationTick, now: CACurrentMediaTime())
         if let snapshot {
             lastSnapshot = snapshot
         }
@@ -1207,9 +1257,14 @@ final class ScreenPresenter {
             return
         }
         let cutoff = pipeline.isSchedulingPresentation ? now + 0.002 : now
-        guard !pipeline.isSchedulingPresentation || pipeline.hasDueFrame(through: cutoff),
-            let snapshot = pipeline.consume(through: cutoff)
-        else { return }
+        guard !pipeline.isSchedulingPresentation || pipeline.hasDueFrame(through: cutoff) else { return }
+        #if os(macOS)
+        if drainsNext {
+            drainsNext = false
+            return
+        }
+        #endif
+        guard let snapshot = pipeline.consume(through: cutoff, now: now) else { return }
         lastSnapshot = snapshot
         idleFrames = 0
         renderedThisFrame = true
@@ -1232,16 +1287,29 @@ final class ScreenPresenter {
         }
     }
 
+    #if os(macOS)
     // Core Animation shows the drawables presented to a CAMetalLayer one per refresh, oldest first, so a second
     // drawable within one refresh delays every later one by a refresh for as long as one is presented each refresh
     // (observed on Mac14,3, macOS 27.0.1 26A434).
-    private func drawablePresented(_ commit: Int, committed: CFTimeInterval, at time: CFTimeInterval) {
-        guard commit > drainedThrough, let link = displayLink, link.duration > 0 else { return }
-        let latched = link.timestamp + ((committed - link.timestamp) / link.duration).rounded(.up) * link.duration
-        guard latched - committed > link.duration / 4 else { return }
-        let depth = Int(((time - latched) / link.duration).rounded())
-        if depth <= presentationDepth {
-            presentationDepth = depth
+    private func drawablePresented(
+        _ commit: Int, committed: CFTimeInterval, commitTimestamp: CFTimeInterval, commitDuration: CFTimeInterval, at time: CFTimeInterval
+    ) {
+        guard commit > drainedThrough, commitDuration > 0 else { return }
+        let latched = commitTimestamp + ((committed - commitTimestamp) / commitDuration).rounded(.up) * commitDuration
+        guard latched - committed > commitDuration / 4 else { return }
+        let depth = Int(((time - latched) / commitDuration).rounded())
+        if depth < presentationDepth {
+            excessDepth = 0
+            drained = false
+            lowerDepthStreak += 1
+            if lowerDepthStreak >= 3 {
+                presentationDepth = depth
+                lowerDepthStreak = 0
+            }
+            return
+        }
+        lowerDepthStreak = 0
+        if depth == presentationDepth {
             excessDepth = 0
             drained = false
             return
@@ -1258,12 +1326,15 @@ final class ScreenPresenter {
         drainsNext = true
         drainedThrough = commits
     }
+    #endif
 
     private func render() -> Bool {
+        #if os(macOS)
         if drainsNext {
             drainsNext = false
             return false
         }
+        #endif
         let viewSize = screen.bounds.size
         guard let renderer, viewSize.width > 0, viewSize.height > 0 else { return false }
         let snapshot = lastSnapshot ?? pipeline.snapshot()
@@ -1319,11 +1390,16 @@ final class ScreenPresenter {
         let committed = CACurrentMediaTime()
         let commit = commits &+ 1
         let wantsTelemetry = run != nil && generation != nil
-        let linkDuration = displayLink?.duration ?? 0
-        let shortCommitInterval = linkDuration > 0 && lastCommitTime > 0 && (committed - lastCommitTime) < linkDuration * 0.75
+        #if os(macOS)
+        let commitTimestamp = displayLink?.timestamp ?? committed
+        let commitDuration = displayLink?.duration ?? 0
+        let shortCommitInterval = commitDuration > 0 && lastCommitTime > 0 && (committed - lastCommitTime) < commitDuration * 0.75
         let wantsDepthProbe =
-            excessDepth > 0 || drained || commitsSinceWake < 4 || shortCommitInterval
+            excessDepth > 0 || lowerDepthStreak > 0 || drained || commitsSinceWake < 4 || shortCommitInterval
             || (commit % Self.presentationProbeInterval == 0)
+        #else
+        let wantsDepthProbe = false
+        #endif
         let presentedHandler: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?
         if wantsTelemetry || wantsDepthProbe {
             presentedHandler = { [weak self, pipeline, debugInfo = controller.debugInfo] time, composited in
@@ -1333,7 +1409,10 @@ final class ScreenPresenter {
                         guard let link = self?.displayLink, link.duration > 0 else { return }
                         time = link.timestamp + ((time - link.timestamp) / link.duration).rounded(.up) * link.duration
                     }
-                    self?.drawablePresented(commit, committed: committed, at: time)
+                    #if os(macOS)
+                    self?.drawablePresented(
+                        commit, committed: committed, commitTimestamp: commitTimestamp, commitDuration: commitDuration, at: time)
+                    #endif
                     guard let generation, let run, pipeline.isCurrentPresentation(epoch: epoch) else { return }
                     debugInfo.picturePresented(generation, at: time, run: run)
                 }

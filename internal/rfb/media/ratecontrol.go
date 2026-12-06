@@ -39,6 +39,9 @@ const (
 )
 
 func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilliseconds uint32) {
+	if e.receive.base != 0 && arrivalMilliseconds-e.receive.base == e.receive.last {
+		return
+	}
 	send := e.send.relative(e, timestamp, clockRate)
 	receive := e.receive.relative(e, arrivalMilliseconds, 1000)
 	if send < 0 || receive < 0 {

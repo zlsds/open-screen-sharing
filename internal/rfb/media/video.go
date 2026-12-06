@@ -32,17 +32,18 @@ const (
 	// On single-band internet/Tailscale streams, once a strictly newer frame timestamp
 	// arrives while an older packet is still missing, the link is actively delivering
 	// packets rather than stalled, so recover faster (55ms) to cut loss freezes.
-	minReorderWait             = 110 * time.Millisecond
-	maxReorderWait             = 220 * time.Millisecond
-	newerSingleBandReorderWait = 55 * time.Millisecond
-	clockResetThreshold        = 500 * time.Millisecond
-	displayAllowance           = time.Second / 60
-	playoutClockWindow         = 2 * time.Second
-	playoutSlewDivisor         = 10
-	playoutQuantile            = 0.9
-	playoutAllowance           = 4 * time.Millisecond
-	maxPooledUnitBuffers       = 16
-	maxPooledUnitBytes         = 4 << 20
+	minReorderWait                   = 110 * time.Millisecond
+	maxReorderWait                   = 220 * time.Millisecond
+	newerSingleBandReorderWait       = 55 * time.Millisecond
+	maxAdaptiveSingleBandReorderWait = 150 * time.Millisecond
+	clockResetThreshold              = 500 * time.Millisecond
+	displayAllowance                 = time.Second / 60
+	playoutClockWindow               = 2 * time.Second
+	playoutSlewDivisor               = 10
+	playoutQuantile                  = 0.9
+	playoutAllowance                 = 4 * time.Millisecond
+	maxPooledUnitBuffers             = 16
+	maxPooledUnitBytes               = 4 << 20
 )
 
 type videoAssembler struct {
@@ -52,6 +53,7 @@ type videoAssembler struct {
 	sink         Sink
 	clock        *senderClock
 	onLoss       func()
+	owrdDelay    func() time.Duration
 	immediate    bool
 
 	depacketizers    map[uint32]*ssrcDepacketizer
@@ -258,7 +260,13 @@ func (a *videoAssembler) giveUpAt(timestamp uint32, since int64, newer bool) int
 	floor := since + int64(minReorderWait)
 	limit := since + int64(maxReorderWait)
 	if a.bands == 1 && newer {
-		floor = since + int64(newerSingleBandReorderWait)
+		wait := newerSingleBandReorderWait
+		if a.owrdDelay != nil {
+			if owrd := a.owrdDelay(); owrd > 0 {
+				wait = min(newerSingleBandReorderWait+owrd*3/2, maxAdaptiveSingleBandReorderWait)
+			}
+		}
+		floor = since + int64(wait)
 	}
 	switch {
 	case a.anchored && !a.immediate:

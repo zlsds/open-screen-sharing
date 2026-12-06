@@ -8,14 +8,15 @@ import (
 )
 
 const (
-	rtcpFullIntraRequest = 192
-	rtcpSenderReport     = 200
-	rtcpReceiverReport   = 201
-	rtcpApplication      = 204
-	maxReportBlocks      = 8
-	senderClockWindow    = 30 * time.Second
-	maxRateLossGaps      = 64
-	rateLossReorderGrace = 20 * time.Millisecond
+	rtcpFullIntraRequest    = 192
+	rtcpSenderReport        = 200
+	rtcpReceiverReport      = 201
+	rtcpApplication         = 204
+	maxReportBlocks         = 8
+	senderClockWindow       = 30 * time.Second
+	maxRateLossGaps         = 64
+	rateLossReorderGrace    = 35 * time.Millisecond
+	maxRateLossReorderGrace = 95 * time.Millisecond
 )
 
 type receptionStats struct {
@@ -250,12 +251,12 @@ func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) {
 	}
 }
 
-func (w *rateLossWindow) takeBurst(now time.Duration) uint32 {
+func (w *rateLossWindow) takeBurst(now time.Duration, grace time.Duration) uint32 {
 	burst := w.overflow
 	w.overflow = 0
 	kept := w.gaps[:0]
 	for _, gap := range w.gaps {
-		if now-gap.at < rateLossReorderGrace {
+		if now-gap.at < grace {
 			kept = append(kept, gap)
 			continue
 		}
@@ -324,9 +325,15 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	clock := int64(now.Sub(f.epoch).Seconds() * 1024)
 	binary.BigEndian.PutUint16(report[24:], uint16(clock))
 	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
+	grace := rateLossReorderGrace
+	if f.delay.value > 0 {
+		maxExtra := (maxRateLossReorderGrace - rateLossReorderGrace).Seconds()
+		extra := time.Duration(min(f.delay.value, maxExtra) * float64(time.Second))
+		grace = min(rateLossReorderGrace+extra, maxRateLossReorderGrace)
+	}
 	var burstLoss uint32
 	for _, window := range f.sequences {
-		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch)))
+		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch), grace))
 	}
 	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))
 	return out, true

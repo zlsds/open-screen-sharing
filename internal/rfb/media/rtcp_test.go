@@ -33,7 +33,7 @@ func TestRateFeedbackBurstLoss(t *testing.T) {
 			reports: []report{{grace - time.Millisecond, 0}, {grace, 2}, {2 * grace, 0}},
 		},
 		{
-			name:    "high-rate traffic does not prematurely evict reordered gap",
+			name: "high-rate traffic does not prematurely evict reordered gap",
 			packets: append(append([]packet{{1, 100, 0}}, func() []packet {
 				out := make([]packet, 0, 120)
 				for i := uint16(102); i < 222; i++ {
@@ -85,5 +85,105 @@ func TestRateFeedbackRestartDiscardsPendingLoss(t *testing.T) {
 	data, ok := feedback.appendReport(nil, 123, epoch.Add(rateLossReorderGrace))
 	if !ok || binary.BigEndian.Uint16(data[28:])>>12 != 0 {
 		t.Fatalf("pending loss leaked across restart: %x", data)
+	}
+}
+
+func TestRateFeedbackOWRDAdaptiveReorderGrace(t *testing.T) {
+	t.Run("elevated OWRD extends reorder grace without phantom burst loss", func(t *testing.T) {
+		epoch := time.Unix(100, 0)
+		feedback := newRateFeedback(epoch)
+		feedback.videoArrived = true
+		feedback.delay.value = 0.030 // 30ms OWRD => grace = 35ms + 30ms = 65ms
+
+		feedback.record(1, 100, 1234, epoch)
+		feedback.record(1, 102, 1234, epoch)
+
+		// At +50ms (> 35ms base grace, < 65ms adaptive grace), must report zero burst loss.
+		data, ok := feedback.appendReport(nil, 123, epoch.Add(50*time.Millisecond))
+		if !ok {
+			t.Fatal("no RCTL report generated at 50ms")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 0 {
+			t.Fatalf("burstLoss at 50ms with 30ms OWRD = %d, want 0", got)
+		}
+
+		// Late reordered packet arrives at +55ms, closing the gap before adaptive grace expires.
+		feedback.record(1, 101, 1234, epoch.Add(55*time.Millisecond))
+		data, ok = feedback.appendReport(nil, 123, epoch.Add(70*time.Millisecond))
+		if !ok {
+			t.Fatal("no RCTL report generated at 70ms")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 0 {
+			t.Fatalf("burstLoss after gap filled within adaptive grace = %d, want 0", got)
+		}
+	})
+
+	t.Run("adaptive grace still reports genuine loss after expiry and caps at 95ms", func(t *testing.T) {
+		epoch := time.Unix(100, 0)
+		feedback := newRateFeedback(epoch)
+		feedback.videoArrived = true
+		feedback.delay.value = 0.200 // 200ms OWRD => capped at maxRateLossReorderGrace (95ms)
+
+		feedback.record(1, 100, 1234, epoch)
+		feedback.record(1, 102, 1234, epoch)
+
+		data, ok := feedback.appendReport(nil, 123, epoch.Add(maxRateLossReorderGrace-time.Millisecond))
+		if !ok {
+			t.Fatal("no RCTL report generated before cap")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 0 {
+			t.Fatalf("burstLoss before capped grace = %d, want 0", got)
+		}
+
+		data, ok = feedback.appendReport(nil, 123, epoch.Add(maxRateLossReorderGrace))
+		if !ok {
+			t.Fatal("no RCTL report generated at cap")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 1 {
+			t.Fatalf("burstLoss at capped grace = %d, want 1", got)
+		}
+	})
+}
+
+func TestOWRDEstimatorDuplicateMillisecondPreservesSendState(t *testing.T) {
+	var est owrdEstimator
+	// Establish base and two steady-state frames.
+	est.sample(24000, videoClockRate, 100)
+	est.sample(24400, videoClockRate, 117)
+	est.sample(24800, videoClockRate, 134)
+
+	beforeSend := est.send
+	beforeReceive := est.receive
+	beforeValue := est.value
+
+	// Simulate a batched recvmsg_x burst: next frame arrives in the same millisecond (134).
+	est.sample(25200, videoClockRate, 134)
+
+	if est.send != beforeSend {
+		t.Fatalf("duplicate-ms sample mutated send clock: got %+v, want %+v", est.send, beforeSend)
+	}
+	if est.receive != beforeReceive {
+		t.Fatalf("duplicate-ms sample mutated receive clock: got %+v, want %+v", est.receive, beforeReceive)
+	}
+	if est.value != beforeValue {
+		t.Fatalf("duplicate-ms sample changed OWRD value: got %v, want %v", est.value, beforeValue)
+	}
+
+	// Next advancing millisecond must progress cleanly without spike/disorder.
+	est.sample(25600, videoClockRate, 151)
+	if est.send.last != 1600 || est.receive.last != 51 {
+		t.Fatalf("post-duplicate sample state = (send.last=%d, recv.last=%d), want (1600, 51)", est.send.last, est.receive.last)
+	}
+	if est.send.spike || est.send.disorder != 0 {
+		t.Fatalf("unexpected send spike/disorder after duplicate-ms batch: spike=%v disorder=%d", est.send.spike, est.send.disorder)
+	}
+
+	// Also verify duplicate ms right after initial base sample does not mutate send.
+	var fresh owrdEstimator
+	fresh.sample(10000, videoClockRate, 50)
+	freshBefore := fresh.send
+	fresh.sample(10400, videoClockRate, 50)
+	if fresh.send != freshBefore {
+		t.Fatalf("initial duplicate-ms sample mutated send clock: got %+v, want %+v", fresh.send, freshBefore)
 	}
 }

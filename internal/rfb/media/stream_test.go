@@ -120,6 +120,63 @@ func TestVideoAssemblerReorderFloors(t *testing.T) {
 	}
 }
 
+func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
+	since := int64(time.Second)
+
+	t.Run("stretches single-band floor with OWRD and caps at max", func(t *testing.T) {
+		var owrd time.Duration
+		assembler := newVideoAssembler(CodecHEVC, 1, true, nil, nil, nil)
+		assembler.owrdDelay = func() time.Duration { return owrd }
+
+		tests := []struct {
+			owrd time.Duration
+			want time.Duration
+		}{
+			{0, newerSingleBandReorderWait},
+			{-10 * time.Millisecond, newerSingleBandReorderWait},
+			{40 * time.Millisecond, 115 * time.Millisecond},
+			{60 * time.Millisecond, 145 * time.Millisecond},
+			{100 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
+			{500 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
+		}
+		for _, tc := range tests {
+			owrd = tc.owrd
+			deadline := assembler.giveUpAt(2400, since, true)
+			if got := time.Duration(deadline - since); got != tc.want {
+				t.Errorf("owrd=%v: giveUpAt wait = %v, want %v", tc.owrd, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("4-band assembler keeps fixed minReorderWait regardless of OWRD", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 4, true, nil, nil, nil)
+		assembler.owrdDelay = func() time.Duration { return 60 * time.Millisecond }
+		deadline := assembler.giveUpAt(2400, since, true)
+		if got := time.Duration(deadline - since); got != minReorderWait {
+			t.Fatalf("4-band giveUpAt wait = %v, want %v", got, minReorderWait)
+		}
+	})
+
+	t.Run("startVideoAssembler wires atomic OWRD callback", func(t *testing.T) {
+		offer := &Offer{}
+		offer.options.TilesPerFrame = 1
+		offer.options.ImmediatePlayout = true
+		s := NewStream(StreamConfig{Offer: offer})
+		video := &leg{}
+		assembler, err := s.startVideoAssembler(video, rtpPacket{payloadType: payloadTypeHEVC}, nil)
+		if err != nil || assembler == nil {
+			t.Fatalf("startVideoAssembler = (%v, %v), want non-nil assembler", assembler, err)
+		}
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != newerSingleBandReorderWait {
+			t.Fatalf("initial wait = %v, want %v", got, newerSingleBandReorderWait)
+		}
+		s.owrd.Store(int64(40 * time.Millisecond))
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != 115*time.Millisecond {
+			t.Fatalf("wait with 40ms OWRD = %v, want 115ms", got)
+		}
+	})
+}
+
 func TestIsTransientUDPError(t *testing.T) {
 	transient := []error{
 		syscall.ENOBUFS,
@@ -221,6 +278,32 @@ func TestAudioReceiverInOrderAndReordered(t *testing.T) {
 	}
 	if !receiver.nextDeadline().IsZero() {
 		t.Fatalf("nextDeadline when empty = %v, want zero", receiver.nextDeadline())
+	}
+}
+
+func TestAudioReorderWaitCellularTolerance(t *testing.T) {
+	if audioReorderWait != 45*time.Millisecond {
+		t.Fatalf("audioReorderWait = %v, want 45ms", audioReorderWait)
+	}
+	sink := &audioCheckSink{}
+	receiver := &audioReceiver{sink: sink}
+	t0 := time.Unix(10, 0)
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 1, timestamp: 480, ssrc: 7, payload: []byte("a1")}, t0)
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 3, timestamp: 1440, ssrc: 7, payload: []byte("a3")}, t0)
+	// Delayed packet arriving at 35ms (typical cellular HARQ jitter) must not be skipped.
+	receiver.tick(t0.Add(35 * time.Millisecond))
+	if len(sink.packets) != 1 {
+		t.Fatalf("prematurely skipped at 35ms: delivered %d packets, want 1", len(sink.packets))
+	}
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 2, timestamp: 960, ssrc: 7, payload: []byte("a2")}, t0.Add(35*time.Millisecond))
+	if len(sink.packets) != 3 || sink.lost[1] != 0 || sink.lost[2] != 0 {
+		t.Fatalf("reordered packet within 45ms grace failed: packets=%d lost=%v", len(sink.packets), sink.lost)
+	}
+	// Missing packet still absent at 45ms is skipped cleanly.
+	receiver.push(rtpPacket{payloadType: payloadTypeAudio, sequence: 5, timestamp: 2400, ssrc: 7, payload: []byte("a5")}, t0.Add(40*time.Millisecond))
+	receiver.tick(t0.Add(40*time.Millisecond + audioReorderWait))
+	if len(sink.packets) != 4 || sink.lost[3] != 1 {
+		t.Fatalf("expected skip after 45ms wait: packets=%d lost=%v", len(sink.packets), sink.lost)
 	}
 }
 
@@ -518,21 +601,67 @@ func TestEffectiveKeyframeIntervalAndFIRThrottling(t *testing.T) {
 	t.Run("clamps RTT-scaled interval to 250ms..1000ms", func(t *testing.T) {
 		tests := []struct {
 			rtt  time.Duration
+			owrd time.Duration
 			want time.Duration
 		}{
-			{0, 250 * time.Millisecond},
-			{-50 * time.Millisecond, 250 * time.Millisecond},
-			{500 * time.Microsecond, 250 * time.Millisecond},
-			{100 * time.Millisecond, 250 * time.Millisecond},
-			{200 * time.Millisecond, 300 * time.Millisecond},
-			{500 * time.Millisecond, 750 * time.Millisecond},
-			{800 * time.Millisecond, time.Second},
-			{2 * time.Second, time.Second},
+			{0, 0, 250 * time.Millisecond},
+			{-50 * time.Millisecond, 0, 250 * time.Millisecond},
+			{500 * time.Microsecond, 0, 250 * time.Millisecond},
+			{100 * time.Millisecond, 0, 250 * time.Millisecond},
+			{200 * time.Millisecond, 0, 300 * time.Millisecond},
+			{500 * time.Millisecond, 0, 750 * time.Millisecond},
+			{800 * time.Millisecond, 0, time.Second},
+			{2 * time.Second, 0, time.Second},
+			// OWRD 2x floor protects against Surge-local / stale tiny TCP RTT.
+			{0, 200 * time.Millisecond, 600 * time.Millisecond},
+			{4 * time.Millisecond, 200 * time.Millisecond, 600 * time.Millisecond},
+			{4 * time.Millisecond, 250 * time.Millisecond, 750 * time.Millisecond},
+			{2 * time.Millisecond, 400 * time.Millisecond, time.Second},
+			{500 * time.Millisecond, 10 * time.Millisecond, 750 * time.Millisecond},
 		}
 		for _, tc := range tests {
-			if got := effectiveKeyframeInterval(tc.rtt); got != tc.want {
-				t.Errorf("effectiveKeyframeInterval(%v) = %v, want %v", tc.rtt, got, tc.want)
+			if got := effectiveKeyframeInterval(tc.rtt, tc.owrd); got != tc.want {
+				t.Errorf("effectiveKeyframeInterval(%v, %v) = %v, want %v", tc.rtt, tc.owrd, got, tc.want)
 			}
+		}
+	})
+
+	t.Run("requestKeyframeAt honors 2*owrd floor when TCP RTT is tiny", func(t *testing.T) {
+		server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		key := make([]byte, masterKeyLength)
+		key[0] = 29
+		s := NewStream(StreamConfig{})
+		s.SetRoundTrip(3 * time.Millisecond)        // Surge-local fake TCP SRTT
+		s.owrd.Store(int64(200 * time.Millisecond)) // 2*owrd = 400ms => 600ms interval
+		video := &leg{
+			conn:      conn,
+			localSSRC: 0x44445555,
+			sender:    newSRTCPSender(key),
+			sources:   make(map[uint32]*receptionStats),
+		}
+
+		t0 := time.Unix(300, 0)
+		if !s.requestKeyframeAt(video, t0) {
+			t.Fatal("first FIR was not sent")
+		}
+		if s.requestKeyframeAt(video, t0.Add(300*time.Millisecond)) {
+			t.Fatal("FIR at +300ms bypassed 2*owrd-backed 600ms interval")
+		}
+		if s.requestKeyframeAt(video, t0.Add(599*time.Millisecond)) {
+			t.Fatal("FIR at +599ms bypassed 2*owrd-backed 600ms interval")
+		}
+		if !s.requestKeyframeAt(video, t0.Add(600*time.Millisecond)) {
+			t.Fatal("FIR at +600ms was unexpectedly throttled")
 		}
 	})
 
