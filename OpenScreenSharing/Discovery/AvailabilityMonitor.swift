@@ -24,7 +24,7 @@ final class AvailabilityMonitor {
     private static let refreshInterval: TimeInterval = 1
     private static let maxRefreshInterval: TimeInterval = 5
     private static let remoteRefreshInterval: TimeInterval = 5
-    private static let maxRemoteRefreshInterval: TimeInterval = 15
+    private static let maxRemoteRefreshInterval: TimeInterval = 45
     private static let nearbySteadyInterval: TimeInterval = 5
 
     init(nearby: NearbyBrowser) {

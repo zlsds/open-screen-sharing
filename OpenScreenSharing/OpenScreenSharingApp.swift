@@ -1,3 +1,4 @@
+import Foundation
 import Perception
 import SwiftUI
 
@@ -31,6 +32,7 @@ final class AppLaunch {
 
     init() {
         Task.detached(priority: .userInitiated) { _ = DecoderCapabilities.current }
+        Task.detached(priority: .utility) { Self.sweepStaleTransferCaches() }
         _ = AppDatabase.shared
         Diagnostics.shared.isEnabled = AppSettings.shared.collectDiagnostics
         DiagnosticsServer.shared.syncWithSettings()
@@ -46,6 +48,26 @@ final class AppLaunch {
             return KeyShortcuts.shared.performAssigned(event) ? nil : event
         }
         #endif
+    }
+
+    nonisolated private static func sweepStaleTransferCaches() {
+        let fileManager = FileManager.default
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
+        for subdirectory in ["Drops", "Drags"] {
+            let directory = AppDirectory.caches.appendingPathComponent(subdirectory, isDirectory: true)
+            guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else {
+                continue
+            }
+            for item in items {
+                guard
+                    let values = try? item.resourceValues(forKeys: Set(keys)),
+                    let timestamp = values.contentModificationDate ?? values.creationDate,
+                    timestamp < cutoff
+                else { continue }
+                try? fileManager.removeItem(at: item)
+            }
+        }
     }
 }
 

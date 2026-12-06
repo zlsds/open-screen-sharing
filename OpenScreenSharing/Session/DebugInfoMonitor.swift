@@ -17,6 +17,16 @@ final class DebugInfoMonitor {
         var loss: Double?
     }
 
+    nonisolated struct SampleContext: Equatable, Sendable {
+        var videoCodec: String?
+        var pixelFormat: String?
+        var networkQuality: String?
+        var videoMode: String?
+        var bands: Int?
+        var jitterHoldMs: Double?
+        var drawableWaitMs: Double?
+    }
+
     struct Span: Equatable {
         var lateness: TimeInterval?
         var stutters = 0
@@ -233,7 +243,7 @@ final class DebugInfoMonitor {
         }
     }
 
-    func sample(_ statistics: SessionStatistics?) {
+    func sample(_ statistics: SessionStatistics?, context: SampleContext? = nil) {
         guard isRunning.load(ordering: .relaxed) else { return }
         let now = CACurrentMediaTime()
         defer {
@@ -300,9 +310,7 @@ final class DebugInfoMonitor {
             figuresUpdated = true
         }
         guard measured, timelineRing.count == Self.spans else {
-            if figuresUpdated {
-                publishDiagnosticsMetrics(nextFigures)
-            }
+            publishDiagnosticsMetrics(nextFigures, statistics: statistics, context: context)
             return
         }
 
@@ -355,12 +363,14 @@ final class DebugInfoMonitor {
             timelineDirty = false
             lastTimelinePublish = now
         }
-        if figuresUpdated {
-            publishDiagnosticsMetrics(nextFigures)
-        }
+        publishDiagnosticsMetrics(nextFigures, statistics: statistics, context: context)
     }
 
-    private func publishDiagnosticsMetrics(_ figures: Figures) {
+    private func publishDiagnosticsMetrics(
+        _ figures: Figures,
+        statistics: SessionStatistics,
+        context: SampleContext?
+    ) {
         guard Diagnostics.shared.isEnabled else { return }
         Diagnostics.updateSessionMetrics(
             DiagnosticSessionMetrics(
@@ -370,12 +380,23 @@ final class DebugInfoMonitor {
                 readyFPS: figures.readyPerSecond,
                 shownFPS: figures.shownPerSecond,
                 bitsPerSecond: figures.bitsPerSecond,
-                encoding: figures.encoding,
+                encoding: context?.videoCodec ?? figures.encoding,
+                videoCodec: context?.videoCodec,
+                pixelFormat: context?.pixelFormat,
+                networkQuality: context?.networkQuality,
+                videoMode: context?.videoMode,
+                bands: context?.bands,
                 networkMs: figures.networkMilliseconds,
                 remoteMs: figures.remoteMilliseconds,
                 deviceMs: figures.deviceMilliseconds,
                 loss: figures.loss,
-                stutters: runningStutters
+                stutters: runningStutters,
+                firCount: statistics.video?.keyframeRequests,
+                videoLosses: statistics.video?.losses,
+                videoLatePackets: statistics.video?.videoLatePackets,
+                owrdMs: statistics.video?.oneWayDelayMilliseconds,
+                jitterHoldMs: context?.jitterHoldMs,
+                drawableWaitMs: context?.drawableWaitMs
             )
         )
     }

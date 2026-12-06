@@ -6,7 +6,7 @@ import VideoToolbox
 import os
 
 nonisolated final class VideoDecoder: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.video-decoder")
+    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.video-decoder", qos: .userInteractive)
     private var session: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var codec: VideoCodec?
@@ -428,6 +428,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func createSession() throws {
         guard let formatDescription else { return }
+        var decoderSpecification: [CFString: Any] = [:]
+        if #available(iOS 17, *) {
+            decoderSpecification[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = kCFBooleanTrue
+        }
         let attributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: isHDR ? Self.preferredHDRPixelFormats : Self.preferredSDRPixelFormats,
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
@@ -435,7 +439,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         ]
         var created: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(
-            allocator: nil, formatDescription: formatDescription, decoderSpecification: nil,
+            allocator: nil, formatDescription: formatDescription,
+            decoderSpecification: decoderSpecification.isEmpty ? nil : decoderSpecification as CFDictionary,
             imageBufferAttributes: attributes as CFDictionary, outputCallback: nil, decompressionSessionOut: &created
         )
         guard status == noErr, let created else { throw SessionCreateError.status(status) }

@@ -468,4 +468,7 @@ nonisolated struct PacketStatistics: Sendable {
 
 nonisolated struct VideoStreamStatistics: Sendable {
     var losses: Int64
+    var keyframeRequests: Int64 = 0
+    var videoLatePackets: Int64 = 0
+    var oneWayDelayMilliseconds: Double? = nil
 }

@@ -6,11 +6,15 @@ import Libsharing
 import os
 
 nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Sendable {
+    private static let maxFinishedTransferIDs = 128
+
     private let configuration: SessionConfiguration
     private let lock = NSLock()
     private let session: LibsharingSession?
     private let handler: LibsharingHandler
     private var transfers: [Int64: LibsharingFileTransfer] = [:]
+    private var finishedTransferIDs = Set<Int64>()
+    private var finishedTransferOrder: [Int64] = []
     private var receivesAudio: Bool
     private var highPerformanceRunning = false
     private var restartingHighPerformance = false
@@ -62,6 +66,9 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         handler.onConnected = { [weak self] supportsHighPerformance in
             self?.connected(supportsHighPerformance: supportsHighPerformance)
         }
+        handler.onDisconnected = { [weak self] in
+            self?.clearTransfers()
+        }
         handler.onTransferFinished = { [weak self] id in
             self?.transferFinished(id)
         }
@@ -90,6 +97,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
             AvailabilityProbe.noteVNCSessionClosed()
         }
         session?.disconnect()
+        clearTransfers()
     }
 
     func abort() {
@@ -97,6 +105,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
             AvailabilityProbe.noteVNCSessionClosed()
         }
         session?.abort()
+        clearTransfers()
     }
 
     func answerSessionChoice(_ prompt: SessionChoicePrompt, choice: SessionChoice) {
@@ -311,9 +320,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         guard let session else { throw MessageError("not connected") }
         let transfer = try session.uploadFile(localURL.path, remoteFolder: remoteFolder)
         let id = transfer.transferID()
-        lock.lock()
-        transfers[id] = transfer
-        lock.unlock()
+        registerTransfer(transfer, id: id)
         return id
     }
 
@@ -321,9 +328,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         guard let session else { throw MessageError("not connected") }
         let transfer = try session.downloadFile(remotePath, localFolder: localFolder.path)
         let id = transfer.transferID()
-        lock.lock()
-        transfers[id] = transfer
-        lock.unlock()
+        registerTransfer(transfer, id: id)
         return id
     }
 
@@ -359,9 +364,35 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         try? transfer?.cancel()
     }
 
+    private func registerTransfer(_ transfer: LibsharingFileTransfer, id: Int64) {
+        lock.lock()
+        if finishedTransferIDs.remove(id) == nil {
+            transfers[id] = transfer
+        } else if let index = finishedTransferOrder.firstIndex(of: id) {
+            finishedTransferOrder.remove(at: index)
+        }
+        lock.unlock()
+    }
+
+    private func clearTransfers() {
+        lock.lock()
+        transfers.removeAll()
+        finishedTransferIDs.removeAll()
+        finishedTransferOrder.removeAll()
+        lock.unlock()
+    }
+
     fileprivate func transferFinished(_ id: Int64) {
         lock.lock()
-        transfers[id] = nil
+        if transfers.removeValue(forKey: id) == nil {
+            if finishedTransferIDs.insert(id).inserted {
+                finishedTransferOrder.append(id)
+                while finishedTransferOrder.count > Self.maxFinishedTransferIDs {
+                    let evicted = finishedTransferOrder.removeFirst()
+                    finishedTransferIDs.remove(evicted)
+                }
+            }
+        }
         lock.unlock()
     }
 
@@ -403,7 +434,14 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
             receivedBytes: statistics.receivedBytes,
             encoding: statistics.encoding.isEmpty ? nil : statistics.encoding,
             packets: statistics.udp ? PacketStatistics(received: statistics.packets, expected: statistics.packetsExpected) : nil,
-            video: statistics.highPerformance ? VideoStreamStatistics(losses: statistics.videoLosses) : nil
+            video: statistics.highPerformance
+                ? VideoStreamStatistics(
+                    losses: statistics.videoLosses,
+                    keyframeRequests: statistics.keyframeRequests,
+                    videoLatePackets: statistics.videoLatePackets,
+                    oneWayDelayMilliseconds: statistics.oneWayDelayMilliseconds != 0 && statistics.oneWayDelayMilliseconds.isFinite
+                        ? statistics.oneWayDelayMilliseconds : nil
+                ) : nil
         )
     }
 
@@ -487,6 +525,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     private var clipboardForcedUntil: TimeInterval = 0
     private var screenPointsPerPixel = 0.5
     var onConnected: (@Sendable (Bool) -> Void)?
+    var onDisconnected: (@Sendable () -> Void)?
     var onMediaStopped: (@Sendable () -> Void)?
     var onTransferFinished: (@Sendable (Int64) -> Void)?
     private let cursorLock = NSRecursiveLock()
@@ -544,6 +583,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
             onConnected?(locked { capabilities.contains(.highPerformance) })
             delegate.sessionPhaseChanged(.connected)
         case LibsharingStateDisconnected:
+            onDisconnected?()
             let text = locked { framebufferFailure } ?? message ?? ""
             switch errorCode {
             case LibsharingErrorNone, LibsharingErrorCancelled:

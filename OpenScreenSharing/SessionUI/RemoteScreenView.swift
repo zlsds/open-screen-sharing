@@ -52,6 +52,8 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private var viewportCenter: CGPoint?
     private var keyboardLift: CGFloat = 0
     private var keyboardTop: CGFloat?
+    private var keyboardVisible = false
+    private var keyboardVisibilityGeneration: UInt64 = 0
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
@@ -110,6 +112,8 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
                 self?.takeKeyFocus()
             }
         } else {
+            keyboardVisibilityGeneration &+= 1
+            keyboardVisible = false
             presenter.stop()
             controller.releaseAllKeys()
         }
@@ -186,7 +190,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func backgroundStateDidChange() {
+        keyboardVisibilityGeneration &+= 1
         if controller.sceneInBackground {
+            keyboardVisible = false
             presenter.pause()
         } else {
             setNeedsRender()
@@ -474,11 +480,20 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func setKeyboardVisible(_ visible: Bool) {
+        keyboardVisibilityGeneration &+= 1
+        keyboardVisible = visible
         guard window != nil else { return }
         if visible {
             guard !keyInput.isFirstResponder, !keyInput.becomeFirstResponder() else { return }
+            let generation = keyboardVisibilityGeneration
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil, !self.keyInput.isFirstResponder else { return }
+                guard let self,
+                    self.keyboardVisibilityGeneration == generation,
+                    self.keyboardVisible,
+                    !self.controller.sceneInBackground,
+                    self.window != nil,
+                    !self.keyInput.isFirstResponder
+                else { return }
                 self.keyInput.becomeFirstResponder()
             }
         } else if keyInput.isFirstResponder, !becomeFirstResponder() {

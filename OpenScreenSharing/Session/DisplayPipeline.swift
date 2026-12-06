@@ -1,3 +1,4 @@
+import Atomics
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -63,36 +64,38 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var maxFrameHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
-        var jitterPeakWindow: CFTimeInterval
+        var jitterQuantile: Double
         var decaySlewRate: Double
 
         static let localNetwork = PresentationProfile(
-            maxJitterBuffer: 0.065,
-            maxFrameHold: 0.080,
-            maxLateSkip: 0.045,
-            maxScheduled: 8,
-            jitterPeakWindow: 4.0,
-            decaySlewRate: 0.12
+            maxJitterBuffer: 0.022,
+            maxFrameHold: 0.030,
+            maxLateSkip: 0.028,
+            maxScheduled: 4,
+            jitterQuantile: 0.88,
+            decaySlewRate: 0.40
         )
 
         static let internet = PresentationProfile(
-            maxJitterBuffer: 0.090,
-            maxFrameHold: 0.115,
-            maxLateSkip: 0.060,
-            maxScheduled: 10,
-            jitterPeakWindow: 8.0,
-            decaySlewRate: 0.06
+            maxJitterBuffer: 0.075,
+            maxFrameHold: 0.095,
+            maxLateSkip: 0.055,
+            maxScheduled: 8,
+            jitterQuantile: 0.95,
+            decaySlewRate: 0.10
         )
     }
 
-    private static let presentationWindow: CFTimeInterval = 2
+    private static let baselineWindow: CFTimeInterval = 1.0
     private static let baselineQuantile = 0.1
-    private static let presentationAllowance: TimeInterval = 0.002
+    private static let presentationAllowance: TimeInterval = 0.0005
     private static let attackSlewRate = 0.20
     private static let maxAttackStep: TimeInterval = 0.020
     private static let maxDecayStep: TimeInterval = 0.012
-    private static let minWarmupSamples = 8
+    private static let minWarmupSamples = 6
     private static let maxPresentationSkew: TimeInterval = 0.5
+    private static let jitterRingCapacity = 48
+    private static let jitterQuantileStride = 4
 
     private let lock = NSLock()
     private let copyLock = NSLock()
@@ -129,9 +132,47 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
-    private var currentPeakJitter: TimeInterval = 0
-    private var previousPeakJitter: TimeInterval = 0
-    private var jitterPeakWindowSince: CFTimeInterval = 0
+    private var jitterRing = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
+    private var jitterScratch = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
+    private var jitterRingHead = 0
+    private var jitterRingCount = 0
+    private var jitterSamplesSinceQuantile = 0
+    private var cachedJitterQuantile: TimeInterval = 0
+    private let jitterHoldMicroseconds = ManagedAtomic<Int>(0)
+    private let drawableWaitMicroseconds = ManagedAtomic<Int>(0)
+    private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
+
+    var jitterHoldMilliseconds: Double {
+        Double(jitterHoldMicroseconds.load(ordering: .relaxed)) / 1000.0
+    }
+
+    var drawableWaitMilliseconds: Double {
+        Double(drawableWaitMicroseconds.load(ordering: .relaxed)) / 1000.0
+    }
+
+    var pixelFormatFourCC: String? {
+        let raw = lastPixelFormatFourCC.load(ordering: .relaxed)
+        guard raw != 0 else { return nil }
+        let bytes: [UInt8] = [
+            UInt8((raw >> 24) & 0xFF),
+            UInt8((raw >> 16) & 0xFF),
+            UInt8((raw >> 8) & 0xFF),
+            UInt8(raw & 0xFF),
+        ]
+        if bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) {
+            return String(bytes: bytes, encoding: .ascii)
+        }
+        return String(format: "0x%08x", raw)
+    }
+
+    func recordDrawableWait(milliseconds: Double) {
+        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        let previous = drawableWaitMicroseconds.load(ordering: .relaxed)
+        let smoothed = previous > 0
+            ? Int((Double(previous) * 0.75 + milliseconds * 250.0).rounded())
+            : Int((milliseconds * 1000.0).rounded())
+        drawableWaitMicroseconds.store(max(0, smoothed), ordering: .relaxed)
+    }
 
     func setWakeHandler(_ handler: (@Sendable () -> Void)?) {
         lock.lock()
@@ -202,6 +243,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         update {
             presentationEpoch &+= 1
             resetPresentation()
+            lastPixelFormatFourCC.store(0, ordering: .relaxed)
             hold(.videoStart)
             presented = nil
             isVideo = true
@@ -214,6 +256,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         update {
             presentationEpoch &+= 1
             resetPresentation()
+            lastPixelFormatFourCC.store(0, ordering: .relaxed)
             hold(.reconnection)
             isVideo = false
             videoFrame = nil
@@ -239,6 +282,21 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return dirty || !scheduled.isEmpty
     }
 
+    func hasDueFrame(through time: CFTimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return dirty || dueCount(upTo: time) > 0
+    }
+
+    func nextDueTime() -> CFTimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        if dirty {
+            return CACurrentMediaTime()
+        }
+        return scheduled.first?.due
+    }
+
     func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork) {
         lock.lock()
         schedulesPresentation = schedules
@@ -252,6 +310,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         guard isVideo else {
             lock.unlock()
             return
+        }
+        if let buffer = frame.pixelBuffer ?? frame.strips.first {
+            lastPixelFormatFourCC.store(CVPixelBufferGetPixelFormatType(buffer), ordering: .relaxed)
         }
         let now = CACurrentMediaTime()
         let schedules = schedulesPresentation
@@ -279,9 +340,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 base = offset
                 baselineOffset = base
             }
+            if latencySamples.capacity < 128 {
+                latencySamples.reserveCapacity(128)
+            }
             latencySamples.append(offset)
             let hasEnoughSamples = latencySamples.count >= Self.minWarmupSamples
-            let windowEnded = now - latencyWindowSince >= Self.presentationWindow
+            let windowEnded = now - latencyWindowSince >= Self.baselineWindow
+            var baseShifted = false
             if windowEnded && hasEnoughSamples {
                 latencySamples.sort()
                 let lastIndex = Double(latencySamples.count - 1)
@@ -290,25 +355,35 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 baselineOffset = base
                 if base > previousBase {
                     let shift = base - previousBase
-                    currentPeakJitter = max(currentPeakJitter - shift, 0)
-                    previousPeakJitter = max(previousPeakJitter - shift, 0)
+                    for index in 0..<jitterRingCount {
+                        jitterRing[index] = max(jitterRing[index] - shift, 0)
+                    }
+                    baseShifted = true
                 }
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
             }
-            if now - jitterPeakWindowSince >= presentationProfile.jitterPeakWindow {
-                previousPeakJitter = now - jitterPeakWindowSince >= presentationProfile.jitterPeakWindow * 2 ? 0 : currentPeakJitter
-                currentPeakJitter = 0
-                jitterPeakWindowSince = now
-            }
-            let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
-            if excess > currentPeakJitter {
-                currentPeakJitter = excess
-            }
-            let peakJitter = max(currentPeakJitter, previousPeakJitter)
-            let target = base + peakJitter + Self.presentationAllowance
 
             let elapsed = max(now - lastPresentationUpdate, 0)
+            if elapsed >= Self.baselineWindow {
+                jitterRingHead = 0
+                jitterRingCount = 0
+                jitterSamplesSinceQuantile = 0
+                cachedJitterQuantile = 0
+            }
+
+            let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
+            jitterRing[jitterRingHead] = excess
+            jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
+            if jitterRingCount < Self.jitterRingCapacity {
+                jitterRingCount += 1
+            }
+            jitterSamplesSinceQuantile += 1
+            if baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
+                recomputeJitterQuantile()
+            }
+
+            let target = base + cachedJitterQuantile + Self.presentationAllowance
             let delta = target - latency
             if elapsed > 0 {
                 let maxStep = delta >= 0
@@ -323,12 +398,35 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
-            currentPeakJitter = 0
-            previousPeakJitter = 0
-            jitterPeakWindowSince = now
+            jitterRingHead = 0
+            jitterRingCount = 0
+            jitterSamplesSinceQuantile = 0
+            cachedJitterQuantile = 0
         }
+        jitterHoldMicroseconds.store(Int((cachedJitterQuantile * 1_000_000).rounded()), ordering: .relaxed)
         let scheduledDue = capture + (presentationLatency ?? offset)
         return min(scheduledDue, now + presentationProfile.maxFrameHold)
+    }
+
+    private func recomputeJitterQuantile() {
+        let count = jitterRingCount
+        guard count > 0 else {
+            cachedJitterQuantile = 0
+            jitterSamplesSinceQuantile = 0
+            return
+        }
+        for i in 0..<count {
+            let value = jitterRing[i]
+            var j = i
+            while j > 0 && jitterScratch[j - 1] > value {
+                jitterScratch[j] = jitterScratch[j - 1]
+                j -= 1
+            }
+            jitterScratch[j] = value
+        }
+        let index = Int(Double(count - 1) * presentationProfile.jitterQuantile)
+        cachedJitterQuantile = jitterScratch[index]
+        jitterSamplesSinceQuantile = 0
     }
 
     private func resetPresentation() {
@@ -339,9 +437,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lastPresentationUpdate = 0
         latencySamples.removeAll(keepingCapacity: true)
         latencyWindowSince = 0
-        currentPeakJitter = 0
-        previousPeakJitter = 0
-        jitterPeakWindowSince = 0
+        jitterRingHead = 0
+        jitterRingCount = 0
+        jitterSamplesSinceQuantile = 0
+        cachedJitterQuantile = 0
+        jitterHoldMicroseconds.store(0, ordering: .relaxed)
     }
 
     private func dueCount(upTo time: CFTimeInterval) -> Int {

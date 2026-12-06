@@ -88,20 +88,26 @@ private nonisolated struct IPv4Subnet {
         var current = head
         while let entry = current?.pointee {
             current = entry.ifa_next
-            guard let name = entry.ifa_name, isPhysicalInterface(String(cString: name), flags: entry.ifa_flags),
+            guard let name = entry.ifa_name,
                 let address = ipv4Value(entry.ifa_addr), let netmask = ipv4Value(entry.ifa_netmask, allowsCompactMask: true),
-                netmask != 0
+                netmask != 0,
+                isPhysicalInterface(String(cString: name), flags: entry.ifa_flags, address: address)
             else { continue }
             subnets.append(Self(address: address, netmask: netmask))
         }
         return subnets
     }
 
-    private static func isPhysicalInterface(_ name: String, flags: UInt32) -> Bool {
+    private static let hotspotSubnet = IPv4Subnet(address: 0xAC14_0A00, netmask: 0xFFFF_FF00)
+
+    private static func isPhysicalInterface(_ name: String, flags: UInt32, address: UInt32) -> Bool {
         let required = UInt32(IFF_UP | IFF_RUNNING)
         let excluded = UInt32(IFF_LOOPBACK | IFF_POINTOPOINT)
-        return flags & required == required && flags & excluded == 0
-            && !["ap", "bridge", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
+        guard flags & required == required && flags & excluded == 0 else { return false }
+        if name.hasPrefix("bridge") {
+            return hotspotSubnet.contains(address)
+        }
+        return !["ap", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
     }
 
     private static func ipv4Value(_ address: UnsafePointer<sockaddr>?, allowsCompactMask: Bool = false) -> UInt32? {

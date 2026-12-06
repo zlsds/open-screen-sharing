@@ -32,6 +32,9 @@ struct HomeView: View {
     @Environment(NearbyBrowser.self) private var nearby
     @Environment(AvailabilityMonitor.self) private var availabilityMonitor
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     @State private var selection: HomeTab = .connections
     @State private var editing: Computer?
@@ -130,6 +133,10 @@ struct HomeView: View {
             .focusedSceneValue(\.homeActions, actions)
             #if os(macOS)
             .modifier(UpdatePresentation())
+            .onChangeCompat(of: controlActiveState) { watchConnections() }
+            .onChangeCompat(of: editing != nil) { watchConnections() }
+            .onChangeCompat(of: setup != nil) { watchConnections() }
+            .onChangeCompat(of: alert != nil) { watchConnections() }
             #endif
             .onChangeCompat(of: homeRequest.pending, initial: true) { pending in
                 guard let pending else { return }
@@ -219,10 +226,12 @@ struct HomeView: View {
     private func watchConnections() {
         #if os(iOS)
         let showsSession = activeSession != nil || !tabs.sessions.isEmpty
+        let isWindowActive = true
         #else
         let showsSession = activeSession != nil
+        let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
-        setWatchingConnections(scenePhase != .background && !showsSession && selection == .connections)
+        setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)
     }
 
     private func setWatchingConnections(_ watching: Bool) {

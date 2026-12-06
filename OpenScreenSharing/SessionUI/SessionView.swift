@@ -618,7 +618,18 @@ private struct IOSSessionPresentations: ViewModifier {
                     switch phase {
                     case .background: controller.sceneDidEnterBackground()
                     case .inactive: ClipboardAccess.shared.sceneDidBecomeInactive()
-                    case .active: controller.sceneDidBecomeActive()
+                    case .active:
+                        controller.sceneDidBecomeActive()
+                        if controller.credentialPrompt == nil,
+                            !controller.isPromptingUnlockPassword,
+                            !controller.isConfirmingUnverifiedBiometricUnlock,
+                            !controller.isEditingQuickInputs,
+                            !controller.isCustomizingToolbar,
+                            !controller.isShowingResolution,
+                            controller.alert == nil
+                        {
+                            controller.screen?.takeKeyFocus()
+                        }
                     @unknown default: break
                     }
                 }

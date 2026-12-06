@@ -7,6 +7,9 @@ import QuartzCore
 nonisolated final class AudioPlayer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var sourceActive: ManagedAtomic<Bool>?
+    private var engineConfigurationObserver: (any NSObjectProtocol)?
     private let inputFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
@@ -23,6 +26,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private var started = false
     private var foreground = false
     private var blocked = false
+    private var interrupted = false
+    private var resumeAfterInterruption = false
+    private var hasReceivedAudio = false
+    private var retryWork: DispatchWorkItem?
     private var decodeBuffers: (AVAudioPCMBuffer, AVAudioPCMBuffer)
     private var decodeIndex = 0
     private var hasPrevious = false
@@ -47,9 +54,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     private static let minimumTarget = 0.015
     private static let maximumTarget = 0.25
-    private static let lagWindow = 1500
+    private static let lagWindow = 450
     private static let reviewInterval = 25
-    private static let targetDecay = 0.003
+    private static let targetDecay = 0.025
+    private static let recoveryRetryDelays: [TimeInterval] = [0.15, 0.40, 0.80]
     private static let maximumFilledLoss = 0.11
     private static let fadedPackets = 3
     private static let minimumPause = 0.05
@@ -103,23 +111,37 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         ring.target.store(Int(Self.minimumTarget * format.sampleRate), ordering: .relaxed)
         output = AudioOutput(ring: ring, sampleRate: format.sampleRate)
         #if os(iOS)
+        let center = NotificationCenter.default
+        let audioSession = AVAudioSession.sharedInstance()
         observers.append(
-            NotificationCenter.default.addObserver(
-                forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: nil
-            ) { [weak self] notification in
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: audioSession, queue: nil) { [weak self] notification in
                 switch (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init) {
                 case .began: self?.interrupt()
                 case .ended: self?.resume()
                 default: break
                 }
             })
+        observers.append(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: audioSession, queue: nil) { [weak self] _ in
+                self?.mediaServicesWereReset()
+            })
+        observers.append(
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: audioSession, queue: nil) { [weak self] _ in
+                self?.routeChanged()
+            })
         #endif
     }
 
     deinit {
+        retryWork?.cancel()
+        quietTimer?.cancel()
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+        }
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
+        sourceActive?.store(false, ordering: .releasing)
         engine?.stopForRelease()
     }
 
@@ -128,6 +150,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         playingAtomic.store(false, ordering: .relaxed)
         queue.async { [self] in
             foreground = false
+            cancelPendingRetry()
             halt()
         }
     }
@@ -139,65 +162,151 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     func setInBackground(_ background: Bool) {
         queue.async { [self] in
             foreground = !background
-            if !background {
+            if background {
+                cancelPendingRetry()
+            } else {
+                let shouldResume = resumeAfterInterruption || (hasReceivedAudio && !started)
+                resumeAfterInterruption = false
+                interrupted = false
                 blocked = false
+                guard !stoppedAtomic.load(ordering: .relaxed), !started, shouldResume else { return }
+                cancelPendingRetry()
+                ring.flushRequested.store(true, ordering: .relaxed)
+                attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
             }
         }
     }
 
     private func play() {
-        guard !started else { return }
+        attemptPlay(nextRetryIndex: 0, rebuildEngine: false)
+    }
+
+    private func attemptPlay(nextRetryIndex: Int, rebuildEngine: Bool) {
+        guard !stoppedAtomic.load(ordering: .relaxed), !started, foreground, !interrupted else { return }
+        if rebuildEngine {
+            teardownEngine()
+        }
         do {
             #if os(iOS)
             try RemoteAudioSession.activate()
             #endif
-            let engine = self.engine ?? AVAudioEngine()
-            if self.engine == nil {
+            let engine: AVAudioEngine
+            if let existing = self.engine {
+                engine = existing
+            } else {
+                let created = AVAudioEngine()
                 let output = output
+                let active = ManagedAtomic<Bool>(true)
                 let source = AVAudioSourceNode(format: outputFormat) { isSilence, _, frameCount, buffers in
+                    guard active.load(ordering: .acquiring) else {
+                        let list = UnsafeMutableAudioBufferListPointer(buffers)
+                        let byteCount = Int(frameCount) * MemoryLayout<Float>.stride
+                        for buffer in list {
+                            if let data = buffer.mData {
+                                memset(data, 0, min(Int(buffer.mDataByteSize), byteCount))
+                            }
+                        }
+                        isSilence.pointee = true
+                        return noErr
+                    }
                     if output.render(Int(frameCount), into: UnsafeMutableAudioBufferListPointer(buffers)) {
                         isSilence.pointee = true
                     }
                     return noErr
                 }
-                engine.attach(source)
-                engine.connect(source, to: engine.mainMixerNode, format: outputFormat)
-                observers.append(
-                    NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
-                        [weak self] _ in
-                        self?.restart()
-                    })
-                self.engine = engine
+                created.attach(source)
+                created.connect(source, to: created.mainMixerNode, format: outputFormat)
+                engineConfigurationObserver = NotificationCenter.default.addObserver(
+                    forName: .AVAudioEngineConfigurationChange, object: created, queue: nil
+                ) { [weak self, weak observedEngine = created] _ in
+                    guard let self, let observedEngine else { return }
+                    self.restart(for: observedEngine)
+                }
+                self.sourceActive = active
+                self.sourceNode = source
+                self.engine = created
+                engine = created
             }
             output.resetWhileStopped()
             try engine.start()
+            cancelPendingRetry()
+            blocked = false
             started = true
             playingAtomic.store(true, ordering: .relaxed)
             stopWhenQuiet()
         } catch {
-            blocked = true
             playingAtomic.store(false, ordering: .relaxed)
-            failed(error)
-            stopped()
+            if nextRetryIndex < Self.recoveryRetryDelays.count {
+                teardownEngine()
+                scheduleRecovery(retryIndex: nextRetryIndex)
+            } else {
+                cancelPendingRetry()
+                blocked = true
+                failed(error)
+                stopped()
+            }
         }
     }
 
-    private func restart() {
-        queue.async { [self] in
-            guard started else { return }
+    private func scheduleRecovery(retryIndex: Int) {
+        retryWork?.cancel()
+        let delay = Self.recoveryRetryDelays[retryIndex]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryWork = nil
+            self.attemptPlay(nextRetryIndex: retryIndex + 1, rebuildEngine: true)
+        }
+        retryWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelPendingRetry() {
+        retryWork?.cancel()
+        retryWork = nil
+    }
+
+    private func teardownEngine() {
+        if let observer = engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            engineConfigurationObserver = nil
+        }
+        sourceActive?.store(false, ordering: .releasing)
+        sourceActive = nil
+        if let oldEngine = engine {
+            engine = nil
+            oldEngine.stopForRelease()
+        }
+        sourceNode = nil
+        started = false
+        playingAtomic.store(false, ordering: .relaxed)
+    }
+
+    private func restart(for observedEngine: AVAudioEngine) {
+        queue.async { [self, weak observedEngine] in
+            guard !stoppedAtomic.load(ordering: .relaxed), foreground, !interrupted else { return }
+            guard let observedEngine, self.engine === observedEngine, retryWork == nil else { return }
+            let wasActive = started || blocked || hasReceivedAudio
+            guard wasActive else { return }
+            if !started, !blocked, CACurrentMediaTime() - lastSound >= Self.quietLimit {
+                return
+            }
+            blocked = false
             // AVAudioEngineConfigurationChange can arrive while the engine still reports running, although its documentation
             // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
-            engine?.stop()
+            observedEngine.stop()
             started = false
             playingAtomic.store(false, ordering: .relaxed)
             ring.flushRequested.store(true, ordering: .relaxed)
-            play()
+            attemptPlay(nextRetryIndex: 0, rebuildEngine: false)
         }
     }
 
     private func interrupt() {
         queue.async { [self] in
+            resumeAfterInterruption = started || retryWork != nil || blocked
+            interrupted = true
             blocked = true
+            cancelPendingRetry()
             guard started else { return }
             ring.flushRequested.store(true, ordering: .relaxed)
             halt()
@@ -205,8 +314,48 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     private func resume() {
-        queue.async { [self] in blocked = false }
+        queue.async { [self] in
+            let shouldRecover =
+                resumeAfterInterruption || blocked || (hasReceivedAudio && CACurrentMediaTime() - lastSound < Self.quietLimit)
+            resumeAfterInterruption = false
+            interrupted = false
+            blocked = false
+            guard !stoppedAtomic.load(ordering: .relaxed), foreground, !started, shouldRecover else { return }
+            cancelPendingRetry()
+            ring.flushRequested.store(true, ordering: .relaxed)
+            attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
+        }
     }
+
+    #if os(iOS)
+    private func mediaServicesWereReset() {
+        queue.async { [self] in
+            let wasActive =
+                started || retryWork != nil || blocked || resumeAfterInterruption
+                || (hasReceivedAudio && CACurrentMediaTime() - lastSound < Self.quietLimit)
+            resumeAfterInterruption = false
+            interrupted = false
+            blocked = false
+            cancelPendingRetry()
+            quietTimer?.cancel()
+            quietTimer = nil
+            teardownEngine()
+            ring.flushRequested.store(true, ordering: .relaxed)
+            guard !stoppedAtomic.load(ordering: .relaxed), foreground, wasActive else { return }
+            scheduleRecovery(retryIndex: 0)
+        }
+    }
+
+    private func routeChanged() {
+        queue.async { [self] in
+            guard !stoppedAtomic.load(ordering: .relaxed), foreground, !interrupted, blocked, hasReceivedAudio else { return }
+            cancelPendingRetry()
+            blocked = false
+            ring.flushRequested.store(true, ordering: .relaxed)
+            attemptPlay(nextRetryIndex: 0, rebuildEngine: true)
+        }
+    }
+    #endif
 
     private func halt() {
         quietTimer?.cancel()
@@ -239,7 +388,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         queue.async { [self] in
             guard !stoppedAtomic.load(ordering: .relaxed) else { return }
             measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
-            if !started && (!foreground || blocked) {
+            hasReceivedAudio = true
+            if !started && (!foreground || blocked || interrupted) {
                 hasPrevious = false
                 undecoded = 0
                 needsConverterReset = true
@@ -257,7 +407,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             }
             if isAudible(pcm) {
                 lastSound = arrival
-                if foreground, !blocked {
+                if foreground, !blocked, !interrupted, retryWork == nil {
                     play()
                 }
             }
@@ -324,6 +474,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         lagWindow.reset()
         earliestLag = 0
         unreviewed = 0
+        target = Self.minimumTarget
+        ring.target.store(Int(target * sampleRate), ordering: .relaxed)
     }
 
     private func conceal(_ lost: Int, before next: AVAudioPCMBuffer) {

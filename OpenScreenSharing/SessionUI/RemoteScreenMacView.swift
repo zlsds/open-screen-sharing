@@ -1713,15 +1713,28 @@ extension RemoteScreenNSView: NSTextInputClient {
         composedTextDidChange()
     }
 
+    private static let maxTypedTextLength = 512
+    private static let retainedTypedTextLength = 256
+
     private func composedTextDidChange() {
         let text = composedMarkedRange.map { (composedText as NSString).replacingCharacters(in: $0, with: "") } ?? composedText
-        guard text != typedText else { return }
-        let kept = zip(typedText, text).prefix { $0 == $1 }.count
-        let deleting = typedText.count - kept
-        typedText = text
-        if !controller.replaceText(deleting: deleting, with: String(text.dropFirst(kept))) {
-            forgetTypedText()
+        if text != typedText {
+            let kept = zip(typedText, text).prefix { $0 == $1 }.count
+            let deleting = typedText.count - kept
+            typedText = text
+            if !controller.replaceText(deleting: deleting, with: String(text.dropFirst(kept))) {
+                forgetTypedText()
+                return
+            }
         }
+        trimTypedTextIfNeeded()
+    }
+
+    private func trimTypedTextIfNeeded() {
+        guard !hasMarkedText(), typedText.count > Self.maxTypedTextLength else { return }
+        let trimmed = String(typedText.suffix(Self.retainedTypedTextLength))
+        typedText = trimmed
+        composedText = trimmed
     }
 
     private func clampedComposedRange(_ range: NSRange) -> NSRange {

@@ -6,13 +6,19 @@ import Foundation
 nonisolated final class MicrophoneSender: @unchecked Sendable {
     let format: AudioFormat
     private let queue = DispatchQueue(label: "MicrophoneSender", qos: .userInitiated)
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let monoFormat: AVAudioFormat
     private let send: @Sendable (Data) -> Void
     private let failed: @Sendable (MicrophoneSender, any Error) -> Void
     private var running = false
+    private var interrupted = false
+    private var tapInstalled = false
     private var tapProcessor: TapProcessor?
+    private var retryWork: DispatchWorkItem?
+    private var engineConfigurationObserver: (any NSObjectProtocol)?
     private var observers: [any NSObjectProtocol] = []
+
+    private static let recoveryRetryDelays: [TimeInterval] = [0.15, 0.40, 0.80]
 
     static func requestPermission() async -> Bool {
         #if os(iOS)
@@ -34,24 +40,33 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
         self.monoFormat = monoFormat
         self.send = send
         self.failed = failed
-        let center = NotificationCenter.default
-        observers.append(
-            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-                self?.restart()
-            })
+        observeEngineConfiguration()
         #if os(iOS)
+        let center = NotificationCenter.default
+        let audioSession = AVAudioSession.sharedInstance()
         observers.append(
-            center.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: nil) {
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: audioSession, queue: nil) {
                 [weak self] notification in
-                guard (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init) == .ended
-                else { return }
-                self?.restart()
+                switch (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init) {
+                case .began: self?.interrupt()
+                case .ended: self?.resumeAfterInterruption()
+                default: break
+                }
+            })
+        observers.append(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: audioSession, queue: nil) {
+                [weak self] _ in
+                self?.mediaServicesWereReset()
             })
         #endif
     }
 
     deinit {
+        retryWork?.cancel()
         tapProcessor?.invalidate()
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+        }
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -65,15 +80,13 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
                 #if os(iOS)
                 try RemoteAudioSession.beginRecording()
                 #endif
+                running = true
+                interrupted = false
                 do {
                     try startEngine()
                 } catch {
-                    #if os(iOS)
-                    RemoteAudioSession.endRecording()
-                    #endif
-                    throw error
+                    scheduleRecovery(retryIndex: 0)
                 }
-                running = true
             } catch {
                 failed(self, error)
             }
@@ -82,12 +95,11 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
 
     func stop() {
         queue.async { [self] in
+            cancelPendingRetry()
+            interrupted = false
             guard running else { return }
             running = false
-            tapProcessor?.invalidate()
-            tapProcessor = nil
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            pauseEngine()
             #if os(iOS)
             RemoteAudioSession.endRecording()
             #endif
@@ -112,36 +124,134 @@ nonisolated final class MicrophoneSender: @unchecked Sendable {
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
             processor.process(buffer)
         }
+        tapInstalled = true
         do {
             engine.prepare()
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
+            tapInstalled = false
             tapProcessor?.invalidate()
             tapProcessor = nil
             throw error
         }
     }
 
-    private func restart() {
-        queue.async { [self] in
-            guard running else { return }
-            // AVAudioEngineConfigurationChange can arrive while the engine still reports running, although its documentation
-            // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
-            tapProcessor?.invalidate()
-            tapProcessor = nil
-            engine.stop()
+    private func observeEngineConfiguration() {
+        if let observer = engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        let observed = engine
+        engineConfigurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: observed, queue: nil
+        ) { [weak self, weak observed] _ in
+            guard let self, let observed else { return }
+            self.restart(for: observed)
+        }
+    }
+
+    private func recreateEngine() {
+        if let observer = engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            engineConfigurationObserver = nil
+        }
+        let oldEngine = engine
+        engine = AVAudioEngine()
+        oldEngine.stopForRelease()
+        observeEngineConfiguration()
+    }
+
+    private func pauseEngine() {
+        tapProcessor?.invalidate()
+        tapProcessor = nil
+        engine.stop()
+        if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
-            do {
-                #if os(iOS)
-                try RemoteAudioSession.activate()
-                #endif
-                try startEngine()
-            } catch {
+            tapInstalled = false
+        }
+    }
+
+    private func cancelPendingRetry() {
+        retryWork?.cancel()
+        retryWork = nil
+    }
+
+    private func scheduleRecovery(retryIndex: Int) {
+        retryWork?.cancel()
+        let delay = Self.recoveryRetryDelays[retryIndex]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryWork = nil
+            self.attemptRestart(nextRetryIndex: retryIndex + 1, recreate: true)
+        }
+        retryWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptRestart(nextRetryIndex: Int, recreate: Bool) {
+        guard running, !interrupted else { return }
+        // AVAudioEngineConfigurationChange can arrive while the engine still reports running, although its documentation
+        // says the engine stops itself first (iOS 26.4.2, https://developer.apple.com/forums/thread/825253).
+        pauseEngine()
+        if recreate {
+            recreateEngine()
+        }
+        do {
+            #if os(iOS)
+            try RemoteAudioSession.activate()
+            #endif
+            try startEngine()
+            cancelPendingRetry()
+        } catch {
+            if nextRetryIndex < Self.recoveryRetryDelays.count {
+                scheduleRecovery(retryIndex: nextRetryIndex)
+            } else {
+                cancelPendingRetry()
                 failed(self, error)
             }
         }
     }
+
+    private func restart(for observedEngine: AVAudioEngine) {
+        queue.async { [self, weak observedEngine] in
+            guard running, !interrupted else { return }
+            guard let observedEngine, self.engine === observedEngine, retryWork == nil else { return }
+            attemptRestart(nextRetryIndex: 0, recreate: false)
+        }
+    }
+
+    #if os(iOS)
+    private func interrupt() {
+        queue.async { [self] in
+            guard running else { return }
+            interrupted = true
+            cancelPendingRetry()
+            pauseEngine()
+        }
+    }
+
+    private func resumeAfterInterruption() {
+        queue.async { [self] in
+            guard running else { return }
+            interrupted = false
+            cancelPendingRetry()
+            attemptRestart(nextRetryIndex: 0, recreate: false)
+        }
+    }
+
+    private func mediaServicesWereReset() {
+        queue.async { [self] in
+            cancelPendingRetry()
+            interrupted = false
+            tapProcessor?.invalidate()
+            tapProcessor = nil
+            tapInstalled = false
+            recreateEngine()
+            guard running else { return }
+            scheduleRecovery(retryIndex: 0)
+        }
+    }
+    #endif
 }
 
 private nonisolated final class TapProcessor: @unchecked Sendable {

@@ -348,6 +348,9 @@ final class ScreenRenderer {
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
         layer.isOpaque = true
+        #if os(macOS)
+        layer.displaySyncEnabled = true
+        #endif
 
         let pointerLibrary = try? device.makeLibrary(source: Self.pointerShaderSource, options: nil)
 
@@ -437,7 +440,8 @@ final class ScreenRenderer {
     func render(
         _ frame: Frame, in layer: CAMetalLayer,
         presented: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?,
-        failed: @escaping @Sendable () -> Void
+        failed: @escaping @Sendable () -> Void,
+        onDrawableWait: ((_ milliseconds: Double) -> Void)? = nil
     ) -> Bool {
         guard updateImageTextures(for: frame) else { return false }
         let screenTexture = self.screenTexture
@@ -457,7 +461,12 @@ final class ScreenRenderer {
                 texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), cursor.material
             )
         }
-        guard let commandBuffer = commandQueue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return false }
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+        let drawableStart = CACurrentMediaTime()
+        let drawable = layer.nextDrawable()
+        let drawableWaitMs = (CACurrentMediaTime() - drawableStart) * 1000
+        onDrawableWait?(drawableWaitMs)
+        guard let drawable else { return false }
         let attachment = renderPass.colorAttachments[0]!
         let coversDrawable =
             screenTexture != nil
@@ -983,6 +992,7 @@ final class ScreenPresenter {
     private var renderer: ScreenRenderer?
     private var displayLink: CADisplayLink?
     private var presentationTimer: DispatchSourceTimer?
+    private var presentationTimerGeneration: UInt64 = 0
     private var presentationTick: CFTimeInterval = 0
     private var needsRender = true
     private var renderedThisFrame = false
@@ -1047,6 +1057,7 @@ final class ScreenPresenter {
         displayLink?.invalidate()
         displayLink = nil
         displayLinkRunning.store(false, ordering: .releasing)
+        presentationTimerGeneration &+= 1
         presentationTimer?.cancel()
         presentationTimer = nil
     }
@@ -1061,6 +1072,8 @@ final class ScreenPresenter {
 
     func pause() {
         displayLink?.isPaused = true
+        presentationTimerGeneration &+= 1
+        presentationTimer?.schedule(deadline: .distantFuture)
         pausedForOcclusion.store(true, ordering: .releasing)
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
     }
@@ -1070,24 +1083,68 @@ final class ScreenPresenter {
         wake()
     }
 
+    private var idleThreshold: Int {
+        max(refreshRate / 4, 10)
+    }
+
     fileprivate func tick() {
+        presentationTimerGeneration &+= 1
         renderedThisFrame = false
         guard !screen.isOccluded else {
             pause()
             return
         }
         if let displayLink, pipeline.isSchedulingPresentation {
-            if presentationTimer == nil {
-                let timer = DispatchSource.makeTimerSource(queue: .main)
-                timer.setEventHandler { [weak self] in
-                    MainActor.assumeIsolated { self?.presentScheduledFrames() }
+            let duration = displayLink.duration > 0 ? displayLink.duration : max(displayLink.targetTimestamp - displayLink.timestamp, 0)
+            let immediateCutoff = displayLink.timestamp + min(duration * 0.35, 0.004)
+            if pipeline.hasDueFrame(through: immediateCutoff) || needsRender {
+                presentationTimer?.schedule(deadline: .distantFuture)
+                let snapshot = pipeline.consume(through: displayLink.targetTimestamp)
+                if let snapshot {
+                    lastSnapshot = snapshot
                 }
-                timer.activate()
-                presentationTimer = timer
+                guard snapshot != nil || needsRender else {
+                    idleFrames += 1
+                    if idleFrames >= idleThreshold { pauseIfIdle() }
+                    return
+                }
+                idleFrames = 0
+                renderedThisFrame = true
+                needsRender = !render()
+                return
             }
-            presentationTick = displayLink.targetTimestamp
-            let midpoint = (displayLink.timestamp + displayLink.targetTimestamp) / 2
-            presentationTimer?.schedule(deadline: .now() + max(midpoint - CACurrentMediaTime(), 0), leeway: .microseconds(100))
+
+            let target = displayLink.targetTimestamp
+            let nextDue = pipeline.nextDueTime()
+            if let nextDue, nextDue > target {
+                presentationTimer?.schedule(deadline: .distantFuture)
+                idleFrames = 0
+                return
+            }
+
+            let timer: DispatchSourceTimer
+            if let existing = presentationTimer {
+                timer = existing
+            } else {
+                let created = DispatchSource.makeTimerSource(queue: .main)
+                created.activate()
+                presentationTimer = created
+                timer = created
+            }
+            let generation = presentationTimerGeneration
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.presentScheduledFrames(generation: generation) }
+            }
+            presentationTick = target
+            let now = CACurrentMediaTime()
+            let midpoint = (displayLink.timestamp + target) / 2
+            let delay: TimeInterval
+            if let nextDue {
+                delay = min(max(nextDue - now, 0), max(midpoint - now, 0))
+            } else {
+                delay = max(midpoint - now, 0)
+            }
+            timer.schedule(deadline: .now() + delay, leeway: .microseconds(100))
             return
         }
         let snapshot = pipeline.consume(through: displayLink?.timestamp ?? CACurrentMediaTime())
@@ -1096,7 +1153,7 @@ final class ScreenPresenter {
         }
         guard snapshot != nil || needsRender else {
             idleFrames += 1
-            if idleFrames > 30 { pauseIfIdle() }
+            if idleFrames >= idleThreshold { pauseIfIdle() }
             return
         }
         idleFrames = 0
@@ -1104,7 +1161,9 @@ final class ScreenPresenter {
         needsRender = !render()
     }
 
-    private func presentScheduledFrames() {
+    private func presentScheduledFrames(generation: UInt64) {
+        guard generation == presentationTimerGeneration else { return }
+        guard !renderedThisFrame else { return }
         guard !screen.isOccluded else {
             pause()
             return
@@ -1115,7 +1174,7 @@ final class ScreenPresenter {
         }
         guard snapshot != nil || needsRender else {
             idleFrames += 1
-            if idleFrames > 30 { pauseIfIdle() }
+            if idleFrames >= idleThreshold { pauseIfIdle() }
             return
         }
         idleFrames = 0
@@ -1125,6 +1184,8 @@ final class ScreenPresenter {
 
     private func pauseIfIdle() {
         displayLink?.isPaused = true
+        presentationTimerGeneration &+= 1
+        presentationTimer?.schedule(deadline: .distantFuture)
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
         if pipeline.hasPendingWork {
             wake()
@@ -1139,10 +1200,18 @@ final class ScreenPresenter {
         {
             wake()
         }
-        guard !pipeline.isSchedulingPresentation, !renderedThisFrame, !screen.isOccluded,
-            let snapshot = pipeline.consume(through: CACurrentMediaTime())
+        guard !renderedThisFrame, !screen.isOccluded else { return }
+        let now = CACurrentMediaTime()
+        let linkDuration = displayLink?.duration ?? 0
+        if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.75 {
+            return
+        }
+        let cutoff = pipeline.isSchedulingPresentation ? now + 0.002 : now
+        guard !pipeline.isSchedulingPresentation || pipeline.hasDueFrame(through: cutoff),
+            let snapshot = pipeline.consume(through: cutoff)
         else { return }
         lastSnapshot = snapshot
+        idleFrames = 0
         renderedThisFrame = true
         needsRender = !render()
     }
@@ -1296,6 +1365,9 @@ final class ScreenPresenter {
                     guard let self, pipeline.isCurrentPresentation(epoch: epoch) else { return }
                     self.setNeedsRender()
                 }
+            },
+            onDrawableWait: { [pipeline] milliseconds in
+                pipeline.recordDrawableWait(milliseconds: milliseconds)
             }
         )
         if rendered {

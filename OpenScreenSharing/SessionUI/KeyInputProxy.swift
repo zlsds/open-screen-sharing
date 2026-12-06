@@ -28,6 +28,7 @@ final class KeyInputProxy: UIView, UITextInput {
     private var systemInputEnd: DispatchWorkItem?
     private var acceptsFocus = false
     private var pendingTypedText: DispatchWorkItem?
+    private var pendingTrimWorkItem: DispatchWorkItem?
     private var accessoryHost: UIHostingController<KeyboardAccessoryBar>?
     private var isOnScreenKeyboardUp = false
 
@@ -153,8 +154,23 @@ final class KeyInputProxy: UIView, UITextInput {
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelPendingTrim()
+            accessoryHost = nil
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            accessoryHost = nil
+        }
+    }
+
     override var inputAccessoryView: UIView? {
-        guard !isSystemInput, let controller else { return nil }
+        guard !isSystemInput, window != nil, let controller else { return nil }
         if let accessoryHost { return accessoryHost.view }
         let host = UIHostingController(rootView: KeyboardAccessoryBar(controller: controller))
         if #available(iOS 16, *) {
@@ -169,6 +185,9 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
 
+    private static let maxDocumentUTF16Length = 512
+    private static let trimmedDocumentUTF16Length = 256
+
     private var document = ""
     private var markedRange: NSRange?
     private var selection = NSRange(location: 0, length: 0)
@@ -177,9 +196,7 @@ final class KeyInputProxy: UIView, UITextInput {
     weak var inputDelegate: UITextInputDelegate?
     var markedTextStyle: [NSAttributedString.Key: Any]?
 
-    var tokenizer: UITextInputTokenizer {
-        UITextInputStringTokenizer(textInput: self)
-    }
+    lazy var tokenizer: any UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
 
     var hasText: Bool { true }
 
@@ -259,12 +276,12 @@ final class KeyInputProxy: UIView, UITextInput {
             return
         }
         pendingTypedText?.cancel()
-        let send = DispatchWorkItem { [weak self] in self?.sendTypedText() }
+        let send = DispatchWorkItem { [weak self] in self?.sendTypedText(notifyDelegateOnTrim: true) }
         pendingTypedText = send
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: send)
     }
 
-    private func sendTypedText() {
+    private func sendTypedText(notifyDelegateOnTrim: Bool = false) {
         pendingTypedText = nil
         let text = markedRange.map { (document as NSString).replacingCharacters(in: $0, with: "") } ?? document
         if text != typedText {
@@ -273,7 +290,65 @@ final class KeyInputProxy: UIView, UITextInput {
             typedText = text
             if controller?.replaceText(deleting: deleting, with: String(text.dropFirst(kept))) != true {
                 dropTypedText()
+                return
             }
+        }
+        if notifyDelegateOnTrim {
+            cancelPendingTrim()
+            trimCommittedDocumentIfNeeded(notifyDelegate: isFirstResponder)
+        } else {
+            scheduleTrimIfNeeded()
+        }
+    }
+
+    private var canTrimCommittedDocument: Bool {
+        let length = document.utf16.count
+        return markedRange == nil
+            && selection.length == 0
+            && selection.location == length
+            && length > Self.maxDocumentUTF16Length
+            && document == typedText
+    }
+
+    private func scheduleTrimIfNeeded() {
+        guard canTrimCommittedDocument, pendingTrimWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingTrimWorkItem = nil
+            guard self.canTrimCommittedDocument else { return }
+            self.trimCommittedDocumentIfNeeded(notifyDelegate: self.isFirstResponder)
+        }
+        pendingTrimWorkItem = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func cancelPendingTrim() {
+        pendingTrimWorkItem?.cancel()
+        pendingTrimWorkItem = nil
+    }
+
+    private func trimCommittedDocumentIfNeeded(notifyDelegate: Bool) {
+        guard canTrimCommittedDocument else { return }
+        let nsDocument = document as NSString
+        let length = nsDocument.length
+        guard length > Self.maxDocumentUTF16Length else { return }
+        let targetTrim = length - Self.trimmedDocumentUTF16Length
+        let composed = nsDocument.rangeOfComposedCharacterSequence(at: targetTrim)
+        let trimUTF16 = NSMaxRange(composed) < length ? NSMaxRange(composed) : composed.location
+        guard trimUTF16 > 0, selection.location >= trimUTF16 else { return }
+        let trimmed = nsDocument.substring(from: trimUTF16)
+        let newLocation = selection.location - trimUTF16
+        let newEnd = NSMaxRange(selection) - trimUTF16
+        if notifyDelegate {
+            inputDelegate?.selectionWillChange(self)
+            inputDelegate?.textWillChange(self)
+        }
+        document = trimmed
+        typedText = trimmed
+        selection = NSRange(location: newLocation, length: newEnd - newLocation)
+        if notifyDelegate {
+            inputDelegate?.textDidChange(self)
+            inputDelegate?.selectionDidChange(self)
         }
     }
 
@@ -291,6 +366,7 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     private func dropTypedText() {
+        cancelPendingTrim()
         typedText = ""
         guard let marked = markedRange else {
             document = ""
@@ -446,10 +522,12 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     override func resignFirstResponder() -> Bool {
+        cancelPendingTrim()
         if let pendingTypedText {
             pendingTypedText.cancel()
             sendTypedText()
         }
+        cancelPendingTrim()
         let resigned = super.resignFirstResponder()
         if resigned {
             isOnScreenKeyboardUp = false

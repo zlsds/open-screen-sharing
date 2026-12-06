@@ -27,11 +27,22 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var shownFPS: Double?
     var bitsPerSecond: Double?
     var encoding: String?
+    var videoCodec: String? = nil
+    var pixelFormat: String? = nil
+    var networkQuality: String? = nil
+    var videoMode: String? = nil
+    var bands: Int? = nil
     var networkMs: Double?
     var remoteMs: Double?
     var deviceMs: Double?
     var loss: Double?
     var stutters: Int
+    var firCount: Int64? = nil
+    var videoLosses: Int64? = nil
+    var videoLatePackets: Int64? = nil
+    var owrdMs: Double? = nil
+    var jitterHoldMs: Double? = nil
+    var drawableWaitMs: Double? = nil
 }
 
 nonisolated struct DiagnosticSnapshot: Codable, Sendable {
@@ -242,8 +253,22 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             for session in snap.sessions {
                 let title = session.title.isEmpty ? "(untitled)" : session.title
                 var parts: [String] = ["\(title) [\(session.sessionID)]"]
-                if let encoding = session.encoding, !encoding.isEmpty {
+                if let codec = session.videoCodec, !codec.isEmpty {
+                    parts.append("codec=\(codec)")
+                } else if let encoding = session.encoding, !encoding.isEmpty {
                     parts.append("enc=\(encoding)")
+                }
+                if let pixelFormat = session.pixelFormat, !pixelFormat.isEmpty {
+                    parts.append("pixfmt=\(pixelFormat)")
+                }
+                if let networkQuality = session.networkQuality, !networkQuality.isEmpty {
+                    parts.append("netq=\(networkQuality)")
+                }
+                if let videoMode = session.videoMode, !videoMode.isEmpty {
+                    parts.append("mode=\(videoMode)")
+                }
+                if let bands = session.bands {
+                    parts.append("bands=\(bands)")
                 }
                 if let ready = session.readyFPS {
                     parts.append(String(format: "ready=%.1ffps", ready))
@@ -271,6 +296,24 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                     parts.append(String(format: "loss=%.2f%%", loss * 100))
                 }
                 parts.append("stutters=\(session.stutters)")
+                if let firCount = session.firCount {
+                    parts.append("fir=\(firCount)")
+                }
+                if let videoLosses = session.videoLosses {
+                    parts.append("vloss=\(videoLosses)")
+                }
+                if let videoLatePackets = session.videoLatePackets {
+                    parts.append("vlate=\(videoLatePackets)")
+                }
+                if let owrdMs = session.owrdMs {
+                    parts.append(String(format: "owrd=%.1fms", owrdMs))
+                }
+                if let jitterHoldMs = session.jitterHoldMs {
+                    parts.append(String(format: "jhold=%.1fms", jitterHoldMs))
+                }
+                if let drawableWaitMs = session.drawableWaitMs {
+                    parts.append(String(format: "dwait=%.2fms", drawableWaitMs))
+                }
                 parts.append("updated=\(formatter.string(from: session.updatedAt))")
                 lines.append(parts.joined(separator: " "))
             }
@@ -418,11 +461,22 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             shownFPS: Self.finite(metrics.shownFPS),
             bitsPerSecond: Self.finite(metrics.bitsPerSecond),
             encoding: metrics.encoding.map { Self.truncate($0, maxLength: 128) },
+            videoCodec: metrics.videoCodec.map { Self.truncate($0, maxLength: 128) },
+            pixelFormat: metrics.pixelFormat.map { Self.truncate($0, maxLength: 32) },
+            networkQuality: metrics.networkQuality.map { Self.truncate($0, maxLength: 64) },
+            videoMode: metrics.videoMode.map { Self.truncate($0, maxLength: 64) },
+            bands: metrics.bands,
             networkMs: Self.finite(metrics.networkMs),
             remoteMs: Self.finite(metrics.remoteMs),
             deviceMs: Self.finite(metrics.deviceMs),
             loss: Self.finite(metrics.loss),
-            stutters: metrics.stutters
+            stutters: metrics.stutters,
+            firCount: metrics.firCount,
+            videoLosses: metrics.videoLosses,
+            videoLatePackets: metrics.videoLatePackets,
+            owrdMs: Self.finite(metrics.owrdMs),
+            jitterHoldMs: Self.finite(metrics.jitterHoldMs),
+            drawableWaitMs: Self.finite(metrics.drawableWaitMs)
         )
         state.withLock { state in
             state.sessions[sanitized.sessionID] = sanitized
