@@ -86,12 +86,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            maxJitterBuffer: 0.065,
-            maxFrameHold: 0.085,
+            maxJitterBuffer: 0.075,
+            maxFrameHold: 0.095,
             maxLateSkip: 0.065,
             maxScheduled: 8,
-            jitterQuantile: 0.94,
-            decaySlewRate: 0.06,
+            jitterQuantile: 0.98,
+            decaySlewRate: 0.04,
             idleResetInterval: 4.0
         )
 
@@ -100,7 +100,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             maxFrameHold: 0.130,
             maxLateSkip: 0.085,
             maxScheduled: 10,
-            jitterQuantile: 0.96,
+            jitterQuantile: 0.98,
             decaySlewRate: 0.05,
             idleResetInterval: 6.0
         )
