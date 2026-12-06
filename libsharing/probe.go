@@ -5,9 +5,16 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
 )
+
+var probeTimeout = 6 * time.Second
+
+func withProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, probeTimeout)
+}
 
 type ServerProbe struct {
 	Protocol int32
@@ -53,14 +60,16 @@ func (r *ProbeRequest) ProbeRDPServer(host string, port int32) *ServerProbe {
 }
 
 func (r *ProbeRequest) probeServer(ctx context.Context, host string, port int32) *ServerProbe {
+	ctx, cancel := withProbeTimeout(ctx)
+	defer cancel()
+	dialHost := resolveDialHost(ctx, host)
 	if r.CheckOwnScreen {
-		err := checkOwnScreen(ctx, host, port)
+		err := checkOwnScreen(ctx, dialHost, port)
 		if err != nil {
 			code, message := classifyError(err)
 			return &ServerProbe{ErrorCode: code, ErrorMessage: message}
 		}
 	}
-	dialHost := resolveDialHost(ctx, host)
 	methods, fingerprint, err := rfb.Probe(ctx, rfb.Options{
 		Address: net.JoinHostPort(dialHost, strconv.Itoa(int(port))),
 		Logger:  newLogger(),

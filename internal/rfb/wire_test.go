@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"crypto/aes"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
 )
@@ -287,6 +289,7 @@ func TestAppleRecordsReuseCiphertextBuffer(t *testing.T) {
 		{benchmarkBytes(recordMaximumBody + 27)},
 		{[]byte("one"), []byte(" and two")},
 		{[]byte("one-byte padding test")},
+		{benchmarkBytes(recordMaximumBody), []byte("spillover")},
 	} {
 		want := bytes.Join(messages, nil)
 		wire = encoder.encode(wire[:0], messages)
@@ -296,5 +299,101 @@ func TestAppleRecordsReuseCiphertextBuffer(t *testing.T) {
 		if err != nil || !bytes.Equal(buf, want) {
 			t.Fatalf("decoded %d/%d bytes, err %v", len(buf), len(want), err)
 		}
+	}
+}
+
+func TestMediaStreamAutoUpdateImmediateCursor(t *testing.T) {
+	var commands [16]byte
+	commands[0x09/8] |= 0x80 >> (0x09 % 8)
+	client := Client{
+		info:        ServerInfo{Extended: true, Commands: commands},
+		mediaStream: true,
+		pushing:     true,
+	}
+	messages := client.updateRequests(1920, 1080)
+	if len(messages) != 2 {
+		t.Fatalf("updateRequests len = %d, want 2", len(messages))
+	}
+	if got := messages[0]; len(got) != 10 || got[0] != 3 || binary.BigEndian.Uint16(got[6:]) != 1 || binary.BigEndian.Uint16(got[8:]) != 1 {
+		t.Fatalf("initial FBUR = %x, want 1x1 non-incremental", got)
+	}
+	auto := messages[1]
+	if len(auto) != 16 || auto[0] != 0x09 {
+		t.Fatalf("auto update message = %x, want 16-byte 0x09", auto)
+	}
+	if interval := binary.BigEndian.Uint32(auto[4:]); interval != 0 {
+		t.Fatalf("mediaStream AutoFrameBufferUpdate interval = %d us, want 0 (unpaced cursor updates)", interval)
+	}
+	if w, h := binary.BigEndian.Uint16(auto[12:]), binary.BigEndian.Uint16(auto[14:]); w != 1 || h != 1 {
+		t.Fatalf("mediaStream AutoFrameBufferUpdate rect = %dx%d, want 1x1", w, h)
+	}
+
+	// Standard mode still uses configured updateInterval and full framebuffer size.
+	client.mediaStream = false
+	client.updateInterval = 16 * time.Millisecond
+	stdMessages := client.updateRequests(1920, 1080)
+	if len(stdMessages) != 2 {
+		t.Fatalf("standard updateRequests len = %d, want 2", len(stdMessages))
+	}
+	if interval := binary.BigEndian.Uint32(stdMessages[1][4:]); interval != 16000 {
+		t.Fatalf("standard AutoFrameBufferUpdate interval = %d us, want 16000", interval)
+	}
+	if w, h := binary.BigEndian.Uint16(stdMessages[1][12:]), binary.BigEndian.Uint16(stdMessages[1][14:]); w != 1920 || h != 1080 {
+		t.Fatalf("standard AutoFrameBufferUpdate rect = %dx%d, want 1920x1080", w, h)
+	}
+}
+
+func TestInputMessageBuildersAndCachedECB(t *testing.T) {
+	if got := pointerEventMessage(ButtonLeft, 300, 400); !bytes.Equal(got, []byte{5, 1, 1, 0x2c, 1, 0x90}) {
+		t.Fatalf("pointerEventMessage = %x", got)
+	}
+	if got := keyEventMessage(true, 0x0061); !bytes.Equal(got, []byte{4, 1, 0, 0, 0, 0, 0, 0x61}) {
+		t.Fatalf("keyEventMessage = %x", got)
+	}
+	scroll := scrollWheelMessage(100, 200, 10, -20, scrollEvent{phase: PhaseChanged, momentum: 2, continuous: true})
+	if len(scroll) != scrollWheelMessageSize || scroll[0] != 0x17 || binary.BigEndian.Uint16(scroll[2:]) != 54 || binary.BigEndian.Uint16(scroll[6:]) != eventScrollWheel {
+		t.Fatalf("scrollWheelMessage header = %x (len %d)", scroll[:8], len(scroll))
+	}
+	if x, y := binary.BigEndian.Uint16(scroll[54:]), binary.BigEndian.Uint16(scroll[56:]); x != 100 || y != 200 {
+		t.Fatalf("scrollWheelMessage pos = (%d,%d), want (100,200)", x, y)
+	}
+	gScroll := gestureScrollMessage(1.5, -2.5, PhaseChanged, 100, 200)
+	if len(gScroll) != gestureScrollMessageSize || gScroll[0] != 0x17 || binary.BigEndian.Uint16(gScroll[2:]) != 32 || binary.BigEndian.Uint16(gScroll[6:]) != eventGestureScroll {
+		t.Fatalf("gestureScrollMessage header = %x (len %d)", gScroll[:8], len(gScroll))
+	}
+	if x, y := binary.BigEndian.Uint16(gScroll[32:]), binary.BigEndian.Uint16(gScroll[34:]); x != 100 || y != 200 {
+		t.Fatalf("gestureScrollMessage pos = (%d,%d), want (100,200)", x, y)
+	}
+	touchMsg := hidDigitizerMessage(7, []*touchContact{{id: 1, identity: 3, x: 1000, y: 2000}})
+	if len(touchMsg) != 20+digitizerReportSize || touchMsg[0] != messageHIDReport || binary.LittleEndian.Uint32(touchMsg[14:]) != 7 || touchMsg[20] != digitizerReportID || touchMsg[21] != 1 {
+		t.Fatalf("hidDigitizerMessage = %x", touchMsg[:24])
+	}
+
+	key := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrUncached, err := encryptedPointerMessage(key, ButtonLeft, 2, 512, 384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrCached, err := encryptedPointerMessageWithBlock(block, key, ButtonLeft, 2, 512, 384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ptrUncached, ptrCached) {
+		t.Fatalf("cached pointer ECB mismatch: %x != %x", ptrCached, ptrUncached)
+	}
+	keyUncached, err := encryptedKeyMessage(key, keyFlagKeyCodeValid, 'a', true, KeyboardANSI, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCached, err := encryptedKeyMessageWithBlock(block, key, keyFlagKeyCodeValid, 'a', true, KeyboardANSI, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(keyUncached, keyCached) {
+		t.Fatalf("cached key ECB mismatch: %x != %x", keyCached, keyUncached)
 	}
 }

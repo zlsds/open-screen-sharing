@@ -18,7 +18,10 @@ type Statistics struct {
 	Packets         int64
 	PacketsExpected int64
 
-	VideoLosses int64
+	VideoLosses             int64
+	KeyframeRequests        int64
+	VideoLatePackets        int64
+	OneWayDelayMilliseconds float64
 }
 
 func (s *Session) Statistics() *Statistics {
@@ -45,6 +48,9 @@ func (r rfbRemote) statistics(statistics *Statistics) {
 	if stream == nil {
 		return
 	}
+	if known && info.RoundTrip > 0 {
+		stream.SetRoundTrip(info.RoundTrip)
+	}
 	streamStatistics := stream.Stats()
 	statistics.ReceivedBytes += int64(streamStatistics.VideoBytes + streamStatistics.AudioBytes)
 	statistics.HighPerformance = true
@@ -52,6 +58,9 @@ func (r rfbRemote) statistics(statistics *Statistics) {
 	statistics.Packets = int64(streamStatistics.VideoPackets)
 	statistics.PacketsExpected = int64(streamStatistics.VideoPacketsExpected)
 	statistics.VideoLosses = int64(streamStatistics.VideoLosses)
+	statistics.KeyframeRequests = int64(streamStatistics.KeyframeRequests)
+	statistics.VideoLatePackets = int64(streamStatistics.VideoLatePackets)
+	statistics.OneWayDelayMilliseconds = float64(streamStatistics.OneWayDelay.Microseconds()) / 1000
 }
 
 func encodingName(encoding rfb.Encoding) string {

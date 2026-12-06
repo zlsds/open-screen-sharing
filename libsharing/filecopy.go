@@ -98,9 +98,10 @@ func (s *Session) UploadFile(localPath string, remoteFolder string) (*FileTransf
 		remoteFolder = defaultUploadFolder
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	transferID := new(atomic.Int64)
-	transfer, err := client.FileCopy().Upload(ctx, filecopy.PathSource(localPath), remoteFolder, s.fileProgress(transferID))
-	return s.startTransfer(transfer, transferID, cancel, err)
+	transfer, err := client.FileCopy().UploadWithID(ctx, filecopy.PathSource(localPath), remoteFolder, func(id uint32, progress filecopy.Progress) {
+		s.handler.OnFileTransferProgress(int64(id), progress.Transferred, progress.Total)
+	})
+	return s.startTransfer(transfer, nil, cancel, err)
 }
 
 func (s *Session) DownloadFile(remotePath string, localFolder string) (*FileTransfer, error) {
@@ -156,7 +157,9 @@ func (s *Session) startTransfer(transfer *filecopy.Transfer, transferID *atomic.
 		cancel()
 		return nil, err
 	}
-	transferID.Store(int64(transfer.ID()))
+	if transferID != nil {
+		transferID.Store(int64(transfer.ID()))
+	}
 	go func() {
 		result, waitErr := transfer.Wait(context.Background())
 		cancel()

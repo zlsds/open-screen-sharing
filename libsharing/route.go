@@ -29,6 +29,7 @@ const (
 	sshCommandTimeout  = 6 * time.Second
 	suggestTimeout     = 8 * time.Second
 	quad100Address     = "100.100.100.100"
+	quad100IPv6Address = "fd7a:115c:a1e0::53"
 	quad100HTTPTimeout = 1500 * time.Millisecond
 	quad100DNSTimeout  = 1500 * time.Millisecond
 	magicDNSSuffixMax  = 16
@@ -38,6 +39,11 @@ var (
 	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 	quad100Addr         = netip.MustParseAddr(quad100Address)
+	quad100IPv6Addr     = netip.MustParseAddr(quad100IPv6Address)
+	quad100DNSAddr      = net.JoinHostPort(quad100Address, "53")
+	quad100IPv6DNSAddr  = net.JoinHostPort(quad100IPv6Address, "53")
+	routePriorityGrace  = 250 * time.Millisecond
+	lookupHost          = net.DefaultResolver.LookupHost
 )
 
 const unixTailscaleProbeScript = `
@@ -113,48 +119,96 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 	defer cancel()
 
 	type outcome struct {
+		pos   int
 		index int
 		probe *ServerProbe
 	}
 	results := make(chan outcome, len(candidates))
-	for _, entry := range candidates {
-		go func(entry candidate) {
+	for pos, entry := range candidates {
+		go func(pos int, entry candidate) {
+			probeCtx, probeCancel := withProbeTimeout(ctx)
+			defer probeCancel()
 			var probe *ServerProbe
 			if remoteProtocol == ProtocolRDP {
+				dialHost := resolveDialHost(probeCtx, entry.host)
 				if r.CheckOwnScreen {
-					if err := checkOwnScreen(ctx, entry.host, entry.port); err != nil {
-						results <- outcome{index: entry.index, probe: failedProbe(entry.port, err)}
+					if err := checkOwnScreen(probeCtx, dialHost, entry.port); err != nil {
+						results <- outcome{pos: pos, index: entry.index, probe: failedProbe(entry.port, err)}
 						return
 					}
 				}
-				probe = r.probeRDP(ctx, entry.host, entry.port, false)
+				probe = r.probeRDP(probeCtx, dialHost, entry.port, false)
 			} else {
-				probe = r.probeServer(ctx, entry.host, entry.port)
+				probe = r.probeServer(probeCtx, entry.host, entry.port)
 			}
-			results <- outcome{index: entry.index, probe: probe}
-		}(entry)
+			results <- outcome{pos: pos, index: entry.index, probe: probe}
+		}(pos, entry)
 	}
 
-	var untrustedMatch *outcome
-	var failures []outcome
+	pending := make([]bool, len(candidates))
+	for i := range pending {
+		pending[i] = true
+	}
+	hasPendingHigherPriority := func(pos int) bool {
+		for i := 0; i < pos; i++ {
+			if pending[i] {
+				return true
+			}
+		}
+		return false
+	}
+
+	var (
+		best           *outcome
+		untrustedMatch *outcome
+		failures       []outcome
+		graceTimer     *time.Timer
+		graceC         <-chan time.Time
+	)
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
 	for range len(candidates) {
 		select {
 		case result := <-results:
+			pending[result.pos] = false
 			if result.probe.ErrorCode == ErrorNone {
 				if trustedFingerprint == "" || result.probe.Fingerprint == "" || strings.EqualFold(result.probe.Fingerprint, trustedFingerprint) {
-					return &RouteProbe{Index: int32(result.index), Probe: result.probe}
+					if best == nil || result.pos < best.pos {
+						copied := result
+						best = &copied
+					}
+					if !hasPendingHigherPriority(best.pos) {
+						return &RouteProbe{Index: int32(best.index), Probe: best.probe}
+					}
+					if graceTimer == nil {
+						graceTimer = time.NewTimer(routePriorityGrace)
+						graceC = graceTimer.C
+					}
+					continue
 				}
-				if untrustedMatch == nil {
+				if untrustedMatch == nil || result.pos < untrustedMatch.pos {
 					copied := *result.probe
 					copied.ErrorCode = ErrorCertificateChanged
-					untrustedMatch = &outcome{index: result.index, probe: &copied}
+					untrustedMatch = &outcome{pos: result.pos, index: result.index, probe: &copied}
 				}
-				continue
+			} else {
+				failures = append(failures, result)
 			}
-			failures = append(failures, result)
+			if best != nil && !hasPendingHigherPriority(best.pos) {
+				return &RouteProbe{Index: int32(best.index), Probe: best.probe}
+			}
+		case <-graceC:
+			return &RouteProbe{Index: int32(best.index), Probe: best.probe}
 		case <-r.ctx.Done():
 			return &RouteProbe{Probe: failedProbe(candidates[0].port, r.ctx.Err())}
 		}
+	}
+	if best != nil {
+		return &RouteProbe{Index: int32(best.index), Probe: best.probe}
 	}
 	if untrustedMatch != nil {
 		return &RouteProbe{Index: int32(untrustedMatch.index), Probe: untrustedMatch.probe}
@@ -596,10 +650,33 @@ func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
 	if !strings.HasSuffix(fqdn, ".") {
 		fqdn += "."
 	}
-	msg, ok := exchangeQuad100DNS(ctx, fqdn, dnsmessage.TypeA)
-	if !ok {
+	msg, ok, responded := exchangeDNSServer(ctx, quad100DNSAddr, fqdn, dnsmessage.TypeA)
+	if ok {
+		if addr, found := extractTailscaleA(msg); found {
+			return addr, true
+		}
+	} else if responded && msg.RCode == dnsmessage.RCodeNameError {
 		return netip.Addr{}, false
 	}
+	servers := []string{quad100IPv6DNSAddr}
+	if responded {
+		servers = []string{quad100DNSAddr}
+	}
+	for _, server := range servers {
+		msg6, ok6, responded6 := exchangeDNSServer(ctx, server, fqdn, dnsmessage.TypeAAAA)
+		if ok6 {
+			if addr, found := extractTailscaleAAAA(msg6); found {
+				return addr, true
+			}
+		}
+		if responded6 {
+			break
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func extractTailscaleA(msg dnsmessage.Message) (netip.Addr, bool) {
 	for _, answer := range msg.Answers {
 		if a, isA := answer.Body.(*dnsmessage.AResource); isA {
 			addr := netip.AddrFrom4(a.A)
@@ -611,10 +688,30 @@ func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
+func extractTailscaleAAAA(msg dnsmessage.Message) (netip.Addr, bool) {
+	for _, answer := range msg.Answers {
+		if aaaa, isAAAA := answer.Body.(*dnsmessage.AAAAResource); isAAAA {
+			addr := netip.AddrFrom16(aaaa.AAAA).Unmap()
+			if tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr {
+				return addr, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 func exchangeQuad100DNS(ctx context.Context, qname string, qtype dnsmessage.Type) (dnsmessage.Message, bool) {
+	if msg, ok, responded := exchangeDNSServer(ctx, quad100DNSAddr, qname, qtype); ok || responded {
+		return msg, ok
+	}
+	msg, ok, _ := exchangeDNSServer(ctx, quad100IPv6DNSAddr, qname, qtype)
+	return msg, ok
+}
+
+func exchangeDNSServer(ctx context.Context, server string, qname string, qtype dnsmessage.Type) (dnsmessage.Message, bool, bool) {
 	name, err := dnsmessage.NewName(qname)
 	if err != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	id := uint16(rand.Uint32())
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
@@ -624,35 +721,38 @@ func exchangeQuad100DNS(ctx context.Context, qname string, qtype dnsmessage.Type
 		Type:  qtype,
 		Class: dnsmessage.ClassINET,
 	}) != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	packet, err := builder.Finish()
 	if err != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	dnsCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
 	defer cancel()
-	conn, err := new(net.Dialer).DialContext(dnsCtx, "udp", net.JoinHostPort(quad100Address, "53"))
+	conn, err := new(net.Dialer).DialContext(dnsCtx, "udp", server)
 	if err != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	defer conn.Close()
 	if deadline, ok := dnsCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 	if _, err := conn.Write(packet); err != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	var reply [1500]byte
 	n, err := conn.Read(reply[:])
 	if err != nil {
-		return dnsmessage.Message{}, false
+		return dnsmessage.Message{}, false, false
 	}
 	var parsed dnsmessage.Message
-	if parsed.Unpack(reply[:n]) != nil || parsed.ID != id || !parsed.Authoritative || parsed.RCode != dnsmessage.RCodeSuccess {
-		return dnsmessage.Message{}, false
+	if parsed.Unpack(reply[:n]) != nil || parsed.ID != id {
+		return dnsmessage.Message{}, false, false
 	}
-	return parsed, true
+	if !parsed.Authoritative || parsed.RCode != dnsmessage.RCodeSuccess {
+		return parsed, false, true
+	}
+	return parsed, true, true
 }
 
 func sanitizeTailscaleHostname(value string) string {
@@ -695,7 +795,7 @@ func resolveDialHost(ctx context.Context, host string) string {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
 	defer cancel()
-	if addrs, err := net.DefaultResolver.LookupHost(lookupCtx, host); err == nil && len(addrs) > 0 {
+	if addrs, err := lookupHost(lookupCtx, host); err == nil && len(addrs) > 0 {
 		return host
 	}
 	if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {

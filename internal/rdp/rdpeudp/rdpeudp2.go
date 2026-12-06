@@ -254,14 +254,20 @@ func (c *Conn) receiveDataPayload(wireSeq uint16, wireChannelSeq uint16, payload
 }
 
 func (c *Conn) sendPacket(p *outgoing, now time.Time) {
+	var ackBuf [ackPayloadLength + maxDelayedAcks]byte
+	var vecBuf [3 + 4 + maxAckVector]byte
 	var ack, vector []byte
 	// rdpnanoTransport.dll of Windows 11 26200 declares every hole of a repeated ACK vector lost at
 	// once, so acknowledgments only go out with new arrivals.
 	if c.unacknowledged > 0 {
-		ack, vector = c.acknowledgment(now)
+		ack, vector = c.acknowledgment(now, ackBuf[:0], vecBuf[:0])
 	}
 	var flags uint16
-	b := make([]byte, 3, mtu)
+	if cap(c.sendBuf) < mtu {
+		c.sendBuf = make([]byte, 0, mtu)
+	}
+	b := c.sendBuf[:3]
+	b[0], b[1], b[2] = 0, 0, 0
 	if ack != nil {
 		flags |= packetACK
 		b = append(b, ack...)
@@ -285,7 +291,8 @@ func (c *Conn) sendPacket(p *outgoing, now time.Time) {
 	}
 	var prefix byte
 	if dummy {
-		b = append(b, make([]byte, keepAliveBody)...)
+		var zeros [keepAliveBody]byte
+		b = append(b, zeros[:]...)
 		prefix = prefixTypeDummy << 1
 	} else if p != nil {
 		b = binary.LittleEndian.AppendUint16(b, uint16(p.seq))
@@ -298,15 +305,17 @@ func (c *Conn) sendPacket(p *outgoing, now time.Time) {
 	}
 	b[0] = prefix | byte(length<<5)
 	b[0], b[prefixPosition] = b[prefixPosition], b[0]
+	c.sendBuf = b
 	c.write(b)
 }
 
-func (c *Conn) acknowledgment(now time.Time) (ack []byte, vector []byte) {
+func (c *Conn) acknowledgment(now time.Time, ackDst []byte, vecDst []byte) (ack []byte, vector []byte) {
 	gap := byte(min(now.Sub(c.highestArrival).Milliseconds(), invalidAckTimeGap-1))
 	missing := slices.Index(c.receiveState, false)
 	if missing < 0 {
 		common.SortBy(c.arrivals, func(a arrival) uint64 { return a.seq })
-		var gaps []time.Duration
+		var gapsBuf [maxDelayedAcks]time.Duration
+		gaps := gapsBuf[:0]
 		if last := len(c.arrivals) - 1; last >= 0 && c.arrivals[last].seq == c.receiveHighest {
 			for i := last; i > 0 && len(gaps) < maxDelayedAcks && c.arrivals[i-1].seq+1 == c.arrivals[i].seq; i-- {
 				gaps = append(gaps, max(c.arrivals[i].at.Sub(c.arrivals[i-1].at), 0))
@@ -316,7 +325,7 @@ func (c *Conn) acknowledgment(now time.Time) (ack []byte, vector []byte) {
 		for slices.ContainsFunc(gaps, func(g time.Duration) bool { return g.Microseconds()>>scale > 0xff }) && scale < 0x0f {
 			scale++
 		}
-		ack = binary.LittleEndian.AppendUint16(nil, uint16(c.receiveHighest))
+		ack = binary.LittleEndian.AppendUint16(ackDst, uint16(c.receiveHighest))
 		ack = c.appendTimestamp(ack, c.highestArrival)
 		ack = append(ack, gap, byte(scale<<4|uint(len(gaps))))
 		for _, g := range gaps {
@@ -330,8 +339,9 @@ func (c *Conn) acknowledgment(now time.Time) (ack []byte, vector []byte) {
 	c.receiveState = c.receiveState[missing:]
 	c.receiveBase += uint64(missing)
 	c.arrivals = c.arrivals[:0]
-	entries, complete := ackVectorEntries(c.receiveState)
-	vector = binary.LittleEndian.AppendUint16(nil, uint16(c.receiveBase))
+	var entriesBuf [maxAckVector]byte
+	entries, complete := ackVectorEntries(c.receiveState, entriesBuf[:0])
+	vector = binary.LittleEndian.AppendUint16(vecDst, uint16(c.receiveBase))
 	if !complete {
 		vector = append(vector, byte(len(entries)))
 		return nil, append(vector, entries...)
@@ -347,8 +357,7 @@ func (c *Conn) appendTimestamp(b []byte, at time.Time) []byte {
 	return append(b, byte(ts), byte(ts>>8), byte(ts>>16))
 }
 
-func ackVectorEntries(state []bool) ([]byte, bool) {
-	var entries []byte
+func ackVectorEntries(state []bool, entries []byte) ([]byte, bool) {
 	i := 0
 	for i < len(state) && len(entries) < maxAckVector {
 		run := 1

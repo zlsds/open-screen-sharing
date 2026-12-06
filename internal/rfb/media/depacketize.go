@@ -112,6 +112,7 @@ type ssrcDepacketizer struct {
 	gapSince     int64
 	newestHeld   uint32
 	lastPacketAt int64
+	lastSeen     int64
 	late         uint64
 	spare        [][]byte
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -11,7 +12,12 @@ import (
 const (
 	writeChunk          = 64 << 10
 	maxRetainedMessages = 1024
+	maxRetainedWire     = 256 << 10
 )
+
+var waiterPool = sync.Pool{
+	New: func() any { return make(chan error, 1) },
+}
 
 type Outbox struct {
 	access        sync.Mutex
@@ -28,11 +34,12 @@ func New() *Outbox {
 }
 
 func (o *Outbox) PushWait(message []byte) error {
-	written := make(chan error, 1)
+	written := waiterPool.Get().(chan error)
 	o.access.Lock()
 	if o.closed {
 		err := o.err
 		o.access.Unlock()
+		waiterPool.Put(written)
 		if err == nil {
 			err = net.ErrClosed
 		}
@@ -42,11 +49,13 @@ func (o *Outbox) PushWait(message []byte) error {
 	o.messages = append(o.messages, message)
 	o.waiters = append(o.waiters, written)
 	o.pendingMotion = false
+	o.access.Unlock()
 	if wake {
 		o.signal()
 	}
-	o.access.Unlock()
-	return <-written
+	err := <-written
+	waiterPool.Put(written)
+	return err
 }
 
 func (o *Outbox) Push(message []byte, motion bool) error {
@@ -66,10 +75,10 @@ func (o *Outbox) Push(message []byte, motion bool) error {
 		o.messages = append(o.messages, message)
 		o.pendingMotion = motion
 	}
+	o.access.Unlock()
 	if wake {
 		o.signal()
 	}
-	o.access.Unlock()
 	return nil
 }
 
@@ -154,11 +163,20 @@ func (w *Writer) Write(messages [][]byte) error {
 	} else if len(messages) == 1 {
 		return w.send(messages[0])
 	} else {
+		total := 0
+		for _, message := range messages {
+			total += len(message)
+		}
+		w.wire = slices.Grow(w.wire, total)
 		for _, message := range messages {
 			w.wire = append(w.wire, message...)
 		}
 	}
-	return w.send(w.wire)
+	err := w.send(w.wire)
+	if cap(w.wire) > maxRetainedWire {
+		w.wire = nil
+	}
+	return err
 }
 
 func (w *Writer) Run(ctx context.Context, box *Outbox) error {

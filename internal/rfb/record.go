@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	recordChecksumSize = sha1.Size
-	recordMaximumSize  = 65520
-	recordMaximumBody  = recordMaximumSize - 2 - recordChecksumSize
-	rekeySize          = 36
+	recordChecksumSize      = sha1.Size
+	recordMaximumSize       = 65520
+	recordMaximumBody       = recordMaximumSize - 2 - recordChecksumSize
+	recordMaxRetainedScratch = 256 << 10
+	rekeySize               = 36
 )
 
 type recordKeys struct {
@@ -77,22 +78,64 @@ func (e *recordEncoder) rekey(keys recordKeys) error {
 }
 
 func (e *recordEncoder) encode(wire []byte, messages [][]byte) []byte {
-	var data []byte
 	if len(messages) == 1 {
-		data = messages[0]
-	} else {
-		e.data = e.data[:0]
-		for _, message := range messages {
-			e.data = append(e.data, message...)
+		data := messages[0]
+		for len(data) > 0 {
+			chunk := min(len(data), recordMaximumBody)
+			wire = e.seal(wire, data[:chunk])
+			data = data[chunk:]
 		}
-		data = e.data
+		return wire
 	}
+	total := 0
+	for _, message := range messages {
+		total += len(message)
+	}
+	if total == 0 {
+		return wire
+	}
+	if total <= recordMaximumBody {
+		return e.sealMessages(wire, messages, total)
+	}
+	e.data = slices.Grow(e.data[:0], total)
+	for _, message := range messages {
+		e.data = append(e.data, message...)
+	}
+	data := e.data
 	for len(data) > 0 {
 		chunk := min(len(data), recordMaximumBody)
 		wire = e.seal(wire, data[:chunk])
 		data = data[chunk:]
 	}
+	if cap(e.data) > recordMaxRetainedScratch {
+		e.data = nil
+	}
 	return wire
+}
+
+func (e *recordEncoder) sealMessages(output []byte, messages [][]byte, bodyLen int) []byte {
+	size := (2 + bodyLen + recordChecksumSize + 15) &^ 15
+	start := len(output)
+	output = slices.Grow(output, 2+size)[:start+2+size]
+	record := output[start:]
+	binary.BigEndian.PutUint16(record, uint16(size))
+	plaintext := record[2:]
+	binary.BigEndian.PutUint16(plaintext, uint16(bodyLen))
+	offset := 2
+	for _, message := range messages {
+		offset += copy(plaintext[offset:], message)
+	}
+	checksumOffset := size - recordChecksumSize
+	clear(plaintext[2+bodyLen : checksumOffset])
+	hash := e.hash
+	hash.Reset()
+	binary.BigEndian.PutUint32(e.counter[:], e.sequence)
+	hash.Write(e.counter[:])
+	hash.Write(plaintext[:checksumOffset])
+	hash.Sum(plaintext[checksumOffset:checksumOffset])
+	e.mode.CryptBlocks(plaintext, plaintext)
+	e.sequence++
+	return output
 }
 
 func (e *recordEncoder) seal(output []byte, body []byte) []byte {

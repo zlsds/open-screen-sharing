@@ -143,8 +143,10 @@ func (r *replayState) estimateIndex(sequence uint16) uint64 {
 }
 
 type srtpReceiver struct {
-	keys    *sessionKeys
-	replays map[uint32]*replayState
+	keys       *sessionKeys
+	replays    map[uint32]*replayState
+	lastSSRC   uint32
+	lastReplay *replayState
 }
 
 func newSRTPReceiver(master []byte) *srtpReceiver {
@@ -160,7 +162,14 @@ func (r *srtpReceiver) unprotect(datagram []byte) (rtpPacket, error) {
 	if err != nil {
 		return rtpPacket{}, err
 	}
-	replay := r.replays[packet.ssrc]
+	replay := r.lastReplay
+	if replay == nil || r.lastSSRC != packet.ssrc {
+		replay = r.replays[packet.ssrc]
+		if replay != nil {
+			r.lastSSRC = packet.ssrc
+			r.lastReplay = replay
+		}
+	}
 	index := uint64(packet.sequence)
 	if replay != nil {
 		index = replay.estimateIndex(packet.sequence)
@@ -174,6 +183,8 @@ func (r *srtpReceiver) unprotect(datagram []byte) (rtpPacket, error) {
 	if replay == nil {
 		replay = &replayState{}
 		r.replays[packet.ssrc] = replay
+		r.lastSSRC = packet.ssrc
+		r.lastReplay = replay
 	}
 	replay.accept(index)
 	r.keys.xorKeyStream(packet.ssrc, index, body[packet.payloadOffset:])

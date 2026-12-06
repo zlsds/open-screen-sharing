@@ -59,6 +59,8 @@ func (r *ProbeRequest) ProbeProtocol(host string, port int32) *ServerProbe {
 }
 
 func (r *ProbeRequest) probeRDP(ctx context.Context, host string, port int32, rfbFallback bool) *ServerProbe {
+	ctx, cancel := withProbeTimeout(ctx)
+	defer cancel()
 	dialHost := resolveDialHost(ctx, host)
 	conn, err := new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort(dialHost, strconv.Itoa(int(port))))
 	if err != nil {

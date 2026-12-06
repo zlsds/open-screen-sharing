@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -166,6 +167,13 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 			}
 			c.logger.Warn("media stream is silent after the answer, reconfiguring the virtual display")
 			return c.reconfigureVirtualDisplayLocked() == nil
+		},
+		RoundTrip: func() (time.Duration, bool) {
+			if _, ok := c.conn.(*net.TCPConn); !ok {
+				return 0, false
+			}
+			info, ok := c.ConnectionInfo()
+			return info.RoundTrip, ok
 		},
 	})
 	c.access.Lock()

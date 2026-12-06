@@ -228,7 +228,10 @@ func (c *Conn) sendDatagram(p *outgoing, now time.Time) {
 		c.sinceAckOfAcks = 0
 		c.ackOfAcksSent = reset
 	}
-	b := binary.BigEndian.AppendUint32(make([]byte, 0, mtu), uint32(c.receiveHighest))
+	if cap(c.sendBuf) < mtu {
+		c.sendBuf = make([]byte, 0, mtu)
+	}
+	b := binary.BigEndian.AppendUint32(c.sendBuf[:0], uint32(c.receiveHighest))
 	b = binary.BigEndian.AppendUint16(b, window)
 	b = binary.BigEndian.AppendUint16(b, flags)
 	b = c.appendAckVector(b)
@@ -242,11 +245,13 @@ func (c *Conn) sendDatagram(p *outgoing, now time.Time) {
 		c.nextCoded++
 		c.congestionReduced = false
 	}
+	c.sendBuf = b
 	c.write(b)
 }
 
 func (c *Conn) appendAckVector(b []byte) []byte {
-	var elements []byte
+	var elementsBuf [maxVectorEntries]byte
+	elements := elementsBuf[:0]
 	for i := len(c.receiveState) - 1; i >= 0 && len(elements) < maxVectorEntries; {
 		j := ackRun(c.receiveState, i)
 		element := byte(vectorMissing << 6)
@@ -261,7 +266,8 @@ func (c *Conn) appendAckVector(b []byte) []byte {
 	}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(elements)))
 	b = append(b, elements...)
-	return append(b, make([]byte, padding(len(elements)))...)
+	var zeros [4]byte
+	return append(b, zeros[:padding(len(elements))]...)
 }
 
 func ackRun(state []bool, i int) int {

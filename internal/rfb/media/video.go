@@ -54,10 +54,11 @@ type videoAssembler struct {
 	onLoss       func()
 	immediate    bool
 
-	depacketizers map[uint32]*ssrcDepacketizer
-	lastSeen      map[uint32]int64
-	inDepacketize bool
-	pendingReset  bool
+	depacketizers    map[uint32]*ssrcDepacketizer
+	lastSSRC         uint32
+	lastDepacketizer *ssrcDepacketizer
+	inDepacketize    bool
+	pendingReset     bool
 
 	expectedBase  uint32
 	haveExpected  bool
@@ -78,7 +79,9 @@ type videoAssembler struct {
 	frameTimestamp uint32
 	frameBands     uint32
 	frameStartedAt int64
-	frameSteps     []int64
+	frameSteps     [frameStepWindow]int64
+	frameStepCount int
+	frameStepNext  int
 	framePeriod    int64
 	discontinuity  bool
 	err            error
@@ -121,7 +124,6 @@ func newVideoAssembler(codec Codec, bands int, immediate bool, sink Sink, clock 
 		onLoss:        onLoss,
 		immediate:     immediate,
 		depacketizers: make(map[uint32]*ssrcDepacketizer),
-		lastSeen:      make(map[uint32]int64),
 		awaitingSync:  true,
 	}
 }
@@ -131,11 +133,12 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 		a.requestSync()
 		a.recovering = false
 		clear(a.depacketizers)
-		clear(a.lastSeen)
+		a.lastDepacketizer = nil
 		a.timestamps = timestampExtender{}
 		a.frameID = 0
 		a.frameTimestamp = 0
-		a.frameSteps = a.frameSteps[:0]
+		a.frameStepCount = 0
+		a.frameStepNext = 0
 		a.framePeriod = 0
 		a.formatPending = true
 		a.flush(math.MaxInt64)
@@ -175,16 +178,21 @@ func (a *videoAssembler) push(packet rtpPacket, now int64) {
 	if a.haveExpected && packet.ssrc-a.expectedBase >= uint32(a.bands) {
 		return
 	}
-	depacketizer := a.depacketizers[packet.ssrc]
-	if depacketizer == nil {
-		if len(a.depacketizers) >= maxTrackedVideoSSRC {
-			a.forgetOldestSSRC()
+	depacketizer := a.lastDepacketizer
+	if depacketizer == nil || a.lastSSRC != packet.ssrc {
+		depacketizer = a.depacketizers[packet.ssrc]
+		if depacketizer == nil {
+			if len(a.depacketizers) >= maxTrackedVideoSSRC {
+				a.forgetOldestSSRC()
+			}
+			depacketizer = newSSRCDepacketizer(a.codec, a.decodeOrders, packet.ssrc, a.accept)
+			depacketizer.takeUnit = a.takeUnitBuffer
+			a.depacketizers[packet.ssrc] = depacketizer
 		}
-		depacketizer = newSSRCDepacketizer(a.codec, a.decodeOrders, packet.ssrc, a.accept)
-		depacketizer.takeUnit = a.takeUnitBuffer
-		a.depacketizers[packet.ssrc] = depacketizer
+		a.lastSSRC = packet.ssrc
+		a.lastDepacketizer = depacketizer
 	}
-	a.lastSeen[packet.ssrc] = now
+	depacketizer.lastSeen = now
 	a.inDepacketize = true
 	depacketizer.push(packet, now)
 	a.inDepacketize = false
@@ -198,15 +206,17 @@ func (a *videoAssembler) forgetOldestSSRC() {
 	var oldest uint32
 	var oldestTime int64
 	first := true
-	for ssrc, seen := range a.lastSeen {
-		if first || seen < oldestTime {
+	for ssrc, depacketizer := range a.depacketizers {
+		if first || depacketizer.lastSeen < oldestTime {
 			oldest = ssrc
-			oldestTime = seen
+			oldestTime = depacketizer.lastSeen
 			first = false
 		}
 	}
 	delete(a.depacketizers, oldest)
-	delete(a.lastSeen, oldest)
+	if a.lastSSRC == oldest {
+		a.lastDepacketizer = nil
+	}
 }
 
 func (a *videoAssembler) tick(now int64) {
@@ -395,6 +405,20 @@ func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 		a.recycleUnitBuffer(unit.data)
 		return
 	}
+	if order == a.nextOrder {
+		a.nextOrder++
+		a.deliver(&unit)
+		if a.awaitingSync || a.err != nil {
+			return
+		}
+		if len(a.held) > 0 {
+			a.stalledSince = a.now
+			a.release()
+		} else {
+			a.stalledSince = 0
+		}
+		return
+	}
 	a.hold(unit)
 	a.release()
 }
@@ -559,11 +583,18 @@ func (a *videoAssembler) deliver(unit *accessUnit) {
 	}
 	if !a.frameActive {
 		if step := int64(int32(unit.timestamp - a.frameTimestamp)); a.frameID > 0 && step > 0 {
-			if len(a.frameSteps) == frameStepWindow {
-				a.frameSteps = a.frameSteps[1:]
+			a.frameSteps[a.frameStepNext] = step
+			a.frameStepNext = (a.frameStepNext + 1) % frameStepWindow
+			if a.frameStepCount < frameStepWindow {
+				a.frameStepCount++
 			}
-			a.frameSteps = append(a.frameSteps, step)
-			a.framePeriod = slices.Min(a.frameSteps)
+			minStep := a.frameSteps[0]
+			for i := 1; i < a.frameStepCount; i++ {
+				if a.frameSteps[i] < minStep {
+					minStep = a.frameSteps[i]
+				}
+			}
+			a.framePeriod = minStep
 		}
 		a.frameID++
 		a.frameActive = true

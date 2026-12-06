@@ -1,0 +1,397 @@
+package libsharing
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+func startFakeRFBServer(t *testing.T, delay time.Duration, hang bool) (string, int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		_ = listener.Close()
+	})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if hang {
+					<-stop
+					return
+				}
+				if delay > 0 {
+					timer := time.NewTimer(delay)
+					select {
+					case <-timer.C:
+					case <-stop:
+						timer.Stop()
+						return
+					}
+				}
+				if _, err := conn.Write([]byte("RFB 003.008\n")); err != nil {
+					return
+				}
+				var reply [12]byte
+				if _, err := io.ReadFull(conn, reply[:]); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{1, 1})
+			}(conn)
+		}
+	}()
+	addr := listener.Addr().(*net.TCPAddr)
+	return addr.IP.String(), int32(addr.Port)
+}
+
+func startClosedPort(t *testing.T) (string, int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	_ = listener.Close()
+	return addr.IP.String(), int32(addr.Port)
+}
+
+func TestResolveRoutePrefersHigherPriorityWithinGraceWindow(t *testing.T) {
+	lanHost, lanPort := startFakeRFBServer(t, 80*time.Millisecond, false)
+	tsHost, tsPort := startFakeRFBServer(t, 0, false)
+
+	targets := net.JoinHostPort(lanHost, strconv.Itoa(int(lanPort))) + "\n" +
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
+
+	request := NewProbeRequest()
+	defer request.Cancel()
+
+	start := time.Now()
+	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	elapsed := time.Since(start)
+
+	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+		t.Fatalf("expected successful probe, got %+v", result.Probe)
+	}
+	if result.Index != 0 {
+		t.Fatalf("expected higher-priority LAN index 0 within grace window, got %d (elapsed=%v)", result.Index, elapsed)
+	}
+}
+
+func TestResolveRouteFallsBackImmediatelyWhenHigherPriorityFails(t *testing.T) {
+	deadHost, deadPort := startClosedPort(t)
+	tsHost, tsPort := startFakeRFBServer(t, 0, false)
+
+	targets := net.JoinHostPort(deadHost, strconv.Itoa(int(deadPort))) + "\n" +
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
+
+	request := NewProbeRequest()
+	defer request.Cancel()
+
+	start := time.Now()
+	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	elapsed := time.Since(start)
+
+	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+		t.Fatalf("expected fallback probe to succeed, got %+v", result.Probe)
+	}
+	if result.Index != 1 {
+		t.Fatalf("expected fallback Tailscale index 1, got %d", result.Index)
+	}
+	if elapsed >= routePriorityGrace {
+		t.Fatalf("expected immediate fallback after higher-priority failure, took %v (grace=%v)", elapsed, routePriorityGrace)
+	}
+}
+
+func TestResolveRouteFallsBackAfterGraceWindowOnHangingLAN(t *testing.T) {
+	hangHost, hangPort := startFakeRFBServer(t, 0, true)
+	tsHost, tsPort := startFakeRFBServer(t, 0, false)
+
+	targets := net.JoinHostPort(hangHost, strconv.Itoa(int(hangPort))) + "\n" +
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
+
+	request := NewProbeRequest()
+	defer request.Cancel()
+
+	start := time.Now()
+	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	elapsed := time.Since(start)
+
+	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+		t.Fatalf("expected fallback probe to succeed after grace window, got %+v", result.Probe)
+	}
+	if result.Index != 1 {
+		t.Fatalf("expected fallback index 1 after grace expiry, got %d", result.Index)
+	}
+	if elapsed < routePriorityGrace-25*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("expected grace-window fallback around %v, took %v", routePriorityGrace, elapsed)
+	}
+}
+
+func TestProbeTimeoutBoundsHangingServer(t *testing.T) {
+	origTimeout := probeTimeout
+	probeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = origTimeout })
+
+	hangHost, hangPort := startFakeRFBServer(t, 0, true)
+
+	for _, tc := range []struct {
+		name string
+		run  func(*ProbeRequest) *ServerProbe
+	}{
+		{
+			name: "ProbeServer",
+			run: func(req *ProbeRequest) *ServerProbe {
+				return req.ProbeServer(hangHost, hangPort)
+			},
+		},
+		{
+			name: "ProbeRDPServer",
+			run: func(req *ProbeRequest) *ServerProbe {
+				return req.ProbeRDPServer(hangHost, hangPort)
+			},
+		},
+		{
+			name: "ResolveRoute",
+			run: func(req *ProbeRequest) *ServerProbe {
+				target := net.JoinHostPort(hangHost, strconv.Itoa(int(hangPort)))
+				return req.ResolveRoute(ProtocolRFB, target, "").Probe
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := NewProbeRequest()
+			defer req.Cancel()
+
+			start := time.Now()
+			probe := tc.run(req)
+			elapsed := time.Since(start)
+
+			if probe == nil || probe.ErrorCode != ErrorNetwork {
+				t.Fatalf("expected ErrorNetwork on timeout, got %+v", probe)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("expected bounded probe timeout around %v, took %v", probeTimeout, elapsed)
+			}
+		})
+	}
+}
+
+func TestResolveDialHostPreservesHostnameOnSystemDNSAndFallsBackToMagicDNS(t *testing.T) {
+	origLookup := lookupHost
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		lookupHost = origLookup
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+	})
+
+	wantFallback := netip.MustParseAddr("100.64.0.42")
+	magicServer := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		if q.Type == dnsmessage.TypeA && strings.EqualFold(q.Name.String(), "fallback.tailnet.ts.net.") {
+			return []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AResource{A: wantFallback.As4()},
+			}}
+		}
+		return nil
+	})
+	quad100DNSAddr = magicServer
+	quad100IPv6DNSAddr = magicServer
+
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		switch host {
+		case "dual.tailnet.ts.net":
+			return []string{"fd7a:115c:a1e0::2", "100.64.0.9"}, nil
+		case "v6only.tailnet.ts.net":
+			return []string{"fd7a:115c:a1e0::7"}, nil
+		default:
+			return nil, context.DeadlineExceeded
+		}
+	}
+
+	if got := resolveDialHost(context.Background(), "dual.tailnet.ts.net"); got != "dual.tailnet.ts.net" {
+		t.Fatalf("expected hostname preserved on system DNS success, got %q", got)
+	}
+	if got := resolveDialHost(context.Background(), "v6only.tailnet.ts.net"); got != "v6only.tailnet.ts.net" {
+		t.Fatalf("expected hostname preserved on IPv6-only system DNS success, got %q", got)
+	}
+	if got := resolveDialHost(context.Background(), "fallback.tailnet.ts.net"); got != wantFallback.String() {
+		t.Fatalf("expected MagicDNS fallback IP %q on system DNS failure, got %q", wantFallback.String(), got)
+	}
+	if got := resolveDialHost(context.Background(), "my-mac.local"); got != "my-mac.local" {
+		t.Fatalf("expected non-tailscale host unchanged, got %q", got)
+	}
+}
+
+func startMockMagicDNS(t *testing.T, handler func(q dnsmessage.Question) []dnsmessage.Resource) string {
+	t.Helper()
+	return startMockMagicDNSWithRCode(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		return dnsmessage.RCodeSuccess, handler(q)
+	})
+}
+
+func startMockMagicDNSWithRCode(t *testing.T, handler func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource)) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		var buf [1500]byte
+		for {
+			n, addr, err := conn.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			rcode, answers := handler(q)
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:            req.ID,
+					Response:      true,
+					Authoritative: true,
+					RCode:         rcode,
+				},
+				Questions: req.Questions,
+				Answers:   answers,
+			}
+			wire, err := resp.Pack()
+			if err != nil {
+				continue
+			}
+			_, _ = conn.WriteTo(wire, addr)
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+func TestLookupQuad100AFallsBackToIPv6MagicDNS(t *testing.T) {
+	wantV6 := netip.MustParseAddr("fd7a:115c:a1e0::42")
+
+	var v6Hits atomic.Int32
+	v6Server := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		v6Hits.Add(1)
+		if q.Type == dnsmessage.TypeAAAA && strings.EqualFold(q.Name.String(), "mac.tailnet.ts.net.") {
+			return []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AAAAResource{AAAA: wantV6.As16()},
+			}}
+		}
+		return nil
+	})
+
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+	})
+
+	// Case 1a: IPv4 MagicDNS responds authoritatively with no A record, then returns AAAA;
+	// IPv6 MagicDNS must NOT be queried.
+	v4AAAAServer := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		if q.Type == dnsmessage.TypeAAAA && strings.EqualFold(q.Name.String(), "mac.tailnet.ts.net.") {
+			return []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AAAAResource{AAAA: wantV6.As16()},
+			}}
+		}
+		return nil
+	})
+	quad100DNSAddr = v4AAAAServer
+	quad100IPv6DNSAddr = v6Server
+	v6Hits.Store(0)
+
+	got, ok := lookupQuad100A(context.Background(), "mac.tailnet.ts.net")
+	if !ok || got != wantV6 {
+		t.Fatalf("case 1a: expected %v, got %v (ok=%v)", wantV6, got, ok)
+	}
+	if hits := v6Hits.Load(); hits != 0 {
+		t.Fatalf("case 1a: expected 0 IPv6 MagicDNS queries when IPv4 MagicDNS responded, got %d", hits)
+	}
+
+	// Case 1b: IPv4 MagicDNS responds authoritatively with NXDOMAIN on A; must return early
+	// without querying AAAA or IPv6 MagicDNS (and exchangeQuad100DNS must also not fall through).
+	var nxAAAAHits atomic.Int32
+	nxV4Server := startMockMagicDNSWithRCode(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		if q.Type == dnsmessage.TypeAAAA {
+			nxAAAAHits.Add(1)
+		}
+		return dnsmessage.RCodeNameError, nil
+	})
+	quad100DNSAddr = nxV4Server
+	quad100IPv6DNSAddr = v6Server
+	v6Hits.Store(0)
+
+	if got, ok := lookupQuad100A(context.Background(), "mac.tailnet.ts.net"); ok {
+		t.Fatalf("case 1b: expected NXDOMAIN miss, got %v", got)
+	}
+	if hits := nxAAAAHits.Load(); hits != 0 {
+		t.Fatalf("case 1b: expected 0 AAAA queries after NXDOMAIN, got %d", hits)
+	}
+	if hits := v6Hits.Load(); hits != 0 {
+		t.Fatalf("case 1b: expected 0 IPv6 MagicDNS queries after authoritative NXDOMAIN, got %d", hits)
+	}
+	if _, ok := exchangeQuad100DNS(context.Background(), "mac.tailnet.ts.net.", dnsmessage.TypeAAAA); ok {
+		t.Fatal("case 1b: expected exchangeQuad100DNS to stop on authoritative NXDOMAIN")
+	}
+	if hits := v6Hits.Load(); hits != 0 {
+		t.Fatalf("case 1b: expected exchangeQuad100DNS not to query IPv6 MagicDNS after authoritative response, got %d", hits)
+	}
+
+	// Case 2: IPv4 MagicDNS is unreachable (IPv6-only cellular), falls back to IPv6 MagicDNS AAAA.
+	deadUDP, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadUDP.LocalAddr().String()
+	_ = deadUDP.Close()
+
+	quad100DNSAddr = deadAddr
+	quad100IPv6DNSAddr = v6Server
+	v6Hits.Store(0)
+
+	got, ok = lookupQuad100A(context.Background(), "mac.tailnet.ts.net")
+	if !ok || got != wantV6 {
+		t.Fatalf("case 2: expected %v, got %v (ok=%v)", wantV6, got, ok)
+	}
+	if hits := v6Hits.Load(); hits == 0 {
+		t.Fatal("case 2: expected fallback query to IPv6 MagicDNS")
+	}
+}

@@ -123,6 +123,13 @@ func (r *audioReceiver) recycle(payload []byte) {
 	}
 }
 
+func (r *audioReceiver) nextDeadline() time.Time {
+	if len(r.held) == 0 {
+		return time.Time{}
+	}
+	return r.heldSince.Add(audioReorderWait)
+}
+
 func (r *audioReceiver) tick(now time.Time) {
 	if len(r.held) > 0 && now.Sub(r.heldSince) >= audioReorderWait {
 		r.skip(now, false)

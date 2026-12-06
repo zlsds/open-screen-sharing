@@ -20,8 +20,9 @@ const maximumClientMessageSize = 1 << 20
 
 const (
 	headerSize      = 14
+	dataHeaderSize  = headerSize + 4
 	protocolVersion = 1
-	chunkSize       = 64 << 10
+	chunkSize       = 256 << 10
 )
 
 const (
@@ -213,11 +214,22 @@ func parseNewItem(body []byte) (*wireItem, error) {
 	return item, nil
 }
 
+func writeDataHeader(frame []byte, session uint32, length int) {
+	bodySize := 4 + length
+	frame[0] = MessageType
+	frame[1] = 0
+	binary.BigEndian.PutUint32(frame[2:], uint32(headerSize-6+bodySize))
+	binary.BigEndian.PutUint16(frame[6:], protocolVersion)
+	binary.BigEndian.PutUint16(frame[8:], commandData)
+	binary.BigEndian.PutUint32(frame[10:], session)
+	binary.BigEndian.PutUint32(frame[14:], uint32(length))
+}
+
 func dataMessage(session uint32, data []byte) []byte {
-	bodySize := 4 + len(data)
-	message := appendHeader(make([]byte, 0, headerSize+bodySize), commandData, session, bodySize)
-	message = binary.BigEndian.AppendUint32(message, uint32(len(data)))
-	return append(message, data...)
+	message := make([]byte, dataHeaderSize+len(data))
+	writeDataHeader(message, session, len(data))
+	copy(message[dataHeaderSize:], data)
+	return message
 }
 
 func parseData(body []byte) ([]byte, error) {

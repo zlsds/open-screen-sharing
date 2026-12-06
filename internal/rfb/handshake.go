@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -112,12 +113,18 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 			Interval: 5 * time.Second,
 			Count:    3,
 		},
+		Control: func(network, address string, raw syscall.RawConn) error {
+			return raw.Control(configureTCPSocket)
+		},
 	}
 	var fallback securityFallback
 	for {
 		conn, err := dialer.DialContext(ctx, "tcp", options.Address)
 		if err != nil {
 			return err
+		}
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.SetNoDelay(true)
 		}
 		stop := context.AfterFunc(ctx, func() {
 			conn.Close()

@@ -21,7 +21,7 @@ import (
 // -[SSUDPSender sendToRemoteAddress:srcAddress:startingUDPPort:audioEncryptionKeyViewerToServer:audioEncryptionKeyServerToViewer:video1EncryptionKeyViewerToServer:video1EncryptionKeyServerToViewer:video2EncryptionKeyViewerToServer:video2EncryptionKeyServerToViewer:sessionID:supports60FPS:sendCursor:avcClientName:]
 // 0x100008f50..0x100008f58, 0x1000092c8..0x1000092d8, 0x100009534..0x100009544,
 // sub_100009aa8 0x100009b2c..0x100009b4c).
-func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int) (*net.UDPConn, error) {
+func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int, audio bool) (*net.UDPConn, error) {
 	dialer := net.Dialer{
 		LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, remote.Port())),
 		Control: func(network string, address string, raw syscall.RawConn) error {
@@ -32,7 +32,7 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int) (*net.U
 					optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
 				}
 				if optionErr == nil {
-					configureMediaSocket(fd)
+					configureMediaSocket(fd, audio)
 				}
 			})
 			return E.Errors(err, optionErr)
@@ -43,6 +43,19 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int) (*net.U
 		return nil, err
 	}
 	udpConn := conn.(*net.UDPConn)
-	_ = udpConn.SetReadBuffer(receiveBuffer)
+	setReadBufferBestEffort(udpConn, receiveBuffer)
 	return udpConn, nil
+}
+
+// setReadBufferBestEffort requests target SO_RCVBUF and halves down if the OS
+// cap (e.g. kern.ipc.maxsockbuf / net.core.rmem_max) rejects the full size,
+// instead of silently falling back to the small default socket buffer.
+func setReadBufferBestEffort(conn *net.UDPConn, target int) {
+	const minBuffer = 256 << 10
+	for size := target; size >= minBuffer; size /= 2 {
+		if conn.SetReadBuffer(size) == nil {
+			return
+		}
+	}
+	_ = conn.SetReadBuffer(target)
 }

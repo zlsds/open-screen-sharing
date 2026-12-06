@@ -2,4 +2,4 @@
 
 package media
 
-func configureMediaSocket(fd uintptr) {}
+func configureMediaSocket(fd uintptr, audio bool) {}

@@ -95,48 +95,71 @@ type scrollMomentum struct {
 }
 
 func eventMessage(version, subtype uint16, body []byte) []byte {
-	message := []byte{0x17, 0}
-	message = binary.BigEndian.AppendUint16(message, uint16(4+len(body)))
-	message = binary.BigEndian.AppendUint16(message, version)
-	message = binary.BigEndian.AppendUint16(message, subtype)
-	return append(message, body...)
-}
-
-func appendPosition(body []byte, x, y int) []byte {
-	body = binary.BigEndian.AppendUint16(body, clampUint16(x))
-	return binary.BigEndian.AppendUint16(body, clampUint16(y))
+	message := make([]byte, 8+len(body))
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], uint16(4+len(body)))
+	binary.BigEndian.PutUint16(message[4:], version)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	copy(message[8:], body)
+	return message
 }
 
 func gestureBoundaryMessage(subtype uint16, seriesType uint32, x, y int) []byte {
-	body := binary.LittleEndian.AppendUint32(nil, seriesType)
-	return eventMessage(1, subtype, appendPosition(body, x, y))
+	var message [16]byte
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+8)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	binary.LittleEndian.PutUint32(message[8:], seriesType)
+	binary.BigEndian.PutUint16(message[12:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[14:], clampUint16(y))
+	return message[:]
 }
 
 func amountMessage(subtype uint16, amount float64, x, y int, phase GesturePhase, mask uint64) []byte {
-	body := binary.BigEndian.AppendUint64(nil, math.Float64bits(amount))
-	body = appendPosition(body, x, y)
-	body = binary.BigEndian.AppendUint64(body, uint64(phase))
-	body = binary.BigEndian.AppendUint64(body, mask)
-	return eventMessage(2, subtype, body)
+	var message [36]byte
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+28)
+	binary.BigEndian.PutUint16(message[4:], 2)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	binary.BigEndian.PutUint64(message[8:], math.Float64bits(amount))
+	binary.BigEndian.PutUint16(message[16:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[18:], clampUint16(y))
+	binary.BigEndian.PutUint64(message[20:], uint64(phase))
+	binary.BigEndian.PutUint64(message[28:], mask)
+	return message[:]
+}
+
+const gestureScrollMessageSize = 8 + 28
+
+func writeGestureScrollMessage(message []byte, deltaX, deltaY float64, phase GesturePhase, x, y int) {
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+28)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], eventGestureScroll)
+	binary.BigEndian.PutUint32(message[8:], math.Float32bits(float32(deltaX)))
+	binary.BigEndian.PutUint32(message[12:], math.Float32bits(float32(deltaY)))
+	binary.BigEndian.PutUint32(message[24:], uint32(phase))
+	binary.BigEndian.PutUint16(message[32:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[34:], clampUint16(y))
 }
 
 func gestureScrollMessage(deltaX, deltaY float64, phase GesturePhase, x, y int) []byte {
-	body := binary.BigEndian.AppendUint32(nil, math.Float32bits(float32(deltaX)))
-	body = binary.BigEndian.AppendUint32(body, math.Float32bits(float32(deltaY)))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, uint32(phase))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	return eventMessage(1, eventGestureScroll, appendPosition(body, x, y))
+	var message [gestureScrollMessageSize]byte
+	writeGestureScrollMessage(message[:], deltaX, deltaY, phase, x, y)
+	return message[:]
 }
 
 func assistCursorMessage(visible bool, x, y int, flags uint32) []byte {
-	message := []byte{0x16, 0}
-	message = binary.BigEndian.AppendUint16(message, 12)
-	message = binary.BigEndian.AppendUint16(message, 1)
-	message = append(message, boolByte(visible), 0)
-	message = appendPosition(message, x, y)
-	return binary.BigEndian.AppendUint32(message, flags)
+	var message [16]byte
+	message[0] = 0x16
+	binary.BigEndian.PutUint16(message[2:], 12)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	message[6] = boolByte(visible)
+	binary.BigEndian.PutUint16(message[8:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[10:], clampUint16(y))
+	binary.BigEndian.PutUint32(message[12:], flags)
+	return message[:]
 }
 
 func (c *Client) gestureTargetLocked(x, y int) (int, int, error) {
@@ -215,9 +238,10 @@ func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase Gesture
 	pointsY := math.Round(deltaY + c.gestures.scrollRemainderY)
 	c.gestures.scrollRemainderX += deltaX - pointsX
 	c.gestures.scrollRemainderY += deltaY - pointsY
-	message := scrollWheelMessage(wireX, wireY, pointsX, pointsY, scrollEvent{phase: phase, continuous: true})
-	message = append(message, gestureScrollMessage(deltaX, deltaY, phase, wireX, wireY)...)
-	return c.sendInputLocked(message, false)
+	var message [scrollWheelMessageSize + gestureScrollMessageSize]byte
+	writeScrollWheelMessage(message[:scrollWheelMessageSize], wireX, wireY, pointsX, pointsY, scrollEvent{phase: phase, continuous: true})
+	writeGestureScrollMessage(message[scrollWheelMessageSize:], deltaX, deltaY, phase, wireX, wireY)
+	return c.sendInputLocked(message[:], false)
 }
 
 const (
@@ -343,7 +367,7 @@ func (c *Client) SendSystemCommand(command SystemCommand) error {
 	if !supported {
 		return E.New("rfb: the server does not offer system command ", command)
 	}
-	message, err := encryptedKeyMessage(c.wrapKey, 0, uint32(command), true, 0, 0)
+	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, 0, uint32(command), true, 0, 0)
 	if err != nil {
 		return err
 	}

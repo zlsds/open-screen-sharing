@@ -34,6 +34,7 @@ const maximumUncompressedSize = 16 << 20
 type received struct {
 	command uint16
 	body    []byte
+	buf     *packetBuffer
 }
 
 type download struct {
@@ -75,10 +76,22 @@ func (m *Manager) Download(ctx context.Context, source string, directory string,
 	return transfer, nil
 }
 
-func (d *download) handle(command uint16, body []byte) {
+func (d *download) handle(command uint16, body []byte, buf *packetBuffer) {
 	select {
-	case d.messages <- received{command: command, body: body}:
+	case d.messages <- received{command: command, body: body, buf: buf}:
 	case <-d.transfer.stop:
+		putPacketBuffer(buf)
+	}
+}
+
+func (d *download) drainMessages() {
+	for {
+		select {
+		case message := <-d.messages:
+			putPacketBuffer(message.buf)
+		default:
+			return
+		}
 	}
 }
 
@@ -88,6 +101,7 @@ func (d *download) run(ctx context.Context) {
 	})
 	err := d.receive()
 	stop()
+	d.drainMessages()
 	if d.writer != nil {
 		d.writer.Close()
 		d.writer = nil
@@ -106,6 +120,7 @@ func (d *download) receive() error {
 		case message := <-d.messages:
 			var finished bool
 			finished, err = d.process(message)
+			putPacketBuffer(message.buf)
 			if finished {
 				return err
 			}

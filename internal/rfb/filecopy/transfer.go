@@ -74,24 +74,28 @@ type Transfer struct {
 	started     bool
 	stopSent    bool
 
-	access     sync.Mutex
-	progress   Progress
-	wake       chan struct{}
-	stopOnce   sync.Once
-	stop       chan struct{}
-	stopError  error
-	doneResult Result
-	doneError  error
-	done       chan struct{}
+	access         sync.Mutex
+	progress       Progress
+	progressDirty  bool
+	progressUrgent bool
+	wake           chan struct{}
+	stopOnce       sync.Once
+	stop           chan struct{}
+	stopError      error
+	doneResult     Result
+	doneError      error
+	done           chan struct{}
 
 	notify       chan struct{}
 	finishing    chan struct{}
 	notifierDone chan struct{}
 
 	handler interface {
-		handle(command uint16, body []byte)
+		handle(command uint16, body []byte, buf *packetBuffer)
 	}
 }
+
+var progressNotifyInterval = 100 * time.Millisecond
 
 func newTransfer(manager *Manager, direction Direction, onProgress func(Progress)) *Transfer {
 	transfer := &Transfer{
@@ -125,6 +129,8 @@ func (t *Transfer) Pause() error {
 		return nil
 	}
 	t.progress.Paused = true
+	t.progressDirty = true
+	t.progressUrgent = true
 	t.access.Unlock()
 	t.report()
 	return t.manager.conn.SendMessage(sessionStateMessage(commandPause, t.session))
@@ -137,6 +143,8 @@ func (t *Transfer) Resume() error {
 		return nil
 	}
 	t.progress.Paused = false
+	t.progressDirty = true
+	t.progressUrgent = true
 	close(t.wake)
 	t.wake = make(chan struct{})
 	t.access.Unlock()
@@ -245,7 +253,12 @@ func (t *Transfer) waitWhilePaused() error {
 
 func (t *Transfer) update(fn func(progress *Progress)) {
 	t.access.Lock()
+	before := t.progress
 	fn(&t.progress)
+	t.progressDirty = true
+	if t.progress.Total != before.Total || t.progress.Item != before.Item || t.progress.Paused != before.Paused {
+		t.progressUrgent = true
+	}
 	t.access.Unlock()
 	t.report()
 }
@@ -259,18 +272,64 @@ func (t *Transfer) report() {
 
 func (t *Transfer) notifyProgress() {
 	defer close(t.notifierDone)
+	var (
+		lastEmit time.Time
+		timer    *time.Timer
+		timerC   <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+			timerC = nil
+		}
+	}
+	defer stopTimer()
+
+	emit := func(progress Progress) {
+		stopTimer()
+		if t.onProgress != nil {
+			t.onProgress(progress)
+		}
+		lastEmit = time.Now()
+	}
+
+	flushIfReady := func(force bool) {
+		t.access.Lock()
+		if !t.progressDirty {
+			t.access.Unlock()
+			return
+		}
+		urgent := force || t.progressUrgent || lastEmit.IsZero()
+		elapsed := time.Since(lastEmit)
+		if urgent || elapsed >= progressNotifyInterval {
+			progress := t.progress
+			t.progressDirty = false
+			t.progressUrgent = false
+			t.access.Unlock()
+			emit(progress)
+			return
+		}
+		remaining := progressNotifyInterval - elapsed
+		t.access.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(remaining)
+			timerC = timer.C
+		}
+	}
+
 	for {
 		select {
 		case <-t.notify:
+			flushIfReady(false)
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			flushIfReady(true)
 		case <-t.finishing:
-			select {
-			case <-t.notify:
-				t.onProgress(t.Progress())
-			default:
-			}
+			flushIfReady(true)
 			return
 		}
-		t.onProgress(t.Progress())
 	}
 }
 

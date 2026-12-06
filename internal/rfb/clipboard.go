@@ -349,8 +349,9 @@ func (c *Client) receivePasteboard() error {
 		return c.afterUpdate()
 	}
 	clipboard.Promise = promise
-	c.pasteboardReceived(clipboard)
-	c.handler.ClipboardReceived(clipboard)
+	if !c.pasteboardReceived(clipboard) {
+		c.handler.ClipboardReceived(clipboard)
+	}
 	return c.afterUpdate()
 }
 

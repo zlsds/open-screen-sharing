@@ -49,19 +49,31 @@ type upload struct {
 }
 
 func (m *Manager) Upload(ctx context.Context, source Source, destination string, onProgress func(Progress)) (*Transfer, error) {
+	var wrapped func(uint32, Progress)
+	if onProgress != nil {
+		wrapped = func(_ uint32, progress Progress) {
+			onProgress(progress)
+		}
+	}
+	return m.UploadWithID(ctx, source, destination, wrapped)
+}
+
+func (m *Manager) UploadWithID(ctx context.Context, source Source, destination string, onProgress func(uint32, Progress)) (*Transfer, error) {
 	if destination == "" || !(strings.HasPrefix(destination, "/") || strings.HasPrefix(destination, "~")) {
 		return nil, E.New("filecopy: destination ", strconv.Quote(destination), " is not an absolute path")
 	}
 	job := &upload{source: source, destination: destination, remote: make(chan remoteResult, 1)}
-	err := job.plan()
-	if err != nil {
-		return nil, err
+	var transfer *Transfer
+	var callback func(Progress)
+	if onProgress != nil {
+		callback = func(progress Progress) {
+			onProgress(transfer.ID(), progress)
+		}
 	}
-	transfer := newTransfer(m, ToMac, onProgress)
+	transfer = newTransfer(m, ToMac, callback)
 	transfer.handler = job
-	transfer.progress.Total = int64(job.info.logical)
 	job.transfer = transfer
-	err = m.register(transfer)
+	err := m.register(transfer)
 	if err != nil {
 		return nil, err
 	}
@@ -70,13 +82,29 @@ func (m *Manager) Upload(ctx context.Context, source Source, destination string,
 	return transfer, nil
 }
 
-func (u *upload) plan() error {
+func (u *upload) planCanceled(ctx context.Context) error {
+	if u.transfer != nil && u.transfer.stopped() {
+		return u.transfer.stopError
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (u *upload) plan(ctx context.Context) error {
+	if err := u.planCanceled(ctx); err != nil {
+		return err
+	}
 	if !fs.ValidPath(u.source.name) || u.source.name == "." {
 		return E.New("filecopy: invalid source ", strconv.Quote(u.source.name))
 	}
 	root := u.source.name
 	rootName := path.Base(root)
 	err := fs.WalkDir(u.source.fsys, root, func(name string, entry fs.DirEntry, err error) error {
+		if cancelErr := u.planCanceled(ctx); cancelErr != nil {
+			return cancelErr
+		}
 		if err != nil {
 			return err
 		}
@@ -134,6 +162,9 @@ func (u *upload) plan() error {
 	if err != nil {
 		return err
 	}
+	if cancelErr := u.planCanceled(ctx); cancelErr != nil {
+		return cancelErr
+	}
 	if len(u.items) == 0 {
 		return E.New("filecopy: ", strconv.Quote(root), " is not a file, folder or link")
 	}
@@ -169,7 +200,14 @@ func (u *upload) run(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() {
 		u.transfer.Cancel()
 	})
-	result, err := u.send()
+	var result Result
+	err := u.plan(ctx)
+	if err == nil {
+		u.transfer.update(func(progress *Progress) {
+			progress.Total = int64(u.info.logical)
+		})
+		result, err = u.send()
+	}
 	stop()
 	u.transfer.finish(result, err)
 }
@@ -229,7 +267,7 @@ func (u *upload) sendContents(item *plannedItem) error {
 	}
 	defer reader.Close()
 	if u.buffer == nil {
-		u.buffer = make([]byte, chunkSize)
+		u.buffer = make([]byte, dataHeaderSize+chunkSize)
 	}
 	remaining := int64(item.wire.dataSize)
 	for remaining > 0 {
@@ -237,7 +275,8 @@ func (u *upload) sendContents(item *plannedItem) error {
 		if err != nil {
 			return err
 		}
-		chunk := u.buffer[:min(remaining, chunkSize)]
+		n := int(min(remaining, chunkSize))
+		chunk := u.buffer[dataHeaderSize : dataHeaderSize+n]
 		_, err = io.ReadFull(reader, chunk)
 		if E.IsMulti(err, io.EOF, io.ErrUnexpectedEOF) {
 			err = E.New("filecopy: ", item.displayPath, " is shorter than ", item.wire.dataSize, " bytes")
@@ -245,13 +284,14 @@ func (u *upload) sendContents(item *plannedItem) error {
 		if err != nil {
 			return u.fail(err)
 		}
-		err = u.transfer.manager.conn.SendMessage(dataMessage(u.transfer.session, chunk))
+		writeDataHeader(u.buffer, u.transfer.session, n)
+		err = u.transfer.manager.conn.SendMessage(u.buffer[:dataHeaderSize+n])
 		if err != nil {
 			return err
 		}
-		remaining -= int64(len(chunk))
+		remaining -= int64(n)
 		u.transfer.update(func(progress *Progress) {
-			progress.Transferred += int64(len(chunk))
+			progress.Transferred += int64(n)
 		})
 	}
 	return nil
@@ -286,7 +326,8 @@ func (r remoteResult) result() (Result, error) {
 	return Result{Name: r.name}, nil
 }
 
-func (u *upload) handle(command uint16, body []byte) {
+func (u *upload) handle(command uint16, body []byte, buf *packetBuffer) {
+	defer putPacketBuffer(buf)
 	if command != commandReceiverDone {
 		return
 	}

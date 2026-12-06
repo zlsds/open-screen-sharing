@@ -1,6 +1,7 @@
 package rfb
 
 import (
+	"crypto/cipher"
 	"encoding/binary"
 	"math"
 	"time"
@@ -77,7 +78,7 @@ func (c *Client) SendPointer(x, y int, buttons uint8, clickCount int) error {
 	c.buttons = buttons
 	wireX, wireY := c.wirePositionLocked(x, y)
 	if !motion && c.info.Accepts(0x10) {
-		message, err := encryptedPointerMessage(c.wrapKey, c.wireButtons(buttons), clickCount, wireX, wireY)
+		message, err := encryptedPointerMessageWithBlock(c.wrapBlock, c.wrapKey, c.wireButtons(buttons), clickCount, wireX, wireY)
 		if err != nil {
 			return err
 		}
@@ -101,6 +102,10 @@ func (c *Client) SendPointer(x, y int, buttons uint8, clickCount int) error {
 // 0x10003f548; ScreensharingAgent 756.36.5.2, UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3,
 // sub_100024c78 0x100025050..0x1000250fc).
 func encryptedPointerMessage(key [16]byte, buttons uint8, clickCount, x, y int) ([]byte, error) {
+	return encryptedPointerMessageWithBlock(nil, key, buttons, clickCount, x, y)
+}
+
+func encryptedPointerMessageWithBlock(cipherBlock cipher.Block, key [16]byte, buttons uint8, clickCount, x, y int) ([]byte, error) {
 	message := make([]byte, 18)
 	message[0] = 0x10
 	if clickCount > 0 {
@@ -111,6 +116,10 @@ func encryptedPointerMessage(key [16]byte, buttons uint8, clickCount, x, y int) 
 	block[11] = buttons
 	binary.BigEndian.PutUint16(block[12:], clampUint16(x))
 	binary.BigEndian.PutUint16(block[14:], clampUint16(y))
+	if cipherBlock != nil {
+		cipherBlock.Encrypt(block, block)
+		return message, nil
+	}
 	err := encryptECB(key[:], block)
 	if err != nil {
 		return nil, err
@@ -207,7 +216,9 @@ type scrollEvent struct {
 	continuous bool
 }
 
-func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []byte {
+const scrollWheelMessageSize = 8 + 50
+
+func writeScrollWheelMessage(message []byte, x, y int, deltaX, deltaY float64, event scrollEvent) {
 	const pointsPerLine = 10
 	whole := func(points float64) uint16 {
 		lines := math.Round(points / pointsPerLine)
@@ -226,20 +237,29 @@ func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []b
 	if event.continuous {
 		count, flags = 0, 2
 	}
-	body := binary.BigEndian.AppendUint16(nil, whole(deltaX))
-	body = binary.BigEndian.AppendUint16(body, whole(deltaY))
-	body = binary.BigEndian.AppendUint16(body, 0)
-	body = binary.BigEndian.AppendUint32(body, fixed(deltaX))
-	body = binary.BigEndian.AppendUint32(body, fixed(deltaY))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, rounded(deltaX))
-	body = binary.BigEndian.AppendUint32(body, rounded(deltaY))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, uint32(event.phase))
-	body = binary.BigEndian.AppendUint32(body, event.momentum)
-	body = binary.BigEndian.AppendUint32(body, count)
-	body = binary.BigEndian.AppendUint32(body, flags)
-	return eventMessage(1, eventScrollWheel, appendPosition(body, x, y))
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+50)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], eventScrollWheel)
+	body := message[8:]
+	binary.BigEndian.PutUint16(body[0:], whole(deltaX))
+	binary.BigEndian.PutUint16(body[2:], whole(deltaY))
+	binary.BigEndian.PutUint32(body[6:], fixed(deltaX))
+	binary.BigEndian.PutUint32(body[10:], fixed(deltaY))
+	binary.BigEndian.PutUint32(body[18:], rounded(deltaX))
+	binary.BigEndian.PutUint32(body[22:], rounded(deltaY))
+	binary.BigEndian.PutUint32(body[30:], uint32(event.phase))
+	binary.BigEndian.PutUint32(body[34:], event.momentum)
+	binary.BigEndian.PutUint32(body[38:], count)
+	binary.BigEndian.PutUint32(body[42:], flags)
+	binary.BigEndian.PutUint16(body[46:], clampUint16(x))
+	binary.BigEndian.PutUint16(body[48:], clampUint16(y))
+}
+
+func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []byte {
+	var message [scrollWheelMessageSize]byte
+	writeScrollWheelMessage(message[:], x, y, deltaX, deltaY, event)
+	return message[:]
 }
 
 func clampFloat(value, low, high float64) float64 {

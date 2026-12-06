@@ -166,9 +166,10 @@ func encodeInputEvents(events []inputEvent) []byte {
 }
 
 func encodeFastPathInput(events []inputEvent) []byte {
-	var body []byte
+	const maxHeader = 3
+	buf := make([]byte, maxHeader, maxHeader+1+len(events)*7)
 	if len(events) > fastPathInputCountLimit {
-		body = append(body, byte(len(events)))
+		buf = append(buf, byte(len(events)))
 	}
 	for _, event := range events {
 		var flags byte
@@ -177,7 +178,7 @@ func encodeFastPathInput(events []inputEvent) []byte {
 		}
 		switch event.kind {
 		case inputSynchronize:
-			body = append(body, fastPathInputSync<<fastPathInputCodeShift|byte(event.a)&fastPathInputFlagsMask)
+			buf = append(buf, fastPathInputSync<<fastPathInputCodeShift|byte(event.a)&fastPathInputFlagsMask)
 		case inputScancode:
 			if event.flags&keyExtended != 0 {
 				flags |= fastPathInputExtended
@@ -185,25 +186,31 @@ func encodeFastPathInput(events []inputEvent) []byte {
 			if event.flags&keyExtended1 != 0 {
 				flags |= fastPathInputExtended1
 			}
-			body = append(body, fastPathInputScancode<<fastPathInputCodeShift|flags, byte(event.a))
+			buf = append(buf, fastPathInputScancode<<fastPathInputCodeShift|flags, byte(event.a))
 		case inputUnicode:
-			body = binary.LittleEndian.AppendUint16(append(body, fastPathInputUnicode<<fastPathInputCodeShift|flags), event.a)
+			buf = binary.LittleEndian.AppendUint16(append(buf, fastPathInputUnicode<<fastPathInputCodeShift|flags), event.a)
 		case inputMouse:
-			body = append(body, fastPathInputMouse<<fastPathInputCodeShift)
-			body = binary.LittleEndian.AppendUint16(body, event.flags)
-			body = binary.LittleEndian.AppendUint16(body, event.a)
-			body = binary.LittleEndian.AppendUint16(body, event.b)
+			buf = append(buf, fastPathInputMouse<<fastPathInputCodeShift)
+			buf = binary.LittleEndian.AppendUint16(buf, event.flags)
+			buf = binary.LittleEndian.AppendUint16(buf, event.a)
+			buf = binary.LittleEndian.AppendUint16(buf, event.b)
 		}
 	}
+	bodyLen := len(buf) - maxHeader
 	var header byte
 	if len(events) <= fastPathInputCountLimit {
 		header = byte(len(events)) << fastPathInputCountShift
 	}
-	if length := len(body) + 2; length < fastPathLengthLong {
-		return append([]byte{header, byte(length)}, body...)
+	if length := bodyLen + 2; length < fastPathLengthLong {
+		buf[1] = header
+		buf[2] = byte(length)
+		return buf[1:]
 	}
-	length := len(body) + 3
-	return append([]byte{header, fastPathLengthLong | byte(length>>8), byte(length)}, body...)
+	length := bodyLen + 3
+	buf[0] = header
+	buf[1] = fastPathLengthLong | byte(length>>8)
+	buf[2] = byte(length)
+	return buf
 }
 
 func scancodeEvent(code uint16, down bool) inputEvent {

@@ -2,6 +2,8 @@ package rfb
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -86,9 +88,10 @@ type Client struct {
 	stream  *stream
 	outbox  *outbox.Outbox
 	writer  *outbox.Writer
-	info    ServerInfo
-	wrapKey [16]byte
-	ctx     context.Context
+	info      ServerInfo
+	wrapKey   [16]byte
+	wrapBlock cipher.Block
+	ctx       context.Context
 	cancel  context.CancelCauseFunc
 
 	decoders     decoders
@@ -220,7 +223,7 @@ func (c *Client) setup(h *handshake) error {
 	c.info = h.info
 	c.stream = h.stream
 	c.writer = h.writer
-	copy(c.wrapKey[:], h.wrapKey)
+	c.setWrapKey(h.wrapKey)
 	_, err = c.resizeLocked(c.info.Width, c.info.Height)
 	if err != nil {
 		return err
@@ -788,10 +791,10 @@ func (c *Client) receiveRekey() error {
 		return err
 	}
 	c.logger.Debug("rekey", "generation", generation, "pending", c.pendingRekey)
-	c.wrapKey = keys.key
 	if !c.pendingRekey {
 		return E.New("rfb: unexpected rekey to generation ", generation, " during the session")
 	}
+	c.setWrapKey(keys.key[:])
 	c.rekeyKeys = keys
 	err = c.stream.startRecords(keys)
 	if err != nil {
@@ -893,6 +896,15 @@ func (c *Client) rearm(width, height int) error {
 	return nil
 }
 
+func (c *Client) setWrapKey(key []byte) {
+	copy(c.wrapKey[:], key)
+	if len(key) >= len(c.wrapKey) {
+		c.wrapBlock, _ = aes.NewCipher(c.wrapKey[:])
+	} else {
+		c.wrapBlock = nil
+	}
+}
+
 func (c *Client) updateRequests(width, height int) [][]byte {
 	c.access.Lock()
 	mediaStream := c.mediaStream
@@ -900,7 +912,10 @@ func (c *Client) updateRequests(width, height int) [][]byte {
 	if mediaStream {
 		messages := [][]byte{framebufferUpdateRequestMessage(false, 1, 1)}
 		if c.info.Accepts(0x09) {
-			messages = append(messages, autoFramebufferUpdateMessage(uint32(time.Second/time.Microsecond), 1, 1))
+			// Interval 0 delivers 0x450 cursor shape updates immediately without
+			// 1-1.8s AutoFrameBufferUpdate pacing while EncodingMediaStream + 1x1
+			// still suppress full-screen TCP pixels.
+			messages = append(messages, autoFramebufferUpdateMessage(0, 1, 1))
 		}
 		return messages
 	}

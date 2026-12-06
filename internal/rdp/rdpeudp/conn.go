@@ -37,7 +37,7 @@ const (
 
 	mtu               = 1232
 	window            = 256
-	socketReadBuffer  = 4 << 20
+	socketReadBuffer  = 8 << 20
 	receiveBatchSize  = 16
 	receivePacketSize = 2 * mtu
 
@@ -103,6 +103,7 @@ type Conn struct {
 	nextOrder         uint64
 	nextCoded         uint32
 	queue             [][]byte
+	queueHead         int
 	inflight          []*outgoing
 	lost              []*outgoing
 	inflightBytes     int
@@ -137,6 +138,18 @@ type Conn struct {
 	receivedPackets  uint64
 	sequencedPackets uint64
 	missedPackets    uint64
+
+	sendBuf []byte
+}
+
+func setReadBufferBestEffort(conn *net.UDPConn, target int) {
+	const minBuffer = 256 << 10
+	for size := target; size >= minBuffer; size /= 2 {
+		if conn.SetReadBuffer(size) == nil {
+			return
+		}
+	}
+	_ = conn.SetReadBuffer(target)
 }
 
 func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logger) (*Conn, error) {
@@ -148,7 +161,7 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 		return nil, err
 	}
 	socket := conn.(*net.UDPConn)
-	_ = socket.SetReadBuffer(socketReadBuffer)
+	setReadBufferBestEffort(socket, socketReadBuffer)
 	var isn [4]byte
 	_, _ = rand.Read(isn[:])
 	now := time.Now()
@@ -235,6 +248,10 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, c.err
 	}
 	for chunk := range slices.Chunk(b, c.maxPayload) {
+		if c.queueHead > 0 && len(c.queue) == cap(c.queue) {
+			c.queue = slices.Delete(c.queue, 0, c.queueHead)
+			c.queueHead = 0
+		}
 		c.queue = append(c.queue, slices.Clone(chunk))
 	}
 	now := time.Now()
@@ -688,12 +705,19 @@ func (c *Conn) flush(now time.Time) {
 			p = c.lost[0]
 			c.lost[0] = nil
 			c.lost = c.lost[1:]
+			if len(c.lost) == 0 {
+				c.lost = nil
+			}
 			c.retransmits++
 			c.retransmitAt = now.Add(c.rto)
-		} else if len(c.queue) > 0 && c.windowOpen() {
-			p = &outgoing{seq: c.nextSeq, data: c.queue[0]}
-			c.queue[0] = nil
-			c.queue = c.queue[1:]
+		} else if c.queueHead < len(c.queue) && c.windowOpen() {
+			p = &outgoing{seq: c.nextSeq, data: c.queue[c.queueHead]}
+			c.queue[c.queueHead] = nil
+			c.queueHead++
+			if c.queueHead == len(c.queue) {
+				c.queueHead = 0
+				c.queue = c.queue[:0]
+			}
 			c.nextSeq = c.following(c.nextSeq)
 			if c.retransmitAt.IsZero() {
 				c.retransmitAt = now.Add(c.rto)

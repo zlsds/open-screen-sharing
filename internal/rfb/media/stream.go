@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 )
 
 const (
-	videoReceiveBuffer = 4 << 20
+	videoReceiveBuffer = 8 << 20
 	audioReceiveBuffer = 256 << 10
 	// AVConference startFeedbackSource sets a 50,000,000 ns timer interval
 	// (AVConference 2235.63.5.2, macOS 27.0.1 26A434, UUID
@@ -31,8 +32,9 @@ const (
 	// (26A434 AVConference, _VideoPacketBuffer_GetNextFrame
 	// 0x1c0f30b0c..0x1c0f30b70, __VideoReceiver_DecoderRequestKeyFrame
 	// 0x1c0f51200).
-	keyframeInterval = 250 * time.Millisecond
-	receiveTick      = 10 * time.Millisecond
+	keyframeInterval    = 250 * time.Millisecond
+	maxKeyframeInterval = time.Second
+	receiveTick         = 10 * time.Millisecond
 	// The media negotiation supplies no maximum RTP/RTCP datagram size.
 	// Keep room for fragmented IP packets and paths with jumbo frames.
 	maxDatagram    = 65536
@@ -61,12 +63,20 @@ const (
 
 var ErrStreamSilent = E.New("media: the server stopped sending media and did not resume")
 
+// Send up to 3 rapid startup RTCP Receiver Reports (0ms, +100ms, +250ms) while
+// no video packet has arrived yet so NAT/SNAT pinholes survive single-packet loss.
+var startupReportDelays = [...]time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+}
+
 type StreamConfig struct {
-	Offer   *Offer
-	Remote  netip.Addr
-	Local   netip.Addr
-	Sink    Sink
-	Restart func() bool
+	Offer     *Offer
+	Remote    netip.Addr
+	Local     netip.Addr
+	Sink      Sink
+	Restart   func() bool
+	RoundTrip func() (time.Duration, bool)
 }
 
 type StreamStats struct {
@@ -91,10 +101,11 @@ type StreamStats struct {
 type Stream struct {
 	config StreamConfig
 
-	access   sync.Mutex
-	ports    *Ports
-	answer   *Answer
-	video    *leg
+	access       sync.Mutex
+	ports        *Ports
+	answer       *Answer
+	latestAnswer atomic.Pointer[Answer]
+	video        *leg
 	audio    *leg
 	stopOnce sync.Once
 	done     chan struct{}
@@ -102,6 +113,7 @@ type Stream struct {
 	keyframe chan struct{}
 
 	rate                 rateFeedback
+	rtt                  time.Duration
 	firstKeyframeRequest time.Time
 	lastKeyframeRequest  time.Time
 	refusedAt            time.Time
@@ -124,6 +136,8 @@ type leg struct {
 	sender            *srtcpSender
 	sendBuffer        []byte
 	sources           map[uint32]*receptionStats
+	lastSSRC          uint32
+	lastSource        *receptionStats
 	clock             senderClock
 	lastHeardAt       time.Time
 	heard             bool
@@ -150,6 +164,7 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 		case *Answer:
 			s.access.Lock()
 			s.answer = message
+			s.latestAnswer.Store(message)
 			s.stats.Answer = *message
 			s.restartExpected = false
 			s.rate.restart()
@@ -189,13 +204,13 @@ func (s *Stream) handlePorts(ports *Ports) error {
 			" to video ", ports.Video.Port, " and audio ", ports.Audio.Port)
 	}
 	offer := s.config.Offer
-	video, err := s.openLeg(ports.Video.Port, offer.videoSend[:], offer.videoReceive[:], offer.videoSSRC, videoReceiveBuffer, readBatchSize)
+	video, err := s.openLeg(ports.Video.Port, offer.videoSend[:], offer.videoReceive[:], offer.videoSSRC, videoReceiveBuffer, readBatchSize, false)
 	if err != nil {
 		return err
 	}
 	var audio *leg
 	if ports.Audio.Enabled && ports.Audio.Port != 0 {
-		audio, err = s.openLeg(ports.Audio.Port, offer.audioSend[:], offer.audioReceive[:], offer.audioSSRC, audioReceiveBuffer, audioBatchSize)
+		audio, err = s.openLeg(ports.Audio.Port, offer.audioSend[:], offer.audioReceive[:], offer.audioSSRC, audioReceiveBuffer, audioBatchSize, true)
 		if err != nil {
 			_ = video.conn.Close()
 			return err
@@ -214,8 +229,8 @@ func (s *Stream) handlePorts(ports *Ports) error {
 	return nil
 }
 
-func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSSRC uint32, buffer int, batch int) (*leg, error) {
-	conn, err := dialLeg(s.config.Local, netip.AddrPortFrom(s.config.Remote, port), buffer)
+func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSSRC uint32, buffer int, batch int, audio bool) (*leg, error) {
+	conn, err := dialLeg(s.config.Local, netip.AddrPortFrom(s.config.Remote, port), buffer, audio)
 	if err != nil {
 		return nil, E.Cause(err, "media: open UDP port ", port)
 	}
@@ -237,14 +252,20 @@ func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSS
 }
 
 func (l *leg) source(ssrc uint32) *receptionStats {
+	if l.lastSource != nil && l.lastSSRC == ssrc {
+		return l.lastSource
+	}
 	source := l.sources[ssrc]
 	if source == nil {
 		if len(l.sources) >= maxTrackedVideoSSRC {
 			clear(l.sources)
+			l.lastSource = nil
 		}
 		source = &receptionStats{}
 		l.sources[ssrc] = source
 	}
+	l.lastSSRC = ssrc
+	l.lastSource = source
 	return source
 }
 
@@ -320,6 +341,31 @@ func (s *Stream) RequestKeyframe() {
 	}
 }
 
+func (s *Stream) SetRoundTrip(rtt time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	s.access.Lock()
+	s.rtt = rtt
+	s.access.Unlock()
+}
+
+func (s *Stream) refreshRoundTrip() {
+	if s.config.RoundTrip == nil {
+		return
+	}
+	if rtt, ok := s.config.RoundTrip(); ok && rtt > 0 {
+		s.SetRoundTrip(rtt)
+	}
+}
+
+func effectiveKeyframeInterval(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return keyframeInterval
+	}
+	return min(max(rtt*3/2, keyframeInterval), maxKeyframeInterval)
+}
+
 func (s *Stream) Stats() StreamStats {
 	s.access.Lock()
 	defer s.access.Unlock()
@@ -384,8 +430,7 @@ func (s *Stream) stop(cause error) {
 
 // Keep an already scheduled earlier wakeup. Re-arm immediately when a frame
 // is due before it, or after it has expired.
-func updateReadDeadline(conn *net.UDPConn, current *time.Time, due int64) {
-	now := time.Now()
+func updateReadDeadline(conn *net.UDPConn, current *time.Time, now time.Time, due int64) {
 	deadline := now.Add(receiveTick)
 	if due != 0 && due < deadline.UnixNano() {
 		deadline = time.Unix(0, due)
@@ -393,6 +438,20 @@ func updateReadDeadline(conn *net.UDPConn, current *time.Time, due int64) {
 	if !now.Before(*current) || deadline.Before(*current) {
 		_ = conn.SetReadDeadline(deadline)
 		*current = deadline
+	}
+}
+
+func updateAudioReadDeadline(conn *net.UDPConn, current *time.Time, due time.Time) {
+	if due.IsZero() {
+		if !current.IsZero() {
+			_ = conn.SetReadDeadline(time.Time{})
+			*current = time.Time{}
+		}
+		return
+	}
+	if current.IsZero() || !due.Equal(*current) {
+		_ = conn.SetReadDeadline(due)
+		*current = due
 	}
 }
 
@@ -404,10 +463,11 @@ func (s *Stream) receiveVideo(video *leg) {
 	var deadline time.Time
 	var due int64
 	var batch [readBatchSize]receivedRTP
+	now := time.Now()
 	for {
-		updateReadDeadline(video.conn, &deadline, due)
+		updateReadDeadline(video.conn, &deadline, now, due)
 		datagrams, err := video.reader.Read()
-		now := time.Now()
+		now = time.Now()
 		if err != nil {
 			if s.isDone() {
 				return
@@ -418,6 +478,7 @@ func (s *Stream) receiveVideo(video *leg) {
 					return
 				case <-time.After(receiveTick):
 				}
+				now = time.Now()
 			} else if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(video, err) {
 				s.stop(E.Cause(err, "media: read video leg"))
 				return
@@ -428,11 +489,11 @@ func (s *Stream) receiveVideo(video *leg) {
 			if assembler != nil {
 				assembler.requestSync()
 			}
-			s.requestKeyframe(video, true)
+			s.requestKeyframe(video)
 		default:
 		}
 		if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
-			s.requestKeyframe(video, false)
+			s.requestKeyframe(video)
 		}
 		err = s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now)
 		video.reader.Release()
@@ -448,25 +509,11 @@ func (s *Stream) receiveVideo(video *leg) {
 			}
 			s.sendVideoAcknowledgment(video, assembler)
 			if assembler.wantsKeyframe() {
-				s.requestKeyframe(video, false)
+				s.requestKeyframe(video)
 			}
-			s.access.Lock()
-			if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
-				s.rate.videoArrived = true
-			}
-			if !assembler.awaitingSync {
-				s.firstKeyframeRequest = time.Time{}
-			}
-			s.stats.VideoAccessUnitsReceived = assembler.received
-			s.stats.VideoAccessUnits = assembler.units
-			s.stats.VideoFrames = assembler.frames
-			s.stats.VideoLosses = assembler.losses
-			s.stats.VideoLatePackets = assembler.latePackets()
-			s.stats.VideoPlayoutDelay = time.Duration(assembler.playoutDelay)
-			s.access.Unlock()
 			due = assembler.nextDue()
 		}
-		if s.checkVideoSilence(video, assembler, now) {
+		if s.finishVideoCycle(video, assembler, appliedAnswer, unitsAtAnswer, now) {
 			return
 		}
 	}
@@ -533,7 +580,7 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 	for len(datagrams) > 0 {
 		if datagram := datagrams[0]; isRTCP(datagram) {
 			if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
-				s.requestKeyframe(video, false)
+				s.requestKeyframe(video)
 			}
 			datagrams = datagrams[1:]
 			continue
@@ -572,28 +619,23 @@ func (s *Stream) sendVideoAcknowledgment(video *leg, assembler *videoAssembler) 
 	}
 }
 
-func (s *Stream) checkVideoSilence(video *leg, assembler *videoAssembler, now time.Time) (stopped bool) {
+func (s *Stream) finishVideoCycle(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool) {
 	s.access.Lock()
-	if s.restartExpected || s.displaysAsleep {
-		s.access.Unlock()
-		return false
+	if assembler != nil {
+		if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
+			s.rate.videoArrived = true
+		}
+		if !assembler.awaitingSync {
+			s.firstKeyframeRequest = time.Time{}
+		}
+		s.stats.VideoAccessUnitsReceived = assembler.received
+		s.stats.VideoAccessUnits = assembler.units
+		s.stats.VideoFrames = assembler.frames
+		s.stats.VideoLosses = assembler.losses
+		s.stats.VideoLatePackets = assembler.latePackets()
+		s.stats.VideoPlayoutDelay = time.Duration(assembler.playoutDelay)
 	}
-	refused := !s.refusedAt.IsZero() && now.Sub(s.refusedAt) > restartLimit
-	unheard := !video.heard && !s.answeredAt.IsZero() && now.Sub(s.answeredAt) > restartLimit
-	// A stationary display can pause RTP. Only time out an established leg
-	// when a known RTCP heartbeat disappears or an ongoing FIR goes unanswered.
-	quiet := now.Sub(video.lastHeardAt)
-	missedHeartbeat := video.heardSenderReport && quiet > senderReportSilenceLimit
-	missedRefresh := assembler != nil && assembler.awaitingSync && !s.firstKeyframeRequest.IsZero() &&
-		now.Sub(s.firstKeyframeRequest) > restartLimit && quiet > restartLimit
-	restart := unheard || video.heard && (missedHeartbeat || missedRefresh)
-	if restart && !refused {
-		s.restarts++
-		s.answeredAt = time.Time{}
-		video.heard = false
-		video.lastHeardAt = now
-	}
-	exhausted := s.restarts > restartAttempts
+	refused, restart, exhausted := s.evaluateVideoSilenceLocked(video, assembler, now)
 	s.access.Unlock()
 	if refused || restart && (exhausted || s.config.Restart == nil || !s.config.Restart()) {
 		s.stop(ErrStreamSilent)
@@ -602,7 +644,44 @@ func (s *Stream) checkVideoSilence(video *leg, assembler *videoAssembler, now ti
 	return false
 }
 
+func (s *Stream) checkVideoSilence(video *leg, assembler *videoAssembler, now time.Time) (stopped bool) {
+	s.access.Lock()
+	refused, restart, exhausted := s.evaluateVideoSilenceLocked(video, assembler, now)
+	s.access.Unlock()
+	if refused || restart && (exhausted || s.config.Restart == nil || !s.config.Restart()) {
+		s.stop(ErrStreamSilent)
+		return true
+	}
+	return false
+}
+
+func (s *Stream) evaluateVideoSilenceLocked(video *leg, assembler *videoAssembler, now time.Time) (refused, restart, exhausted bool) {
+	if s.restartExpected || s.displaysAsleep {
+		return false, false, false
+	}
+	refused = !s.refusedAt.IsZero() && now.Sub(s.refusedAt) > restartLimit
+	unheard := !video.heard && !s.answeredAt.IsZero() && now.Sub(s.answeredAt) > restartLimit
+	// A stationary display can pause RTP. Only time out an established leg
+	// when a known RTCP heartbeat disappears or an ongoing FIR goes unanswered.
+	quiet := now.Sub(video.lastHeardAt)
+	missedHeartbeat := video.heardSenderReport && quiet > senderReportSilenceLimit
+	missedRefresh := assembler != nil && assembler.awaitingSync && !s.firstKeyframeRequest.IsZero() &&
+		now.Sub(s.firstKeyframeRequest) > restartLimit && quiet > restartLimit
+	restart = unheard || video.heard && (missedHeartbeat || missedRefresh)
+	if restart && !refused {
+		s.restarts++
+		s.answeredAt = time.Time{}
+		video.heard = false
+		video.lastHeardAt = now
+	}
+	exhausted = s.restarts > restartAttempts
+	return refused, restart, exhausted
+}
+
 func (s *Stream) applyVideoAnswer(assembler *videoAssembler, applied **Answer, unitsAtAnswer *uint64) (missedVideo bool) {
+	if s.latestAnswer.Load() == *applied {
+		return false
+	}
 	s.access.Lock()
 	defer s.access.Unlock()
 	if s.answer == nil || s.answer == *applied {
@@ -646,7 +725,7 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 		}
 	}
 	assembler := newVideoAssembler(codec, bands, s.config.Offer.options.ImmediatePlayout, s.config.Sink, &video.clock, func() {
-		s.requestKeyframe(video, false)
+		s.requestKeyframe(video)
 	})
 	if answer != nil && answer.SSRC != 0 {
 		assembler.expectAnswer(answer)
@@ -654,12 +733,17 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 	return assembler, nil
 }
 
-func (s *Stream) requestKeyframe(video *leg, immediate bool) {
+func (s *Stream) requestKeyframe(video *leg) bool {
+	s.refreshRoundTrip()
+	return s.requestKeyframeAt(video, time.Now())
+}
+
+func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
 	s.access.Lock()
-	now := time.Now()
-	if !immediate && !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < keyframeInterval {
+	interval := effectiveKeyframeInterval(s.rtt)
+	if !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < interval {
 		s.access.Unlock()
-		return
+		return false
 	}
 	if s.firstKeyframeRequest.IsZero() {
 		s.firstKeyframeRequest = now
@@ -669,6 +753,7 @@ func (s *Stream) requestKeyframe(video *leg, immediate bool) {
 	s.receiveRTCP = appendKeyframeRequest(s.receiveRTCP[:0], video.localSSRC, video.sources, now)
 	s.access.Unlock()
 	s.send(video, s.receiveRTCP)
+	return true
 }
 
 func (s *Stream) handleReports(target *leg, datagram []byte, now time.Time) bool {
@@ -703,7 +788,7 @@ func (s *Stream) receiveAudio(audio *leg) {
 	var transientSince time.Time
 	var batch [audioBatchSize]receivedRTP
 	for {
-		updateReadDeadline(audio.conn, &deadline, 0)
+		updateAudioReadDeadline(audio.conn, &deadline, receiver.nextDeadline())
 		datagrams, err := audio.reader.Read()
 		now := time.Now()
 		if err != nil {
@@ -757,26 +842,60 @@ func (s *Stream) isDone() bool {
 	}
 }
 
+type reportSchedule struct {
+	startedAt  time.Time
+	lastReport time.Time
+	punchIndex int
+}
+
+func newReportSchedule(now time.Time) reportSchedule {
+	return reportSchedule{
+		startedAt:  now,
+		lastReport: now,
+	}
+}
+
+func (r *reportSchedule) shouldSend(now time.Time, heard bool) bool {
+	if heard {
+		r.punchIndex = len(startupReportDelays)
+	} else if r.punchIndex < len(startupReportDelays) {
+		if now.Sub(r.startedAt) < startupReportDelays[r.punchIndex] {
+			return false
+		}
+		for r.punchIndex < len(startupReportDelays) && now.Sub(r.startedAt) >= startupReportDelays[r.punchIndex] {
+			r.punchIndex++
+		}
+		r.lastReport = now
+		return true
+	}
+	if now.Sub(r.lastReport) >= reportInterval {
+		r.lastReport = now
+		return true
+	}
+	return false
+}
+
 func (s *Stream) feedback() {
 	defer s.wg.Done()
 	rateTicker := time.NewTicker(rateFeedbackInterval)
 	defer rateTicker.Stop()
 	s.sendReports()
-	lastReport := time.Now()
+	schedule := newReportSchedule(time.Now())
 	for {
 		select {
 		case <-s.done:
 			return
 		case now := <-rateTicker.C:
 			var report bool
+			var heard bool
 			s.access.Lock()
 			s.feedbackRTCP, report = s.rate.appendReport(s.feedbackRTCP[:0], s.video.localSSRC, now)
+			heard = s.video.heard
 			s.access.Unlock()
 			if report {
 				s.send(s.video, s.feedbackRTCP)
 			}
-			if now.Sub(lastReport) >= reportInterval {
-				lastReport = now
+			if schedule.shouldSend(now, heard) {
 				s.sendReports()
 			}
 		}
@@ -784,6 +903,7 @@ func (s *Stream) feedback() {
 }
 
 func (s *Stream) sendReports() {
+	s.refreshRoundTrip()
 	now := time.Now()
 	for _, target := range []*leg{s.video, s.audio} {
 		if target == nil {

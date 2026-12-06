@@ -1,6 +1,7 @@
 package rfb
 
 import (
+	"crypto/cipher"
 	"encoding/binary"
 	"slices"
 	"strconv"
@@ -29,12 +30,13 @@ const keysymVoid uint32 = 0xffffff
 const macKeyCodeCommand uint16 = 55
 
 const (
-	pasteRestoreDelay   = time.Second
 	pasteRestoreMinimum = 150 * time.Millisecond
-	pasteFetchTimeout   = 2 * time.Second
+	pasteFetchTimeout   = 450 * time.Millisecond
 	pasteEchoWindow     = 3 * time.Second
 	typeTransient       = "org.nspasteboard.TransientType"
 )
+
+var pasteRestoreDelay = time.Second
 
 type keyboardState struct {
 	queueAccess sync.Mutex
@@ -58,6 +60,10 @@ type textPaste struct {
 // (screensharingd 756.36.5.2, macOS 27.0.1 26A434, UUID 44908B06-F788-3822-ABC4-2285001F6A8D,
 // sub_100036680 0x10003c218..0x10003c234).
 func encryptedKeyMessage(key [16]byte, flags uint8, keysym uint32, down bool, keyboardType KeyboardType, keyCode uint16) ([]byte, error) {
+	return encryptedKeyMessageWithBlock(nil, key, flags, keysym, down, keyboardType, keyCode)
+}
+
+func encryptedKeyMessageWithBlock(cipherBlock cipher.Block, key [16]byte, flags uint8, keysym uint32, down bool, keyboardType KeyboardType, keyCode uint16) ([]byte, error) {
 	message := make([]byte, 18)
 	message[0] = 0x10
 	message[1] = flags
@@ -67,6 +73,10 @@ func encryptedKeyMessage(key [16]byte, flags uint8, keysym uint32, down bool, ke
 	binary.BigEndian.PutUint32(block[2:], keysym)
 	binary.BigEndian.PutUint16(block[12:], uint16(keyboardType))
 	binary.BigEndian.PutUint16(block[14:], keyCode)
+	if cipherBlock != nil {
+		cipherBlock.Encrypt(block, block)
+		return message, nil
+	}
 	err := encryptECB(key[:], block)
 	if err != nil {
 		return nil, err
@@ -95,7 +105,7 @@ func (c *Client) SendKeyCode(keyCode uint16, keyboardType KeyboardType, keysym u
 		return E.New("rfb: key events are not sent while observing")
 	}
 	c.trackKey(keysym, down)
-	message, err := encryptedKeyMessage(c.wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
+	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
 	if err != nil {
 		return err
 	}
@@ -233,20 +243,30 @@ func (c *Client) PasteText(text string) error {
 func (c *Client) pasteText(message []byte) error {
 	c.access.Lock()
 	run := c.keyboard.paste
-	if run != nil {
+	reused := run != nil
+	if reused {
 		run.restore.Stop()
 	}
 	c.access.Unlock()
 	var unsaved error
-	if run == nil {
+	if !reused {
 		var saved *Clipboard
 		saved, unsaved = c.pasteboardToRestore()
 		run = &textPaste{saved: saved}
 	}
-	c.expectOwnPasteboardEcho()
 	err := c.sendInput(message, false)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
 	c.access.Lock()
+	if reused && c.keyboard.paste != run {
+		if c.keyboard.pasteboard != nil {
+			run.saved = restorableClipboard(c.keyboard.pasteboard)
+		} else {
+			run.saved = nil
+		}
+	}
 	c.keyboard.paste = run
 	run.lastPasted = now
 	run.due = now.Add(pasteRestoreDelay)
@@ -256,9 +276,6 @@ func (c *Client) pasteText(message []byte) error {
 		})
 	})
 	c.access.Unlock()
-	if err != nil {
-		return err
-	}
 	if unsaved != nil {
 		c.logger.Warn("pasteboard is not put back after pasting", "error", unsaved)
 		c.handler.ClipboardFailed(ClipboardNotRestored, E.Cause(unsaved, "fetch the pasteboard to restore after pasting"))
@@ -388,13 +405,34 @@ func (c *Client) takeOwnPasteboardEchoLocked() bool {
 	return true
 }
 
-func (c *Client) pasteboardReceived(clipboard *Clipboard) {
+func isTransientPasteboard(clipboard *Clipboard) bool {
+	for _, item := range clipboard.Items {
+		for _, flavor := range item.Flavors {
+			if flavor.Type == typeTransient {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Client) pasteboardReceived(clipboard *Clipboard) bool {
 	c.access.Lock()
 	waiters := c.keyboard.pasteboardWaiters
 	c.keyboard.pasteboardWaiters = nil
-	c.keyboard.pasteboard = clipboard
+	transient := clipboard != nil && isTransientPasteboard(clipboard)
+	if !transient {
+		c.keyboard.pasteboard = clipboard
+	}
+	if c.keyboard.paste != nil && clipboard != nil && len(waiters) == 0 && !transient {
+		if c.keyboard.paste.restore != nil {
+			c.keyboard.paste.restore.Stop()
+		}
+		c.keyboard.paste = nil
+	}
 	c.access.Unlock()
 	for _, waiter := range waiters {
 		waiter <- clipboard
 	}
+	return transient
 }

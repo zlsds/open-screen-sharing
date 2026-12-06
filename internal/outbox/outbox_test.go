@@ -52,3 +52,75 @@ func TestQueuedInputOrderAndImmediateWake(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOutboxCongestedBacklogCoalescesMotionPreservesClicks(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	box := New()
+	finished := make(chan error, 1)
+	go func() { finished <- NewWriter(client).Run(context.Background(), box) }()
+	defer func() {
+		box.Close(nil)
+		_ = server.Close()
+		<-finished
+	}()
+
+	// Block the writer inside client.Write on an unbuffered net.Pipe by pushing a gate byte first.
+	if err := box.Push([]byte{0xAA}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Give the writer goroutine a moment to enter conn.Write and block on server read.
+	time.Sleep(5 * time.Millisecond)
+
+	// While TCP is backed up, queue 50 moves, click down, 50 drags, click up, key, 50 moves.
+	for i := range 50 {
+		if err := box.Push([]byte{byte(i)}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := box.Push([]byte{0xD1}, false); err != nil { // click down
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		if err := box.Push([]byte{byte(100 + i)}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := box.Push([]byte{0xD2}, false); err != nil { // click up
+		t.Fatal(err)
+	}
+	if err := box.Push([]byte{0xE1}, false); err != nil { // key
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		if err := box.Push([]byte{byte(200 + i)}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := []byte{0xAA, 49, 0xD1, 149, 0xD2, 0xE1, 249}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(server, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("coalesced backlog = %x, want %x", got, want)
+	}
+}
+
+func TestOutboxWireRetentionCap(t *testing.T) {
+	conn := &batchBenchmarkConn{}
+	writer := NewWriter(conn)
+	large := make([]byte, maxRetainedWire)
+	if err := writer.Write([][]byte{large, {1}}); err != nil {
+		t.Fatal(err)
+	}
+	if writer.wire != nil {
+		t.Fatalf("writer.wire cap = %d after oversized batch, want released (nil)", cap(writer.wire))
+	}
+}

@@ -14,48 +14,60 @@ func setPixelFormatMessage(format PixelFormat) []byte {
 }
 
 func setEncodingsMessage(encodings []Encoding) []byte {
-	message := []byte{2, 0}
-	message = binary.BigEndian.AppendUint16(message, uint16(len(encodings)))
-	for _, encoding := range encodings {
-		message = binary.BigEndian.AppendUint32(message, uint32(encoding))
+	message := make([]byte, 4+4*len(encodings))
+	message[0] = 2
+	binary.BigEndian.PutUint16(message[2:], uint16(len(encodings)))
+	for i, encoding := range encodings {
+		binary.BigEndian.PutUint32(message[4+i*4:], uint32(encoding))
 	}
 	return message
 }
 
 func framebufferUpdateRequestMessage(incremental bool, width, height int) []byte {
-	message := []byte{3, boolByte(incremental), 0, 0, 0, 0}
-	message = binary.BigEndian.AppendUint16(message, uint16(width))
-	message = binary.BigEndian.AppendUint16(message, uint16(height))
-	return message
+	var message [10]byte
+	message[0] = 3
+	message[1] = boolByte(incremental)
+	binary.BigEndian.PutUint16(message[6:], uint16(width))
+	binary.BigEndian.PutUint16(message[8:], uint16(height))
+	return message[:]
 }
 
 func keyEventMessage(down bool, keysym uint32) []byte {
-	message := []byte{4, boolByte(down), 0, 0}
-	return binary.BigEndian.AppendUint32(message, keysym)
+	var message [8]byte
+	message[0] = 4
+	message[1] = boolByte(down)
+	binary.BigEndian.PutUint32(message[4:], keysym)
+	return message[:]
 }
 
 func pointerEventMessage(buttons uint8, x, y int) []byte {
-	message := []byte{5, buttons}
-	message = binary.BigEndian.AppendUint16(message, clampUint16(x))
-	return binary.BigEndian.AppendUint16(message, clampUint16(y))
+	var message [6]byte
+	message[0] = 5
+	message[1] = buttons
+	binary.BigEndian.PutUint16(message[2:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[4:], clampUint16(y))
+	return message[:]
 }
 
 func clientCutTextMessage(text []byte) []byte {
-	message := []byte{6, 0, 0, 0}
-	message = binary.BigEndian.AppendUint32(message, uint32(len(text)))
-	return append(message, text...)
+	message := make([]byte, 8+len(text))
+	message[0] = 6
+	binary.BigEndian.PutUint32(message[4:], uint32(len(text)))
+	copy(message[8:], text)
+	return message
 }
 
 // Apple's RFBAutoFrameUpdate sends a 16-byte message 9 with the rectangle at byte 8
 // (ScreenSharing 776.27, macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50,
 // _RFBAutoFrameUpdate 0x1cc068668..0x1cc06871c, 0x1cc0687a4..0x1cc0687b0).
 func autoFramebufferUpdateMessage(intervalMicroseconds uint32, width, height int) []byte {
-	message := []byte{0x09, 0}
-	message = binary.BigEndian.AppendUint16(message, 1)
-	message = binary.BigEndian.AppendUint32(message, intervalMicroseconds)
-	message = append(message, 0, 0, 0, 0)
-	message = binary.BigEndian.AppendUint16(message, uint16(width))
-	return binary.BigEndian.AppendUint16(message, uint16(height))
+	var message [16]byte
+	message[0] = 0x09
+	binary.BigEndian.PutUint16(message[2:], 1)
+	binary.BigEndian.PutUint32(message[4:], intervalMicroseconds)
+	binary.BigEndian.PutUint16(message[12:], uint16(width))
+	binary.BigEndian.PutUint16(message[14:], uint16(height))
+	return message[:]
 }
 
 func viewerInfoMessage() []byte {
@@ -76,7 +88,10 @@ func viewerInfoMessage() []byte {
 }
 
 func setModeMessage(mode Mode) []byte {
-	return binary.BigEndian.AppendUint16([]byte{0x0a, 0}, uint16(mode))
+	var message [4]byte
+	message[0] = 0x0a
+	binary.BigEndian.PutUint16(message[2:], uint16(mode))
+	return message[:]
 }
 
 func autoPasteboardMessage(enabled bool) []byte {
@@ -91,8 +106,11 @@ func autoPasteboardMessage(enabled bool) []byte {
 // big-endian display ID at byte 4 (ScreenSharing 776.27, macOS 27.0.1 26A434,
 // UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50, _RFBSetDisplay 0x1cc066c1c..0x1cc066c3c).
 func setDisplayMessage(id uint32) []byte {
-	message := []byte{0x0d, boolByte(id == 0), 0, 0}
-	return binary.BigEndian.AppendUint32(message, id)
+	var message [8]byte
+	message[0] = 0x0d
+	message[1] = boolByte(id == 0)
+	binary.BigEndian.PutUint32(message[4:], id)
+	return message[:]
 }
 
 // SkyLight refuses an SLVirtualDisplayConfiguration whose maximumSizeInPixels is above
