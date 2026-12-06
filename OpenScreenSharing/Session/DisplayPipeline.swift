@@ -60,66 +60,44 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private struct PresentationProfile {
-        var activeMaxJitter: TimeInterval
-        var passiveMaxJitter: TimeInterval
-        var scrollMaxJitter: TimeInterval
+        var maxJitterBuffer: TimeInterval
         var maxFrameHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
         var jitterQuantile: Double
-        var scrollJitterQuantile: Double
-        var ringCapacity: Int
-        var attackSlewRate: Double
         var decaySlewRate: Double
-        var maxAttackStep: TimeInterval
-        var maxDecayStep: TimeInterval
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            activeMaxJitter: 0.025,
-            passiveMaxJitter: 0.036,
-            scrollMaxJitter: 0.052,
-            maxFrameHold: 0.064,
-            maxLateSkip: 0.085,
+            maxJitterBuffer: 0.065,
+            maxFrameHold: 0.085,
+            maxLateSkip: 0.065,
             maxScheduled: 8,
-            jitterQuantile: 0.88,
-            scrollJitterQuantile: 0.95,
-            ringCapacity: 60,
-            attackSlewRate: 0.14,
-            decaySlewRate: 0.05,
-            maxAttackStep: 0.003,
-            maxDecayStep: 0.001,
-            idleResetInterval: 6.0
+            jitterQuantile: 0.94,
+            decaySlewRate: 0.06,
+            idleResetInterval: 4.0
         )
 
         static let internet = PresentationProfile(
-            activeMaxJitter: 0.032,
-            passiveMaxJitter: 0.060,
-            scrollMaxJitter: 0.076,
-            maxFrameHold: 0.096,
-            maxLateSkip: 0.100,
-            maxScheduled: 8,
-            jitterQuantile: 0.90,
-            scrollJitterQuantile: 0.95,
-            ringCapacity: 90,
-            attackSlewRate: 0.14,
-            decaySlewRate: 0.04,
-            maxAttackStep: 0.0035,
-            maxDecayStep: 0.001,
+            maxJitterBuffer: 0.110,
+            maxFrameHold: 0.130,
+            maxLateSkip: 0.085,
+            maxScheduled: 10,
+            jitterQuantile: 0.96,
+            decaySlewRate: 0.05,
             idleResetInterval: 6.0
         )
     }
 
-    private static let baselineBucketDuration: CFTimeInterval = 1.0
-    private static let baselineBucketCount = 3
-    private static let baselineTrackDownAlpha = 0.30
-    private static let baselineRiseRate: Double = 0.02
-    private static let baselineMaxRiseStep: TimeInterval = 0.0005
-    private static let maxExcessClamp: TimeInterval = 0.150
+    private static let baselineWindow: CFTimeInterval = 1.0
+    private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.0005
+    private static let attackSlewRate = 0.80
+    private static let maxAttackStep: TimeInterval = 0.025
+    private static let maxDecayStep: TimeInterval = 0.004
     private static let minWarmupSamples = 6
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let maxJitterRingCapacity = 96
+    private static let jitterRingCapacity = 120
     private static let jitterQuantileStride = 4
 
     private let lock = NSLock()
@@ -156,21 +134,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var presentationLatency: TimeInterval?
     private var baselineOffset: TimeInterval?
     private var lastPresentationUpdate: CFTimeInterval = 0
-    private var baselineBuckets = [TimeInterval](repeating: .infinity, count: DisplayPipeline.baselineBucketCount)
-    private var baselineBucketIndex = 0
-    private var baselineBucketStart: CFTimeInterval = 0
-    private var lastQuantileBase: TimeInterval = 0
-    private var jitterRing = [TimeInterval](repeating: 0, count: DisplayPipeline.maxJitterRingCapacity)
-    private var jitterScratch = [TimeInterval](repeating: 0, count: DisplayPipeline.maxJitterRingCapacity)
+    private var latencySamples: [TimeInterval] = []
+    private var latencyWindowSince: CFTimeInterval = 0
+    private var jitterRing = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
+    private var jitterScratch = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
     private var jitterRingHead = 0
     private var jitterRingCount = 0
     private var jitterSamplesSinceQuantile = 0
     private var cachedJitterQuantile: TimeInterval = 0
-    private var cachedScrollJitterQuantile: TimeInterval = 0
-    private var lastCaptureTime: CFTimeInterval?
-    private var hasSourceIntervalSample = false
-    private var smoothedSourceFrameInterval: TimeInterval = 1.0 / 60.0
-    private let sourceFrameIntervalMicroseconds = ManagedAtomic<Int>(16_667)
     private let jitterHoldMicroseconds = ManagedAtomic<Int>(0)
     private let drawableWaitMicroseconds = ManagedAtomic<Int>(0)
     private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
@@ -201,16 +172,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     var isSmoothPursuitActive: Bool {
         currentScrollBlend(at: CACurrentMediaTime()) > 0.5
-    }
-
-    var scheduledVideoCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return scheduled.count
-    }
-
-    var sourceFrameInterval: TimeInterval {
-        Double(sourceFrameIntervalMicroseconds.load(ordering: .relaxed)) / 1_000_000.0
     }
 
     var jitterHoldMilliseconds: Double {
@@ -367,14 +328,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             || scheduled.count > presentationProfile.maxScheduled
     }
 
-    func hasBurstBacklog(through time: CFTimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        // Require at least 2 frames already due (not merely buffered for jitterHold),
-        // so steady-state 60fps streaming with jitterHold > 16.67ms never breaks parity lock.
-        return scheduled.count >= 2 && scheduled[1].due <= time
-    }
-
     func nextDueTime() -> CFTimeInterval? {
         lock.lock()
         defer { lock.unlock() }
@@ -401,7 +354,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         if let buffer = frame.pixelBuffer ?? frame.strips.first {
             lastPixelFormatFourCC.store(CVPixelBufferGetPixelFormatType(buffer), ordering: .relaxed)
         }
-        updateSourceFrameInterval(capture: frame.timing.capture)
         let now = CACurrentMediaTime()
         let schedules = schedulesPresentation
         let candidateDue = schedules ? presentationDue(capture: frame.timing.capture, at: now) : now
@@ -418,39 +370,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             lock.unlock()
             handler?()
         }
-    }
-
-    private func updateSourceFrameInterval(capture: CFTimeInterval) {
-        if let previous = lastCaptureTime {
-            let delta = capture - previous
-            if delta >= 0.004 && delta <= 0.040 {
-                if hasSourceIntervalSample {
-                    let alpha = delta < smoothedSourceFrameInterval ? 0.45 : 0.08
-                    smoothedSourceFrameInterval += (delta - smoothedSourceFrameInterval) * alpha
-                } else {
-                    smoothedSourceFrameInterval = delta
-                    hasSourceIntervalSample = true
-                }
-                sourceFrameIntervalMicroseconds.store(
-                    Int((smoothedSourceFrameInterval * 1_000_000.0).rounded()),
-                    ordering: .relaxed
-                )
-            }
-        }
-        lastCaptureTime = capture
-    }
-
-    private func currentActiveBlend(at now: CFTimeInterval) -> Double {
-        let lastInput = Double(bitPattern: lastUserInputBits.load(ordering: .relaxed))
-        guard lastInput > 0 else { return 0.0 }
-        let inputAge = max(now - lastInput, 0)
-        if inputAge <= 0.60 {
-            return 1.0
-        }
-        if inputAge >= 2.10 {
-            return 0.0
-        }
-        return 1.0 - (inputAge - 0.60) / 1.50
     }
 
     private func currentScrollBlend(at now: CFTimeInterval) -> Double {
@@ -478,130 +397,74 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     private func presentationDue(capture: CFTimeInterval, at now: CFTimeInterval) -> CFTimeInterval {
         let offset = now - capture
-        let elapsedSinceUpdate = max(now - lastPresentationUpdate, 0)
-        let scrollBlend = currentScrollBlend(at: now)
-        let activeBlend = currentActiveBlend(at: now)
-        let nonScrollMaxJitter =
-            presentationProfile.passiveMaxJitter * (1.0 - activeBlend)
-            + presentationProfile.activeMaxJitter * activeBlend
-        let shouldIdleReseed = elapsedSinceUpdate >= presentationProfile.idleResetInterval && scheduled.isEmpty
-        let isIdleReseed =
-            shouldIdleReseed
-            && presentationLatency != nil
-            && abs(offset - (presentationLatency ?? offset)) <= Self.maxPresentationSkew
-        if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew, !shouldIdleReseed {
-            let elapsed = elapsedSinceUpdate
+        if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
+            var base = baselineOffset ?? offset
+            if offset < base {
+                base += (offset - base) * 0.25
+                baselineOffset = base
+            }
+            if latencySamples.capacity < 128 {
+                latencySamples.reserveCapacity(128)
+            }
+            latencySamples.append(offset)
+            let hasEnoughSamples = latencySamples.count >= Self.minWarmupSamples
+            let windowEnded = now - latencyWindowSince >= Self.baselineWindow
+            var baseShifted = false
+            if windowEnded && hasEnoughSamples {
+                latencySamples.sort()
+                let lastIndex = Double(latencySamples.count - 1)
+                let previousBase = base
+                base = latencySamples[Int(lastIndex * Self.baselineQuantile)]
+                baselineOffset = base
+                if base > previousBase {
+                    let shift = base - previousBase
+                    for index in 0..<jitterRingCount {
+                        jitterRing[index] = max(jitterRing[index] - shift, 0)
+                    }
+                    baseShifted = true
+                }
+                latencySamples.removeAll(keepingCapacity: true)
+                latencyWindowSince = now
+            }
+
+            let elapsed = max(now - lastPresentationUpdate, 0)
             if elapsed >= presentationProfile.idleResetInterval {
                 jitterRingHead = 0
                 jitterRingCount = 0
                 jitterSamplesSinceQuantile = 0
-                cachedJitterQuantile = min(cachedJitterQuantile * 0.75, nonScrollMaxJitter)
-                cachedScrollJitterQuantile = min(cachedScrollJitterQuantile * 0.75, presentationProfile.scrollMaxJitter)
-                for index in 0..<Self.baselineBucketCount {
-                    baselineBuckets[index] = .infinity
-                }
-                baselineBucketIndex = 0
-                baselineBucketStart = now
-                baselineBuckets[0] = offset
-            } else {
-                let bucketAdvance = Int((now - baselineBucketStart) / Self.baselineBucketDuration)
-                if bucketAdvance > 0 {
-                    let steps = min(bucketAdvance, Self.baselineBucketCount)
-                    for _ in 0..<steps {
-                        baselineBucketIndex = (baselineBucketIndex + 1) % Self.baselineBucketCount
-                        baselineBuckets[baselineBucketIndex] = .infinity
-                    }
-                    baselineBucketStart += Double(bucketAdvance) * Self.baselineBucketDuration
-                }
-                if offset < baselineBuckets[baselineBucketIndex] {
-                    baselineBuckets[baselineBucketIndex] = offset
-                }
+                cachedJitterQuantile = min(cachedJitterQuantile * 0.75, presentationProfile.maxJitterBuffer)
             }
 
-            var rollingMin = offset
-            for value in baselineBuckets where value < rollingMin {
-                rollingMin = value
-            }
-
-            var base = baselineOffset ?? offset
-            if offset < base {
-                base += (offset - base) * Self.baselineTrackDownAlpha
-            } else if rollingMin > base, elapsed > 0 {
-                let maxRise = min(elapsed * Self.baselineRiseRate, Self.baselineMaxRiseStep)
-                base += min(rollingMin - base, maxRise)
-            }
-            baselineOffset = base
-
-            let ringCap = min(presentationProfile.ringCapacity, Self.maxJitterRingCapacity)
-            jitterRing[jitterRingHead] = offset
-            jitterRingHead = (jitterRingHead + 1) % ringCap
-            if jitterRingCount < ringCap {
+            let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
+            jitterRing[jitterRingHead] = excess
+            jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
+            if jitterRingCount < Self.jitterRingCapacity {
                 jitterRingCount += 1
             }
             jitterSamplesSinceQuantile += 1
-            if abs(base - lastQuantileBase) > 0.0005
-                || jitterRingCount <= Self.minWarmupSamples
-                || jitterSamplesSinceQuantile >= Self.jitterQuantileStride
-            {
-                recomputeJitterQuantile(base: base)
+            if baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
+                recomputeJitterQuantile()
             }
 
-            let nonScrollQuantile = min(cachedJitterQuantile, nonScrollMaxJitter)
-            let scrollQuantile = min(cachedScrollJitterQuantile, presentationProfile.scrollMaxJitter)
-            let appliedQuantile = nonScrollQuantile * (1.0 - scrollBlend) + scrollQuantile * scrollBlend
-            let target = base + appliedQuantile + Self.presentationAllowance
+            let target = base + cachedJitterQuantile + Self.presentationAllowance
             let delta = target - latency
             if elapsed > 0 {
-                let maxStep: TimeInterval
-                if delta > 0 {
-                    let attackRate = scrollBlend > 0.5
-                        ? presentationProfile.attackSlewRate * 1.6
-                        : presentationProfile.attackSlewRate
-                    let attackCap = scrollBlend > 0.5
-                        ? presentationProfile.maxAttackStep * 1.5
-                        : presentationProfile.maxAttackStep
-                    maxStep = min(elapsed * attackRate, attackCap)
-                } else {
-                    maxStep = min(elapsed * presentationProfile.decaySlewRate, presentationProfile.maxDecayStep)
-                }
+                let maxStep = delta >= 0
+                    ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
+                    : min(elapsed * presentationProfile.decaySlewRate, Self.maxDecayStep)
                 presentationLatency = latency + min(max(delta, -maxStep), maxStep)
             }
             lastPresentationUpdate = now
-        } else if isIdleReseed {
-            let retainedNonScroll = min(cachedJitterQuantile * 0.75, nonScrollMaxJitter)
-            let retainedScroll = min(cachedScrollJitterQuantile * 0.75, presentationProfile.scrollMaxJitter)
-            let retainedJitter = retainedNonScroll * (1.0 - scrollBlend) + retainedScroll * scrollBlend
-            presentationLatency = offset + retainedJitter + Self.presentationAllowance
-            baselineOffset = offset
-            lastQuantileBase = offset
-            lastPresentationUpdate = now
-            for index in 0..<Self.baselineBucketCount {
-                baselineBuckets[index] = .infinity
-            }
-            baselineBuckets[0] = offset
-            baselineBucketIndex = 0
-            baselineBucketStart = now
-            jitterRingHead = 0
-            jitterRingCount = 0
-            jitterSamplesSinceQuantile = 0
-            cachedJitterQuantile = retainedNonScroll
-            cachedScrollJitterQuantile = retainedScroll
         } else {
             presentationLatency = offset + Self.presentationAllowance
             baselineOffset = offset
-            lastQuantileBase = offset
             lastPresentationUpdate = now
-            for index in 0..<Self.baselineBucketCount {
-                baselineBuckets[index] = .infinity
-            }
-            baselineBuckets[0] = offset
-            baselineBucketIndex = 0
-            baselineBucketStart = now
+            latencySamples.removeAll(keepingCapacity: true)
+            latencyWindowSince = now
             jitterRingHead = 0
             jitterRingCount = 0
             jitterSamplesSinceQuantile = 0
             cachedJitterQuantile = 0
-            cachedScrollJitterQuantile = 0
         }
         let appliedHold = max((presentationLatency ?? offset) - (baselineOffset ?? offset), 0)
         jitterHoldMicroseconds.store(Int((appliedHold * 1_000_000).rounded()), ordering: .relaxed)
@@ -609,17 +472,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return min(scheduledDue, now + presentationProfile.maxFrameHold)
     }
 
-    private func recomputeJitterQuantile(base: TimeInterval) {
+    private func recomputeJitterQuantile() {
         let count = jitterRingCount
-        lastQuantileBase = base
         guard count > 0 else {
             cachedJitterQuantile = 0
-            cachedScrollJitterQuantile = 0
             jitterSamplesSinceQuantile = 0
             return
         }
         for i in 0..<count {
-            let value = min(max(jitterRing[i] - base, 0), Self.maxExcessClamp)
+            let value = jitterRing[i]
             var j = i
             while j > 0 && jitterScratch[j - 1] > value {
                 jitterScratch[j] = jitterScratch[j - 1]
@@ -630,9 +491,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let index = Int(Double(count - 1) * presentationProfile.jitterQuantile)
         let computed = jitterScratch[index]
         cachedJitterQuantile = count < Self.minWarmupSamples ? max(cachedJitterQuantile, computed) : computed
-        let scrollIndex = Int(Double(count - 1) * presentationProfile.scrollJitterQuantile)
-        let computedScroll = jitterScratch[scrollIndex]
-        cachedScrollJitterQuantile = count < Self.minWarmupSamples ? max(cachedScrollJitterQuantile, computedScroll) : computedScroll
         jitterSamplesSinceQuantile = 0
     }
 
@@ -642,22 +500,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         consumedThrough = 0
         presentationLatency = nil
         baselineOffset = nil
-        lastQuantileBase = 0
         lastPresentationUpdate = 0
-        for index in 0..<Self.baselineBucketCount {
-            baselineBuckets[index] = .infinity
-        }
-        baselineBucketIndex = 0
-        baselineBucketStart = 0
+        latencySamples.removeAll(keepingCapacity: true)
+        latencyWindowSince = 0
         jitterRingHead = 0
         jitterRingCount = 0
         jitterSamplesSinceQuantile = 0
         cachedJitterQuantile = 0
-        cachedScrollJitterQuantile = 0
-        lastCaptureTime = nil
-        hasSourceIntervalSample = false
-        smoothedSourceFrameInterval = 1.0 / 60.0
-        sourceFrameIntervalMicroseconds.store(16_667, ordering: .relaxed)
         jitterHoldMicroseconds.store(0, ordering: .relaxed)
         lastScrollActivityBits.store(0, ordering: .relaxed)
         scrollGlideUntilBits.store(0, ordering: .relaxed)
@@ -682,14 +531,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 stale += 1
             }
         }
-        let lateDrop = stale > 0 ? min(stale + 1, due) : min(1, due)
-        let activeBlend = currentActiveBlend(at: now)
-        let scrollBlend = currentScrollBlend(at: now)
-        let activeDrop =
-            (scrollBlend <= 0.5 && scheduled.count >= 6 && activeBlend > 0.5 && now - scheduled[0].due > 0.080)
-            ? (scheduled.count - 2)
-            : 0
-        return max(activeDrop, lateDrop, overflow)
+        let lateDrop = due >= 3 ? min(stale + 1, due) : min(1, due)
+        return max(lateDrop, overflow)
     }
 
     // Called with lock held, like finishUpdateAndUnlock. Ready callbacks may reenter the pipeline.
@@ -834,14 +677,6 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         guard dirty else { return nil }
         dirty = false
         hasUnrenderedVideoFrame = false
-        return snapshotLocked()
-    }
-
-    func consumeOverlayOnly() -> Snapshot? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard dirty, !hasUnrenderedVideoFrame else { return nil }
-        dirty = false
         return snapshotLocked()
     }
 
