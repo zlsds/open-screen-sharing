@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"math"
+	"net"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -40,6 +41,9 @@ func (c *Client) sendInput(message []byte, motion bool) error {
 }
 
 func (c *Client) sendInputLocked(message []byte, motion bool) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	c.lastInput.Store(time.Now().UnixNano())
 	if !c.inputReady {
 		if motion && c.heldMotion {

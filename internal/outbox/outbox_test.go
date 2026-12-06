@@ -124,3 +124,197 @@ func TestOutboxWireRetentionCap(t *testing.T) {
 		t.Fatalf("writer.wire cap = %d after oversized batch, want released (nil)", cap(writer.wire))
 	}
 }
+
+func TestOutboxPriorityPreemptsBulk(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	box := New()
+	finished := make(chan error, 1)
+	go func() { finished <- NewWriter(client).Run(context.Background(), box) }()
+	defer func() {
+		box.Close(nil)
+		_ = server.Close()
+		<-finished
+	}()
+
+	// Block the writer inside conn.Write on the unbuffered pipe.
+	if err := box.Push([]byte{0xAA}, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		box.access.Lock()
+		empty := len(box.priority) == 0
+		box.access.Unlock()
+		if empty {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not pick up gate message")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Queue two bulk messages (e.g. filecopy chunks) first, then interactive input.
+	bulk1Done := make(chan error, 1)
+	bulk2Done := make(chan error, 1)
+	go func() { bulk1Done <- box.PushWait([]byte{0xB1}) }()
+	for {
+		box.access.Lock()
+		n := len(box.bulk)
+		box.access.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk1 did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() { bulk2Done <- box.PushWait([]byte{0xB2}) }()
+	for {
+		box.access.Lock()
+		n := len(box.bulk)
+		box.access.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk2 did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Push interactive input AFTER both bulk chunks are already waiting.
+	if err := box.Push([]byte{0x01}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := box.Push([]byte{0x02}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := box.Push([]byte{0xC1}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read gate + priority batch first: interactive input must preempt BOTH bulk items.
+	got := make([]byte, 3)
+	if _, err := io.ReadFull(server, got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0xAA, 0x02, 0xC1}; !bytes.Equal(got, want) {
+		t.Fatalf("priority before bulk = %x, want %x", got, want)
+	}
+
+	// Wait for writer to take bulk1 and block writing it; then push another interactive event.
+	for {
+		box.access.Lock()
+		n := len(box.bulk)
+		box.access.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not take bulk1")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := box.Push([]byte{0xC2}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reading bulk1 unblocks the writer; it must send C2 BEFORE bulk2!
+	rest := make([]byte, 3)
+	if _, err := io.ReadFull(server, rest); err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0xB1, 0xC2, 0xB2}; !bytes.Equal(rest, want) {
+		t.Fatalf("interleaved priority/bulk = %x, want %x", rest, want)
+	}
+	if err := <-bulk1Done; err != nil {
+		t.Fatalf("bulk1 err = %v", err)
+	}
+	if err := <-bulk2Done; err != nil {
+		t.Fatalf("bulk2 err = %v", err)
+	}
+}
+
+func TestOutboxCloseDrainsPriorityAndBulk(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	box := New()
+	bulkDone := make(chan error, 1)
+	go func() { bulkDone <- box.PushWait([]byte{0xB1}) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		box.access.Lock()
+		n := len(box.bulk)
+		box.access.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := box.Push([]byte{0xA1}, false); err != nil {
+		t.Fatal(err)
+	}
+	box.Close(nil)
+
+	finished := make(chan error, 1)
+	go func() { finished <- NewWriter(client).Run(context.Background(), box) }()
+
+	got := make([]byte, 2)
+	if _, err := io.ReadFull(server, got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0xA1, 0xB1}; !bytes.Equal(got, want) {
+		t.Fatalf("drained close = %x, want %x", got, want)
+	}
+	if err := <-bulkDone; err != nil {
+		t.Fatalf("bulkDone err = %v", err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("writer err = %v", err)
+	}
+}
+
+func TestOutboxAbortUnblocksBulkWaiters(t *testing.T) {
+	box := New()
+	bulkDone := make(chan error, 1)
+	go func() { bulkDone <- box.PushWait([]byte{0xB1}) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		box.access.Lock()
+		n := len(box.bulk)
+		box.access.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	box.Abort(io.ErrClosedPipe)
+	if err := <-bulkDone; err != io.ErrClosedPipe {
+		t.Fatalf("bulkDone err = %v, want io.ErrClosedPipe", err)
+	}
+	if err := box.Push([]byte{1}, false); err != io.ErrClosedPipe {
+		t.Fatalf("Push after Abort err = %v, want io.ErrClosedPipe", err)
+	}
+	if err := box.PushWait([]byte{1}); err != io.ErrClosedPipe {
+		t.Fatalf("PushWait after Abort err = %v, want io.ErrClosedPipe", err)
+	}
+}

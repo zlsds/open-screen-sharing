@@ -13,6 +13,7 @@ const (
 	writeChunk          = 64 << 10
 	maxRetainedMessages = 1024
 	maxRetainedWire     = 256 << 10
+	maxPriorityStreak   = 8
 )
 
 var waiterPool = sync.Pool{
@@ -20,19 +21,24 @@ var waiterPool = sync.Pool{
 }
 
 type Outbox struct {
-	access        sync.Mutex
-	messages      [][]byte
-	waiters       []chan error
-	pendingMotion bool
-	wake          chan struct{}
-	closed        bool
-	err           error
+	access         sync.Mutex
+	priority       [][]byte
+	pendingMotion  bool
+	priorityStreak int
+	bulk           [][]byte
+	bulkWaiters    []chan error
+	wake           chan struct{}
+	closed         bool
+	err            error
 }
 
 func New() *Outbox {
 	return &Outbox{wake: make(chan struct{}, 1)}
 }
 
+// PushWait enqueues a bulk/synchronous message (used by file transfers) and waits
+// until it has been written to the wire. Interactive Push messages take priority
+// over queued PushWait messages so bulk uploads cannot head-of-line block input.
 func (o *Outbox) PushWait(message []byte) error {
 	written := waiterPool.Get().(chan error)
 	o.access.Lock()
@@ -45,10 +51,9 @@ func (o *Outbox) PushWait(message []byte) error {
 		}
 		return err
 	}
-	wake := len(o.messages) == 0
-	o.messages = append(o.messages, message)
-	o.waiters = append(o.waiters, written)
-	o.pendingMotion = false
+	wake := len(o.priority) == 0 && len(o.bulk) == 0
+	o.bulk = append(o.bulk, message)
+	o.bulkWaiters = append(o.bulkWaiters, written)
 	o.access.Unlock()
 	if wake {
 		o.signal()
@@ -68,11 +73,11 @@ func (o *Outbox) Push(message []byte, motion bool) error {
 		}
 		return err
 	}
-	wake := len(o.messages) == 0
+	wake := len(o.priority) == 0 && len(o.bulk) == 0
 	if motion && o.pendingMotion {
-		o.messages[len(o.messages)-1] = message
+		o.priority[len(o.priority)-1] = message
 	} else {
-		o.messages = append(o.messages, message)
+		o.priority = append(o.priority, message)
 		o.pendingMotion = motion
 	}
 	o.access.Unlock()
@@ -95,9 +100,10 @@ func (o *Outbox) Close(err error) {
 func (o *Outbox) Abort(err error) {
 	o.access.Lock()
 	o.closed, o.err = true, err
-	waiters := o.waiters
-	o.messages, o.waiters = nil, nil
+	waiters := o.bulkWaiters
+	o.priority, o.bulk, o.bulkWaiters = nil, nil, nil
 	o.pendingMotion = false
+	o.priorityStreak = 0
 	o.access.Unlock()
 	for _, waiter := range waiters {
 		waiter <- err
@@ -112,13 +118,44 @@ func (o *Outbox) signal() {
 	}
 }
 
-func (o *Outbox) take(spareMessages [][]byte, spareWaiters []chan error) ([][]byte, []chan error, bool) {
+func (o *Outbox) take(spareMessages [][]byte, spareWaiters []chan error) ([][]byte, []chan error, bool, bool) {
 	o.access.Lock()
 	defer o.access.Unlock()
-	messages, waiters := o.messages, o.waiters
-	o.messages, o.waiters = spareMessages, spareWaiters
-	o.pendingMotion = false
-	return messages, waiters, o.closed
+	if len(o.priority) > 0 && (len(o.bulk) == 0 || o.priorityStreak < maxPriorityStreak) {
+		messages := o.priority
+		o.priority = spareMessages[:0]
+		o.pendingMotion = false
+		if len(o.bulk) > 0 {
+			o.priorityStreak++
+		} else {
+			o.priorityStreak = 0
+		}
+		return messages, spareWaiters[:0], o.closed, len(o.bulk) > 0
+	}
+	o.priorityStreak = 0
+	if len(o.bulk) > 0 {
+		messages := append(spareMessages[:0], o.bulk[0])
+		waiters := append(spareWaiters[:0], o.bulkWaiters[0])
+		if len(o.bulk) == 1 {
+			o.bulk[0] = nil
+			o.bulk = o.bulk[:0]
+			o.bulkWaiters[0] = nil
+			o.bulkWaiters = o.bulkWaiters[:0]
+			if cap(o.bulk) > maxRetainedMessages {
+				o.bulk = nil
+				o.bulkWaiters = nil
+			}
+			return messages, waiters, o.closed, len(o.priority) > 0
+		}
+		copy(o.bulk, o.bulk[1:])
+		o.bulk[len(o.bulk)-1] = nil
+		o.bulk = o.bulk[:len(o.bulk)-1]
+		copy(o.bulkWaiters, o.bulkWaiters[1:])
+		o.bulkWaiters[len(o.bulkWaiters)-1] = nil
+		o.bulkWaiters = o.bulkWaiters[:len(o.bulkWaiters)-1]
+		return messages, waiters, o.closed, true
+	}
+	return spareMessages[:0], spareWaiters[:0], o.closed, false
 }
 
 type Writer struct {
@@ -188,36 +225,41 @@ func (w *Writer) Run(ctx context.Context, box *Outbox) error {
 	var messages [][]byte
 	var waiters []chan error
 	for range box.wake {
-		var closed bool
-		messages, waiters, closed = box.take(messages[:0], waiters[:0])
-		var err error
-		if ctx.Err() == nil && len(messages) > 0 {
-			err = w.Write(messages)
-		}
-		cause := context.Cause(ctx)
-		if cause != nil {
-			err = cause
-		}
-		for _, waiter := range waiters {
-			waiter <- err
-		}
-		if err != nil {
-			box.Abort(err)
-			if cause != nil {
-				return nil
+		for {
+			var closed, more bool
+			messages, waiters, closed, more = box.take(messages[:0], waiters[:0])
+			var err error
+			if ctx.Err() == nil && len(messages) > 0 {
+				err = w.Write(messages)
 			}
-			return err
-		}
-		if closed {
-			return nil
-		}
-		clear(messages)
-		clear(waiters)
-		if cap(messages) > maxRetainedMessages {
-			messages = nil
-		}
-		if cap(waiters) > maxRetainedMessages {
-			waiters = nil
+			cause := context.Cause(ctx)
+			if cause != nil {
+				err = cause
+			}
+			for _, waiter := range waiters {
+				waiter <- err
+			}
+			if err != nil {
+				box.Abort(err)
+				if cause != nil {
+					return nil
+				}
+				return err
+			}
+			clear(messages)
+			clear(waiters)
+			if cap(messages) > maxRetainedMessages {
+				messages = nil
+			}
+			if cap(waiters) > maxRetainedMessages {
+				waiters = nil
+			}
+			if !more {
+				if closed {
+					return nil
+				}
+				break
+			}
 		}
 	}
 	return nil

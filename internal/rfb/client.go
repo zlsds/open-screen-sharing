@@ -503,6 +503,7 @@ func (c *Client) CloseWith(last []byte) error {
 			_ = fileCopy.Quiesce(ctx)
 			cancel()
 		}
+		c.StopScrollMomentum()
 		if err := c.SetMediaStream(false); err != nil {
 			c.logger.Debug("stop media stream while closing", "error", err)
 		}
@@ -527,6 +528,7 @@ func (c *Client) Abort() error {
 
 func (c *Client) abort(err error) {
 	c.closed.Store(true)
+	c.abortScrollMomentum()
 	c.cancel(err)
 	c.outbox.Abort(err)
 	c.conn.Close()

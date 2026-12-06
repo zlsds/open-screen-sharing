@@ -96,14 +96,20 @@ func writeDigitizerReport(report []byte, contacts []*touchContact) {
 	report[1] = byte(position)
 }
 
-func hidDigitizerMessage(display uint32, contacts []*touchContact) []byte {
-	var message [20 + digitizerReportSize]byte
+const hidDigitizerMessageSize = 20 + digitizerReportSize
+
+func writeHIDDigitizerMessage(message []byte, display uint32, contacts []*touchContact) {
 	message[0] = messageHIDReport
 	binary.LittleEndian.PutUint16(message[2:], uint16(16+digitizerReportSize))
 	binary.LittleEndian.PutUint16(message[4:], 1)
 	binary.LittleEndian.PutUint32(message[14:], display)
 	binary.LittleEndian.PutUint16(message[18:], uint16(digitizerReportSize))
 	writeDigitizerReport(message[20:], contacts)
+}
+
+func hidDigitizerMessage(display uint32, contacts []*touchContact) []byte {
+	var message [hidDigitizerMessageSize]byte
+	writeHIDDigitizerMessage(message[:], display, contacts)
 	return message[:]
 }
 
@@ -150,8 +156,8 @@ func (c *Client) SendTouches(touches []Touch) error {
 		return E.New("rfb: the server does not take Apple's HID reports")
 	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.mode == ModeObserve {
-		c.access.Unlock()
 		return E.New("rfb: touches are not sent while observing")
 	}
 	state := &c.touch
@@ -199,30 +205,27 @@ func (c *Client) SendTouches(touches []Touch) error {
 			changed, motion = true, false
 			leaving = append(leaving, index)
 		default:
-			c.access.Unlock()
 			return E.New("rfb: unknown touch phase ", int(touch.Phase))
 		}
 	}
 	display := state.display
-	var update, release []byte
+	if changed && len(leaving) > 0 {
+		var message [2 * hidDigitizerMessageSize]byte
+		writeHIDDigitizerMessage(message[:hidDigitizerMessageSize], display, state.contacts[:])
+		for _, index := range leaving {
+			state.contacts[index] = nil
+		}
+		writeHIDDigitizerMessage(message[hidDigitizerMessageSize:], display, state.contacts[:])
+		return c.sendInputLocked(message[:], false)
+	}
 	if changed {
-		update = hidDigitizerMessage(display, state.contacts[:])
+		return c.sendInputLocked(hidDigitizerMessage(display, state.contacts[:]), motion)
 	}
 	if len(leaving) > 0 {
 		for _, index := range leaving {
 			state.contacts[index] = nil
 		}
-		release = hidDigitizerMessage(display, state.contacts[:])
-	}
-	c.access.Unlock()
-	if update != nil {
-		err := c.sendInput(update, motion)
-		if err != nil {
-			return err
-		}
-	}
-	if release != nil {
-		return c.sendInput(release, false)
+		return c.sendInputLocked(hidDigitizerMessage(display, state.contacts[:]), false)
 	}
 	return nil
 }

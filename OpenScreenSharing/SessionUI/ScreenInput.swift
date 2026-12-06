@@ -528,8 +528,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             twoFingerTranslation = .zero
             twoFingerPansView = !controller.isControlling
             twoFingerScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
+            fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - twoFingerTranslation.x, y: translation.y - twoFingerTranslation.y)
+            guard delta != .zero else { return }
             twoFingerTranslation = translation
             if twoFingerPansView {
                 view.panViewport(by: delta)
@@ -576,6 +578,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         case .began:
             macPinchStarted = false
             previousPinchScale = 1
+            fallthrough
         case .changed:
             if !macPinchStarted {
                 macPinchStarted = true
@@ -647,8 +650,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             wheelTranslation = .zero
             wheelScroll = ScrollStream()
             wheelZoomsView = controller.isZoomModeOn
+            fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - wheelTranslation.x, y: translation.y - wheelTranslation.y)
+            guard delta != .zero else { return }
             wheelTranslation = translation
             if wheelZoomsView {
                 let location = gesture.location(in: view)

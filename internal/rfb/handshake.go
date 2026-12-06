@@ -101,6 +101,9 @@ const loginCheckRemoval = time.Second
 var loginCheckClosed atomic.Int64
 
 func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt func(h *handshake) error) error {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	select {
 	case <-time.After(time.Until(time.Unix(0, loginCheckClosed.Load()).Add(loginCheckRemoval))):
 	case <-ctx.Done():
@@ -126,6 +129,7 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 		if tcpConn, ok := conn.(*net.TCPConn); ok {
 			_ = tcpConn.SetNoDelay(true)
 		}
+		logger.Debug("tcp connected", "local", conn.LocalAddr(), "remote", conn.RemoteAddr())
 		stop := context.AfterFunc(ctx, func() {
 			conn.Close()
 		})

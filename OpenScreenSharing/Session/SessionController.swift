@@ -282,8 +282,6 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var keyboardType = MacKeyboardType.ansi
     @PerceptionIgnored private(set) var pointerPosition = CGPoint.zero
     @PerceptionIgnored private(set) var pointerButtons: PointerButtons = []
-    @PerceptionIgnored private var pendingInput: PendingInput?
-    @PerceptionIgnored private var inputFlushWorkItem: DispatchWorkItem?
     @PerceptionIgnored private var clickCount = 0
     @PerceptionIgnored private var lastPress: (buttons: PointerButtons, position: CGPoint, time: TimeInterval)?
     @PerceptionIgnored private var pointerModifiers: Set<ModifierKey> = []
@@ -779,7 +777,6 @@ final class SessionController: Identifiable {
     }
 
     private func teardown() {
-        flushPendingInput()
         captureThumbnail()
         assistCursorShown = false
         isScrollGliding = false
@@ -1199,7 +1196,6 @@ final class SessionController: Identifiable {
     }
 
     fileprivate func handle(mode: SessionMode) {
-        flushPendingInput()
         self.mode = mode
         if mode == .observe {
             releaseAllKeys()
@@ -1546,7 +1542,6 @@ final class SessionController: Identifiable {
 
     func dropEntered(names: [String]) {
         guard canTransferFiles else { return }
-        flushPendingInput()
         if capabilities.contains(.dragToRemote), isControlling, let id = try? session?.startDrop(names: names) {
             dragID = id
             dropTarget = .pointer
@@ -1566,7 +1561,6 @@ final class SessionController: Identifiable {
     func dropExited() {
         dropTarget = nil
         guard let dragID else { return }
-        flushPendingInput()
         self.dragID = nil
         session?.cancelDrag(dragID)
         release(.primary)
@@ -1741,7 +1735,6 @@ final class SessionController: Identifiable {
         // UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3, sub_100012544 0x100012644..0x10001266c,
         // sub_100022378 0x100022434..0x100022448).
         if !remoteDragActive, holdsPointer {
-            flushPendingInput()
             holdsPointer = false
             if isControlling { sendPointer(at: pointerPosition, buttons: pointerButtons) }
         }
@@ -1763,7 +1756,6 @@ final class SessionController: Identifiable {
     // (ScreensharingAgent 756.36.5.2, macOS 27.0.1 26A434, UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3,
     // sub_100022890 0x100022924..0x100022b94); a button released before that drops the items where the pointer is.
     func cancelRemoteDrag() {
-        flushPendingInput()
         guard remoteDragActive, let session else {
             release(.primary)
             return
@@ -1909,7 +1901,6 @@ final class SessionController: Identifiable {
     }
 
     func selectDisplay(_ selection: DisplaySelection) {
-        flushPendingInput()
         displaySelection = selection
         chosenDisplay = selection
         session?.selectDisplay(selection)
@@ -2186,7 +2177,6 @@ final class SessionController: Identifiable {
 
     func pasteFromDevice() {
         guard isControlling else { return }
-        flushPendingInput()
         commandTapPending = false
         let changeCount = ClipboardAccess.changeCount
         let content = ClipboardAccess.shared.readDirect()
@@ -2205,7 +2195,6 @@ final class SessionController: Identifiable {
                 alert = explanation
             }
             guard isControlling, !content.isEmpty else { return }
-            flushPendingInput()
             commandTapPending = false
             if sendClipboard(content, changeCount: changeCount, pasting: true) {
                 textCursorMayHaveMoved()
@@ -2368,14 +2357,14 @@ final class SessionController: Identifiable {
     }
 
     private var autoKeyboardIBeamConfirmDelay: TimeInterval {
-        let rttMs = session?.statistics()?.roundTripMilliseconds ?? debugInfo.figures?.networkMilliseconds.map { $0 * 2 } ?? 0
+        let rttMs = debugInfo.figures?.networkMilliseconds.map { $0 * 2 } ?? session?.statistics()?.roundTripMilliseconds ?? 0
         let rttSeconds = rttMs / 1000
         let isInternet = sessionNetworkConfiguration?.quality == .internet
         return isInternet ? min(max(0.28, rttSeconds * 2 + 0.16), 0.50) : min(max(0.24, rttSeconds * 2 + 0.14), 0.40)
     }
 
     private var stealthProbeIgnoreHideWindow: TimeInterval {
-        let rttMs = session?.statistics()?.roundTripMilliseconds ?? debugInfo.figures?.networkMilliseconds.map { $0 * 2 } ?? 0
+        let rttMs = debugInfo.figures?.networkMilliseconds.map { $0 * 2 } ?? session?.statistics()?.roundTripMilliseconds ?? 0
         let rttSeconds = rttMs / 1000
         let isInternet = sessionNetworkConfiguration?.quality == .internet
         return isInternet ? min(max(0.12, rttSeconds + 0.05), 0.25) : min(max(0.06, rttSeconds + 0.04), 0.18)
@@ -2452,7 +2441,6 @@ final class SessionController: Identifiable {
         if remotePointerVisible {
             hidePointerForTouch()
         }
-        flushPendingInput()
         // ScreensharingAgent deduplicates 1px moves on 2x Retina displays and WindowServer/Chromium
         // coalesce 0ms back-to-back nudges. Nudge by at least 1 logical point (>= 2 framebuffer px
         // at 2x) and return 25ms later while staying clear of hot corners.
@@ -2927,7 +2915,6 @@ final class SessionController: Identifiable {
             showSecureInputNotice()
             return
         }
-        flushPendingInput()
         releaseAllKeys()
         stickyModifiers = []
         textCursorMayHaveMoved()
@@ -3114,50 +3101,13 @@ final class SessionController: Identifiable {
             return
         }
         guard !holdsPointer else { return }
-        if case .scroll = pendingInput { flushPendingInput() }
-        if pendingInput == nil && inputFlushWorkItem == nil {
-            sendPointer(at: clamped, buttons: pointerButtons)
-            scheduleInputFlush()
-            return
-        }
-        pendingInput = .pointer(clamped)
-        scheduleInputFlush()
+        pipeline.noteUserInput()
+        sendPointer(at: clamped, buttons: pointerButtons)
     }
 
     private func updateCursorAfterMotion() {
         let redraw = !(screen?.canSkipCursorPositionRedraw ?? false)
         pipeline.setCursorPosition(pointerPosition, visible: remotePointerVisible, redraw: redraw)
-    }
-
-    private enum PendingInput {
-        case pointer(CGPoint)
-        case scroll(position: CGPoint, delta: CGPoint)
-    }
-
-    private func scheduleInputFlush() {
-        guard inputFlushWorkItem == nil else { return }
-        let workItem = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.inputFlushWorkItem = nil
-                self.flushPendingInput()
-            }
-        }
-        inputFlushWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(4), execute: workItem)
-    }
-
-    private func flushPendingInput() {
-        guard let input = pendingInput else { return }
-        inputFlushWorkItem?.cancel()
-        inputFlushWorkItem = nil
-        pendingInput = nil
-        switch input {
-        case .pointer(let position):
-            sendPointer(at: position, buttons: pointerButtons)
-        case .scroll(let position, let delta):
-            sendScrollPhase(at: position, delta: delta, phase: .changed)
-        }
     }
 
     var touchesNatively: Bool {
@@ -3172,7 +3122,7 @@ final class SessionController: Identifiable {
 
     func sendTouches(_ touches: [RemoteTouch]) {
         guard !touches.isEmpty else { return }
-        flushPendingInput()
+        pipeline.noteUserInput()
         for touch in touches where touch.phase == .began {
             #if os(iOS)
             cancelAutoKeyboardPending()
@@ -3203,7 +3153,6 @@ final class SessionController: Identifiable {
     }
 
     func pointerLeftScreen() {
-        flushPendingInput()
         guard assistCursorShown else { return }
         assistCursorShown = false
         session?.hideAssistCursor()
@@ -3220,13 +3169,13 @@ final class SessionController: Identifiable {
     }
 
     func setButtons(_ buttons: PointerButtons) {
-        flushPendingInput()
         if !buttons.contains(.primary) { remoteDragOffer = nil }
         pointerButtons = buttons
         guard isControlling else {
             updateAssistCursor()
             return
         }
+        pipeline.noteUserInput()
         sendPointer(at: pointerPosition, buttons: buttons)
     }
 
@@ -3244,7 +3193,6 @@ final class SessionController: Identifiable {
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
         #endif
-        flushPendingInput()
         let now = CACurrentMediaTime()
         if let count {
             clickCount = count
@@ -3306,36 +3254,24 @@ final class SessionController: Identifiable {
     }
 
     func magnify(by magnification: Double, phase: GesturePhase) {
-        flushPendingInput()
         guard sendsGesturesToMac else { return }
+        pipeline.noteUserInput()
         session?.sendMagnify(x: Int(pointerPosition.x), y: Int(pointerPosition.y), magnification: magnification, phase: phase)
     }
 
     func rotate(degrees: Double, phase: GesturePhase) {
-        flushPendingInput()
         guard sendsGesturesToMac else { return }
+        pipeline.noteUserInput()
         session?.sendRotate(x: Int(pointerPosition.x), y: Int(pointerPosition.y), degrees: degrees, phase: phase)
     }
 
     func scroll(byPixels delta: CGPoint, phase: GesturePhase) {
-        if phase != .changed { flushPendingInput() }
         guard sendsGesturesToMac else { return }
+        pipeline.noteUserInput()
         isScrollGliding = false
         let direction: CGFloat = reversesScrolling ? -1 : 1
         let directed = CGPoint(x: delta.x * direction, y: delta.y * direction)
-        let position = pointerPosition
-        guard phase == .changed else {
-            sendScrollPhase(at: position, delta: directed, phase: phase)
-            return
-        }
-        // Keep the order of moves and scrolls, and the target of each scroll.
-        if case .scroll(let previousPosition, let accumulated) = pendingInput, previousPosition == position {
-            pendingInput = .scroll(position: position, delta: CGPoint(x: accumulated.x + directed.x, y: accumulated.y + directed.y))
-        } else {
-            flushPendingInput()
-            pendingInput = .scroll(position: position, delta: directed)
-        }
-        scheduleInputFlush()
+        sendScrollPhase(at: pointerPosition, delta: directed, phase: phase)
     }
 
     private func sendScrollPhase(at position: CGPoint, delta: CGPoint, phase: GesturePhase) {
@@ -3345,7 +3281,6 @@ final class SessionController: Identifiable {
 
     func startScrollMomentum(pixelsPerSecond velocity: CGPoint) {
         guard sendsGesturesToMac, hypot(velocity.x, velocity.y) > 50 else { return }
-        flushPendingInput()
         isScrollGliding = true
         let direction: Double = reversesScrolling ? -1 : 1
         session?.startScrollMomentum(
@@ -3355,7 +3290,6 @@ final class SessionController: Identifiable {
 
     func stopScrollMomentum() {
         guard isScrollGliding else { return }
-        flushPendingInput()
         isScrollGliding = false
         session?.stopScrollMomentum()
     }
@@ -3366,7 +3300,6 @@ final class SessionController: Identifiable {
 
     func perform(_ command: SystemCommand) {
         guard isControlling else { return }
-        flushPendingInput()
         textCursorMayHaveMoved()
         if capabilities.contains(command.capability) {
             session?.sendSystemCommand(command)
@@ -3377,7 +3310,7 @@ final class SessionController: Identifiable {
 
     func scroll(byPixels delta: CGPoint) {
         guard isControlling else { return }
-        flushPendingInput()
+        pipeline.noteUserInput()
         let direction: Double = reversesScrolling ? -1 : 1
         session?.sendScroll(
             x: Int(pointerPosition.x), y: Int(pointerPosition.y), deltaX: Double(delta.x) * direction, deltaY: Double(delta.y) * direction)
@@ -3392,7 +3325,6 @@ final class SessionController: Identifiable {
 
     #if os(iOS)
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
-        flushPendingInput()
         if down {
             cancelAutoKeyboardPending()
             cancelStealthProbeReturn()
@@ -3423,7 +3355,6 @@ final class SessionController: Identifiable {
     }
     #else
     func handleKeyEvent(_ event: NSEvent) -> Bool {
-        flushPendingInput()
         let id = Int(event.keyCode)
         switch event.type {
         case .flagsChanged:
@@ -3643,7 +3574,7 @@ final class SessionController: Identifiable {
 
     private func typeText(_ text: String) -> Bool {
         guard !text.isEmpty else { return true }
-        flushPendingInput()
+        pipeline.noteUserInput()
         if secureInput {
             let typed = text.filter(\.isASCII)
             if !typed.isEmpty { try? session?.sendText(typed) }
@@ -3982,7 +3913,6 @@ final class SessionController: Identifiable {
     }
 
     func releaseAllKeys() {
-        flushPendingInput()
         stopRepeat()
         let keys = pressedKeys.values.sorted { lhs, rhs in !lhs.isModifier && rhs.isModifier }
         pressedKeys.removeAll()
@@ -4108,7 +4038,7 @@ final class SessionController: Identifiable {
     }
 
     private func send(_ key: MacKey, down: Bool) {
-        flushPendingInput()
+        pipeline.noteUserInput()
         session?.sendKey(key, keyboardType: keyboardType, down: down)
     }
 

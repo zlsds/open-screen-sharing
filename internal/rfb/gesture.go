@@ -90,8 +90,10 @@ type gestureState struct {
 }
 
 type scrollMomentum struct {
-	stop chan struct{}
-	done chan struct{}
+	stop  chan struct{}
+	done  chan struct{}
+	x, y  int
+	ended bool
 }
 
 func eventMessage(version, subtype uint16, body []byte) []byte {
@@ -222,11 +224,17 @@ func (c *Client) SendRotate(x, y int, degrees float64, phase GesturePhase) error
 }
 
 func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase GesturePhase) error {
-	if phase == PhaseMayBegin || phase == PhaseBegan {
-		c.StopScrollMomentum()
-	}
 	c.access.Lock()
-	defer c.access.Unlock()
+	var stopped *scrollMomentum
+	if phase == PhaseMayBegin || phase == PhaseBegan {
+		stopped = c.stopScrollMomentumLocked()
+	}
+	defer func() {
+		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
+	}()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	if err != nil {
 		return err
@@ -251,42 +259,86 @@ const (
 )
 
 func (c *Client) StartScrollMomentum(x, y int, velocityX, velocityY float64) error {
-	c.StopScrollMomentum()
 	c.access.Lock()
+	stopped := c.stopScrollMomentumLocked()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
-	if err != nil || math.Hypot(velocityX, velocityY) < momentumStopVelocity {
+	speed := math.Hypot(velocityX, velocityY)
+	if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) || speed < momentumStopVelocity {
 		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
 		return err
 	}
-	momentum := &scrollMomentum{stop: make(chan struct{}), done: make(chan struct{})}
+	seconds := momentumFrame.Seconds()
+	deltaX := math.Round(velocityX * seconds)
+	deltaY := math.Round(velocityY * seconds)
+	remainderX := velocityX*seconds - deltaX
+	remainderY := velocityY*seconds - deltaY
+	if err := c.sendInputLocked(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{momentum: momentumBegin, continuous: true}), false); err != nil {
+		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
+		return err
+	}
+	decay := math.Pow(momentumDecayPerMs, float64(momentumFrame)/float64(time.Millisecond))
+	momentum := &scrollMomentum{
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+		x:    wireX,
+		y:    wireY,
+	}
 	c.gestures.momentum = momentum
 	c.access.Unlock()
-	go c.runMomentum(momentum, wireX, wireY, velocityX, velocityY)
+	if stopped != nil {
+		close(stopped.stop)
+	}
+	go c.runMomentum(momentum, velocityX*decay, velocityY*decay, remainderX, remainderY)
 	return nil
+}
+
+func (c *Client) stopScrollMomentumLocked() *scrollMomentum {
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil && !momentum.ended {
+		momentum.ended = true
+		_ = c.sendInputLocked(scrollWheelMessage(momentum.x, momentum.y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
+	}
+	return momentum
 }
 
 func (c *Client) StopScrollMomentum() {
 	c.access.Lock()
-	momentum := c.gestures.momentum
-	c.gestures.momentum = nil
+	momentum := c.stopScrollMomentumLocked()
 	c.access.Unlock()
 	if momentum != nil {
 		close(momentum.stop)
-		<-momentum.done
 	}
 }
 
-func (c *Client) runMomentum(momentum *scrollMomentum, x, y int, velocityX, velocityY float64) {
+func (c *Client) abortScrollMomentum() {
+	c.access.Lock()
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil {
+		momentum.ended = true
+	}
+	c.access.Unlock()
+	if momentum != nil {
+		close(momentum.stop)
+	}
+}
+
+func (c *Client) runMomentum(momentum *scrollMomentum, velocityX, velocityY, remainderX, remainderY float64) {
 	defer close(momentum.done)
 	ticker := time.NewTicker(momentumFrame)
 	defer ticker.Stop()
 	decay := math.Pow(momentumDecayPerMs, float64(momentumFrame)/float64(time.Millisecond))
 	seconds := momentumFrame.Seconds()
-	momentumPhase := momentumBegin
-	var remainderX, remainderY float64
 	for {
-		stopped := momentumPhase != momentumBegin && math.Hypot(velocityX, velocityY) < momentumStopVelocity
-		if !stopped && momentumPhase != momentumBegin {
+		stopped := math.Hypot(velocityX, velocityY) < momentumStopVelocity
+		if !stopped {
 			select {
 			case <-momentum.stop:
 				stopped = true
@@ -294,8 +346,11 @@ func (c *Client) runMomentum(momentum *scrollMomentum, x, y int, velocityX, velo
 			}
 		}
 		if stopped {
-			c.sendInput(scrollWheelMessage(x, y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
 			c.access.Lock()
+			if !momentum.ended {
+				momentum.ended = true
+				_ = c.sendInputLocked(scrollWheelMessage(momentum.x, momentum.y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
+			}
 			if c.gestures.momentum == momentum {
 				c.gestures.momentum = nil
 			}
@@ -306,12 +361,22 @@ func (c *Client) runMomentum(momentum *scrollMomentum, x, y int, velocityX, velo
 		deltaY := math.Round(velocityY*seconds + remainderY)
 		remainderX += velocityX*seconds - deltaX
 		remainderY += velocityY*seconds - deltaY
-		message := scrollWheelMessage(x, y, deltaX, deltaY, scrollEvent{momentum: momentumPhase, continuous: true})
-		err := c.sendInput(message, false)
-		if err != nil {
+		message := scrollWheelMessage(momentum.x, momentum.y, deltaX, deltaY, scrollEvent{momentum: momentumContinue, continuous: true})
+		c.access.Lock()
+		if momentum.ended {
+			c.access.Unlock()
 			return
 		}
-		momentumPhase = momentumContinue
+		err := c.sendInputLocked(message, false)
+		if err != nil {
+			momentum.ended = true
+			if c.gestures.momentum == momentum {
+				c.gestures.momentum = nil
+			}
+			c.access.Unlock()
+			return
+		}
+		c.access.Unlock()
 		velocityX *= decay
 		velocityY *= decay
 	}

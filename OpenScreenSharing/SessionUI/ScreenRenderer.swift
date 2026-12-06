@@ -988,6 +988,7 @@ protocol RemoteScreen: AnyObject {
 
 final class ScreenPresenter {
     private static let backdropSampleSize: CGFloat = 19
+    private nonisolated static let immediateCommitHeadroom: CFTimeInterval = 0.0032
     #if os(macOS)
     private static let presentationProbeInterval = 60
     #endif
@@ -1018,9 +1019,14 @@ final class ScreenPresenter {
     private var lastSnapshot: DisplayPipeline.Snapshot?
     private var refreshRate = 0
     private var cursorOverDarkBackdrop: Bool?
+    #if os(iOS)
+    private var lastBackdropSampleTime: CFTimeInterval = 0
+    private var lastBackdropSamplePosition = CGPoint.zero
+    #endif
     private nonisolated let displayLinkRunning = ManagedAtomic<Bool>(false)
     private nonisolated let wakePending = ManagedAtomic<Bool>(false)
     private nonisolated let pausedForOcclusion = ManagedAtomic<Bool>(false)
+    private nonisolated let armedTargetBits = ManagedAtomic<UInt64>(0)
 
     init(screen: any RemoteScreen, controller: SessionController, layer: CAMetalLayer) {
         self.screen = screen
@@ -1035,6 +1041,7 @@ final class ScreenPresenter {
         let displayLinkRunning = self.displayLinkRunning
         let wakePending = self.wakePending
         let pausedForOcclusion = self.pausedForOcclusion
+        let armedTargetBits = self.armedTargetBits
         pipeline.setWakeHandler { [weak self] in
             guard !displayLinkRunning.load(ordering: .sequentiallyConsistent),
                 !pausedForOcclusion.load(ordering: .acquiring)
@@ -1042,14 +1049,27 @@ final class ScreenPresenter {
             guard wakePending.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
             DispatchQueue.main.async { self?.contentChanged() }
         }
+        pipeline.setFrameArrivalHandler { [weak self] earliestDue, now in
+            guard displayLinkRunning.load(ordering: .acquiring),
+                !pausedForOcclusion.load(ordering: .acquiring)
+            else { return }
+            let bits = armedTargetBits.load(ordering: .acquiring)
+            guard bits != 0 else { return }
+            let target = CFTimeInterval(bitPattern: bits)
+            guard earliestDue <= target, now < target - ScreenPresenter.immediateCommitHeadroom else { return }
+            guard armedTargetBits.compareExchange(expected: bits, desired: 0, ordering: .acquiringAndReleasing).exchanged else { return }
+            DispatchQueue.main.async { self?.tryImmediateRender(target: target) }
+        }
     }
 
     deinit {
         MainActor.assumeIsolated {
             displayLink?.invalidate()
             displayLinkRunning.store(false, ordering: .releasing)
+            armedTargetBits.store(0, ordering: .releasing)
             presentationTimer?.cancel()
             pipeline.setWakeHandler(nil)
+            pipeline.setFrameArrivalHandler(nil)
         }
     }
 
@@ -1064,6 +1084,7 @@ final class ScreenPresenter {
     }
 
     func stop() {
+        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.invalidate()
         displayLink = nil
         displayLinkRunning.store(false, ordering: .releasing)
@@ -1076,11 +1097,13 @@ final class ScreenPresenter {
         guard rate > 0, rate != refreshRate else { return }
         refreshRate = rate
         let maximum = Float(rate)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+        let minimum: Float = maximum >= 120 ? maximum : min(60, maximum)
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: maximum, preferred: maximum)
         controller.screenRefreshRateDidChange(rate)
     }
 
     func pause() {
+        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.isPaused = true
         presentationTimerGeneration &+= 1
         presentationTimer?.schedule(deadline: .distantFuture)
@@ -1098,6 +1121,7 @@ final class ScreenPresenter {
     }
 
     fileprivate func tick() {
+        armedTargetBits.store(0, ordering: .releasing)
         presentationTimerGeneration &+= 1
         renderedThisFrame = false
         guard !screen.isOccluded else {
@@ -1124,7 +1148,11 @@ final class ScreenPresenter {
                     }
                     guard snapshot != nil || needsRender else {
                         idleFrames += 1
-                        if idleFrames >= idleThreshold { pauseIfIdle() }
+                        if idleFrames >= idleThreshold {
+                            pauseIfIdle()
+                        } else {
+                            armedTargetBits.store(target.bitPattern, ordering: .releasing)
+                        }
                         return
                     }
                     idleFrames = 0
@@ -1134,9 +1162,14 @@ final class ScreenPresenter {
                 }
                 if pipeline.hasPendingWork {
                     idleFrames = 0
+                    armedTargetBits.store(target.bitPattern, ordering: .releasing)
                 } else {
                     idleFrames += 1
-                    if idleFrames >= idleThreshold { pauseIfIdle() }
+                    if idleFrames >= idleThreshold {
+                        pauseIfIdle()
+                    } else {
+                        armedTargetBits.store(target.bitPattern, ordering: .releasing)
+                    }
                 }
                 return
             }
@@ -1149,7 +1182,11 @@ final class ScreenPresenter {
                 }
                 guard snapshot != nil || needsRender else {
                     idleFrames += 1
-                    if idleFrames >= idleThreshold { pauseIfIdle() }
+                    if idleFrames >= idleThreshold {
+                        pauseIfIdle()
+                    } else {
+                        armedTargetBits.store(target.bitPattern, ordering: .releasing)
+                    }
                     return
                 }
                 idleFrames = 0
@@ -1162,6 +1199,7 @@ final class ScreenPresenter {
             if let nextDue, nextDue > target {
                 presentationTimer?.schedule(deadline: .distantFuture)
                 idleFrames = 0
+                armedTargetBits.store(target.bitPattern, ordering: .releasing)
                 return
             }
 
@@ -1188,6 +1226,7 @@ final class ScreenPresenter {
                 delay = max(midpoint - now, 0)
             }
             timer.schedule(deadline: .now() + delay, leeway: .microseconds(100))
+            armedTargetBits.store(target.bitPattern, ordering: .releasing)
             return
         }
         let now = CACurrentMediaTime()
@@ -1215,6 +1254,7 @@ final class ScreenPresenter {
         #if os(macOS)
         if drainsNext {
             drainsNext = false
+            armedTargetBits.store(0, ordering: .releasing)
             return
         }
         #endif
@@ -1227,12 +1267,43 @@ final class ScreenPresenter {
             if idleFrames >= idleThreshold { pauseIfIdle() }
             return
         }
+        armedTargetBits.store(0, ordering: .releasing)
+        idleFrames = 0
+        renderedThisFrame = true
+        needsRender = !render()
+    }
+
+    @MainActor
+    private func tryImmediateRender(target: CFTimeInterval) {
+        guard !renderedThisFrame, !screen.isOccluded, let displayLink, !displayLink.isPaused else { return }
+        let now = CACurrentMediaTime()
+        guard now < target - Self.immediateCommitHeadroom else { return }
+        let interval = displayLink.targetTimestamp - displayLink.timestamp
+        let linkDuration = interval > 0 ? interval : displayLink.duration
+        if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.45 {
+            return
+        }
+        guard pipeline.hasDueFrame(through: target) else { return }
+        #if os(macOS)
+        if drainsNext {
+            drainsNext = false
+            presentationTimerGeneration &+= 1
+            presentationTimer?.schedule(deadline: .distantFuture)
+            renderedThisFrame = true
+            return
+        }
+        #endif
+        guard let snapshot = pipeline.consume(through: target, now: now) else { return }
+        presentationTimerGeneration &+= 1
+        presentationTimer?.schedule(deadline: .distantFuture)
+        lastSnapshot = snapshot
         idleFrames = 0
         renderedThisFrame = true
         needsRender = !render()
     }
 
     private func pauseIfIdle() {
+        armedTargetBits.store(0, ordering: .releasing)
         displayLink?.isPaused = true
         presentationTimerGeneration &+= 1
         presentationTimer?.schedule(deadline: .distantFuture)
@@ -1252,7 +1323,13 @@ final class ScreenPresenter {
         }
         guard !renderedThisFrame, !screen.isOccluded else { return }
         let now = CACurrentMediaTime()
-        let linkDuration = displayLink?.duration ?? 0
+        let linkDuration: CFTimeInterval
+        if let displayLink {
+            let interval = displayLink.targetTimestamp - displayLink.timestamp
+            linkDuration = interval > 0 ? interval : displayLink.duration
+        } else {
+            linkDuration = 0
+        }
         if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.75 {
             return
         }
@@ -1264,7 +1341,10 @@ final class ScreenPresenter {
             return
         }
         #endif
+        armedTargetBits.store(0, ordering: .releasing)
         guard let snapshot = pipeline.consume(through: cutoff, now: now) else { return }
+        presentationTimerGeneration &+= 1
+        presentationTimer?.schedule(deadline: .distantFuture)
         lastSnapshot = snapshot
         idleFrames = 0
         renderedThisFrame = true
@@ -1375,15 +1455,24 @@ final class ScreenPresenter {
         // -[_UILumaTrackingBackdropView backdropLayer:didChangeLuma:] 0x184b9654c..0x184b966c8; QuartzCore 1223.10.19,
         // UUID 2F6224C2-91DC-30A3-A132-806F887DD1D8, CA::OGL::MetalContext::calculate_average_luma block
         // 0x18460876c..0x1846087b8).
-        if let cursor, cursor.shape.material != nil, !cursor.shownBySystem || loupe != nil,
-            let brightness = Self.brightness(of: snapshot, around: cursorPosition, radius: Self.backdropSampleSize / 2 / scale)
-        {
-            if brightness >= 0.55 {
-                cursorOverDarkBackdrop = false
-            } else if brightness <= 0.45 {
-                cursorOverDarkBackdrop = true
-            } else if cursorOverDarkBackdrop == nil {
-                cursorOverDarkBackdrop = brightness < 0.5
+        if let cursor, cursor.shape.material != nil, !cursor.shownBySystem || loupe != nil {
+            let now = CACurrentMediaTime()
+            let shouldSample =
+                cursorOverDarkBackdrop == nil
+                || now - lastBackdropSampleTime >= 0.10
+                || hypot(cursorPosition.x - lastBackdropSamplePosition.x, cursorPosition.y - lastBackdropSamplePosition.y) > 4
+            if shouldSample,
+                let brightness = Self.brightness(of: snapshot, around: cursorPosition, radius: Self.backdropSampleSize / 2 / scale)
+            {
+                lastBackdropSampleTime = now
+                lastBackdropSamplePosition = cursorPosition
+                if brightness >= 0.55 {
+                    cursorOverDarkBackdrop = false
+                } else if brightness <= 0.45 {
+                    cursorOverDarkBackdrop = true
+                } else if cursorOverDarkBackdrop == nil {
+                    cursorOverDarkBackdrop = brightness < 0.5
+                }
             }
         }
         #endif
