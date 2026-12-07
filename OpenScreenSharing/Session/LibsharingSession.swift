@@ -16,8 +16,8 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     private var finishedTransferIDs = Set<Int64>()
     private var finishedTransferOrder: [Int64] = []
     private var receivesAudio: Bool
+    private var networkConfiguration: NetworkConfiguration
     private var highPerformanceRunning = false
-    private var restartingHighPerformance = false
     private var supportsHighPerformance = false
     private weak var delegate: SessionEventSink?
 
@@ -26,6 +26,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         self.configuration = configuration
         self.delegate = delegate
         receivesAudio = configuration.receivesAudio
+        networkConfiguration = configuration.networkConfiguration
         let options = LibsharingNewSessionOptions()!
         options.protocol = configuration.remoteProtocol == .rdp ? LibsharingProtocolRDP : LibsharingProtocolRFB
         options.platform =
@@ -72,15 +73,13 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         handler.onTransferFinished = { [weak self] id in
             self?.transferFinished(id)
         }
-        handler.onMediaStopped = { [weak self] in
+        handler.onMediaStopped = { [weak self] errorCode in
             guard let self else { return }
-            lock.lock()
-            if restartingHighPerformance {
-                restartingHighPerformance = false
-            } else {
-                highPerformanceRunning = false
+            if errorCode != LibsharingMediaErrorRestarting {
+                self.lock.lock()
+                self.highPerformanceRunning = false
+                self.lock.unlock()
             }
-            lock.unlock()
         }
     }
 
@@ -298,25 +297,38 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         let options = LibsharingNewHighPerformanceOptions()!
         let capabilities = DecoderCapabilities.current
         guard capabilities.supportsHEVC || capabilities.supportsH264 else { throw MessageError("this device has no hardware decoder for HEVC or H.264") }
-        options.supportedCodecs =
+        let allSupportedCodecs: Int32 =
             (capabilities.supportsHEVC ? LibsharingDecoderCodecHEVC : 0)
             | (capabilities.supportsH264 ? LibsharingDecoderCodecH264 : 0)
-        let network = configuration.networkConfiguration
+        options.supportedCodecs = allSupportedCodecs
+        lock.lock()
+        let network = networkConfiguration
+        let audio = receivesAudio
+        lock.unlock()
         options.pixelFormats = network.chroma.pixelFormats(available: capabilities.pixelFormats)
         if network.chroma == .yuv444 && capabilities.supportsFullChroma {
             options.supportedCodecs = LibsharingDecoderCodecHEVC
         } else if network.isLocalGaming && capabilities.supportsHEVC {
-            options.supportedCodecs =
-                LibsharingDecoderCodecHEVC | (capabilities.supportsH264 ? LibsharingDecoderCodecH264 : 0)
+            options.supportedCodecs = allSupportedCodecs
         }
-        lock.lock()
-        options.audio = receivesAudio
-        lock.unlock()
+        options.audio = audio
         options.videoMode = network.usesCoreDevice ? LibsharingVideoModeCoreDevice : LibsharingVideoModeRemoteDesktop
         options.bands = Int32(network.bands)
         options.maximumBitrate = network.maximumBitrate
         options.immediatePlayout = network.schedulesPresentation
+        options.autoSingleBandOnProxyTunnel = network.usesAutoProxyTunnelSingleBand(for: configuration.address)
+        options.singleBandMaximumBitrate = Int64(NetworkConfiguration.gamingMaximumBitrateMbps) * 1_000_000
+        options.singleBandSupportedCodecs = allSupportedCodecs
         return options
+    }
+
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) {
+        lock.lock()
+        self.networkConfiguration = networkConfiguration
+        let running = highPerformanceRunning
+        lock.unlock()
+        guard restart, running, let session, let options = try? highPerformanceOptions() else { return }
+        try? session.restartHighPerformance(options)
     }
 
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64 {
@@ -406,16 +418,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         let running = highPerformanceRunning
         lock.unlock()
         guard changed, running, let session, let options = try? highPerformanceOptions() else { return }
-        lock.lock()
-        restartingHighPerformance = true
-        lock.unlock()
-        do {
-            try session.restartHighPerformance(options)
-        } catch {
-            lock.lock()
-            restartingHighPerformance = false
-            lock.unlock()
-        }
+        try? session.restartHighPerformance(options)
     }
 
     func sendMicrophoneAudio(_ data: Data) {
@@ -529,7 +532,7 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     private var screenPointsPerPixel = 0.5
     var onConnected: (@Sendable (Bool) -> Void)?
     var onDisconnected: (@Sendable () -> Void)?
-    var onMediaStopped: (@Sendable () -> Void)?
+    var onMediaStopped: (@Sendable (Int32) -> Void)?
     var onTransferFinished: (@Sendable (Int64) -> Void)?
     private let cursorLock = NSRecursiveLock()
     private var cursorAssets: MacCursorAssets?
@@ -658,6 +661,8 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
             info.cursorPixelsPerPoint = max(serverInfo.cursorPixelsPerPoint, 1)
             info.framebufferWidth = Int(serverInfo.width)
             info.framebufferHeight = Int(serverInfo.height)
+            info.viaProxyTunnel = serverInfo.viaProxyTunnel
+            info.hasServerInfo = true
         }
         if serverInfo.observeOnly {
             delegate?.sessionModeChanged(.observe)
@@ -970,11 +975,11 @@ nonisolated private final class LibsharingHandler: NSObject, LibsharingSessionHa
     }
 
     func onMediaStopped(_ errorCode: Int32, message: String?) {
-        onMediaStopped?()
+        onMediaStopped?(errorCode)
         updateInfo { $0.videoCodec = nil }
         let kind: MediaFailure.Kind? =
             switch errorCode {
-            case LibsharingMediaErrorNone: nil
+            case LibsharingMediaErrorNone, LibsharingMediaErrorRestarting: nil
             case LibsharingMediaErrorBusy: .busy
             case LibsharingMediaErrorNetwork: .network
             case LibsharingMediaErrorRefused: .refused

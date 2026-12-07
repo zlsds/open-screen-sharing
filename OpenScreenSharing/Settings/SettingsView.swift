@@ -13,7 +13,7 @@ struct SettingsView: View {
     private let settings = AppSettings.shared
     private let themes = CursorThemeStore.shared
     private let diagnosticsServer = DiagnosticsServer.shared
-    @AppStorage(NetworkConfiguration.lanGamingModeDefaultsKey) private var lowLatencyGamingMode = false
+    @State private var defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var clipboardSetting: ClipboardAccess.Setting? = ClipboardAccess.shared.setting
@@ -77,13 +77,26 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(isOn: $lowLatencyGamingMode) {
-                        Label("Low-Latency Gaming Mode", systemImage: "gamecontroller")
+                    Picker(
+                        selection: Binding(
+                            get: { defaultStreamBandMode },
+                            set: {
+                                defaultStreamBandMode = $0
+                                NetworkConfiguration.defaultStreamBandMode = $0
+                            }
+                        )
+                    ) {
+                        ForEach(StreamBandMode.allCases) { mode in
+                            Text(String(localized: mode.title)).tag(mode)
+                        }
+                    } label: {
+                        Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
                     }
+                    .pickerStyle(.menu)
                 } header: {
                     Text("Local Network")
                 } footer: {
-                    Text("Uses single-band 4:2:0 video capped at 35 Mbps on local networks to reduce Wi-Fi jitter and frame latency. Reconnect to apply.")
+                    Text("Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session.")
                 }
 
                 #if os(iOS)
@@ -158,12 +171,16 @@ struct SettingsView: View {
             .unboundedFormWidth()
             #endif
             .navigationTitle("Settings")
-            #if os(iOS)
             .onAppear {
+                defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
+                #if os(iOS)
                 clipboardSetting = ClipboardAccess.shared.setting
+                #endif
             }
+            #if os(iOS)
             .onChangeCompat(of: scenePhase) { phase in
                 if phase == .active {
+                    defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
                     clipboardSetting = ClipboardAccess.shared.setting
                 }
             }

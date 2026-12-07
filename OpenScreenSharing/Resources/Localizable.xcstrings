@@ -609,6 +609,38 @@
         }
       }
     },
+    "4-Band" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4-Band"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4 条带"
+          }
+        }
+      }
+    },
+    "4-Band (4:4:4)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4-Band (4:4:4)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4 条带 (4:4:4)"
+          }
+        }
+      }
+    },
     "A New Nightly Build Is Available" : {
       "localizations" : {
         "ar" : {
@@ -9117,6 +9149,86 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "認證"
+          }
+        }
+      }
+    },
+    "Auto" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动"
+          }
+        }
+      }
+    },
+    "Auto (4-Band)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto (4-Band)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（4 条带）"
+          }
+        }
+      }
+    },
+    "Auto (Single-Band)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto (Single-Band)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（单条带）"
+          }
+        }
+      }
+    },
+    "Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“自动”会在直连局域网时使用 4 条带 4:4:4，经代理隧道连接时使用低延迟单条带。连接后也可随时切换。"
+          }
+        }
+      }
+    },
+    "Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“自动”会在直连本地网络时使用 4 条带 4:4:4，经代理隧道连接时使用低延迟单条带。"
           }
         }
       }
@@ -24925,6 +25037,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "除錯面板"
+          }
+        }
+      }
+    },
+    "Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本地网络连接的默认模式。“自动”会在直连局域网时使用 4 条带 4:4:4，经代理隧道连接时使用单条带 4:2:0（35 Mbps）。可针对单个连接覆盖，或在会话中实时切换。"
           }
         }
       }
@@ -83918,6 +84046,38 @@
         }
       }
     },
+    "Single-Band" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Single-Band"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单条带"
+          }
+        }
+      }
+    },
+    "Single-Band (Low Latency)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Single-Band (Low Latency)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单条带 (低延迟)"
+          }
+        }
+      }
+    },
     "Someone at the Mac needs to accept." : {
       "localizations" : {
         "ar" : {
@@ -86042,6 +86202,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在啟動高效能模式…"
+          }
+        }
+      }
+    },
+    "Stream Mode" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stream Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推流模式"
           }
         }
       }

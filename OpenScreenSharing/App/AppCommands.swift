@@ -185,6 +185,12 @@ private struct ViewCommandItems: View {
                 Toggle("High Dynamic Range", isOn: Binding(get: { session?.hdrEnabled ?? false }, set: { session?.setHDR($0) }))
                     .modifier(ActionShortcut(action: .hdr))
                     .disabled(!(session?.canUseHDR ?? false))
+                if let session, SessionCommand.streamMode.isOffered(by: session) {
+                    Menu("Stream Mode") {
+                        StreamModeOptions(controller: session)
+                    }
+                    .disabled(!SessionCommand.streamMode.isEnabled(in: session))
+                }
             }
             Section {
                 #if os(iOS)

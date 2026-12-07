@@ -46,6 +46,7 @@ nonisolated protocol RemoteSession: AnyObject, Sendable {
     func setMode(_ mode: SessionMode)
     func selectDisplay(_ selection: DisplaySelection)
     func setQuality(_ quality: SessionQuality)
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool)
     func startHighPerformance()
     func startHighPerformanceWithConnection()
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64
@@ -315,6 +316,8 @@ nonisolated struct SessionInfo: Equatable, Sendable {
     var dialect: ServerDialect
     var platform: RemotePlatform
     var fingerprint: String = ""
+    var viaProxyTunnel: Bool = false
+    var hasServerInfo: Bool = false
 
     init(remoteProtocol: RemoteProtocol, platform: RemotePlatform?) {
         dialect = remoteProtocol == .rdp ? .rdp : .apple

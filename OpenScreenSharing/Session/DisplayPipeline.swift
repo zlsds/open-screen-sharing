@@ -109,8 +109,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         )
     }
 
-    private static let baselineWindow: CFTimeInterval = 1.0
+    private static let baselineWindow: CFTimeInterval = 3.0
     private static let baselineQuantile = 0.1
+    private static let baselineUpwardSlewRate = 0.25
+    private static let maxBaselineUpwardStep: TimeInterval = 0.004
     private static let presentationAllowance: TimeInterval = 0.0005
     private static let interactiveInputWindow: CFTimeInterval = 0.75
     private static let interactiveRampDownMaxStep: TimeInterval = 0.012
@@ -485,8 +487,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 latencyWindowSince = now
                 latencySamples.removeAll(keepingCapacity: true)
             }
-            if latencySamples.capacity < 128 {
-                latencySamples.reserveCapacity(128)
+            if latencySamples.capacity < 256 {
+                latencySamples.reserveCapacity(256)
             }
             latencySamples.append(offset)
             let hasEnoughSamples = latencySamples.count >= Self.minWarmupSamples
@@ -495,15 +497,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             if windowEnded && hasEnoughSamples {
                 let k = Int(Double(latencySamples.count - 1) * Self.baselineQuantile)
                 let previousBase = base
-                base = Self.quickselect(&latencySamples, k: k)
-                baselineOffset = base
-                if base > previousBase {
-                    let shift = base - previousBase
+                let sampledBase = Self.quickselect(&latencySamples, k: k)
+                if sampledBase > previousBase {
+                    let shift = min((sampledBase - previousBase) * Self.baselineUpwardSlewRate, Self.maxBaselineUpwardStep)
+                    base = previousBase + shift
+                    baselineOffset = base
                     for index in 0..<jitterRingCount {
                         jitterRing[index] = max(jitterRing[index] - shift, 0)
                         jitterSorted[index] = max(jitterSorted[index] - shift, 0)
                     }
                     baseShifted = true
+                } else {
+                    base = sampledBase
+                    baselineOffset = base
                 }
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now

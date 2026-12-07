@@ -144,6 +144,10 @@ final class SessionController: Identifiable {
     private(set) var quality: SessionQuality = .adaptive
     private var networkConfiguration = NetworkConfiguration()
     private var sessionNetworkConfiguration: NetworkConfiguration?
+    private(set) var isProxyTunnel = false
+    private(set) var streamBandMode: StreamBandMode = .automatic
+    private(set) var activeVideoBands: Int?
+    private(set) var activeEndpointID: UUID?
     private(set) var clipboardSharing = true
     fileprivate(set) var info: SessionInfo
     @PerceptionIgnored private var keyboardSources: [MacInputSource] = []
@@ -504,6 +508,7 @@ final class SessionController: Identifiable {
         }
         refreshUnlockPasswordState()
         networkConfiguration = stored?.networkConfiguration ?? NetworkConfiguration()
+        streamBandMode = networkConfiguration.resolvedStreamBandMode
         let username = route.username ?? stored?.username ?? ""
         let savedPassword = stored.flatMap { $0.username == username ? $0.password : nil }
         passwordUpdate = .keep
@@ -529,13 +534,23 @@ final class SessionController: Identifiable {
         phase = .connecting
         let endpoints = configuredEndpoints()
         if let server, failure != nil || endpoints.count <= 1 {
+            let endpoint: ComputerEndpoint
             if failure == nil, let first = endpoints.first {
                 activeAddress = first.address
+                activeEndpointID = first.id
                 networkConfiguration = first.networkConfiguration
+                endpoint = first
+            } else {
+                endpoint = ComputerEndpoint(
+                    id: activeEndpointID ?? computerID ?? UUID(),
+                    address: activeAddress,
+                    networkConfiguration: networkConfiguration
+                )
             }
             presentCredentialPrompt(
                 for: server,
-                endpoint: ComputerEndpoint(address: activeAddress, networkConfiguration: networkConfiguration),
+                endpoint: endpoint,
+                viaProxyTunnel: isProxyTunnel,
                 username: username,
                 failure: failure
             )
@@ -553,9 +568,13 @@ final class SessionController: Identifiable {
                 switch result {
                 case .success(let resolved):
                     activeAddress = resolved.endpoint.address
+                    activeEndpointID = resolved.endpoint.id
+                    isProxyTunnel = resolved.viaProxyTunnel
                     networkConfiguration = resolved.endpoint.networkConfiguration
                     server = resolved.authentication
-                    presentCredentialPrompt(for: resolved.authentication, endpoint: resolved.endpoint, username: username, failure: failure)
+                    presentCredentialPrompt(
+                        for: resolved.authentication, endpoint: resolved.endpoint, viaProxyTunnel: resolved.viaProxyTunnel,
+                        username: username, failure: failure)
                 case .failure(let probeFailure):
                     phase = .failed(probeFailure)
                 }
@@ -570,11 +589,15 @@ final class SessionController: Identifiable {
             guard phase == .connecting else { return }
             switch result {
             case .success(let probed):
-                let resolved = ComputerEndpoint(address: probed.address, networkConfiguration: target.networkConfiguration)
+                let resolved = ComputerEndpoint(id: target.id, address: probed.address, networkConfiguration: target.networkConfiguration)
                 activeAddress = resolved.address
+                activeEndpointID = resolved.id
+                isProxyTunnel = probed.viaProxyTunnel
                 networkConfiguration = resolved.networkConfiguration
                 self.server = probed.authentication
-                presentCredentialPrompt(for: probed.authentication, endpoint: resolved, username: username, failure: failure)
+                presentCredentialPrompt(
+                    for: probed.authentication, endpoint: resolved, viaProxyTunnel: probed.viaProxyTunnel,
+                    username: username, failure: failure)
             case .failure(let probeFailure):
                 phase = .failed(probeFailure)
             }
@@ -582,11 +605,11 @@ final class SessionController: Identifiable {
     }
 
     private func presentCredentialPrompt(
-        for server: ServerAuthentication, endpoint: ComputerEndpoint, username: String, failure: SessionFailure?
+        for server: ServerAuthentication, endpoint: ComputerEndpoint, viaProxyTunnel: Bool = false, username: String, failure: SessionFailure?
     ) {
         let form: CredentialPrompt.Form
         if let credentials = server.openCredentials, failure == nil {
-            connect(with: credentials, resolvedEndpoint: endpoint)
+            connect(with: credentials, resolvedEndpoint: endpoint, viaProxyTunnel: viaProxyTunnel)
             return
         } else if server.account || server.requestPermission {
             form = .account(allowsRequest: server.requestPermission)
@@ -599,18 +622,20 @@ final class SessionController: Identifiable {
         credentialPrompt = CredentialPrompt(
             form: form, username: username, remembers: usedSavedPassword, failed: failure != nil, errorMessage: failure?.message ?? "",
             server: ProbedServer(
-                address: endpoint.address, remoteProtocol: route.remoteProtocol, authentication: server, fingerprint: trustedFingerprint),
+                address: endpoint.address, remoteProtocol: route.remoteProtocol, authentication: server, fingerprint: trustedFingerprint,
+                viaProxyTunnel: viaProxyTunnel),
             computerID: computerID, allowsUnverifiedLogin: allowsUnverifiedLogin)
     }
 
     func submitCredentials(_ credentials: SessionCredentials, remember: Bool) {
+        let viaProxyTunnel = credentialPrompt?.server.viaProxyTunnel ?? isProxyTunnel
         credentialPrompt = nil
         switch credentials {
         case .account(_, let password): passwordUpdate = remember ? .save(password) : .delete
         case .vncPassword, .askForPermission, .noAuthentication: passwordUpdate = .keep
         }
         usedSavedPassword = false
-        connect(with: credentials)
+        connect(with: credentials, viaProxyTunnel: viaProxyTunnel)
     }
 
     func cancelCredentials() {
@@ -695,11 +720,15 @@ final class SessionController: Identifiable {
         }
     }
 
-    private func connect(with credentials: SessionCredentials, resolvedEndpoint: ComputerEndpoint? = nil) {
+    private func connect(
+        with credentials: SessionCredentials, resolvedEndpoint: ComputerEndpoint? = nil, viaProxyTunnel: Bool = false
+    ) {
         self.credentials = credentials
         var keepsAlive = false
         var disablesUDP = false
-        var endpoints = [ComputerEndpoint(address: activeAddress, networkConfiguration: networkConfiguration)]
+        var endpoints = [
+            ComputerEndpoint(id: activeEndpointID ?? computerID ?? UUID(), address: activeAddress, networkConfiguration: networkConfiguration)
+        ]
         if let computerID, let computer = store.computer(computerID) {
             endpoints = computer.endpoints
             keepsAlive = computer.keepsAlive
@@ -723,11 +752,15 @@ final class SessionController: Identifiable {
             fallbackEndpoints = []
         }
         if let resolvedEndpoint {
-            openSession(endpoint: resolvedEndpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP)
+            openSession(
+                endpoint: resolvedEndpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                viaProxyTunnel: viaProxyTunnel)
             return
         }
         if endpoints.count <= 1 {
-            openSession(endpoint: endpoints[0], credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP)
+            openSession(
+                endpoint: endpoints[0], credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                viaProxyTunnel: viaProxyTunnel)
             return
         }
         hasPicture = false
@@ -750,7 +783,9 @@ final class SessionController: Identifiable {
             switch result {
             case .success(let resolved):
                 server = resolved.authentication
-                openSession(endpoint: resolved.endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP)
+                openSession(
+                    endpoint: resolved.endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                    viaProxyTunnel: resolved.viaProxyTunnel)
             case .failure(let failure):
                 handle(phase: .failed(failure))
             }
@@ -758,7 +793,8 @@ final class SessionController: Identifiable {
     }
 
     private func openSession(
-        endpoint: ComputerEndpoint, credentials: SessionCredentials, keepsAlive: Bool, disablesUDP: Bool
+        endpoint: ComputerEndpoint, credentials: SessionCredentials, keepsAlive: Bool, disablesUDP: Bool,
+        viaProxyTunnel: Bool = false
     ) {
         clipboardWriteGuard.withLock { $0.sessionGeneration &+= 1 }
         invalidateRemoteClipboardSyncState(resetAutoSyncSkip: true)
@@ -767,14 +803,18 @@ final class SessionController: Identifiable {
             steppedDownToCoreDevice = false
             lastSilentEndpointKey = nil
         }
+        activeEndpointID = endpoint.id
         activeAddress = endpoint.address
+        isProxyTunnel = viaProxyTunnel
         networkConfiguration = endpoint.networkConfiguration
-        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress)
+        streamBandMode = endpoint.networkConfiguration.resolvedStreamBandMode
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: viaProxyTunnel)
         if steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
             Diagnostics.record(category: "session", event: "mode5_stepdown_active")
         }
         sessionNetworkConfiguration = effectiveNetwork
+        activeVideoBands = nil
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
@@ -796,7 +836,7 @@ final class SessionController: Identifiable {
             sendsAudio: sendsAudio,
             updateRate: screenRefreshRate,
             awaitsVirtualDisplay: wantsVirtualDisplay,
-            networkConfiguration: effectiveNetwork,
+            networkConfiguration: offerNetworkConfiguration(for: effectiveNetwork),
             keepsAlive: keepsAlive,
             disablesUDP: disablesUDP,
             cacheName: computerID?.uuidString ?? ""
@@ -1003,6 +1043,8 @@ final class SessionController: Identifiable {
             }
         }
         sessionNetworkConfiguration = nil
+        activeVideoBands = nil
+        isProxyTunnel = false
         sink = nil
         virtualDisplayRequests.reset(sender: nil)
         awaitsVirtualDisplay = false
@@ -1368,8 +1410,29 @@ final class SessionController: Identifiable {
         startHighPerformanceIfDisplayReady()
     }
 
+    fileprivate func handle(videoFormat: VideoFormat) {
+        activeVideoBands = videoFormat.bands
+        guard var effective = sessionNetworkConfiguration, effective.quality == .localNetwork else { return }
+        let runningSingleBand = videoFormat.bands <= 1
+        if effective.lowLatencyGamingMode != runningSingleBand {
+            effective.lowLatencyGamingMode = runningSingleBand
+            sessionNetworkConfiguration = effective
+            var syncedOffer = effective
+            syncedOffer.streamBandMode = runningSingleBand ? .singleBand : .multiBand
+            session?.updateNetworkConfiguration(syncedOffer, restart: false)
+        }
+        let expectedHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if expectedHDR != hdrEnabled {
+            hdrEnabled = expectedHDR
+            session?.setHDR(expectedHDR)
+        }
+    }
+
     fileprivate func handle(screenWidth: Int, height: Int, video: Bool, resized: Bool) {
         virtualDisplayRequests.framebufferDidChange(width: screenWidth, height: height, resized: resized)
+        if !video {
+            activeVideoBands = nil
+        }
         if isVideo != video {
             isVideo = video
             if !video {
@@ -1458,6 +1521,22 @@ final class SessionController: Identifiable {
             maybeScheduleAutoBiometricUnlock()
         }
         updateAssistCursor()
+    }
+
+    fileprivate func handle(info: SessionInfo) {
+        self.info = info
+        guard info.hasServerInfo, info.viaProxyTunnel != isProxyTunnel else { return }
+        isProxyTunnel = info.viaProxyTunnel
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: isProxyTunnel)
+        if steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        sessionNetworkConfiguration = effectiveNetwork
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            hdrEnabled = newHDR
+            session?.setHDR(newHDR)
+        }
     }
 
     fileprivate func handle(capabilities: SessionCapabilities) {
@@ -2231,6 +2310,68 @@ final class SessionController: Identifiable {
         quality = newQuality
         rememberState()
         session?.setQuality(newQuality)
+    }
+
+    private func offerNetworkConfiguration(for effectiveNetwork: NetworkConfiguration) -> NetworkConfiguration {
+        if networkConfiguration.usesAutoProxyTunnelSingleBand(for: activeAddress),
+            effectiveNetwork.quality == .localNetwork
+        {
+            return networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: false)
+        }
+        return effectiveNetwork
+    }
+
+    var effectiveStreamBands: Int {
+        activeVideoBands ?? (sessionNetworkConfiguration ?? networkConfiguration).bands
+    }
+
+    var offersStreamBandMode: Bool {
+        usesHighPerformance && networkConfiguration.quality == .localNetwork
+            && !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+    }
+
+    var canSwitchStreamBandMode: Bool {
+        offersStreamBandMode && capabilities.contains(.highPerformance)
+    }
+
+    func setStreamBandMode(_ mode: StreamBandMode) {
+        guard networkConfiguration.quality == .localNetwork,
+            !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        else { return }
+        streamBandMode = mode
+        networkConfiguration.streamBandMode = mode
+        if let computerID {
+            save { try $0.setStreamBandMode(mode, for: computerID, endpointID: activeEndpointID) }
+        } else if let activeEndpointID {
+            StreamBandPreferences.setMode(mode, for: activeEndpointID)
+        }
+        let previous = sessionNetworkConfiguration
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: isProxyTunnel)
+        if steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+        let currentBands = activeVideoBands ?? previous?.bands
+        let needsRestart =
+            currentBands != effectiveNetwork.bands
+            || previous?.chroma != effectiveNetwork.chroma
+            || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
+        sessionNetworkConfiguration = effectiveNetwork
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            hdrEnabled = newHDR
+            session?.setHDR(newHDR)
+        }
+        if needsRestart && phase == .connected {
+            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "stream_band_mode_changed",
+                fields: [
+                    "mode": mode.rawValue,
+                    "bands": "\(effectiveNetwork.bands)",
+                    "proxyTunnel": isProxyTunnel ? "true" : "false",
+                ])
+        }
     }
 
     var networkSupportsHDR: Bool {
@@ -5111,6 +5252,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         guard !isDetached else { return }
         decoder.setFormat(format)
         sessionVideoStarted()
+        onMain { $0.handle(videoFormat: format) }
     }
 
     func sessionVideoStarted() {
@@ -5305,6 +5447,6 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionInfoChanged(_ info: SessionInfo) {
         guard !isDetached else { return }
-        onMain { $0.info = info }
+        onMain { $0.handle(info: info) }
     }
 }

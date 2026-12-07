@@ -2,7 +2,7 @@ import Perception
 import SwiftUI
 
 enum SessionCommand: String, CaseIterable, Identifiable {
-    case zoomMode, scale, displays, quality, resolution, hdr
+    case zoomMode, scale, displays, quality, resolution, hdr, streamMode
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
@@ -21,6 +21,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "Quality"
         case .resolution: "Resolution"
         case .hdr: "High Dynamic Range"
+        case .streamMode: "Stream Mode"
         case .audio: "Receive Audio"
         case .sendAudio: "Send Audio"
         case .observe: "Observe Mode"
@@ -43,6 +44,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "sparkles.tv"
         case .resolution: "aspectratio"
         case .hdr: "sun.max"
+        case .streamMode: "rectangle.split.1x2"
         case .audio: "speaker.wave.2"
         case .sendAudio: "mic"
         case .observe: "eye"
@@ -59,7 +61,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     var category: SessionCommandCategory {
         switch self {
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr: .view
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode: .view
         case .audio, .sendAudio: .sound
         case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard: .clipboard
@@ -80,7 +82,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     func applies(to platform: RemotePlatform) -> Bool {
         switch self {
         case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
             .debugInfo:
             true
         #if os(iOS)
@@ -109,6 +111,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .hdr:
             return controller.usesHighPerformance && controller.displaySupportsHDR && offers(.highPerformance)
                 && controller.networkSupportsHDR
+        case .streamMode:
+            return controller.canSwitchStreamBandMode && offers(.highPerformance)
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
         case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
@@ -131,6 +135,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .displays, .clipboard: return connected
         case .resolution: return controller.isControlling
         case .hdr: return controller.canUseHDR
+        case .streamMode: return connected && controller.canSwitchStreamBandMode
         case .observe: return controller.capabilities.contains(.control)
         case .pointerLock: return controller.canLockPointer
         case .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad:
@@ -230,6 +235,10 @@ struct SessionCommandView: View {
             }
         case .hdr:
             toggle(isOn: Binding(get: { controller.hdrEnabled && controller.canUseHDR }, set: { controller.setHDR($0) }))
+        case .streamMode:
+            items(isOn: controller.effectiveStreamBands == 1) {
+                StreamModePicker(controller: controller, inOwnMenu: style.isBar).pickerStyle(.inline)
+            }
         case .audio:
             toggle(isOn: Binding(get: { controller.receivesAudio }, set: { controller.setReceivesAudio($0) }))
         case .sendAudio:

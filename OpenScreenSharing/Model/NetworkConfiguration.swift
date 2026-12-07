@@ -7,6 +7,63 @@ nonisolated enum NetworkQuality: String, Codable, Sendable {
     case internet
 }
 
+nonisolated enum StreamBandMode: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case automatic
+    case multiBand
+    case singleBand
+
+    var id: Self { self }
+}
+
+nonisolated enum StreamBandPreferences {
+    private static let defaultsKey = "endpointStreamBandModes"
+    private static let lock = NSLock()
+
+    static func mode(for endpointID: UUID) -> StreamBandMode? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String],
+            let rawValue = map[endpointID.uuidString]
+        else { return nil }
+        return StreamBandMode(rawValue: rawValue)
+    }
+
+    static func setMode(_ mode: StreamBandMode?, for endpointID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+        if let mode {
+            map[endpointID.uuidString] = mode.rawValue
+        } else {
+            map.removeValue(forKey: endpointID.uuidString)
+        }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+
+    static func removeModes(for endpointIDs: [UUID]) {
+        guard !endpointIDs.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] else { return }
+        var changed = false
+        for id in endpointIDs {
+            if map.removeValue(forKey: id.uuidString) != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+}
+
 nonisolated enum ChromaSampling: Sendable {
     case yuv420
     case yuv444
@@ -33,31 +90,50 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     static let defaultBandwidthMbps = 15
     static let gamingMaximumBitrateMbps = 35
     static let lanGamingModeDefaultsKey = "lowLatencyGamingMode"
+    static let defaultStreamBandModeDefaultsKey = "defaultStreamBandMode"
+
+    static var defaultStreamBandMode: StreamBandMode {
+        get {
+            if let rawValue = UserDefaults.standard.string(forKey: defaultStreamBandModeDefaultsKey),
+                let mode = StreamBandMode(rawValue: rawValue)
+            {
+                return mode
+            }
+            return UserDefaults.standard.bool(forKey: lanGamingModeDefaultsKey) ? .singleBand : .automatic
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultStreamBandModeDefaultsKey)
+            UserDefaults.standard.set(newValue == .singleBand, forKey: lanGamingModeDefaultsKey)
+        }
+    }
 
     static var isLowLatencyGamingModeEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: lanGamingModeDefaultsKey) }
-        set { UserDefaults.standard.set(newValue, forKey: lanGamingModeDefaultsKey) }
+        get { defaultStreamBandMode == .singleBand }
+        set { defaultStreamBandMode = newValue ? .singleBand : .automatic }
     }
 
     var quality: NetworkQuality = .localNetwork
     var internetHighDefinition = false
     var internetBandwidthMbps = defaultBandwidthMbps
     var lowLatencyGamingMode = false
+    var streamBandMode: StreamBandMode? = nil
 
     init(
         quality: NetworkQuality = .localNetwork,
         internetHighDefinition: Bool = false,
         internetBandwidthMbps: Int = defaultBandwidthMbps,
-        lowLatencyGamingMode: Bool = false
+        lowLatencyGamingMode: Bool = false,
+        streamBandMode: StreamBandMode? = nil
     ) {
         self.quality = quality
         self.internetHighDefinition = internetHighDefinition
         self.internetBandwidthMbps = internetBandwidthMbps
         self.lowLatencyGamingMode = lowLatencyGamingMode
+        self.streamBandMode = streamBandMode
     }
 
     private enum CodingKeys: String, CodingKey {
-        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode
+        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode, streamBandMode
     }
 
     init(from decoder: any Decoder) throws {
@@ -66,6 +142,14 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         internetHighDefinition = try container.decodeIfPresent(Bool.self, forKey: .internetHighDefinition) ?? false
         internetBandwidthMbps = try container.decodeIfPresent(Int.self, forKey: .internetBandwidthMbps) ?? Self.defaultBandwidthMbps
         lowLatencyGamingMode = try container.decodeIfPresent(Bool.self, forKey: .lowLatencyGamingMode) ?? false
+        let decodedMode = try container.decodeIfPresent(StreamBandMode.self, forKey: .streamBandMode)
+        if let decodedMode {
+            streamBandMode = decodedMode
+        } else if lowLatencyGamingMode {
+            streamBandMode = .singleBand
+        } else {
+            streamBandMode = nil
+        }
     }
 
     static func defaultConfiguration(for kind: AddressKind) -> NetworkConfiguration {
@@ -79,17 +163,41 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         }
     }
 
-    func effectiveConfiguration(for address: ComputerAddress) -> Self {
-        if quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active(),
-            !subnets.contains(where: { $0.contains(target) })
-        {
+    var resolvedStreamBandMode: StreamBandMode {
+        streamBandMode ?? (lowLatencyGamingMode ? .singleBand : Self.defaultStreamBandMode)
+    }
+
+    func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
+            return false
+        }
+        return !subnets.contains(where: { $0.contains(target) })
+    }
+
+    func effectiveConfiguration(for address: ComputerAddress, viaProxyTunnel: Bool = false) -> Self {
+        if isOffSubnetFallback(for: address) {
             return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
         }
         var resolved = self
-        if resolved.quality == .localNetwork && Self.isLowLatencyGamingModeEnabled {
-            resolved.lowLatencyGamingMode = true
+        if resolved.quality == .localNetwork {
+            let mode = resolved.resolvedStreamBandMode
+            let useSingleBand: Bool
+            switch mode {
+            case .singleBand:
+                useSingleBand = true
+            case .multiBand:
+                useSingleBand = false
+            case .automatic:
+                useSingleBand = viaProxyTunnel || address.kind == .tailscale
+            }
+            resolved.streamBandMode = mode
+            resolved.lowLatencyGamingMode = useSingleBand
         }
         return resolved
+    }
+
+    func usesAutoProxyTunnelSingleBand(for address: ComputerAddress) -> Bool {
+        quality == .localNetwork && resolvedStreamBandMode == .automatic && address.kind != .tailscale
     }
 
     var isLocalGaming: Bool { quality == .localNetwork && lowLatencyGamingMode }

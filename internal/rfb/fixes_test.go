@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,6 +320,49 @@ func TestIsProxyTunnelConnAndProbeWithResult(t *testing.T) {
 	}
 	if len(res.Methods) != 1 || res.Methods[0].Type != SecurityNone {
 		t.Fatalf("unexpected methods: %+v", res.Methods)
+	}
+}
+
+type fakeAddrConn struct {
+	net.Conn
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c fakeAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c fakeAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestClientViaProxyTunnel(t *testing.T) {
+	if (&Client{}).ViaProxyTunnel() {
+		t.Fatal("expected nil-conn Client.ViaProxyTunnel() == false")
+	}
+	direct := &Client{conn: fakeAddrConn{
+		local:  &net.TCPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50000},
+		remote: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5900},
+	}}
+	if direct.ViaProxyTunnel() {
+		t.Fatal("expected direct LAN Client.ViaProxyTunnel() == false")
+	}
+	fakeLocal := &Client{conn: fakeAddrConn{
+		local:  &net.TCPAddr{IP: net.IPv4(198, 18, 0, 1), Port: 50000},
+		remote: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5900},
+	}}
+	if !fakeLocal.ViaProxyTunnel() {
+		t.Fatal("expected FakeIP local Client.ViaProxyTunnel() == true")
+	}
+	fakeRemote := &Client{conn: fakeAddrConn{
+		local:  &net.TCPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50000},
+		remote: &net.TCPAddr{IP: net.IPv4(198, 18, 0, 42), Port: 5900},
+	}}
+	if !fakeRemote.ViaProxyTunnel() {
+		t.Fatal("expected FakeIP remote Client.ViaProxyTunnel() == true")
+	}
+	mappedV6 := &Client{conn: fakeAddrConn{
+		local:  &net.TCPAddr{IP: net.ParseIP("::ffff:198.19.1.5"), Port: 50000},
+		remote: &net.TCPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5900},
+	}}
+	if !mappedV6.ViaProxyTunnel() {
+		t.Fatal("expected IPv4-mapped FakeIP Client.ViaProxyTunnel() == true")
 	}
 }
 
@@ -1243,4 +1287,144 @@ func TestAsyncLargePasteboardDoesNotWakeNewerRequestClipboardWaiter(t *testing.T
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for fresh-reply to satisfy waiter")
 	}
+}
+
+type blockingMediaSink struct {
+	onStopped func(error)
+	calls     atomic.Int32
+}
+
+func (s *blockingMediaSink) VideoFormat(media.VideoFormat)         {}
+func (s *blockingMediaSink) VideoAccessUnit(media.VideoAccessUnit) {}
+func (s *blockingMediaSink) AudioFormat(media.AudioFormat)         {}
+func (s *blockingMediaSink) AudioPacket(media.AudioPacket)         {}
+func (s *blockingMediaSink) StreamStopped(err error) {
+	s.calls.Add(1)
+	if s.onStopped != nil {
+		s.onStopped(err)
+	}
+}
+
+func TestStopMediaStreamCompletesNotifyStoppedSynchronously(t *testing.T) {
+	newClientWithMedia := func(t *testing.T, sink media.Sink) (*Client, *mediaSession) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		ctx, cancel := context.WithCancelCause(context.Background())
+		box := outbox.New()
+		writer := outbox.NewWriter(clientConn)
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			_ = writer.Run(ctx, box)
+		}()
+		go func() {
+			defer serverConn.Close()
+			_, _ = io.Copy(io.Discard, serverConn)
+		}()
+		t.Cleanup(func() {
+			cancel(io.EOF)
+			box.Abort(io.EOF)
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			<-writerDone
+		})
+
+		client := &Client{
+			logger:     slog.New(slog.DiscardHandler),
+			conn:       clientConn,
+			outbox:     box,
+			writer:     writer,
+			writerDone: writerDone,
+			ctx:        ctx,
+			cancel:     cancel,
+			running:    true,
+		}
+		session := &mediaSession{
+			sink: sink,
+		}
+		session.stream = media.NewStream(media.StreamConfig{
+			Sink: &mediaSink{Sink: sink, client: client, session: session},
+		})
+		client.media = session
+		return client, session
+	}
+
+	t.Run("planned StopMediaStream runs StreamStopped(nil) synchronously and once", func(t *testing.T) {
+		var callbackDone atomic.Bool
+		var gotErr error
+		sink := &blockingMediaSink{
+			onStopped: func(err error) {
+				gotErr = err
+				time.Sleep(25 * time.Millisecond)
+				callbackDone.Store(true)
+			},
+		}
+		client, _ := newClientWithMedia(t, sink)
+
+		if err := client.StopMediaStream(); err != nil {
+			t.Fatalf("StopMediaStream: %v", err)
+		}
+		if !callbackDone.Load() {
+			t.Fatal("StopMediaStream returned before StreamStopped callback completed")
+		}
+		if gotErr != nil {
+			t.Fatalf("StreamStopped err = %v, want nil", gotErr)
+		}
+		// Give any suppressed Stream.Close goroutine time to run and confirm no duplicate call.
+		time.Sleep(30 * time.Millisecond)
+		if got := sink.calls.Load(); got != 1 {
+			t.Fatalf("StreamStopped call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("StopMediaStream waits for concurrent in-flight StreamStopped(nil) before returning", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var callbackFinished atomic.Bool
+		sink := &blockingMediaSink{
+			onStopped: func(error) {
+				close(entered)
+				<-release
+				callbackFinished.Store(true)
+			},
+		}
+		client, session := newClientWithMedia(t, sink)
+
+		// Race: a concurrent Stream.stop(nil) goroutine enters notifyStopped(nil) before StopMediaStream.
+		go func() {
+			(&mediaSink{Sink: sink, client: client, session: session}).StreamStopped(nil)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for racing StreamStopped to enter callback")
+		}
+
+		stopReturned := make(chan error, 1)
+		go func() {
+			stopReturned <- client.StopMediaStream()
+		}()
+
+		select {
+		case err := <-stopReturned:
+			t.Fatalf("StopMediaStream returned prematurely while racing StreamStopped was still running (err=%v)", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case err := <-stopReturned:
+			if err != nil {
+				t.Fatalf("StopMediaStream: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for StopMediaStream after releasing racing callback")
+		}
+		if !callbackFinished.Load() {
+			t.Fatal("expected racing StreamStopped callback to finish before StopMediaStream returned")
+		}
+		if got := sink.calls.Load(); got != 1 {
+			t.Fatalf("StreamStopped call count = %d, want 1", got)
+		}
+	})
 }

@@ -267,6 +267,10 @@ func (c *Client) Logger() *slog.Logger {
 	return c.logger
 }
 
+func (c *Client) ViaProxyTunnel() bool {
+	return isProxyTunnelConn(c.conn)
+}
+
 func (c *Client) startApple() error {
 	if c.wrapKey == [16]byte{} {
 		return E.New("rfb: security type ", c.info.SecurityType, " left no key for the record layer")

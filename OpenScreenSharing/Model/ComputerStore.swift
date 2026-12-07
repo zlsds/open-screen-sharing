@@ -110,12 +110,14 @@ final class ComputerStore {
             var saved = try Computer.fetchOne(db, key: computer.id) ?? computer
             modify(&saved)
             try saved.save(db)
+            StreamBandPreferences.setMode(saved.primaryStreamBandMode, for: saved.id)
             return saved
         }
     }
 
     func delete(_ id: UUID) throws {
         _ = try database.write { try Computer.deleteOne($0, key: id) }
+        StreamBandPreferences.removeModes(for: [id])
         BiometricUnlock.deleteUnlockPassword(for: id)
     }
 
@@ -155,7 +157,46 @@ final class ComputerStore {
                 computer.apply(device)
             }
             try computer.save(db)
+            StreamBandPreferences.setMode(computer.primaryStreamBandMode, for: computer.id)
             return computer.id
+        }
+    }
+
+    func setStreamBandMode(_ mode: StreamBandMode, for computerID: UUID, endpointID: UUID? = nil) throws {
+        try database.write { db in
+            guard var computer = try Computer.fetchOne(db, key: computerID) else { return }
+            var updatedPrimary = false
+            var updatedAdditional = false
+            if let endpointID {
+                if endpointID == computer.id {
+                    if computer.networkQuality == .localNetwork {
+                        computer.primaryStreamBandMode = mode
+                        updatedPrimary = true
+                    }
+                } else if let index = computer.additionalEndpoints.firstIndex(where: { $0.id == endpointID }) {
+                    if computer.additionalEndpoints[index].quality == .localNetwork {
+                        computer.additionalEndpoints[index].streamBandMode = mode
+                        updatedAdditional = true
+                    }
+                } else if computer.networkQuality == .localNetwork {
+                    computer.primaryStreamBandMode = mode
+                    updatedPrimary = true
+                }
+            } else {
+                if computer.networkQuality == .localNetwork {
+                    computer.primaryStreamBandMode = mode
+                    updatedPrimary = true
+                }
+                for index in computer.additionalEndpoints.indices where computer.additionalEndpoints[index].quality == .localNetwork {
+                    computer.additionalEndpoints[index].streamBandMode = mode
+                    updatedAdditional = true
+                }
+            }
+            guard updatedPrimary || updatedAdditional else { return }
+            try computer.save(db)
+            if updatedPrimary {
+                StreamBandPreferences.setMode(computer.primaryStreamBandMode, for: computer.id)
+            }
         }
     }
 

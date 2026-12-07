@@ -40,7 +40,6 @@ class LibsharingRemoteSession(private val configuration: SessionConfiguration, d
     private val transfers = HashMap<Long, FileTransfer>()
     private var receivesAudio: Boolean
     private var highPerformanceRunning = false
-    private var restartingHighPerformance = false
     private var supportsHighPerformance = false
     private val delegate = WeakReference(delegate)
 
@@ -87,12 +86,10 @@ class LibsharingRemoteSession(private val configuration: SessionConfiguration, d
         val owner = WeakReference(this)
         handler.connected = { supportsHighPerformance -> owner.get()?.connected(supportsHighPerformance) }
         handler.transferFinished = { id -> owner.get()?.transferFinished(id) }
-        handler.mediaStopped = {
-            owner.get()?.let { self ->
-                synchronized(self.lock) {
-                    if (self.restartingHighPerformance) {
-                        self.restartingHighPerformance = false
-                    } else {
+        handler.mediaStopped = { errorCode ->
+            if (errorCode != Libsharing.MediaErrorRestarting) {
+                owner.get()?.let { self ->
+                    synchronized(self.lock) {
                         self.highPerformanceRunning = false
                     }
                 }
@@ -365,12 +362,7 @@ class LibsharingRemoteSession(private val configuration: SessionConfiguration, d
         } catch (_: Exception) {
             return
         }
-        synchronized(lock) { restartingHighPerformance = true }
-        try {
-            session.restartHighPerformance(options)
-        } catch (_: Exception) {
-            synchronized(lock) { restartingHighPerformance = false }
-        }
+        runCatching { session.restartHighPerformance(options) }
     }
 
     override fun sendMicrophoneAudio(data: ByteArray) {
@@ -490,7 +482,7 @@ private class LibsharingHandler(
     var connected: ((Boolean) -> Unit)? = null
 
     @Volatile
-    var mediaStopped: (() -> Unit)? = null
+    var mediaStopped: ((Int) -> Unit)? = null
 
     @Volatile
     var transferFinished: ((Long) -> Unit)? = null
@@ -876,10 +868,10 @@ private class LibsharingHandler(
     }
 
     override fun onMediaStopped(errorCode: Int, message: String?) {
-        mediaStopped?.invoke()
+        mediaStopped?.invoke(errorCode)
         updateInfo { it.copy(videoCodec = null) }
         val kind = when (errorCode) {
-            Libsharing.MediaErrorNone -> null
+            Libsharing.MediaErrorNone, Libsharing.MediaErrorRestarting -> null
             Libsharing.MediaErrorBusy -> MediaFailure.Kind.Busy
             Libsharing.MediaErrorNetwork -> MediaFailure.Kind.Network
             Libsharing.MediaErrorRefused -> MediaFailure.Kind.Refused

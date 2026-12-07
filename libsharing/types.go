@@ -206,6 +206,8 @@ type ServerInfo struct {
 	SupportsAppWindows     bool
 	SupportsShowDesktop    bool
 	SupportsLaunchpad      bool
+
+	ViaProxyTunnel bool
 }
 
 func newServerInfo(info rfb.ServerInfo, platform int32) *ServerInfo {

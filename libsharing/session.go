@@ -88,9 +88,13 @@ type Session struct {
 	disconnecting   bool
 	finished        bool
 	takenOver       bool
-	highPerformance *mediaEvents
-	peerMessages    []uint32
-	setup           sessionSetup
+	highPerformance     *mediaEvents
+	lastRunningOffer    *media.OfferOptions
+	plannedMediaStop    bool
+	pendingMediaRestart *pendingHighPerformance
+	restartingMedia     bool
+	peerMessages        []uint32
+	setup               sessionSetup
 
 	done             chan struct{}
 	doneOnce         sync.Once
@@ -166,8 +170,16 @@ func (r rfbRemote) serverInfo() *ServerInfo {
 	width, height := r.FramebufferSize()
 	info.Width, info.Height = int32(width), int32(height)
 	info.SupportsTouch = r.TouchAvailable()
+	info.ViaProxyTunnel = r.ViaProxyTunnel()
 	info.setSystemCommands(r.SystemCommands())
 	return info
+}
+
+func shouldApplySetupHDR(hdr bool, resolvedOffer *media.OfferOptions) bool {
+	if !hdr || resolvedOffer == nil {
+		return true
+	}
+	return resolvedOffer.PixelFormats&media.PixelFormat444TenBitFullRange != 0
 }
 
 func (r rfbRemote) apply(setup sessionSetup) {
@@ -178,7 +190,12 @@ func (r rfbRemote) apply(setup sessionSetup) {
 			r.Logger().Warn("apply the virtual display requested before connecting", "error", err)
 		}
 	}
-	if setup.hdr != nil && info.SupportsVirtualDisplay {
+	var resolvedOffer *media.OfferOptions
+	if setup.highPerformance != nil && info.SupportsHighPerformance && r.MediaStream() == nil {
+		offer := resolveOfferForProxyTunnel(*setup.highPerformance, r.ViaProxyTunnel())
+		resolvedOffer = &offer
+	}
+	if setup.hdr != nil && info.SupportsVirtualDisplay && shouldApplySetupHDR(*setup.hdr, resolvedOffer) {
 		err := r.SetHDR(*setup.hdr)
 		if err != nil {
 			r.Logger().Warn("apply the HDR setting made before connecting", "error", err)
@@ -190,8 +207,8 @@ func (r rfbRemote) apply(setup sessionSetup) {
 			r.Logger().Warn("apply the quality chosen before connecting", "error", err)
 		}
 	}
-	if setup.highPerformance != nil && info.SupportsHighPerformance && r.MediaStream() == nil {
-		err := r.session.startMediaStream(r.Client, *setup.highPerformance)
+	if resolvedOffer != nil {
+		err := r.session.startMediaStream(r.Client, *resolvedOffer)
 		if err != nil {
 			r.session.handler.OnMediaStopped(classifyMediaError(err))
 		}
@@ -396,7 +413,7 @@ type sessionSetup struct {
 	hdr             *bool
 	quality         *rfb.Quality
 	display         *virtualDisplay
-	highPerformance *media.OfferOptions
+	highPerformance *pendingHighPerformance
 	updateRate      *int32
 	visible         *bool
 	keepsAwake      *bool
@@ -454,6 +471,8 @@ func (s *Session) finish(err error) {
 	s.access.Lock()
 	s.finished = true
 	s.setup = sessionSetup{}
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	s.remote = nil
 	s.attached = nil
 	s.cancelPromptsLocked()
@@ -538,6 +557,8 @@ func (s *Session) Disconnect() {
 		return
 	}
 	s.disconnecting = true
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
 	s.cancelPromptsLocked()
 	s.access.Unlock()
@@ -554,6 +575,8 @@ const abortCloseTimeout = 5 * time.Second
 func (s *Session) Abort() {
 	s.access.Lock()
 	s.disconnecting = true
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
 	s.cancelPromptsLocked()
 	s.access.Unlock()

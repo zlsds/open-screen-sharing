@@ -17,6 +17,7 @@ nonisolated struct ProbedServer: Hashable, Sendable {
     var remoteProtocol: RemoteProtocol
     var authentication: ServerAuthentication
     var fingerprint: String
+    var viaProxyTunnel: Bool = false
 }
 
 nonisolated struct LoginCheck: Sendable {
@@ -28,6 +29,7 @@ nonisolated struct ResolvedRoute: Sendable {
     var endpoint: ComputerEndpoint
     var authentication: ServerAuthentication
     var fingerprint: String
+    var viaProxyTunnel: Bool = false
 }
 
 nonisolated enum ServerProber {
@@ -165,7 +167,8 @@ nonisolated enum ServerProber {
                                     vncPassword: probe.supportsVNCPassword,
                                     noPassword: probe.supportsNoPassword
                                 ),
-                                fingerprint: probe.fingerprint
+                                fingerprint: probe.fingerprint,
+                                viaProxyTunnel: probe.viaProxyTunnel
                             ))
                     }
                     let waiters = probeRegistry.withLock { registry -> [CheckedContinuation<Result<ProbedServer, SessionFailure>, Never>] in
@@ -272,7 +275,8 @@ nonisolated enum ServerProber {
                         vncPassword: probe.supportsVNCPassword,
                         noPassword: probe.supportsNoPassword
                     ),
-                    fingerprint: probe.fingerprint
+                    fingerprint: probe.fingerprint,
+                    viaProxyTunnel: probe.viaProxyTunnel
                 ))
         }
     }

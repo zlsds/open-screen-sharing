@@ -34,7 +34,7 @@ type ServerProbe struct {
 	ErrorCode    int32
 	ErrorMessage string
 
-	viaProxyTunnel bool
+	ViaProxyTunnel bool
 }
 
 type ProbeRequest struct {
@@ -95,7 +95,7 @@ func (r *ProbeRequest) probeServer(ctx context.Context, host string, port int32)
 		SupportsRequestObserve: slices.Contains(methods, rfb.Method{Type: rfb.SecurityAskObserve}),
 		SupportsVNCPassword:    offers(rfb.PasswordMethods),
 		SupportsNoPassword:     offers(rfb.NoPasswordMethods),
-		viaProxyTunnel:         result.ViaProxyTunnel,
+		ViaProxyTunnel:         result.ViaProxyTunnel,
 	}
 }
 

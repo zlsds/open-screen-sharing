@@ -66,6 +66,68 @@ struct QualityPicker: View {
     }
 }
 
+extension StreamBandMode {
+    var title: String.LocalizationValue {
+        switch self {
+        case .automatic: "Auto"
+        case .multiBand: "4-Band (4:4:4)"
+        case .singleBand: "Single-Band (Low Latency)"
+        }
+    }
+
+    var shortTitle: String.LocalizationValue {
+        switch self {
+        case .automatic: "Auto"
+        case .multiBand: "4-Band"
+        case .singleBand: "Single-Band"
+        }
+    }
+}
+
+private func streamBandModeTitle(_ mode: StreamBandMode, controller: SessionController, short: Bool) -> String {
+    if mode == .automatic, controller.phase == .connected, controller.streamBandMode == .automatic {
+        return controller.effectiveStreamBands == 1
+            ? String(localized: "Auto (Single-Band)")
+            : String(localized: "Auto (4-Band)")
+    }
+    return String(localized: short ? mode.shortTitle : mode.title)
+}
+
+struct StreamModePicker: View {
+    let controller: SessionController
+    var inOwnMenu = false
+
+    var body: some View {
+        WithPerceptionTracking {
+            Picker(selection: Binding(get: { controller.streamBandMode }, set: { controller.setStreamBandMode($0) })) {
+                ForEach(StreamBandMode.allCases) { mode in
+                    Text(streamBandModeTitle(mode, controller: controller, short: inOwnMenu)).tag(mode)
+                }
+            } label: {
+                Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
+            }
+        }
+    }
+}
+
+struct StreamModeOptions: View {
+    let controller: SessionController
+
+    var body: some View {
+        ForEach(StreamBandMode.allCases) { mode in
+            WithPerceptionTracking {
+                Toggle(
+                    streamBandModeTitle(mode, controller: controller, short: false),
+                    isOn: Binding(
+                        get: { controller.streamBandMode == mode },
+                        set: { _ in controller.setStreamBandMode(mode) }
+                    )
+                )
+            }
+        }
+    }
+}
+
 struct ResolutionOptions: View {
     let controller: SessionController
 

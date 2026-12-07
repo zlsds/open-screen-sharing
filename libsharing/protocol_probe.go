@@ -76,7 +76,7 @@ func (r *ProbeRequest) probeRDP(ctx context.Context, host string, port int32, rf
 	if err != nil {
 		return failedProbe(port, err)
 	}
-	return &ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true, viaProxyTunnel: viaProxyTunnel}
+	return &ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true, ViaProxyTunnel: viaProxyTunnel}
 }
 
 func failedProbe(port int32, err error) *ServerProbe {

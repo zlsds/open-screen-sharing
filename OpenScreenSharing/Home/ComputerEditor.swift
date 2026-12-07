@@ -22,6 +22,7 @@ struct ComputerEditor: View {
     #endif
     @State private var name: String
     @State private var endpoints: [ComputerEndpoint]
+    @State private var setupStreamBandMode: StreamBandMode?
     @State private var authenticates: Bool
     @State private var username: String
     @State private var password: String
@@ -61,8 +62,53 @@ struct ComputerEditor: View {
         username.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var effectiveEndpoints: [ComputerEndpoint] {
+        guard setup != nil else { return endpoints }
+        guard let setupStreamBandMode else { return computer.endpoints }
+        return computer.endpoints.map { endpoint in
+            var updated = endpoint
+            if updated.networkConfiguration.quality == .localNetwork {
+                updated.networkConfiguration.streamBandMode = setupStreamBandMode
+            }
+            return updated
+        }
+    }
+
+    private var hasLocalNetworkEndpoint: Bool {
+        effectiveEndpoints.contains { $0.networkConfiguration.quality == .localNetwork }
+    }
+
+    private var showsStreamMode: Bool {
+        choice == .appleVNC && hasLocalNetworkEndpoint
+    }
+
+    private var uniformLocalStreamBandMode: StreamBandMode? {
+        let modes = Set(
+            effectiveEndpoints
+                .filter { $0.networkConfiguration.quality == .localNetwork }
+                .map(\.networkConfiguration.resolvedStreamBandMode)
+        )
+        return modes.count == 1 ? modes.first : nil
+    }
+
+    private var streamModeBinding: Binding<StreamBandMode?> {
+        Binding(
+            get: { uniformLocalStreamBandMode },
+            set: { newValue in
+                guard let newValue else { return }
+                if setup != nil {
+                    setupStreamBandMode = newValue
+                } else {
+                    for index in endpoints.indices where endpoints[index].networkConfiguration.quality == .localNetwork {
+                        endpoints[index].networkConfiguration.streamBandMode = newValue
+                    }
+                }
+            }
+        )
+    }
+
     private var isComplete: Bool {
-        !endpoints.isEmpty && (!authenticates || !trimmedUsername.isEmpty)
+        !effectiveEndpoints.isEmpty && (!authenticates || !trimmedUsername.isEmpty)
     }
 
     private var editorCredentials: SessionCredentials? {
@@ -205,9 +251,24 @@ struct ComputerEditor: View {
                     if choice == .rdp {
                         Toggle("Disable UDP", isOn: $disablesUDP)
                     }
+                    if showsStreamMode {
+                        Picker("Stream Mode", selection: streamModeBinding) {
+                            if uniformLocalStreamBandMode == nil {
+                                Text("Custom").tag(StreamBandMode?.none)
+                            }
+                            ForEach(StreamBandMode.allCases) { mode in
+                                Text(String(localized: mode.title)).tag(StreamBandMode?.some(mode))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
                     Toggle("Keep Alive", isOn: $keepsAlive)
                 } header: {
                     Text("Connection")
+                } footer: {
+                    if showsStreamMode {
+                        Text("Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session.")
+                    }
                 }
             }
             if choice != .appleVNC {
@@ -219,6 +280,9 @@ struct ComputerEditor: View {
             }
         }
         .alert($alert)
+        .onChangeCompat(of: computer.endpoints) { _ in
+            setupStreamBandMode = nil
+        }
     }
 
     @ViewBuilder
@@ -284,7 +348,7 @@ struct ComputerEditor: View {
             focusedField = .name
             return
         }
-        let activeEndpoints = setup != nil ? self.computer.endpoints : endpoints
+        let activeEndpoints = effectiveEndpoints
         guard !activeEndpoints.isEmpty, isComplete else {
             focusedField = .username
             return

@@ -465,7 +465,23 @@ private struct AddressEditorView: View {
                         Text("Internet").tag(NetworkQuality.internet)
                     }
                     .pickerStyle(.menu)
-                    if endpoint.networkConfiguration.quality == .internet {
+                    if endpoint.networkConfiguration.quality == .localNetwork {
+                        Picker(
+                            "Stream Mode",
+                            selection: Binding(
+                                get: { endpoint.networkConfiguration.resolvedStreamBandMode },
+                                set: {
+                                    customizedNetwork = true
+                                    endpoint.networkConfiguration.streamBandMode = $0
+                                }
+                            )
+                        ) {
+                            ForEach(StreamBandMode.allCases) { mode in
+                                Text(String(localized: mode.title)).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    } else if endpoint.networkConfiguration.quality == .internet {
                         Toggle(
                             "High Definition",
                             isOn: Binding(
@@ -503,6 +519,8 @@ private struct AddressEditorView: View {
                 if invalidAddress {
                     Text("Enter a valid server address.")
                         .foregroundStyle(.red)
+                } else if usesHighPerformance, endpoint.networkConfiguration.quality == .localNetwork {
+                    Text("Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels.")
                 }
             }
             if !isNew, let onDelete {
@@ -584,11 +602,8 @@ extension ComputerEndpoint {
         case .localNetwork:
             let local = String(localized: "Local Network")
             let base = kind == .tailscale ? "Tailscale · \(local)" : local
-            if networkConfiguration.lowLatencyGamingMode || NetworkConfiguration.isLowLatencyGamingModeEnabled {
-                let gaming = String(localized: "Low-Latency")
-                return "\(base) · \(gaming)"
-            }
-            return base
+            let mode = String(localized: networkConfiguration.resolvedStreamBandMode.shortTitle)
+            return "\(base) · \(mode)"
         case .internet:
             if networkConfiguration.internetHighDefinition {
                 let prefix = kind == .tailscale ? "Tailscale" : String(localized: "Internet")

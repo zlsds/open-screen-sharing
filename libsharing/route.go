@@ -154,13 +154,13 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 		pending[i] = true
 	}
 	isBetterOutcome := func(a, b outcome) bool {
-		if a.probe.viaProxyTunnel != b.probe.viaProxyTunnel {
-			return !a.probe.viaProxyTunnel
+		if a.probe.ViaProxyTunnel != b.probe.ViaProxyTunnel {
+			return !a.probe.ViaProxyTunnel
 		}
 		return a.pos < b.pos
 	}
 	hasPendingBetter := func(best outcome) bool {
-		if best.probe.viaProxyTunnel {
+		if best.probe.ViaProxyTunnel {
 			for _, isPending := range pending {
 				if isPending {
 					return true

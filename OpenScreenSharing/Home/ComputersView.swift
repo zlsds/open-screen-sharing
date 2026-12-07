@@ -320,6 +320,23 @@ struct ComputersView: View {
                 } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
             }
         }
+        if computer.usesHighPerformance, computer.endpoints.contains(where: { $0.networkConfiguration.quality == .localNetwork }) {
+            Section {
+                Menu {
+                    ForEach(StreamBandMode.allCases) { mode in
+                        Toggle(
+                            String(localized: mode.title),
+                            isOn: Binding(
+                                get: { computerStreamBandMode(computer) == mode },
+                                set: { _ in setStreamBandMode(mode, for: computer) }
+                            )
+                        )
+                    }
+                } label: {
+                    Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
+                }
+            }
+        }
         Section {
             Button {
                 edit(computer)
@@ -335,6 +352,23 @@ struct ComputersView: View {
             Button(role: .destructive) {
                 computerToDelete = computer
             } label: { Label("Delete", systemImage: "trash") }
+        }
+    }
+
+    private func computerStreamBandMode(_ computer: Computer) -> StreamBandMode? {
+        let modes = Set(
+            computer.endpoints
+                .filter { $0.networkConfiguration.quality == .localNetwork }
+                .map(\.networkConfiguration.resolvedStreamBandMode)
+        )
+        return modes.count == 1 ? modes.first : nil
+    }
+
+    private func setStreamBandMode(_ mode: StreamBandMode, for computer: Computer) {
+        do {
+            try ComputerStore.shared.setStreamBandMode(mode, for: computer.id)
+        } catch {
+            alert = AlertState(String(localized: "Save Failed"), error: error)
         }
     }
 

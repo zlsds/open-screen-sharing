@@ -398,11 +398,11 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
 			switch host {
 			case "tunnel.host":
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			case "direct.host":
 				select {
 				case <-time.After(60 * time.Millisecond):
-					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: false}
+					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
 				case <-ctx.Done():
 					return failedProbe(port, ctx.Err())
 				}
@@ -417,15 +417,15 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
 			t.Fatalf("expected successful probe, got %+v", res.Probe)
 		}
-		if res.Index != 1 || res.Probe.viaProxyTunnel {
-			t.Fatalf("expected non-tunnel index 1 to beat tunnel index 0, got index=%d tunnel=%v", res.Index, res.Probe.viaProxyTunnel)
+		if res.Index != 1 || res.Probe.ViaProxyTunnel {
+			t.Fatalf("expected non-tunnel index 1 to beat tunnel index 0, got index=%d tunnel=%v", res.Index, res.Probe.ViaProxyTunnel)
 		}
 	})
 
 	t.Run("returns tunnel candidate immediately when other candidates fail", func(t *testing.T) {
 		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
 			if host == "tunnel.host" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
 			return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 		}
@@ -446,7 +446,7 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 	t.Run("falls back to tunnel candidate after grace window if non-tunnel hangs", func(t *testing.T) {
 		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
 			if host == "tunnel.host" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
 			<-ctx.Done()
 			return failedProbe(port, ctx.Err())

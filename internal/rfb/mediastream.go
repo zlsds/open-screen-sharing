@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,13 +26,19 @@ type mediaSession struct {
 	ports           media.Ports
 	videoArrived    atomic.Bool
 	suppressStopped atomic.Bool
-	stopped         atomic.Bool
+	stopMu          sync.Mutex
+	stopped         bool
 }
 
 func (s *mediaSession) notifyStopped(err error) {
-	if !s.stopped.Swap(true) {
-		s.sink.StreamStopped(err)
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
+		return
 	}
+	s.stopped = true
+	s.sink.StreamStopped(err)
+	s.stopMu.Unlock()
 }
 
 type mediaSink struct {
@@ -225,6 +232,7 @@ func (c *Client) StopMediaStream() error {
 	}
 	c.mediaLifecycle.Unlock()
 	if session != nil {
+		session.suppressStopped.Store(true)
 		_ = session.stream.Close()
 		session.notifyStopped(nil)
 	}
