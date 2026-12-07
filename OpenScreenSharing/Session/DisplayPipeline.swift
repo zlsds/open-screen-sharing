@@ -79,6 +79,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private struct PresentationProfile {
         var maxJitterBuffer: TimeInterval
         var maxFrameHold: TimeInterval
+        var interactiveMaxJitterHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
         var jitterQuantile: Double
@@ -88,6 +89,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         static let localNetwork = PresentationProfile(
             maxJitterBuffer: 0.075,
             maxFrameHold: 0.095,
+            interactiveMaxJitterHold: 0.018,
             maxLateSkip: 0.065,
             maxScheduled: 8,
             jitterQuantile: 0.98,
@@ -98,6 +100,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         static let internet = PresentationProfile(
             maxJitterBuffer: 0.110,
             maxFrameHold: 0.130,
+            interactiveMaxJitterHold: 0.035,
             maxLateSkip: 0.085,
             maxScheduled: 10,
             jitterQuantile: 0.98,
@@ -109,6 +112,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let baselineWindow: CFTimeInterval = 1.0
     private static let baselineQuantile = 0.1
     private static let presentationAllowance: TimeInterval = 0.0005
+    private static let interactiveInputWindow: CFTimeInterval = 0.75
+    private static let interactiveRampDownMaxStep: TimeInterval = 0.012
+    private static let interactiveRampUpMaxStep: TimeInterval = 0.006
     private static let attackSlewRate = 0.80
     private static let maxAttackStep: TimeInterval = 0.025
     private static let maxDecayStep: TimeInterval = 0.004
@@ -151,6 +157,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
     private var presentationLatency: TimeInterval?
+    private var appliedInteractiveHold: TimeInterval?
     private var baselineOffset: TimeInterval?
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
@@ -166,11 +173,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
     private let droppedFrames = ManagedAtomic<Int>(0)
     private let lastUserInputBits = ManagedAtomic<UInt64>(0)
+    private let lastKeyboardInputBits = ManagedAtomic<UInt64>(0)
     private let lastScrollActivityBits = ManagedAtomic<UInt64>(0)
     private let scrollGlideUntilBits = ManagedAtomic<UInt64>(0)
 
     func noteUserInput() {
         lastUserInputBits.store(CACurrentMediaTime().bitPattern, ordering: .relaxed)
+        scrollGlideUntilBits.store(0, ordering: .relaxed)
+    }
+
+    func noteKeyboardInput() {
+        let now = CACurrentMediaTime().bitPattern
+        lastKeyboardInputBits.store(now, ordering: .relaxed)
+        lastUserInputBits.store(now, ordering: .relaxed)
         scrollGlideUntilBits.store(0, ordering: .relaxed)
     }
 
@@ -520,6 +535,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             lastPresentationUpdate = now
         } else {
             presentationLatency = offset + Self.presentationAllowance
+            appliedInteractiveHold = nil
             baselineOffset = offset
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
@@ -529,14 +545,48 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             jitterSamplesSinceQuantile = 0
             cachedJitterQuantile = 0
         }
-        let appliedHold = max((presentationLatency ?? offset) - (baselineOffset ?? offset), 0)
+        let base = baselineOffset ?? offset
+        let learnedLatency = presentationLatency ?? offset
+        let learnedHold = max(learnedLatency - base, 0)
+        let lastKeyboardInput = Double(bitPattern: lastKeyboardInputBits.load(ordering: .relaxed))
+        let recentKeyboardInput = lastKeyboardInput > 0 && now >= lastKeyboardInput && (now - lastKeyboardInput) < Self.interactiveInputWindow
+        let smoothPursuit = currentScrollBlend(at: now) > 0.5
+        let interactiveCapActive = recentKeyboardInput && !smoothPursuit
+        let targetHold = interactiveCapActive
+            ? min(learnedHold, presentationProfile.interactiveMaxJitterHold)
+            : learnedHold
+        let appliedHold: TimeInterval
+        let effectiveLatency: TimeInterval
+        let maxFrameHold: TimeInterval
+        if interactiveCapActive || appliedInteractiveHold != nil {
+            let previousHold = appliedInteractiveHold ?? learnedHold
+            let holdDelta = targetHold - previousHold
+            if holdDelta < 0 {
+                appliedHold = max(previousHold + max(holdDelta, -Self.interactiveRampDownMaxStep), 0)
+            } else {
+                appliedHold = previousHold + min(holdDelta, Self.interactiveRampUpMaxStep)
+            }
+            if !interactiveCapActive && abs(appliedHold - learnedHold) <= 0.0005 {
+                appliedInteractiveHold = nil
+                effectiveLatency = learnedLatency
+                maxFrameHold = presentationProfile.maxFrameHold
+            } else {
+                appliedInteractiveHold = appliedHold
+                effectiveLatency = base + appliedHold
+                maxFrameHold = min(presentationProfile.maxFrameHold, max(appliedHold, presentationProfile.interactiveMaxJitterHold))
+            }
+        } else {
+            appliedHold = learnedHold
+            effectiveLatency = learnedLatency
+            maxFrameHold = presentationProfile.maxFrameHold
+        }
         if appliedHold.isFinite {
             let clampedMicros = min(appliedHold, 60.0) * 1_000_000
             jitterHoldMicroseconds.store(Int(clampedMicros.rounded()), ordering: .relaxed)
         }
-        let scheduledDue = capture + (presentationLatency ?? offset)
+        let scheduledDue = capture + effectiveLatency
         guard scheduledDue.isFinite else { return now }
-        return min(scheduledDue, now + presentationProfile.maxFrameHold)
+        return min(scheduledDue, now + maxFrameHold)
     }
 
     private static func quickselect(_ array: inout [TimeInterval], k: Int) -> TimeInterval {
@@ -650,6 +700,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         hasUnrenderedVideoFrame = false
         consumedThrough = 0
         presentationLatency = nil
+        appliedInteractiveHold = nil
         baselineOffset = nil
         lastPresentationUpdate = 0
         latencySamples.removeAll(keepingCapacity: true)
@@ -659,6 +710,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         jitterSamplesSinceQuantile = 0
         cachedJitterQuantile = 0
         jitterHoldMicroseconds.store(0, ordering: .relaxed)
+        lastKeyboardInputBits.store(0, ordering: .relaxed)
         lastScrollActivityBits.store(0, ordering: .relaxed)
         scrollGlideUntilBits.store(0, ordering: .relaxed)
     }

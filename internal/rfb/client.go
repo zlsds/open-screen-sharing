@@ -126,7 +126,9 @@ type Client struct {
 	scrollRemainderX float64
 	scrollRemainderY float64
 	layout           *DisplayLayout
-	clipboardEcho    uint32
+	clipboardEcho     uint32
+	clipboardGen      atomic.Uint64
+	localClipboardGen atomic.Uint64
 	virtualDisplay   *virtualDisplayRequest
 	heldDisplay      []heldDisplayChange
 	hdr              bool
@@ -134,6 +136,8 @@ type Client struct {
 	gestures         gestureState
 	touch            touchState
 	keyboard         keyboardState
+	clipboardSend    clipboardSendState
+	clipboardRecv    clipboardRecvState
 	keepsAwake       bool
 
 	lastUpdate     atomic.Int64
@@ -143,10 +147,11 @@ type Client struct {
 	heldInput      [][]byte
 	heldMotion     bool
 
-	closeOnce   sync.Once
-	closed      atomic.Bool
-	writerDone  chan struct{}
-	writerError error
+	closeOnce      sync.Once
+	appleCloseOnce sync.Once
+	closed         atomic.Bool
+	writerDone     chan struct{}
+	writerError    error
 }
 
 func Dial(ctx context.Context, options Options, handler Handler) (*Client, error) {
@@ -513,10 +518,16 @@ func (c *Client) CloseWith(last []byte) error {
 		c.mediaLifecycle.Lock()
 		c.closed.Store(true)
 		c.mediaLifecycle.Unlock()
+		clipboardSendDone := c.stopClipboardSender()
+		c.stopClipboardReceiver()
 		c.outbox.Close(net.ErrClosed)
 		<-c.writerDone
 		c.conn.Close()
+		c.recordAppleSessionClose()
 		c.cancel(nil)
+		if clipboardSendDone != nil {
+			<-clipboardSendDone
+		}
 	})
 	return c.writerError
 }
@@ -529,9 +540,21 @@ func (c *Client) Abort() error {
 func (c *Client) abort(err error) {
 	c.closed.Store(true)
 	c.abortScrollMomentum()
+	c.stopClipboardSender()
+	c.stopClipboardReceiver()
 	c.cancel(err)
 	c.outbox.Abort(err)
 	c.conn.Close()
+	c.recordAppleSessionClose()
+}
+
+func (c *Client) recordAppleSessionClose() {
+	if c.info.Dialect != DialectApple {
+		return
+	}
+	c.appleCloseOnce.Do(func() {
+		recordAppleSessionClose(c.options.Address, time.Now())
+	})
 }
 
 func (c *Client) send(message []byte) error {

@@ -310,6 +310,162 @@ func TestResolveDialHostRejectsSurgeFakeIPAndFallsBackToMagicDNS(t *testing.T) {
 	}
 }
 
+func TestResolveDialHostSingleLabelAndSkips(t *testing.T) {
+	origLookup := lookupHost
+	origSuffix := tailnetSuffixLookup
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		lookupHost = origLookup
+		tailnetSuffixLookup = origSuffix
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+	})
+
+	wantReal := netip.MustParseAddr("100.64.0.77")
+	magicServer := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		if q.Type == dnsmessage.TypeA && strings.EqualFold(q.Name.String(), "mac-mini.tailnet.ts.net.") {
+			return []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AResource{A: wantReal.As4()},
+			}}
+		}
+		return nil
+	})
+	quad100DNSAddr = magicServer
+	quad100IPv6DNSAddr = magicServer
+	tailnetSuffixLookup = func(context.Context) string { return "tailnet.ts.net" }
+
+	var lookupCalls atomic.Int32
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		lookupCalls.Add(1)
+		switch host {
+		case "mac-mini":
+			return []string{"198.18.0.22"}, nil
+		case "lan-box":
+			return []string{"192.168.1.50"}, nil
+		case "offline-mac":
+			return nil, context.DeadlineExceeded
+		case "vnc.example.com":
+			return []string{"198.18.0.88"}, nil
+		default:
+			return nil, context.DeadlineExceeded
+		}
+	}
+
+	// IP literals, localhost, and .local MUST skip lookupHost completely.
+	for _, skip := range []string{"192.168.1.10", "100.64.0.1", "::1", "[fd7a:115c:a1e0::1]", "localhost", "LOCALHOST.", "studio.local"} {
+		if got := resolveDialHost(context.Background(), skip); got != skip {
+			t.Fatalf("resolveDialHost(%q) = %q, want unchanged", skip, got)
+		}
+	}
+	if calls := lookupCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 lookupHost calls for skipped hosts, got %d", calls)
+	}
+
+	// Single-label returning FakeIP resolves via tailnet suffix + Quad100.
+	if got := resolveDialHost(context.Background(), "mac-mini"); got != wantReal.String() {
+		t.Fatalf("resolveDialHost(mac-mini) = %q, want %q", got, wantReal.String())
+	}
+	// Single-label returning real LAN IP preserves hostname.
+	if got := resolveDialHost(context.Background(), "lan-box"); got != "lan-box" {
+		t.Fatalf("resolveDialHost(lan-box) = %q, want lan-box", got)
+	}
+	// Single-label failing system DNS and missing from Quad100 falls back safely to hostname.
+	if got := resolveDialHost(context.Background(), "offline-mac"); got != "offline-mac" {
+		t.Fatalf("resolveDialHost(offline-mac) = %q, want offline-mac", got)
+	}
+	// Multi-label non-Tailscale returning FakeIP falls back safely to hostname.
+	if got := resolveDialHost(context.Background(), "vnc.example.com"); got != "vnc.example.com" {
+		t.Fatalf("resolveDialHost(vnc.example.com) = %q, want vnc.example.com", got)
+	}
+}
+
+func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
+	origProbe := probeRFBRoute
+	origGrace := routePriorityGrace
+	t.Cleanup(func() {
+		probeRFBRoute = origProbe
+		routePriorityGrace = origGrace
+	})
+	routePriorityGrace = 180 * time.Millisecond
+
+	t.Run("prefers slower non-tunnel candidate over faster higher-priority tunnel candidate", func(t *testing.T) {
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			switch host {
+			case "tunnel.host":
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+			case "direct.host":
+				select {
+				case <-time.After(60 * time.Millisecond):
+					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: false}
+				case <-ctx.Done():
+					return failedProbe(port, ctx.Err())
+				}
+			default:
+				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\ndirect.host:5900", "")
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+			t.Fatalf("expected successful probe, got %+v", res.Probe)
+		}
+		if res.Index != 1 || res.Probe.viaProxyTunnel {
+			t.Fatalf("expected non-tunnel index 1 to beat tunnel index 0, got index=%d tunnel=%v", res.Index, res.Probe.viaProxyTunnel)
+		}
+	})
+
+	t.Run("returns tunnel candidate immediately when other candidates fail", func(t *testing.T) {
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			if host == "tunnel.host" {
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+			}
+			return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		start := time.Now()
+		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\ndead.host:5900", "")
+		elapsed := time.Since(start)
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected tunnel index 0 fallback, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= routePriorityGrace {
+			t.Fatalf("expected immediate return after non-tunnel failure, took %v (grace=%v)", elapsed, routePriorityGrace)
+		}
+	})
+
+	t.Run("falls back to tunnel candidate after grace window if non-tunnel hangs", func(t *testing.T) {
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			if host == "tunnel.host" {
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, viaProxyTunnel: true}
+			}
+			<-ctx.Done()
+			return failedProbe(port, ctx.Err())
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		start := time.Now()
+		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\nhang.host:5900", "")
+		elapsed := time.Since(start)
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected tunnel index 0 after grace expiry, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed < routePriorityGrace-30*time.Millisecond {
+			t.Fatalf("returned before waiting grace window: elapsed=%v grace=%v", elapsed, routePriorityGrace)
+		}
+	})
+}
+
 func startMockMagicDNS(t *testing.T, handler func(q dnsmessage.Question) []dnsmessage.Resource) string {
 	t.Helper()
 	return startMockMagicDNSWithRCode(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {

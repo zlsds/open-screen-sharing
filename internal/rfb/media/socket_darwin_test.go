@@ -1,6 +1,7 @@
 package media
 
 import (
+	"net"
 	"net/netip"
 	"testing"
 
@@ -56,4 +57,55 @@ func TestDialLegSocketQoSAndBuffersDarwin(t *testing.T) {
 		t.Fatal(err)
 	}
 	inspect("audio", netServiceTypeVO, audioReceiveBuffer, audioRaw.Control)
+}
+
+func TestBindMediaSocketInterfaceDarwin(t *testing.T) {
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatalf("InterfaceByName(lo0): %v", err)
+	}
+
+	conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn4.Close()
+	raw4, err := conn4.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setErr, getErr error
+	var gotIdx int
+	if err := raw4.Control(func(fd uintptr) {
+		setErr = bindMediaSocketInterface(fd, lo.Index, false)
+		if setErr == nil {
+			gotIdx, getErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF)
+		}
+	}); err != nil {
+		t.Fatalf("Control(v4): %v", err)
+	}
+	if setErr != nil || getErr != nil || gotIdx != lo.Index {
+		t.Fatalf("IP_BOUND_IF: setErr=%v getErr=%v got=%d want=%d", setErr, getErr, gotIdx, lo.Index)
+	}
+
+	conn6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer conn6.Close()
+	raw6, err := conn6.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw6.Control(func(fd uintptr) {
+		setErr = bindMediaSocketInterface(fd, lo.Index, true)
+		if setErr == nil {
+			gotIdx, getErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF)
+		}
+	}); err != nil {
+		t.Fatalf("Control(v6): %v", err)
+	}
+	if setErr != nil || getErr != nil || gotIdx != lo.Index {
+		t.Fatalf("IPV6_BOUND_IF: setErr=%v getErr=%v got=%d want=%d", setErr, getErr, gotIdx, lo.Index)
+	}
 }

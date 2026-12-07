@@ -33,6 +33,8 @@ type ServerProbe struct {
 
 	ErrorCode    int32
 	ErrorMessage string
+
+	viaProxyTunnel bool
 }
 
 type ProbeRequest struct {
@@ -70,7 +72,7 @@ func (r *ProbeRequest) probeServer(ctx context.Context, host string, port int32)
 			return &ServerProbe{ErrorCode: code, ErrorMessage: message}
 		}
 	}
-	methods, fingerprint, err := rfb.Probe(ctx, rfb.Options{
+	result, err := rfb.ProbeWithResult(ctx, rfb.Options{
 		Address: net.JoinHostPort(dialHost, strconv.Itoa(int(port))),
 		Logger:  newLogger(),
 	})
@@ -78,6 +80,7 @@ func (r *ProbeRequest) probeServer(ctx context.Context, host string, port int32)
 		code, message := classifyError(err)
 		return &ServerProbe{ErrorCode: code, ErrorMessage: message}
 	}
+	methods := result.Methods
 	offers := func(preferred []rfb.Method) bool {
 		return slices.ContainsFunc(preferred, func(method rfb.Method) bool {
 			return slices.Contains(methods, method)
@@ -86,12 +89,13 @@ func (r *ProbeRequest) probeServer(ctx context.Context, host string, port int32)
 	return &ServerProbe{
 		Protocol:               ProtocolRFB,
 		Port:                   port,
-		Fingerprint:            fingerprint,
+		Fingerprint:            result.Fingerprint,
 		SupportsAccount:        offers(rfb.AccountMethods(host)),
 		SupportsRequestControl: slices.Contains(methods, rfb.Method{Type: rfb.SecurityAskControl}),
 		SupportsRequestObserve: slices.Contains(methods, rfb.Method{Type: rfb.SecurityAskObserve}),
 		SupportsVNCPassword:    offers(rfb.PasswordMethods),
 		SupportsNoPassword:     offers(rfb.NoPasswordMethods),
+		viaProxyTunnel:         result.ViaProxyTunnel,
 	}
 }
 

@@ -21,15 +21,162 @@ import (
 // -[SSUDPSender sendToRemoteAddress:srcAddress:startingUDPPort:audioEncryptionKeyViewerToServer:audioEncryptionKeyServerToViewer:video1EncryptionKeyViewerToServer:video1EncryptionKeyServerToViewer:video2EncryptionKeyViewerToServer:video2EncryptionKeyServerToViewer:sessionID:supports60FPS:sendCursor:avcClientName:]
 // 0x100008f50..0x100008f58, 0x1000092c8..0x1000092d8, 0x100009534..0x100009544,
 // sub_100009aa8 0x100009b2c..0x100009b4c).
+var (
+	fakeIPv4Prefix      = netip.MustParsePrefix("198.18.0.0/15")
+	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	quad100IPv4Addr     = netip.MustParseAddr("100.100.100.100")
+	quad100IPv6Addr     = netip.MustParseAddr("fd7a:115c:a1e0::53")
+)
+
+func isFakeIPv4(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.Is4() && fakeIPv4Prefix.Contains(addr)
+}
+
+type interfaceCandidate struct {
+	index int
+	flags net.Flags
+	addrs []netip.Prefix
+}
+
+func selectDirectInterface(local, remote netip.Addr, ifaces []interfaceCandidate) (netip.Addr, int, bool) {
+	local = local.Unmap()
+	remote = remote.Unmap()
+	if !isFakeIPv4(local) || !remote.IsValid() || isFakeIPv4(remote) {
+		return netip.Addr{}, 0, false
+	}
+
+	remoteTS4 := remote.Is4() && tailscaleIPv4Prefix.Contains(remote)
+	remoteTS6 := remote.Is6() && tailscaleIPv6Prefix.Contains(remote)
+
+	var (
+		bestLANIP    netip.Addr
+		bestLANIndex int
+		bestLANBits  = -1
+
+		bestTSIP    netip.Addr
+		bestTSIndex int
+	)
+
+	for _, iface := range ifaces {
+		if iface.flags&net.FlagUp == 0 || iface.flags&net.FlagLoopback != 0 {
+			continue
+		}
+		for _, prefix := range iface.addrs {
+			addr := prefix.Addr().Unmap()
+			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || isFakeIPv4(addr) {
+				continue
+			}
+			if addr.Is4() != remote.Is4() {
+				continue
+			}
+			normalizedPrefix := netip.PrefixFrom(addr, prefix.Bits())
+			if normalizedPrefix.IsValid() && normalizedPrefix.Contains(remote) {
+				if normalizedPrefix.Bits() > bestLANBits {
+					bestLANIP = addr
+					bestLANIndex = iface.index
+					bestLANBits = normalizedPrefix.Bits()
+				}
+				continue
+			}
+			if !bestTSIP.IsValid() {
+				if remoteTS4 && addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100IPv4Addr {
+					bestTSIP = addr
+					bestTSIndex = iface.index
+				} else if remoteTS6 && addr.Is6() && tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr {
+					bestTSIP = addr
+					bestTSIndex = iface.index
+				}
+			}
+		}
+	}
+
+	if bestLANIP.IsValid() {
+		return bestLANIP, bestLANIndex, true
+	}
+	if bestTSIP.IsValid() {
+		return bestTSIP, bestTSIndex, true
+	}
+	return netip.Addr{}, 0, false
+}
+
+func findDirectInterface(local, remote netip.Addr) (netip.Addr, int, bool) {
+	local = local.Unmap()
+	remote = remote.Unmap()
+	if !isFakeIPv4(local) || !remote.IsValid() || isFakeIPv4(remote) {
+		return netip.Addr{}, 0, false
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return netip.Addr{}, 0, false
+	}
+	candidates := make([]interfaceCandidate, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		prefixes := make([]netip.Prefix, 0, len(addrs))
+		for _, raw := range addrs {
+			ipNet, ok := raw.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			ones, bits := ipNet.Mask.Size()
+			if bits == 0 {
+				continue
+			}
+			if addr.Is4() && bits == 128 && ones >= 96 {
+				ones -= 96
+			}
+			prefix := netip.PrefixFrom(addr, ones)
+			if prefix.IsValid() {
+				prefixes = append(prefixes, prefix)
+			}
+		}
+		candidates = append(candidates, interfaceCandidate{
+			index: iface.Index,
+			flags: iface.Flags,
+			addrs: prefixes,
+		})
+	}
+	return selectDirectInterface(local, remote, candidates)
+}
+
 func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int, audio bool) (*net.UDPConn, error) {
+	local = local.Unmap()
+	remoteAddr := remote.Addr().Unmap()
+	remote = netip.AddrPortFrom(remoteAddr, remote.Port())
+
+	bindAddr := local
+	boundIfIndex := 0
+	if isFakeIPv4(local) && !isFakeIPv4(remoteAddr) {
+		if directIP, ifIndex, ok := findDirectInterface(local, remoteAddr); ok {
+			bindAddr = directIP
+			boundIfIndex = ifIndex
+		}
+	}
+
 	dialer := net.Dialer{
-		LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, remote.Port())),
+		LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindAddr, remote.Port())),
 		Control: func(network string, address string, raw syscall.RawConn) error {
 			var optionErr error
 			err := raw.Control(func(fd uintptr) {
 				optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
 				if optionErr == nil {
 					optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+				}
+				if optionErr == nil && boundIfIndex > 0 {
+					optionErr = bindMediaSocketInterface(fd, boundIfIndex, bindAddr.Is6())
 				}
 				if optionErr == nil {
 					configureMediaSocket(fd, audio)

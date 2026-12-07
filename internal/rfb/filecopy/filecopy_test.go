@@ -126,13 +126,13 @@ func TestUploadPlansAsynchronouslyAndCancelsCleanly(t *testing.T) {
 	}
 }
 
-func TestUpload256KiBZeroCorruptionAndDownloadRoundTrip(t *testing.T) {
-	if chunkSize != 256<<10 {
-		t.Fatalf("expected chunkSize = 256 KiB, got %d", chunkSize)
+func TestUpload64KiBZeroCorruptionAndDownloadRoundTrip(t *testing.T) {
+	if chunkSize != 64<<10 {
+		t.Fatalf("expected chunkSize = 64 KiB, got %d", chunkSize)
 	}
 
-	// 2 full 256 KiB chunks + 190 KiB tail = 702 KiB deterministic pattern.
-	payloadSize := 2*(256<<10) + 190<<10
+	// 10 full 64 KiB chunks + 62 KiB tail = 702 KiB deterministic pattern.
+	payloadSize := 10*(64<<10) + 62<<10
 	payload := make([]byte, payloadSize)
 	for i := range payload {
 		payload[i] = byte((i*31 + i/257 + 7) & 0xff)
@@ -211,7 +211,11 @@ func TestUpload256KiBZeroCorruptionAndDownloadRoundTrip(t *testing.T) {
 	if !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("uploaded payload corrupted: got %d bytes, want %d bytes", len(gotBytes), len(payload))
 	}
-	wantChunks := []int{256 << 10, 256 << 10, 190 << 10}
+	wantChunks := []int{
+		64 << 10, 64 << 10, 64 << 10, 64 << 10, 64 << 10,
+		64 << 10, 64 << 10, 64 << 10, 64 << 10, 64 << 10,
+		62 << 10,
+	}
 	if len(gotChunks) != len(wantChunks) {
 		t.Fatalf("unexpected chunk count: got %v, want %v", gotChunks, wantChunks)
 	}

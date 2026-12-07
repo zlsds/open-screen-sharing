@@ -150,6 +150,7 @@ type remote interface {
 	SendTouches(touches []rdp.Touch) error
 
 	SetClipboard(clipboard *Clipboard) error
+	SetClipboardSync(clipboard *Clipboard) error
 	PasteClipboard(clipboard *Clipboard) error
 	SetSharedClipboard(enabled bool) error
 	RequestClipboard() error
@@ -226,7 +227,15 @@ func (r rfbRemote) SendTouches(touches []rdp.Touch) error {
 }
 
 func (r rfbRemote) SetClipboard(clipboard *Clipboard) error {
-	return r.Client.SetClipboard(clipboard.toRFB())
+	err := r.Client.SetClipboardSync(clipboard.toRFB())
+	if errors.Is(err, rfb.ErrClipboardSuperseded) {
+		return nil
+	}
+	return err
+}
+
+func (r rfbRemote) SetClipboardSync(clipboard *Clipboard) error {
+	return r.Client.SetClipboardSync(clipboard.toRFB())
 }
 
 func (r rfbRemote) PasteClipboard(clipboard *Clipboard) error {
@@ -710,6 +719,18 @@ func (s *Session) SetClipboard(clipboard *Clipboard) error {
 		return err
 	}
 	return client.SetClipboard(clipboard)
+}
+
+// SetClipboardSync sends the clipboard and waits for the wire write to complete
+// before returning (without synthesizing a paste shortcut). Used before a
+// caller-issued Cmd+V so large (>64 KiB) RFB pasteboards cannot be overtaken
+// by the paste shortcut on the wire.
+func (s *Session) SetClipboardSync(clipboard *Clipboard) error {
+	client, err := s.connectedRemote()
+	if err != nil {
+		return err
+	}
+	return client.SetClipboardSync(clipboard)
 }
 
 func (s *Session) SetSharedClipboard(enabled bool) error {

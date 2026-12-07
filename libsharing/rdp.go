@@ -160,6 +160,10 @@ func (r *rdpRemote) SetClipboard(clipboard *Clipboard) error {
 	return r.Client.SetClipboard(text)
 }
 
+func (r *rdpRemote) SetClipboardSync(clipboard *Clipboard) error {
+	return r.SetClipboard(clipboard)
+}
+
 func (r *rdpRemote) PasteClipboard(clipboard *Clipboard) error {
 	text, found := clipboard.text()
 	if !found {

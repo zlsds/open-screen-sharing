@@ -45,6 +45,9 @@ var (
 	quad100IPv6DNSAddr  = net.JoinHostPort(quad100IPv6Address, "53")
 	routePriorityGrace  = 250 * time.Millisecond
 	lookupHost          = net.DefaultResolver.LookupHost
+	tailnetSuffixLookup = discoverTailnetSuffix
+	probeRFBRoute       = (*ProbeRequest).probeServer
+	probeRDPRoute       = (*ProbeRequest).probeRDP
 )
 
 const unixTailscaleProbeScript = `
@@ -138,9 +141,9 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 						return
 					}
 				}
-				probe = r.probeRDP(probeCtx, dialHost, entry.port, false)
+				probe = probeRDPRoute(r, probeCtx, dialHost, entry.port, false)
 			} else {
-				probe = r.probeServer(probeCtx, entry.host, entry.port)
+				probe = probeRFBRoute(r, probeCtx, entry.host, entry.port)
 			}
 			results <- outcome{pos: pos, index: entry.index, probe: probe}
 		}(pos, entry)
@@ -150,8 +153,22 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 	for i := range pending {
 		pending[i] = true
 	}
-	hasPendingHigherPriority := func(pos int) bool {
-		for i := 0; i < pos; i++ {
+	isBetterOutcome := func(a, b outcome) bool {
+		if a.probe.viaProxyTunnel != b.probe.viaProxyTunnel {
+			return !a.probe.viaProxyTunnel
+		}
+		return a.pos < b.pos
+	}
+	hasPendingBetter := func(best outcome) bool {
+		if best.probe.viaProxyTunnel {
+			for _, isPending := range pending {
+				if isPending {
+					return true
+				}
+			}
+			return false
+		}
+		for i := 0; i < best.pos; i++ {
 			if pending[i] {
 				return true
 			}
@@ -178,11 +195,11 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 			pending[result.pos] = false
 			if result.probe.ErrorCode == ErrorNone {
 				if trustedFingerprint == "" || result.probe.Fingerprint == "" || strings.EqualFold(result.probe.Fingerprint, trustedFingerprint) {
-					if best == nil || result.pos < best.pos {
+					if best == nil || isBetterOutcome(result, *best) {
 						copied := result
 						best = &copied
 					}
-					if !hasPendingHigherPriority(best.pos) {
+					if !hasPendingBetter(*best) {
 						return &RouteProbe{Index: int32(best.index), Probe: best.probe}
 					}
 					if graceTimer == nil {
@@ -191,7 +208,7 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 					}
 					continue
 				}
-				if untrustedMatch == nil || result.pos < untrustedMatch.pos {
+				if untrustedMatch == nil || isBetterOutcome(result, *untrustedMatch) {
 					copied := *result.probe
 					copied.ErrorCode = ErrorCertificateChanged
 					untrustedMatch = &outcome{pos: result.pos, index: result.index, probe: &copied}
@@ -199,7 +216,7 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 			} else {
 				failures = append(failures, result)
 			}
-			if best != nil && !hasPendingHigherPriority(best.pos) {
+			if best != nil && !hasPendingBetter(*best) {
 				return &RouteProbe{Index: int32(best.index), Probe: best.probe}
 			}
 		case <-graceC:
@@ -834,6 +851,29 @@ func isTailscaleDomain(host string) bool {
 
 var fakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
 
+func isFakeIPv4Addr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.Is4() && fakeIPv4Prefix.Contains(ip)
+}
+
+func isProxyTunnelConn(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	return isFakeIPv4Addr(conn.LocalAddr()) || isFakeIPv4Addr(conn.RemoteAddr())
+}
+
 func anyFakeIP(addrs []string) bool {
 	for _, raw := range addrs {
 		addr, err := netip.ParseAddr(raw)
@@ -849,16 +889,38 @@ func anyFakeIP(addrs []string) bool {
 }
 
 func resolveDialHost(ctx context.Context, host string) string {
-	if !isTailscaleDomain(host) {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return host
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return host
+	}
+	normalized := normalizeHost(host)
+	if normalized == "" || normalized == "localhost" || strings.HasSuffix(normalized, ".local") {
 		return host
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
-	defer cancel()
-	if addrs, err := lookupHost(lookupCtx, host); err == nil && len(addrs) > 0 && !anyFakeIP(addrs) {
+	addrs, err := lookupHost(lookupCtx, host)
+	cancel()
+	if err == nil && len(addrs) > 0 && !anyFakeIP(addrs) {
 		return host
 	}
-	if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {
-		return addr.String()
+	if isTailscaleDomain(host) {
+		if addr, ok := lookupQuad100A(ctx, normalized); ok {
+			return addr.String()
+		}
+		return host
+	}
+	if !strings.Contains(normalized, ".") {
+		suffixCtx, suffixCancel := context.WithTimeout(ctx, quad100DNSTimeout)
+		suffix := tailnetSuffixLookup(suffixCtx)
+		suffixCancel()
+		if suffix != "" {
+			if addr, ok := lookupQuad100A(ctx, normalized+"."+suffix); ok {
+				return addr.String()
+			}
+		}
 	}
 	return host
 }

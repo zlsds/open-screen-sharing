@@ -22,7 +22,7 @@ const (
 	headerSize      = 14
 	dataHeaderSize  = headerSize + 4
 	protocolVersion = 1
-	chunkSize       = 256 << 10
+	chunkSize       = 64 << 10
 )
 
 const (

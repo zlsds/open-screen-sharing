@@ -155,8 +155,8 @@ func newTestPasteClientFull(t *testing.T, cached *Clipboard) (*Client, <-chan *C
 }
 
 func TestPasteFetchTimeoutReduced(t *testing.T) {
-	if pasteFetchTimeout != 450*time.Millisecond {
-		t.Fatalf("expected pasteFetchTimeout = 450ms, got %v", pasteFetchTimeout)
+	if pasteFetchTimeout != 150*time.Millisecond {
+		t.Fatalf("expected pasteFetchTimeout = 150ms, got %v", pasteFetchTimeout)
 	}
 }
 
@@ -361,5 +361,56 @@ func TestPasteTextSendErrorDoesNotArmRestore(t *testing.T) {
 	client.access.Unlock()
 	if active != nil {
 		t.Fatal("expected c.keyboard.paste to remain nil when sendInput fails")
+	}
+}
+
+func TestPasteTextSkipsSaveAndRestoreAbove256KiB(t *testing.T) {
+	origDelay := pasteRestoreDelay
+	pasteRestoreDelay = 60 * time.Millisecond
+	t.Cleanup(func() { pasteRestoreDelay = origDelay })
+
+	largePayload := bytes.Repeat([]byte("A"), maxRestorePasteboardBytes+4096)
+	largeClipboard := &Clipboard{
+		Items: []ClipboardItem{{
+			Flavors: []ClipboardFlavor{{Type: "public.png", Data: largePayload}},
+		}},
+	}
+	client, sent, requests, _ := newTestPasteClientFull(t, largeClipboard)
+
+	// pasteboardToRestore must immediately return (nil, nil) without calling RequestClipboard.
+	saved, err := client.pasteboardToRestore()
+	if err != nil || saved != nil {
+		t.Fatalf("pasteboardToRestore(large) = (%v, %v), want (nil, nil)", saved, err)
+	}
+	select {
+	case <-requests:
+		t.Fatal("pasteboardToRestore unexpectedly issued RequestClipboard for large cached clipboard")
+	default:
+	}
+
+	// PasteText must send the transient paste and NOT re-upload the >256 KiB clipboard after pasteRestoreDelay.
+	if err := client.PasteText("你好"); err != nil {
+		t.Fatalf("PasteText failed: %v", err)
+	}
+	select {
+	case cb := <-sent:
+		if text, _ := cb.Text(); text != "你好" {
+			t.Fatalf("expected transient paste '你好', got %q", text)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for transient paste")
+	}
+
+	// Even if restorePasteboard is directly called with a >256 KiB saved clipboard, it must skip upload.
+	run := &textPaste{saved: largeClipboard, due: time.Now().Add(-time.Second)}
+	client.access.Lock()
+	client.keyboard.paste = run
+	client.access.Unlock()
+	client.restorePasteboard(run)
+
+	select {
+	case unexpected := <-sent:
+		t.Fatalf("expected large clipboard restore to be skipped, but got %+v", unexpected)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

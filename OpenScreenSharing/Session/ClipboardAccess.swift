@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
@@ -31,7 +32,7 @@ final class ClipboardAccess {
 
     private var explained: Bool { store.value(Bool.self, for: Key.explained) == true }
 
-    static var changeCount: Int {
+    nonisolated static var changeCount: Int {
         #if os(iOS)
         UIPasteboard.general.changeCount
         #else
@@ -39,8 +40,8 @@ final class ClipboardAccess {
         #endif
     }
 
-    func noteOwnWrite() {
-        store.set(Self.changeCount, for: Key.ownChangeCount)
+    func noteOwnWrite(changeCount: Int = ClipboardAccess.changeCount) {
+        store.set(changeCount, for: Key.ownChangeCount)
     }
 
     private static let suppressedSyncChangeCount = LockedState<Int?>(initialState: nil)
@@ -71,35 +72,47 @@ final class ClipboardAccess {
         noteOwnWrite()
     }
 
-    func write(_ content: ClipboardContent) {
+    nonisolated static func writeClipboard(
+        _ content: ClipboardContent,
+        shouldCommit: (() -> Bool)? = nil
+    ) -> Int? {
         #if os(iOS)
-        UIPasteboard.general.setItems(
-            content.map { item in
-                var converted: [String: Any] = [:]
-                for (type, data) in item {
-                    if type == UTType.utf8PlainText.identifier, let text = String(data: data, encoding: .utf8) {
-                        converted[type] = text
-                    } else {
-                        converted[type] = data
-                    }
+        let items = content.map { item -> [String: Any] in
+            var converted: [String: Any] = [:]
+            for (type, data) in item {
+                if type == UTType.utf8PlainText.identifier, let text = String(data: data, encoding: .utf8) {
+                    converted[type] = text
+                } else {
+                    converted[type] = data
                 }
-                if !(converted[UTType.utf8PlainText.identifier] is String), let text = Self.extractPlainText(from: item) {
-                    converted[UTType.utf8PlainText.identifier] = text
-                }
-                return converted
-            }, options: [.localOnly: true])
+            }
+            if !(converted[UTType.utf8PlainText.identifier] is String), let text = Self.extractPlainText(from: item) {
+                converted[UTType.utf8PlainText.identifier] = text
+            }
+            return converted
+        }
+        guard shouldCommit?() ?? true else { return nil }
+        UIPasteboard.general.setItems(items, options: [.localOnly: true])
+        return UIPasteboard.general.changeCount
         #else
+        let items = content.map { item -> NSPasteboardItem in
+            let pasteboardItem = NSPasteboardItem()
+            for (type, data) in item {
+                pasteboardItem.setData(data, forType: NSPasteboard.PasteboardType(type))
+            }
+            return pasteboardItem
+        }
+        guard shouldCommit?() ?? true else { return nil }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects(
-            content.map { item in
-                let pasteboardItem = NSPasteboardItem()
-                for (type, data) in item {
-                    pasteboardItem.setData(data, forType: NSPasteboard.PasteboardType(type))
-                }
-                return pasteboardItem
-            })
+        NSPasteboard.general.writeObjects(items)
+        return NSPasteboard.general.changeCount
         #endif
-        noteOwnWrite()
+    }
+
+    func write(_ content: ClipboardContent) {
+        if let count = Self.writeClipboard(content) {
+            noteOwnWrite(changeCount: count)
+        }
     }
 
     #if os(iOS)
@@ -237,6 +250,94 @@ final class ClipboardAccess {
         #endif
     }
 
+    #if os(iOS)
+    nonisolated enum RawClipboardValue: @unchecked Sendable {
+        case data(Data)
+        case text(String)
+        case url(URL)
+        case image(UIImage)
+    }
+
+    nonisolated struct DirectSnapshot: Sendable {
+        let items: [[String: RawClipboardValue]]
+    }
+
+    func captureDirectSnapshot() -> DirectSnapshot {
+        let pasteboard = UIPasteboard.general
+        guard pasteboard.numberOfItems > 0 else { return DirectSnapshot(items: []) }
+        let rawItems = pasteboard.items
+        let items: [[String: RawClipboardValue]] = rawItems.map { item in
+            let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
+            var captured: [String: RawClipboardValue] = [:]
+            captured.reserveCapacity(item.count)
+            for (type, value) in item {
+                guard !type.hasPrefix("dyn.") else { continue }
+                if type == UTType.tiff.identifier, hasCompressedImage { continue }
+                switch value {
+                case let data as Data: captured[type] = .data(data)
+                case let text as String: captured[type] = .text(text)
+                case let url as URL: captured[type] = .url(url)
+                case let image as UIImage: captured[type] = .image(image)
+                default: break
+                }
+            }
+            return captured
+        }
+        return DirectSnapshot(items: items)
+    }
+
+    nonisolated static func encodeSnapshot(_ snapshot: DirectSnapshot) -> ClipboardContent {
+        snapshot.items.compactMap { item in
+            let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
+            var flavors: [String: Data] = [:]
+            for (type, value) in item {
+                guard !type.hasPrefix("dyn.") else { continue }
+                if type == UTType.tiff.identifier, hasCompressedImage { continue }
+                switch value {
+                case .data(let data): flavors[type] = data
+                case .text(let text): flavors[type] = Data(text.utf8)
+                case .url(let url): flavors[type] = Data(url.absoluteString.utf8)
+                case .image(let image):
+                    if type == UTType.jpeg.identifier {
+                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                            flavors[UTType.jpeg.identifier] = jpeg
+                        }
+                    } else if flavors[UTType.png.identifier] == nil, let png = image.pngData() {
+                        if png.count <= maxFlavorBytes {
+                            flavors[UTType.png.identifier] = png
+                        } else if flavors[UTType.jpeg.identifier] == nil,
+                            let jpeg = image.jpegData(compressionQuality: 0.85), jpeg.count <= maxFlavorBytes
+                        {
+                            flavors[UTType.jpeg.identifier] = jpeg
+                        }
+                    }
+                }
+            }
+            if flavors[UTType.utf8PlainText.identifier] == nil {
+                if case .text(let text) = item[UTType.plainText.identifier] {
+                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+                } else if case .text(let text) = item[UTType.text.identifier] {
+                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+                } else if let text = extractPlainText(from: flavors) {
+                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+                }
+            }
+            return boundedFlavors(flavors)
+        }
+    }
+    #else
+    nonisolated struct DirectSnapshot: Sendable {}
+
+    func captureDirectSnapshot() -> DirectSnapshot {
+        DirectSnapshot()
+    }
+
+    nonisolated static func encodeSnapshot(_ snapshot: DirectSnapshot) -> ClipboardContent {
+        readClipboard().content
+    }
+    #endif
+
+    nonisolated static let maxAutoSyncNonTextBytes = 1_048_576
     private nonisolated static let maxNonTextFlavorBytesWhenTextPresent = 2 * 1024 * 1024
     private nonisolated static let maxFlavorBytes = 10 * 1024 * 1024
     private nonisolated static let maxItemBytes = 16 * 1024 * 1024
@@ -250,6 +351,72 @@ final class ClipboardAccess {
         UTType.html.identifier,
         UTType.rtf.identifier,
     ]
+    private nonisolated static let redundantPlainTextFlavorIdentifiers: Set<String> = [
+        UTType.plainText.identifier,
+        UTType.text.identifier,
+        UTType.utf16PlainText.identifier,
+        UTType.utf16ExternalPlainText.identifier,
+        "NSStringPboardType",
+    ]
+    private nonisolated static let ignoredWrapperFlavorIdentifiers: Set<String> = [
+        "com.apple.uikit.image",
+    ]
+
+    nonisolated static func nonTextFlavorBytes(in content: ClipboardContent) -> Int {
+        var bytes = 0
+        for item in content {
+            for (type, data) in item where !textFlavorIdentifiers.contains(type) {
+                bytes += data.count
+            }
+        }
+        return bytes
+    }
+
+    nonisolated static func normalizedFingerprint(_ content: ClipboardContent) -> Data {
+        var hasher = SHA256()
+        var normalizedItems: [[String: Data]] = []
+        normalizedItems.reserveCapacity(content.count)
+        for item in content {
+            let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
+            var flavors: [String: Data] = [:]
+            flavors.reserveCapacity(item.count)
+            for (type, data) in item {
+                guard !type.hasPrefix("dyn."), !ignoredWrapperFlavorIdentifiers.contains(type) else { continue }
+                if type == UTType.tiff.identifier, hasCompressedImage { continue }
+                flavors[type] = data
+            }
+            if flavors[UTType.utf8PlainText.identifier] == nil, let text = extractPlainText(from: flavors) {
+                flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
+            }
+            if flavors[UTType.utf8PlainText.identifier] != nil {
+                for redundant in redundantPlainTextFlavorIdentifiers {
+                    flavors.removeValue(forKey: redundant)
+                }
+            }
+            if let bounded = boundedFlavors(flavors) {
+                normalizedItems.append(bounded)
+            }
+        }
+        func feedInt(_ value: Int) {
+            var v = UInt64(value).bigEndian
+            withUnsafeBytes(of: &v) { hasher.update(bufferPointer: $0) }
+        }
+        feedInt(normalizedItems.count)
+        for item in normalizedItems {
+            let sortedKeys = item.keys.sorted()
+            feedInt(sortedKeys.count)
+            for key in sortedKeys {
+                let keyBytes = Data(key.utf8)
+                feedInt(keyBytes.count)
+                hasher.update(data: keyBytes)
+                if let data = item[key] {
+                    feedInt(data.count)
+                    hasher.update(data: data)
+                }
+            }
+        }
+        return Data(hasher.finalize())
+    }
 
     private nonisolated static func decodeUTF16(_ data: Data, requireBOM: Bool = false) -> String? {
         guard !data.isEmpty else { return nil }

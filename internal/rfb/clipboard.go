@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"io"
+	"net"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/sagernet/sing/common"
@@ -21,7 +24,13 @@ const (
 	// uncompressed size is above 100 MiB (ScreensharingAgent 756.36.5.2, macOS 27.0.1 26A434,
 	// UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3, sub_100019b98 0x100019c74..0x100019c8c).
 	maximumPasteboard = 100 << 20
+	// Messages above 64 KiB are routed off the interactive priority queue and
+	// off the Client.Run read loop so multi-MB clipboards cannot HoL-block input.
+	largeClipboardThreshold = 64 << 10
+	maxQueuedAsyncClipboards = 4
 )
+
+var ErrClipboardSuperseded = errors.New("rfb: clipboard superseded")
 
 type Clipboard struct {
 	Items   []ClipboardItem
@@ -256,16 +265,44 @@ func inflatePasteboard(compressed []byte, size uint32) ([]byte, error) {
 }
 
 type pasteboardCompressor struct {
-	archive []byte
-	output  bytes.Buffer
-	writer  *zlib.Writer
+	archive      []byte
+	output       bytes.Buffer
+	writer       *zlib.Writer
+	storedWriter *zlib.Writer
 }
 
 var pasteboardCompressors = sync.Pool{New: func() any {
 	compressor := new(pasteboardCompressor)
 	compressor.writer, _ = zlib.NewWriterLevel(&compressor.output, zlib.BestSpeed)
+	compressor.storedWriter, _ = zlib.NewWriterLevel(&compressor.output, zlib.NoCompression)
 	return compressor
 }}
+
+func isPrecompressedFlavor(flavorType string) bool {
+	switch flavorType {
+	case "public.png", "public.jpeg", "public.heic", "com.compuserve.gif", "org.webmproject.webp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPrecompressedClipboard(clipboard *Clipboard) bool {
+	if clipboard == nil {
+		return false
+	}
+	var totalData, precompressedData uint64
+	for _, item := range clipboard.Items {
+		for _, flavor := range item.Flavors {
+			n := uint64(len(flavor.Data))
+			totalData += n
+			if isPrecompressedFlavor(flavor.Type) {
+				precompressedData += n
+			}
+		}
+	}
+	return totalData > 0 && precompressedData*2 > totalData
+}
 
 func appendCompressedPasteboard(message []byte, clipboard *Clipboard, archiveSize, limit int) ([]byte, int, error) {
 	compressor := pasteboardCompressors.Get().(*pasteboardCompressor)
@@ -281,8 +318,12 @@ func appendCompressedPasteboard(message []byte, clipboard *Clipboard, archiveSiz
 	compressor.archive = buildPasteboardArchive(compressor.archive, clipboard, archiveSize)
 	output := &compressor.output
 	output.Reset()
-	compressor.writer.Reset(output)
-	writer := compressor.writer
+	initialWriter := compressor.writer
+	if isPrecompressedClipboard(clipboard) {
+		initialWriter = compressor.storedWriter
+	}
+	initialWriter.Reset(output)
+	writer := initialWriter
 	for {
 		if _, err := writer.Write(compressor.archive); err != nil {
 			return nil, 0, err
@@ -294,7 +335,7 @@ func appendCompressedPasteboard(message []byte, clipboard *Clipboard, archiveSiz
 		if output.Len() <= limit {
 			return append(message, output.Bytes()...), output.Len(), nil
 		}
-		if writer != compressor.writer {
+		if writer != initialWriter {
 			return nil, output.Len(), nil
 		}
 		// Keep payloads that fit the wire limit with stronger compression usable.
@@ -322,6 +363,337 @@ func pasteboardMessage(clipboard *Clipboard, echo uint32) ([]byte, error) {
 	return message, nil
 }
 
+type clipboardSendTask struct {
+	message    []byte
+	restore    *Clipboard
+	restoreGen uint64
+	localGen   uint64
+	apple      bool
+	done       chan error
+}
+
+func finishClipboardSendTask(task *clipboardSendTask, err error) {
+	if task != nil && task.done != nil {
+		task.done <- err
+	}
+}
+
+type clipboardSendState struct {
+	mu      sync.Mutex
+	pending *clipboardSendTask
+	running bool
+	closed  bool
+	wake    chan struct{}
+	done    chan struct{}
+}
+
+func (c *Client) enqueueBulkClipboard(task clipboardSendTask) {
+	c.clipboardSend.mu.Lock()
+	if c.clipboardSend.closed || c.closed.Load() || c.outbox == nil {
+		c.clipboardSend.mu.Unlock()
+		finishClipboardSendTask(&task, net.ErrClosed)
+		return
+	}
+	prev := c.clipboardSend.pending
+	c.clipboardSend.pending = &task
+	if !c.clipboardSend.running {
+		c.clipboardSend.running = true
+		if c.clipboardSend.wake == nil {
+			c.clipboardSend.wake = make(chan struct{}, 1)
+		}
+		c.clipboardSend.done = make(chan struct{})
+		go c.runClipboardSender(c.clipboardSend.done)
+	}
+	wake := c.clipboardSend.wake
+	c.clipboardSend.mu.Unlock()
+	finishClipboardSendTask(prev, ErrClipboardSuperseded)
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) cancelPendingBulkClipboard() {
+	c.clipboardSend.mu.Lock()
+	prev := c.clipboardSend.pending
+	c.clipboardSend.pending = nil
+	c.clipboardSend.mu.Unlock()
+	finishClipboardSendTask(prev, ErrClipboardSuperseded)
+}
+
+func (c *Client) stopClipboardSender() chan struct{} {
+	c.clipboardSend.mu.Lock()
+	c.clipboardSend.closed = true
+	prev := c.clipboardSend.pending
+	c.clipboardSend.pending = nil
+	wake := c.clipboardSend.wake
+	var done chan struct{}
+	if c.clipboardSend.running {
+		done = c.clipboardSend.done
+	}
+	c.clipboardSend.mu.Unlock()
+	finishClipboardSendTask(prev, net.ErrClosed)
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	return done
+}
+
+func (c *Client) runClipboardSender(done chan struct{}) {
+	defer close(done)
+	var ctxDone <-chan struct{}
+	if c.ctx != nil {
+		ctxDone = c.ctx.Done()
+	}
+	for {
+		c.clipboardSend.mu.Lock()
+		for c.clipboardSend.pending == nil && !c.clipboardSend.closed {
+			wake := c.clipboardSend.wake
+			c.clipboardSend.mu.Unlock()
+			select {
+			case <-wake:
+			case <-ctxDone:
+				c.clipboardSend.mu.Lock()
+				prev := c.clipboardSend.pending
+				c.clipboardSend.pending = nil
+				c.clipboardSend.running = false
+				c.clipboardSend.mu.Unlock()
+				finishClipboardSendTask(prev, net.ErrClosed)
+				return
+			}
+			c.clipboardSend.mu.Lock()
+		}
+		if c.clipboardSend.closed {
+			prev := c.clipboardSend.pending
+			c.clipboardSend.pending = nil
+			c.clipboardSend.running = false
+			c.clipboardSend.mu.Unlock()
+			finishClipboardSendTask(prev, net.ErrClosed)
+			return
+		}
+		task := *c.clipboardSend.pending
+		c.clipboardSend.pending = nil
+		c.clipboardSend.mu.Unlock()
+
+		c.executeBulkClipboardTask(task)
+	}
+}
+
+func (c *Client) executeBulkClipboardTask(task clipboardSendTask) {
+	var resultErr error
+	defer func() {
+		finishClipboardSendTask(&task, resultErr)
+	}()
+	message := task.message
+	var shouldSend func() bool
+	var dropped atomic.Bool
+	shared := task.apple && c.isSharedClipboard()
+	if task.restore != nil {
+		if c.clipboardGen.Load() != task.restoreGen || c.closed.Load() {
+			return
+		}
+		var err error
+		message, err = pasteboardMessage(task.restore, 0)
+		if err != nil {
+			c.logger.Warn("restore pasteboard", "error", err)
+			resultErr = err
+			return
+		}
+		if c.clipboardGen.Load() != task.restoreGen || c.closed.Load() {
+			return
+		}
+		gen := task.restoreGen
+		shouldSend = func() bool {
+			if c.clipboardGen.Load() != gen {
+				dropped.Store(true)
+				return false
+			}
+			if shared {
+				c.recordOwnPasteboardEcho()
+			}
+			return true
+		}
+	} else if task.localGen != 0 {
+		if c.closed.Load() {
+			resultErr = net.ErrClosed
+			return
+		}
+		if c.localClipboardGen.Load() != task.localGen {
+			resultErr = ErrClipboardSuperseded
+			return
+		}
+		localGen := task.localGen
+		shouldSend = func() bool {
+			if c.localClipboardGen.Load() != localGen {
+				dropped.Store(true)
+				return false
+			}
+			if shared {
+				c.recordOwnPasteboardEcho()
+			}
+			return true
+		}
+	} else if shared {
+		c.recordOwnPasteboardEcho()
+	}
+	err := c.outbox.PushWaitIf(message, shouldSend)
+	if err == nil && dropped.Load() && task.localGen != 0 {
+		err = ErrClipboardSuperseded
+	}
+	resultErr = err
+	if err != nil && !errors.Is(err, ErrClipboardSuperseded) && !c.closed.Load() {
+		if task.restore != nil {
+			c.logger.Warn("restore pasteboard", "error", err)
+		} else {
+			c.logger.Warn("set pasteboard", "error", err)
+		}
+	}
+}
+
+type clipboardRecvTask struct {
+	compressed   []byte
+	uncompressed uint32
+	promise      bool
+	seq          uint64
+}
+
+type clipboardRecvState struct {
+	mu      sync.Mutex
+	queue   []clipboardRecvTask
+	running bool
+	busy    bool
+	closed  bool
+	wake    chan struct{}
+	done    chan struct{}
+}
+
+func (c *Client) hasAsyncPasteboardWork() bool {
+	c.clipboardRecv.mu.Lock()
+	busy := c.clipboardRecv.busy || len(c.clipboardRecv.queue) > 0
+	c.clipboardRecv.mu.Unlock()
+	return busy
+}
+
+func (c *Client) enqueueAsyncPasteboard(task clipboardRecvTask) {
+	c.clipboardRecv.mu.Lock()
+	if c.clipboardRecv.closed || c.closed.Load() {
+		c.clipboardRecv.mu.Unlock()
+		return
+	}
+	if len(c.clipboardRecv.queue) >= maxQueuedAsyncClipboards {
+		c.clipboardRecv.queue = c.clipboardRecv.queue[1:]
+	}
+	c.clipboardRecv.queue = append(c.clipboardRecv.queue, task)
+	if !c.clipboardRecv.running {
+		c.clipboardRecv.running = true
+		if c.clipboardRecv.wake == nil {
+			c.clipboardRecv.wake = make(chan struct{}, 1)
+		}
+		c.clipboardRecv.done = make(chan struct{})
+		go c.runClipboardReceiver(c.clipboardRecv.done)
+	}
+	wake := c.clipboardRecv.wake
+	c.clipboardRecv.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) stopClipboardReceiver() {
+	c.clipboardRecv.mu.Lock()
+	c.clipboardRecv.closed = true
+	c.clipboardRecv.queue = nil
+	wake := c.clipboardRecv.wake
+	c.clipboardRecv.mu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *Client) runClipboardReceiver(done chan struct{}) {
+	defer close(done)
+	var ctxDone <-chan struct{}
+	if c.ctx != nil {
+		ctxDone = c.ctx.Done()
+	}
+	for {
+		c.clipboardRecv.mu.Lock()
+		for len(c.clipboardRecv.queue) == 0 && !c.clipboardRecv.closed {
+			wake := c.clipboardRecv.wake
+			c.clipboardRecv.mu.Unlock()
+			select {
+			case <-wake:
+			case <-ctxDone:
+				c.clipboardRecv.mu.Lock()
+				c.clipboardRecv.queue = nil
+				c.clipboardRecv.busy = false
+				c.clipboardRecv.running = false
+				c.clipboardRecv.mu.Unlock()
+				return
+			}
+			c.clipboardRecv.mu.Lock()
+		}
+		if c.clipboardRecv.closed {
+			c.clipboardRecv.queue = nil
+			c.clipboardRecv.busy = false
+			c.clipboardRecv.running = false
+			c.clipboardRecv.mu.Unlock()
+			return
+		}
+		task := c.clipboardRecv.queue[0]
+		c.clipboardRecv.queue = c.clipboardRecv.queue[1:]
+		c.clipboardRecv.busy = true
+		c.clipboardRecv.mu.Unlock()
+
+		c.processAsyncPasteboard(task)
+
+		c.clipboardRecv.mu.Lock()
+		c.clipboardRecv.busy = false
+		c.clipboardRecv.mu.Unlock()
+	}
+}
+
+func (c *Client) processAsyncPasteboard(task clipboardRecvTask) {
+	if c.closed.Load() {
+		return
+	}
+	archive, err := inflatePasteboard(task.compressed, task.uncompressed)
+	if c.closed.Load() {
+		return
+	}
+	if err != nil {
+		c.logger.Warn("inflate pasteboard", "error", err)
+		c.pasteboardReceivedWithSeq(nil, false, task.seq)
+		if !c.closed.Load() {
+			c.handler.ClipboardFailed(ClipboardUnreadable, E.Cause(err, "inflate pasteboard"))
+		}
+		return
+	}
+	clipboard, err := parsePasteboardArchive(archive)
+	if c.closed.Load() {
+		return
+	}
+	if err != nil {
+		c.logger.Warn("unreadable pasteboard", "error", err)
+		c.pasteboardReceivedWithSeq(nil, false, task.seq)
+		if !c.closed.Load() {
+			c.handler.ClipboardFailed(ClipboardUnreadable, err)
+		}
+		return
+	}
+	clipboard.Promise = task.promise
+	if !c.pasteboardReceivedWithSeq(clipboard, false, task.seq) && !c.closed.Load() {
+		c.handler.ClipboardReceived(clipboard)
+	}
+}
+
 func (c *Client) receivePasteboard() error {
 	header, err := c.stream.bytes(15)
 	if err != nil {
@@ -337,6 +709,20 @@ func (c *Client) receivePasteboard() error {
 	if err != nil {
 		return err
 	}
+	c.access.Lock()
+	c.keyboard.nextPasteboardSeq++
+	seq := c.keyboard.nextPasteboardSeq
+	hasWaiters := len(c.keyboard.pasteboardWaiters) > 0
+	c.access.Unlock()
+	if !hasWaiters && (compressedSize > largeClipboardThreshold || c.hasAsyncPasteboardWork()) {
+		c.enqueueAsyncPasteboard(clipboardRecvTask{
+			compressed:   compressed,
+			uncompressed: uncompressed,
+			promise:      promise,
+			seq:          seq,
+		})
+		return c.afterUpdate()
+	}
 	archive, err := inflatePasteboard(compressed, uncompressed)
 	if err != nil {
 		return E.Cause(err, "inflate pasteboard")
@@ -344,12 +730,12 @@ func (c *Client) receivePasteboard() error {
 	clipboard, err := parsePasteboardArchive(archive)
 	if err != nil {
 		c.logger.Warn("unreadable pasteboard", "error", err)
-		c.pasteboardReceived(nil)
+		c.pasteboardReceivedWithSeq(nil, true, seq)
 		c.handler.ClipboardFailed(ClipboardUnreadable, err)
 		return c.afterUpdate()
 	}
 	clipboard.Promise = promise
-	if !c.pasteboardReceived(clipboard) {
+	if !c.pasteboardReceivedWithSeq(clipboard, true, seq) {
 		c.handler.ClipboardReceived(clipboard)
 	}
 	return c.afterUpdate()
@@ -387,6 +773,18 @@ func (c *Client) SetSharedClipboard(enabled bool) error {
 }
 
 func (c *Client) SetClipboard(clipboard *Clipboard) error {
+	return c.setClipboard(clipboard, false)
+}
+
+// SetClipboardSync sends the clipboard and, when the payload is routed through
+// the bulk queue (>64 KiB), waits until outbox.Writer has finished writing it
+// to the wire (and for <=64 KiB payloads, waits until it has been pushed to the
+// priority queue ahead of any subsequent key events).
+func (c *Client) SetClipboardSync(clipboard *Clipboard) error {
+	return c.setClipboard(clipboard, true)
+}
+
+func (c *Client) setClipboard(clipboard *Clipboard, syncSend bool) error {
 	if c.info.Dialect != DialectApple {
 		text, found := clipboard.Text()
 		if !found {
@@ -396,26 +794,59 @@ func (c *Client) SetClipboard(clipboard *Clipboard) error {
 		if err != nil {
 			return err
 		}
-		return c.send(clientCutTextMessage(encoded))
+		message := clientCutTextMessage(encoded)
+		c.clipboardGen.Add(1)
+		localGen := c.localClipboardGen.Add(1)
+		if len(message) > largeClipboardThreshold {
+			var done chan error
+			if syncSend {
+				done = make(chan error, 1)
+			}
+			c.enqueueBulkClipboard(clipboardSendTask{message: message, localGen: localGen, done: done})
+			if syncSend {
+				return <-done
+			}
+			return nil
+		}
+		c.cancelPendingBulkClipboard()
+		return c.send(message)
 	}
 	message, err := pasteboardMessage(clipboard, 0)
 	if err != nil {
 		return err
 	}
+	large := len(message) > largeClipboardThreshold
+	var done chan error
+	if syncSend {
+		done = make(chan error, 1)
+	}
 	c.enqueueKeyboard(func() {
 		c.access.Lock()
+		c.clipboardGen.Add(1)
+		localGen := c.localClipboardGen.Add(1)
 		restorable := restorableClipboard(clipboard)
 		if c.keyboard.paste != nil {
 			c.keyboard.paste.saved = restorable
 		}
 		c.keyboard.pasteboard = restorable
 		c.access.Unlock()
+		if large {
+			c.enqueueBulkClipboard(clipboardSendTask{message: message, localGen: localGen, apple: true, done: done})
+			return
+		}
+		c.cancelPendingBulkClipboard()
 		c.expectOwnPasteboardEcho()
 		sendErr := c.send(message)
 		if sendErr != nil {
 			c.logger.Warn("set pasteboard", "error", sendErr)
 		}
+		if done != nil {
+			done <- sendErr
+		}
 	})
+	if syncSend {
+		return <-done
+	}
 	return nil
 }
 

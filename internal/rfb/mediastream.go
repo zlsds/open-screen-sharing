@@ -167,7 +167,7 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 				return false
 			}
 			c.logger.Warn("media stream is silent after the answer, reconfiguring the virtual display")
-			return c.reconfigureVirtualDisplayLocked() == nil
+			return c.reconfigureVirtualDisplayForceLocked(true) == nil
 		},
 		RoundTrip: func() (time.Duration, bool) {
 			if _, ok := c.conn.(*net.TCPConn); !ok {

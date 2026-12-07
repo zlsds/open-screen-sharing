@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -375,5 +376,102 @@ func TestOutboxBulkHeadCompactionAndAbort(t *testing.T) {
 	}
 	if okCount != 2 || errCount != 2 || len(got) != 2 {
 		t.Fatalf("ok=%d err=%d got=%v, want 2/2", okCount, errCount, got)
+	}
+}
+
+func TestOutboxPushWaitIfSkipsStaleBulkItem(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	box := New()
+	finished := make(chan error, 1)
+	go func() { finished <- NewWriter(client).Run(context.Background(), box) }()
+	defer func() {
+		box.Close(nil)
+		_ = server.Close()
+		<-finished
+	}()
+
+	// Block the writer inside conn.Write on the unbuffered pipe.
+	if err := box.Push([]byte{0xAA}, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		box.access.Lock()
+		empty := len(box.priority) == 0
+		box.access.Unlock()
+		if empty {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not pick up gate message")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var gen atomic.Uint64
+	gen.Store(1)
+
+	staleDone := make(chan error, 1)
+	go func() {
+		staleDone <- box.PushWaitIf([]byte{0xB1}, func() bool {
+			return gen.Load() == 1
+		})
+	}()
+	for {
+		box.access.Lock()
+		n := box.bulkLen()
+		box.access.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stale bulk item did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Supersede gen and push a newer priority item + a valid bulk item.
+	gen.Store(2)
+	if err := box.Push([]byte{0xC1}, false); err != nil {
+		t.Fatal(err)
+	}
+	freshDone := make(chan error, 1)
+	go func() {
+		freshDone <- box.PushWaitIf([]byte{0xB2}, func() bool {
+			return gen.Load() == 2
+		})
+	}()
+	for {
+		box.access.Lock()
+		n := box.bulkLen()
+		box.access.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fresh bulk item did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Unblock by reading: gate (0xAA), priority (0xC1), then fresh bulk (0xB2). Stale 0xB1 MUST be skipped.
+	got := make([]byte, 3)
+	if _, err := io.ReadFull(server, got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0xAA, 0xC1, 0xB2}; !bytes.Equal(got, want) {
+		t.Fatalf("wire bytes = %x, want %x (stale 0xB1 must be skipped)", got, want)
+	}
+	if err := <-staleDone; err != nil {
+		t.Fatalf("stale PushWaitIf err = %v, want nil", err)
+	}
+	if err := <-freshDone; err != nil {
+		t.Fatalf("fresh PushWaitIf err = %v, want nil", err)
 	}
 }

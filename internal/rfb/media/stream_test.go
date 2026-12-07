@@ -932,37 +932,18 @@ func TestReportScheduleRapidStartupPunch(t *testing.T) {
 		}
 	})
 
-	t.Run("feedback sends 3 rapid SRTCP RRs while unheard and stops when heard", func(t *testing.T) {
-		runCase := func(heard bool) int {
-			server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer server.Close()
-			conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
+	t.Run("feedback waits for Answer before rapid SRTCP RRs and resets on restart Answer", func(t *testing.T) {
+		minimalAnswer := func() []byte {
+			payload := make([]byte, 20)
+			binary.BigEndian.PutUint16(payload[0:], 18) // body length
+			binary.BigEndian.PutUint16(payload[2:], 2)  // kind = Answer
+			return payload
+		}
 
-			key := make([]byte, masterKeyLength)
-			key[0] = 11
-			receiver := newSRTCPReceiver(key)
-
-			s := NewStream(StreamConfig{Sink: streamTestSink{stopped: make(chan error, 1)}})
-			s.video = &leg{
-				conn:      conn,
-				localSSRC: 0x12345678,
-				sender:    newSRTCPSender(key),
-				sources:   make(map[uint32]*receptionStats),
-			}
-			s.video.heard.Store(heard)
-			s.wg.Add(1)
-			go s.feedback()
-			defer s.Close()
-
+		readRRs := func(t *testing.T, server *net.UDPConn, receiver *srtcpReceiver, window time.Duration) int {
+			t.Helper()
 			buf := make([]byte, 2048)
-			deadline := time.Now().Add(450 * time.Millisecond)
+			deadline := time.Now().Add(window)
 			count := 0
 			for {
 				if err := server.SetReadDeadline(deadline); err != nil {
@@ -987,11 +968,70 @@ func TestReportScheduleRapidStartupPunch(t *testing.T) {
 			return count
 		}
 
-		if got := runCase(false); got != 3 {
-			t.Fatalf("unheard rapid startup RR count in 450ms = %d, want 3", got)
+		newFeedbackHarness := func(t *testing.T, heard bool) (*Stream, *net.UDPConn, *srtcpReceiver) {
+			t.Helper()
+			server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = server.Close() })
+			conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			key := make([]byte, masterKeyLength)
+			key[0] = 11
+			receiver := newSRTCPReceiver(key)
+
+			s := NewStream(StreamConfig{Sink: streamTestSink{stopped: make(chan error, 1)}})
+			s.video = &leg{
+				conn:      conn,
+				localSSRC: 0x12345678,
+				sender:    newSRTCPSender(key),
+				sources:   make(map[uint32]*receptionStats),
+			}
+			s.video.heard.Store(heard)
+			s.wg.Add(1)
+			go s.feedback()
+			t.Cleanup(func() { _ = s.Close() })
+			return s, server, receiver
 		}
-		if got := runCase(true); got != 1 {
-			t.Fatalf("heard startup RR count in 450ms = %d, want 1", got)
+
+		// Before Answer arrives, unheard stream must NOT fire rapid startupReportDelays (only 1 initial RR).
+		s, server, receiver := newFeedbackHarness(t, false)
+		if got := readRRs(t, server, receiver, 400*time.Millisecond); got != 1 {
+			t.Fatalf("pre-Answer unheard RR count in 400ms = %d, want 1 (no rapid punches before Answer)", got)
+		}
+
+		// Receiving initial Answer immediately wakes feedback() and fires 3 rapid RRs (0ms, +100ms, +250ms).
+		if err := s.HandleRectangle(minimalAnswer()); err != nil {
+			t.Fatalf("HandleRectangle(Answer #1) failed: %v", err)
+		}
+		if got := readRRs(t, server, receiver, 450*time.Millisecond); got != 3 {
+			t.Fatalf("post-Answer unheard rapid RR count in 450ms = %d, want 3", got)
+		}
+
+		// Receiving a second Answer (after a silence restart) re-arms and fires the 3 rapid RRs again.
+		if err := s.HandleRectangle(minimalAnswer()); err != nil {
+			t.Fatalf("HandleRectangle(Answer #2) failed: %v", err)
+		}
+		if got := readRRs(t, server, receiver, 450*time.Millisecond); got != 3 {
+			t.Fatalf("restart Answer unheard rapid RR count in 450ms = %d, want 3", got)
+		}
+
+		// Once video is heard right after Answer, rapid punches are suppressed (only 1 immediate RR).
+		sHeard, serverHeard, receiverHeard := newFeedbackHarness(t, true)
+		if got := readRRs(t, serverHeard, receiverHeard, 80*time.Millisecond); got != 1 {
+			t.Fatalf("initial RR count = %d, want 1", got)
+		}
+		if err := sHeard.HandleRectangle(minimalAnswer()); err != nil {
+			t.Fatalf("HandleRectangle(heard Answer) failed: %v", err)
+		}
+		sHeard.video.heard.Store(true)
+		if got := readRRs(t, serverHeard, receiverHeard, 450*time.Millisecond); got != 1 {
+			t.Fatalf("post-Answer heard RR count in 450ms = %d, want 1", got)
 		}
 	})
 }

@@ -27,6 +27,7 @@ type Outbox struct {
 	priorityStreak int
 	bulk           [][]byte
 	bulkWaiters    []chan error
+	bulkPredicates []func() bool
 	bulkHead       int
 	wake           chan struct{}
 	closed         bool
@@ -41,10 +42,25 @@ func (o *Outbox) bulkLen() int {
 	return len(o.bulk) - o.bulkHead
 }
 
+func (o *Outbox) BulkLen() int {
+	o.access.Lock()
+	n := o.bulkLen()
+	o.access.Unlock()
+	return n
+}
+
 // PushWait enqueues a bulk/synchronous message (used by file transfers) and waits
 // until it has been written to the wire. Interactive Push messages take priority
 // over queued PushWait messages so bulk uploads cannot head-of-line block input.
 func (o *Outbox) PushWait(message []byte) error {
+	return o.PushWaitIf(message, nil)
+}
+
+// PushWaitIf is like PushWait, except shouldSend (if non-nil) is evaluated under
+// the outbox lock right before the message is taken for writing. If shouldSend
+// returns false, the message is silently dropped without writing and PushWaitIf
+// returns nil.
+func (o *Outbox) PushWaitIf(message []byte, shouldSend func() bool) error {
 	written := waiterPool.Get().(chan error)
 	o.access.Lock()
 	if o.closed {
@@ -64,10 +80,14 @@ func (o *Outbox) PushWait(message []byte) error {
 		copy(o.bulkWaiters, o.bulkWaiters[o.bulkHead:])
 		clear(o.bulkWaiters[remaining:])
 		o.bulkWaiters = o.bulkWaiters[:remaining]
+		copy(o.bulkPredicates, o.bulkPredicates[o.bulkHead:])
+		clear(o.bulkPredicates[remaining:])
+		o.bulkPredicates = o.bulkPredicates[:remaining]
 		o.bulkHead = 0
 	}
 	o.bulk = append(o.bulk, message)
 	o.bulkWaiters = append(o.bulkWaiters, written)
+	o.bulkPredicates = append(o.bulkPredicates, shouldSend)
 	o.access.Unlock()
 	if wake {
 		o.signal()
@@ -115,7 +135,7 @@ func (o *Outbox) Abort(err error) {
 	o.access.Lock()
 	o.closed, o.err = true, err
 	waiters := o.bulkWaiters[o.bulkHead:]
-	o.priority, o.bulk, o.bulkWaiters = nil, nil, nil
+	o.priority, o.bulk, o.bulkWaiters, o.bulkPredicates = nil, nil, nil, nil
 	o.bulkHead = 0
 	o.pendingMotion = false
 	o.priorityStreak = 0
@@ -148,26 +168,35 @@ func (o *Outbox) take(spareMessages [][]byte, spareWaiters []chan error) ([][]by
 		return messages, spareWaiters[:0], o.closed, o.bulkLen() > 0
 	}
 	o.priorityStreak = 0
-	if o.bulkLen() > 0 {
-		messages := append(spareMessages[:0], o.bulk[o.bulkHead])
-		waiters := append(spareWaiters[:0], o.bulkWaiters[o.bulkHead])
+	for o.bulkLen() > 0 {
+		msg := o.bulk[o.bulkHead]
+		waiter := o.bulkWaiters[o.bulkHead]
+		predicate := o.bulkPredicates[o.bulkHead]
 		o.bulk[o.bulkHead] = nil
 		o.bulkWaiters[o.bulkHead] = nil
+		o.bulkPredicates[o.bulkHead] = nil
 		o.bulkHead++
 		if o.bulkHead == len(o.bulk) {
 			o.bulkHead = 0
 			if cap(o.bulk) > maxRetainedMessages {
 				o.bulk = nil
 				o.bulkWaiters = nil
+				o.bulkPredicates = nil
 			} else {
 				o.bulk = o.bulk[:0]
 				o.bulkWaiters = o.bulkWaiters[:0]
+				o.bulkPredicates = o.bulkPredicates[:0]
 			}
-			return messages, waiters, o.closed, len(o.priority) > 0
 		}
-		return messages, waiters, o.closed, true
+		if predicate != nil && !predicate() {
+			waiter <- nil
+			continue
+		}
+		messages := append(spareMessages[:0], msg)
+		waiters := append(spareWaiters[:0], waiter)
+		return messages, waiters, o.closed, o.bulkLen() > 0 || len(o.priority) > 0
 	}
-	return spareMessages[:0], spareWaiters[:0], o.closed, false
+	return spareMessages[:0], spareWaiters[:0], o.closed, len(o.priority) > 0
 }
 
 type Writer struct {

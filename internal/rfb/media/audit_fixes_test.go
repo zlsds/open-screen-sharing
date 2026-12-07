@@ -56,18 +56,24 @@ func TestStreamRestartWithoutAnswerReachesErrStreamSilent(t *testing.T) {
 			}
 		}
 
-		// Within restartLimit, must NOT trigger another restart.
-		if stream.checkVideoSilence(video, nil, now.Add(restartLimit)) {
-			t.Fatal("stopped within restartLimit")
+		// Within restartReconfigureLimit (including past 3s restartLimit), must NOT trigger another restart.
+		if stream.checkVideoSilence(video, nil, now.Add(restartLimit+time.Millisecond)) {
+			t.Fatal("stopped prematurely at restartLimit before restartReconfigureLimit")
 		}
 		if restarts != 1 {
-			t.Fatalf("unexpected restart within restartLimit: restarts=%d", restarts)
+			t.Fatalf("unexpected restart at restartLimit before restartReconfigureLimit: restarts=%d", restarts)
+		}
+		if stream.checkVideoSilence(video, nil, now.Add(restartReconfigureLimit)) {
+			t.Fatal("stopped within restartReconfigureLimit")
+		}
+		if restarts != 1 {
+			t.Fatalf("unexpected restart within restartReconfigureLimit: restarts=%d", restarts)
 		}
 
-		// Peer NEVER sends a new Answer: subsequent restartLimit expirations must
+		// Peer NEVER sends a new Answer: subsequent restartReconfigureLimit expirations must
 		// still advance retries (even after ExpectRestart and same-port Ports) and
 		// terminate with ErrStreamSilent instead of deadlocking.
-		now = now.Add(restartLimit + time.Millisecond)
+		now = now.Add(restartReconfigureLimit + time.Millisecond)
 		if stream.checkVideoSilence(video, nil, now) {
 			t.Fatal("stopped before exhausting restart budget")
 		}
@@ -80,7 +86,7 @@ func TestStreamRestartWithoutAnswerReachesErrStreamSilent(t *testing.T) {
 			}
 		}
 
-		now = now.Add(restartLimit + time.Millisecond)
+		now = now.Add(restartReconfigureLimit + time.Millisecond)
 		if !stream.checkVideoSilence(video, nil, now) {
 			t.Fatal("stream did not stop after exhausting restart budget without Answer")
 		}
@@ -134,7 +140,7 @@ func TestStreamRestartWithoutAnswerReachesErrStreamSilent(t *testing.T) {
 		video.heard.Store(true)
 		stream.access.Unlock()
 
-		now = now.Add(restartLimit + time.Millisecond)
+		now = now.Add(restartReconfigureLimit + time.Millisecond)
 		if stream.checkVideoSilence(video, nil, now) {
 			t.Fatal("stopped before exhausting restart budget")
 		}
@@ -148,7 +154,7 @@ func TestStreamRestartWithoutAnswerReachesErrStreamSilent(t *testing.T) {
 		video.heard.Store(true)
 		stream.access.Unlock()
 
-		now = now.Add(restartLimit + time.Millisecond)
+		now = now.Add(restartReconfigureLimit + time.Millisecond)
 		if !stream.checkVideoSilence(video, nil, now) {
 			t.Fatal("stream did not stop after exhausting restart budget with late RTCP")
 		}

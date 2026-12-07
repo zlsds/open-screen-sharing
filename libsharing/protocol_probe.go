@@ -67,6 +67,7 @@ func (r *ProbeRequest) probeRDP(ctx context.Context, host string, port int32, rf
 		return failedProbe(port, err)
 	}
 	defer conn.Close()
+	viaProxyTunnel := isProxyTunnelConn(conn)
 	fingerprint, err := rdp.Probe(ctx, conn)
 	if rfbFallback && errors.Is(err, rdp.ErrRFBServer) {
 		_ = conn.Close()
@@ -75,7 +76,7 @@ func (r *ProbeRequest) probeRDP(ctx context.Context, host string, port int32, rf
 	if err != nil {
 		return failedProbe(port, err)
 	}
-	return &ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true}
+	return &ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true, viaProxyTunnel: viaProxyTunnel}
 }
 
 func failedProbe(port int32, err error) *ServerProbe {

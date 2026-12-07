@@ -72,7 +72,8 @@ const (
 	// WaitForDisplayReconfigureToFinish 0x10003e2b4..0x10003e354; screensharingd 756.36.5.2,
 	// macOS 27.0.1 26A434, UUID 44908B06-F788-3822-ABC4-2285001F6A8D,
 	// SendFrameBuffer 0x100021f1c..0x100021f40, 0x100023a14..0x100023a94).
-	restartLimit = 3 * time.Second
+	restartLimit            = 3 * time.Second
+	restartReconfigureLimit = 5 * time.Second
 
 	senderReportSilenceLimit = 10 * time.Second
 	restartAttempts          = 2
@@ -137,6 +138,8 @@ type Stream struct {
 	keyframe     chan struct{}
 	ltrCh        chan struct{}
 	pendingLTR   atomic.Uint64
+	reportWake   chan struct{}
+	reportReset  atomic.Bool
 
 	rate                     rateFeedback
 	owrd                     atomic.Int64
@@ -213,10 +216,11 @@ func NewStream(config StreamConfig) *Stream {
 		config:   config,
 		logger:   logger,
 		epoch:    now.Add(-time.Second),
-		done:     make(chan struct{}),
-		keyframe: make(chan struct{}, 1),
-		ltrCh:    make(chan struct{}, 1),
-		rate:     newRateFeedback(now),
+		done:       make(chan struct{}),
+		keyframe:   make(chan struct{}, 1),
+		ltrCh:      make(chan struct{}, 1),
+		reportWake: make(chan struct{}, 1),
+		rate:       newRateFeedback(now),
 	}
 }
 
@@ -266,6 +270,11 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 			s.answeredAt = time.Now()
 			video := s.video
 			s.access.Unlock()
+			s.reportReset.Store(true)
+			select {
+			case s.reportWake <- struct{}{}:
+			default:
+			}
 			if video != nil && video.conn != nil {
 				_ = video.conn.SetReadDeadline(time.Now())
 			}
@@ -1015,7 +1024,7 @@ func (s *Stream) evaluateVideoSilenceLocked(video *leg, assembler *videoAssemble
 	if s.displaysAsleep {
 		return false, false, false
 	}
-	restartTimedOut := !s.restartedAt.IsZero() && now.Sub(s.restartedAt) > restartLimit
+	restartTimedOut := !s.restartedAt.IsZero() && now.Sub(s.restartedAt) > restartReconfigureLimit
 	if s.restartExpected && s.restartedAt.IsZero() {
 		return false, false, false
 	}
@@ -1280,16 +1289,40 @@ func (r *reportSchedule) shouldSend(now time.Time, heard bool) bool {
 	return false
 }
 
+func newIdleReportSchedule(now time.Time) reportSchedule {
+	return reportSchedule{
+		startedAt:  now,
+		lastReport: now,
+		punchIndex: len(startupReportDelays),
+	}
+}
+
 func (s *Stream) feedback() {
 	defer s.wg.Done()
 	rateTicker := time.NewTicker(rateFeedbackInterval)
 	defer rateTicker.Stop()
 	s.sendReports()
-	schedule := newReportSchedule(time.Now())
+	now := time.Now()
+	schedule := newIdleReportSchedule(now)
+	if s.reportReset.Swap(false) {
+		schedule = newReportSchedule(now)
+		select {
+		case <-s.reportWake:
+		default:
+		}
+	}
 	for {
 		select {
 		case <-s.done:
 			return
+		case <-s.reportWake:
+			if s.isDone() {
+				return
+			}
+			if s.reportReset.Swap(false) {
+				s.sendReports()
+				schedule = newReportSchedule(time.Now())
+			}
 		case <-s.ltrCh:
 			if s.isDone() {
 				return
