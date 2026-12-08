@@ -69,10 +69,6 @@ final class AppSettings {
         didSet { store.set(usesTabBar, for: Key.usesTabBar) }
     }
 
-    var floatingToolbarAnchor: FloatingToolbarAnchor {
-        didSet { store.set(floatingToolbarAnchor, for: Key.floatingToolbarAnchor) }
-    }
-
     static var offersFullScreen: Bool {
         switch UIDevice.current.userInterfaceIdiom {
         case .phone:
@@ -91,6 +87,10 @@ final class AppSettings {
         shared.hasCameraHousing
     }
     #endif
+
+    var floatingToolbarAnchor: FloatingToolbarAnchor {
+        didSet { store.set(floatingToolbarAnchor, for: Key.floatingToolbarAnchor) }
+    }
 
     static let defaultDiagnosticsPort: UInt16 = 19847
 
@@ -142,10 +142,10 @@ final class AppSettings {
         autoHideKeyboard = store.value(Bool.self, for: Key.autoHideKeyboard) ?? true
         followsDeviceOrientation = store.value(Bool.self, for: Key.followsDeviceOrientation) ?? false
         usesTabBar = store.value(Bool.self, for: Key.usesTabBar) ?? false
-        floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
         #else
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
+        floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
         biometricUnlock = store.value(Bool.self, for: Key.biometricUnlock) ?? true
         biometricAutoUnlock = store.value(Bool.self, for: Key.biometricAutoUnlock) ?? true
         collectDiagnostics = store.value(Bool.self, for: Key.collectDiagnostics) ?? true
