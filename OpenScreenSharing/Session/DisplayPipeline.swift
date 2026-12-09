@@ -84,6 +84,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var maxScheduled: Int
         var jitterQuantile: Double
         var decaySlewRate: Double
+        var jitterWindow: CFTimeInterval
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
@@ -94,7 +95,20 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             maxScheduled: 8,
             jitterQuantile: 0.98,
             decaySlewRate: 0.04,
+            jitterWindow: 2.5,
             idleResetInterval: 4.0
+        )
+
+        static let lowLatency = PresentationProfile(
+            maxJitterBuffer: 0.032,
+            maxFrameHold: 0.045,
+            interactiveMaxJitterHold: 0.014,
+            maxLateSkip: 0.040,
+            maxScheduled: 6,
+            jitterQuantile: 0.95,
+            decaySlewRate: 0.08,
+            jitterWindow: 2.0,
+            idleResetInterval: 2.5
         )
 
         static let internet = PresentationProfile(
@@ -105,18 +119,21 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             maxScheduled: 10,
             jitterQuantile: 0.98,
             decaySlewRate: 0.05,
+            jitterWindow: 3.5,
             idleResetInterval: 6.0
         )
     }
 
-    private static let baselineWindow: CFTimeInterval = 3.0
+    private static let baselineWindow: CFTimeInterval = 1.5
     private static let baselineQuantile = 0.1
-    private static let baselineUpwardSlewRate = 0.25
-    private static let maxBaselineUpwardStep: TimeInterval = 0.004
+    private static let baselineDownwardSlewRate = 0.12
+    private static let maxBaselineDownwardStep: TimeInterval = 0.004
+    private static let baselineUpwardSlewRate = 0.45
+    private static let maxBaselineUpwardStep: TimeInterval = 0.015
     private static let presentationAllowance: TimeInterval = 0.0005
     private static let interactiveInputWindow: CFTimeInterval = 0.75
-    private static let interactiveRampDownMaxStep: TimeInterval = 0.012
-    private static let interactiveRampUpMaxStep: TimeInterval = 0.006
+    private static let interactiveRampDownMaxStep: TimeInterval = 0.006
+    private static let interactiveRampUpMaxStep: TimeInterval = 0.004
     private static let attackSlewRate = 0.80
     private static let maxAttackStep: TimeInterval = 0.025
     private static let maxDecayStep: TimeInterval = 0.004
@@ -165,8 +182,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
     private var jitterRing = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
+    private var jitterRingTimes = [CFTimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
     private var jitterSorted = [TimeInterval](repeating: 0, count: DisplayPipeline.jitterRingCapacity)
-    private var jitterRingHead = 0
+    private var jitterRingTail = 0
     private var jitterRingCount = 0
     private var jitterSamplesSinceQuantile = 0
     private var cachedJitterQuantile: TimeInterval = 0
@@ -412,11 +430,44 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return scheduled.first?.due
     }
 
-    func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork) {
+    private static func resolvedProfile(quality: NetworkQuality, lowLatency: Bool) -> PresentationProfile {
+        if quality == .internet {
+            return .internet
+        }
+        return lowLatency ? .lowLatency : .localNetwork
+    }
+
+    func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork, lowLatency: Bool = false) {
         lock.lock()
         schedulesPresentation = schedules
-        presentationProfile = quality == .localNetwork ? .localNetwork : .internet
+        presentationProfile = Self.resolvedProfile(quality: quality, lowLatency: lowLatency)
         resetPresentation()
+        lock.unlock()
+    }
+
+    func updatePresentationProfile(quality: NetworkQuality, lowLatency: Bool) {
+        lock.lock()
+        presentationProfile = Self.resolvedProfile(quality: quality, lowLatency: lowLatency)
+        if schedulesPresentation {
+            let cap = presentationProfile.maxJitterBuffer
+            if jitterRingCount > 0 {
+                for index in 0..<jitterRingCount {
+                    let ringIdx = (jitterRingTail + index) % Self.jitterRingCapacity
+                    if jitterRing[ringIdx] > cap {
+                        jitterRing[ringIdx] = cap
+                    }
+                    if jitterSorted[index] > cap {
+                        jitterSorted[index] = cap
+                    }
+                }
+            }
+            if cachedJitterQuantile > cap {
+                cachedJitterQuantile = cap
+            }
+            if jitterRingCount >= Self.minWarmupSamples {
+                recomputeJitterQuantile()
+            }
+        }
         lock.unlock()
     }
 
@@ -479,10 +530,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         guard offset.isFinite else { return now }
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
             var base = baselineOffset ?? offset
-            if offset < base {
-                base += (offset - base) * 0.25
-                baselineOffset = base
-            }
+            var downwardTarget: TimeInterval? = offset < base ? offset : nil
             if now < latencyWindowSince {
                 latencyWindowSince = now
                 latencySamples.removeAll(keepingCapacity: true)
@@ -503,36 +551,46 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                     base = previousBase + shift
                     baselineOffset = base
                     for index in 0..<jitterRingCount {
-                        jitterRing[index] = max(jitterRing[index] - shift, 0)
+                        let ringIdx = (jitterRingTail + index) % Self.jitterRingCapacity
+                        jitterRing[ringIdx] = max(jitterRing[ringIdx] - shift, 0)
                         jitterSorted[index] = max(jitterSorted[index] - shift, 0)
                     }
                     baseShifted = true
-                } else {
-                    base = sampledBase
-                    baselineOffset = base
+                } else if sampledBase < previousBase {
+                    downwardTarget = downwardTarget.map { min($0, sampledBase) } ?? sampledBase
                 }
                 latencySamples.removeAll(keepingCapacity: true)
                 latencyWindowSince = now
             }
+            if !baseShifted, let targetBase = downwardTarget, targetBase < base {
+                let drop = min((base - targetBase) * Self.baselineDownwardSlewRate, Self.maxBaselineDownwardStep)
+                base -= drop
+                baselineOffset = base
+            }
 
             let elapsed = max(now - lastPresentationUpdate, 0)
-            if elapsed >= presentationProfile.idleResetInterval {
-                jitterRingHead = 0
+            let idleReset = elapsed >= presentationProfile.idleResetInterval
+            if idleReset {
+                jitterRingTail = 0
                 jitterRingCount = 0
                 jitterSamplesSinceQuantile = 0
-                cachedJitterQuantile = min(cachedJitterQuantile * 0.75, presentationProfile.maxJitterBuffer)
+                cachedJitterQuantile = 0
             }
 
             let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
-            insertJitterSample(excess)
+            let evictedAny = insertJitterSample(excess, at: now)
+            let windowReset = idleReset || (evictedAny && jitterRingCount == 1)
             jitterSamplesSinceQuantile += 1
-            if baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
-                recomputeJitterQuantile()
+            if windowReset || evictedAny || baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
+                recomputeJitterQuantile(allowDropBelowWarmup: windowReset || evictedAny || baseShifted)
             }
 
             let target = base + cachedJitterQuantile + Self.presentationAllowance
-            let delta = target - latency
-            if elapsed > 0 {
+            if windowReset {
+                presentationLatency = target
+                appliedInteractiveHold = nil
+            } else if elapsed > 0 {
+                let delta = target - latency
                 let maxStep = delta >= 0
                     ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
                     : min(elapsed * presentationProfile.decaySlewRate, Self.maxDecayStep)
@@ -546,7 +604,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
-            jitterRingHead = 0
+            jitterRingTail = 0
             jitterRingCount = 0
             jitterSamplesSinceQuantile = 0
             cachedJitterQuantile = 0
@@ -558,9 +616,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let recentKeyboardInput = lastKeyboardInput > 0 && now >= lastKeyboardInput && (now - lastKeyboardInput) < Self.interactiveInputWindow
         let smoothPursuit = currentScrollBlend(at: now) > 0.5
         let interactiveCapActive = recentKeyboardInput && !smoothPursuit
-        let targetHold = interactiveCapActive
-            ? min(learnedHold, presentationProfile.interactiveMaxJitterHold)
-            : learnedHold
+        let interactiveTarget = min(learnedHold, max(presentationProfile.interactiveMaxJitterHold, learnedHold * 0.60))
+        let targetHold = interactiveCapActive ? interactiveTarget : learnedHold
         let appliedHold: TimeInterval
         let effectiveLatency: TimeInterval
         let maxFrameHold: TimeInterval
@@ -645,10 +702,41 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return lo
     }
 
-    private func insertJitterSample(_ excess: TimeInterval) {
+    private func removeJitterSortedValue(_ value: TimeInterval, count: Int) {
+        let idx = min(lowerBoundInJitterSorted(value, lo: 0, hi: count), count - 1)
+        if idx + 1 < count {
+            for i in idx..<(count - 1) {
+                jitterSorted[i] = jitterSorted[i + 1]
+            }
+        }
+    }
+
+    @discardableResult
+    private func evictExpiredJitterSamples(now: CFTimeInterval) -> Bool {
+        let cutoff = now - presentationProfile.jitterWindow
+        var evictedAny = false
+        while jitterRingCount > 0 {
+            let sampleTime = jitterRingTimes[jitterRingTail]
+            guard sampleTime < cutoff || sampleTime > now else { break }
+            let evicted = jitterRing[jitterRingTail]
+            jitterRingTail = (jitterRingTail + 1) % Self.jitterRingCapacity
+            removeJitterSortedValue(evicted, count: jitterRingCount)
+            jitterRingCount -= 1
+            evictedAny = true
+        }
+        if jitterRingCount == 0 {
+            jitterRingTail = 0
+        }
+        return evictedAny
+    }
+
+    @discardableResult
+    private func insertJitterSample(_ excess: TimeInterval, at now: CFTimeInterval) -> Bool {
+        let evictedAny = evictExpiredJitterSamples(now: now)
         if jitterRingCount < Self.jitterRingCapacity {
-            jitterRing[jitterRingHead] = excess
-            jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
+            let writeIdx = (jitterRingTail + jitterRingCount) % Self.jitterRingCapacity
+            jitterRing[writeIdx] = excess
+            jitterRingTimes[writeIdx] = now
             let count = jitterRingCount
             let ins = lowerBoundInJitterSorted(excess, lo: 0, hi: count)
             if ins < count {
@@ -658,13 +746,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             }
             jitterSorted[ins] = excess
             jitterRingCount = count + 1
-            return
+            return evictedAny
         }
 
-        let evicted = jitterRing[jitterRingHead]
-        jitterRing[jitterRingHead] = excess
-        jitterRingHead = (jitterRingHead + 1) % Self.jitterRingCapacity
-        guard evicted != excess else { return }
+        let evicted = jitterRing[jitterRingTail]
+        jitterRing[jitterRingTail] = excess
+        jitterRingTimes[jitterRingTail] = now
+        jitterRingTail = (jitterRingTail + 1) % Self.jitterRingCapacity
+        guard evicted != excess else { return evictedAny }
 
         let count = jitterRingCount
         let oldIdx = min(lowerBoundInJitterSorted(evicted, lo: 0, hi: count), count - 1)
@@ -686,9 +775,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             }
             jitterSorted[target] = excess
         }
+        return evictedAny
     }
 
-    private func recomputeJitterQuantile() {
+    private func recomputeJitterQuantile(allowDropBelowWarmup: Bool = false) {
         let count = jitterRingCount
         guard count > 0 else {
             cachedJitterQuantile = 0
@@ -697,7 +787,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let index = Int(Double(count - 1) * presentationProfile.jitterQuantile)
         let computed = jitterSorted[index]
-        cachedJitterQuantile = count < Self.minWarmupSamples ? max(cachedJitterQuantile, computed) : computed
+        cachedJitterQuantile = (!allowDropBelowWarmup && count < Self.minWarmupSamples)
+            ? max(cachedJitterQuantile, computed)
+            : computed
         jitterSamplesSinceQuantile = 0
     }
 
@@ -711,7 +803,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lastPresentationUpdate = 0
         latencySamples.removeAll(keepingCapacity: true)
         latencyWindowSince = 0
-        jitterRingHead = 0
+        jitterRingTail = 0
         jitterRingCount = 0
         jitterSamplesSinceQuantile = 0
         cachedJitterQuantile = 0

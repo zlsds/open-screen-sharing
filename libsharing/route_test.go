@@ -466,6 +466,191 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 	})
 }
 
+func TestIsOffSubnetPrivateHost(t *testing.T) {
+	awaySubnets := []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+	homeSubnets := []netip.Prefix{netip.MustParsePrefix("192.168.173.17/24")}
+
+	cases := []struct {
+		name    string
+		host    string
+		subnets []netip.Prefix
+		want    bool
+	}{
+		{name: "away private RFC1918 off-subnet", host: "192.168.173.208", subnets: awaySubnets, want: true},
+		{name: "away private RFC1918 on-subnet", host: "10.2.37.50", subnets: awaySubnets, want: false},
+		{name: "home private RFC1918 on-subnet", host: "192.168.173.208", subnets: homeSubnets, want: false},
+		{name: "tailscale IPv4 CGNAT", host: "100.114.210.36", subnets: awaySubnets, want: false},
+		{name: "tailscale IPv6 prefix", host: "fd7a:115c:a1e0::1234", subnets: awaySubnets, want: false},
+		{name: "off-subnet ULA IPv6", host: "fd12:3456:789a::1", subnets: awaySubnets, want: true},
+		{name: "zoned link-local IPv6", host: "fe80::1%en0", subnets: awaySubnets, want: false},
+		{name: "fakeIPv4", host: "198.18.0.12", subnets: awaySubnets, want: false},
+		{name: "public IPv4", host: "1.1.1.1", subnets: awaySubnets, want: false},
+		{name: "hostname", host: "mac-mini.local", subnets: awaySubnets, want: false},
+		{name: "nil subnets fails open", host: "192.168.173.208", subnets: nil, want: false},
+		{name: "empty non-nil subnets cellular-only", host: "192.168.173.208", subnets: []netip.Prefix{}, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isOffSubnetPrivateHost(tc.host, tc.subnets); got != tc.want {
+				t.Fatalf("isOffSubnetPrivateHost(%q, %v) = %v, want %v", tc.host, tc.subnets, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
+	origProbe := probeRFBRoute
+	origGrace := routePriorityGrace
+	origSubnets := routeLocalSubnets
+	t.Cleanup(func() {
+		probeRFBRoute = origProbe
+		routePriorityGrace = origGrace
+		routeLocalSubnets = origSubnets
+	})
+	routePriorityGrace = 180 * time.Millisecond
+
+	t.Run("away from home prefers Tailscale over faster off-subnet private IP via tunnel", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			switch host {
+			case "192.168.173.208":
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			case "100.114.210.36":
+				select {
+				case <-time.After(40 * time.Millisecond):
+					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				case <-ctx.Done():
+					return failedProbe(port, ctx.Err())
+				}
+			default:
+				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+			t.Fatalf("expected successful probe, got %+v", res.Probe)
+		}
+		if res.Index != 1 {
+			t.Fatalf("expected Tailscale index 1 to beat off-subnet private index 0 over tunnel, got index=%d", res.Index)
+		}
+	})
+
+	t.Run("at home on-subnet direct LAN wins immediately", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("192.168.173.17/24")}
+		}
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			switch host {
+			case "192.168.173.208":
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+			case "100.114.210.36":
+				<-ctx.Done()
+				return failedProbe(port, ctx.Err())
+			default:
+				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		start := time.Now()
+		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		elapsed := time.Since(start)
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected direct on-subnet LAN index 0, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= routePriorityGrace {
+			t.Fatalf("expected immediate return for direct on-subnet LAN, took %v (grace=%v)", elapsed, routePriorityGrace)
+		}
+	})
+
+	t.Run("away from home falls back immediately to off-subnet private IP when Tailscale fails", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			if host == "192.168.173.208" {
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			}
+			return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		start := time.Now()
+		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		elapsed := time.Since(start)
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected fallback to index 0, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= routePriorityGrace {
+			t.Fatalf("expected immediate fallback after Tailscale failure, took %v (grace=%v)", elapsed, routePriorityGrace)
+		}
+	})
+
+	t.Run("away from home falls back to off-subnet private IP after grace window when Tailscale hangs", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			if host == "192.168.173.208" {
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			}
+			<-ctx.Done()
+			return failedProbe(port, ctx.Err())
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		start := time.Now()
+		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		elapsed := time.Since(start)
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected fallback to index 0 after grace expiry, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed < routePriorityGrace-30*time.Millisecond {
+			t.Fatalf("returned before waiting grace window: elapsed=%v grace=%v", elapsed, routePriorityGrace)
+		}
+	})
+
+	t.Run("away from home prefers Tailscale IPv6 over off-subnet private IP via tunnel", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+			switch host {
+			case "192.168.173.208":
+				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			case "fd7a:115c:a1e0::36":
+				select {
+				case <-time.After(40 * time.Millisecond):
+					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				case <-ctx.Done():
+					return failedProbe(port, ctx.Err())
+				}
+			default:
+				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		req := NewProbeRequest()
+		defer req.Cancel()
+		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n[fd7a:115c:a1e0::36]:5900", "")
+		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+			t.Fatalf("expected successful probe, got %+v", res.Probe)
+		}
+		if res.Index != 1 {
+			t.Fatalf("expected Tailscale IPv6 index 1 to beat off-subnet private index 0 over tunnel, got index=%d", res.Index)
+		}
+	})
+}
+
 func startMockMagicDNS(t *testing.T, handler func(q dnsmessage.Question) []dnsmessage.Resource) string {
 	t.Helper()
 	return startMockMagicDNSWithRCode(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {

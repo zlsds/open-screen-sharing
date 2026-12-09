@@ -819,7 +819,11 @@ final class SessionController: Identifiable {
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
         pipeline.setExpectsVideo(usesHighPerformance)
-        pipeline.setSchedulesPresentation(effectiveNetwork.schedulesPresentation, quality: effectiveNetwork.quality)
+        pipeline.setSchedulesPresentation(
+            effectiveNetwork.schedulesPresentation,
+            quality: effectiveNetwork.quality,
+            lowLatency: effectiveNetwork.isLocalGaming
+        )
         let configuration = SessionConfiguration(
             address: activeAddress,
             remoteProtocol: route.remoteProtocol,
@@ -1417,6 +1421,7 @@ final class SessionController: Identifiable {
         if effective.lowLatencyGamingMode != runningSingleBand {
             effective.lowLatencyGamingMode = runningSingleBand
             sessionNetworkConfiguration = effective
+            pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
             var syncedOffer = effective
             syncedOffer.streamBandMode = runningSingleBand ? .singleBand : .multiBand
             session?.updateNetworkConfiguration(syncedOffer, restart: false)
@@ -1532,6 +1537,7 @@ final class SessionController: Identifiable {
             effectiveNetwork.internetHighDefinition = false
         }
         sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
             hdrEnabled = newHDR
@@ -2357,6 +2363,7 @@ final class SessionController: Identifiable {
             || previous?.chroma != effectiveNetwork.chroma
             || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
         sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
             hdrEnabled = newHDR

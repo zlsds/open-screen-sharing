@@ -39,6 +39,7 @@ const (
 var (
 	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	hotspotIPv4Prefix   = netip.MustParsePrefix("172.20.10.0/24")
 	quad100Addr         = netip.MustParseAddr(quad100Address)
 	quad100IPv6Addr     = netip.MustParseAddr(quad100IPv6Address)
 	quad100DNSAddr      = net.JoinHostPort(quad100Address, "53")
@@ -46,6 +47,7 @@ var (
 	routePriorityGrace  = 250 * time.Millisecond
 	lookupHost          = net.DefaultResolver.LookupHost
 	tailnetSuffixLookup = discoverTailnetSuffix
+	routeLocalSubnets   = activeDirectSubnets
 	probeRFBRoute       = (*ProbeRequest).probeServer
 	probeRDPRoute       = (*ProbeRequest).probeRDP
 )
@@ -99,10 +101,12 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 		return &RouteProbe{Probe: &ServerProbe{Protocol: -1, ErrorCode: ErrorHostNotFound}}
 	}
 	type candidate struct {
-		index int
-		host  string
-		port  int32
+		index            int
+		host             string
+		port             int32
+		offSubnetPrivate bool
 	}
+	localSubnets := routeLocalSubnets()
 	var candidates []candidate
 	for index, line := range lines {
 		host, portString, err := net.SplitHostPort(line)
@@ -113,7 +117,12 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 		if err != nil || port <= 0 || port > 65535 {
 			continue
 		}
-		candidates = append(candidates, candidate{index: index, host: host, port: int32(port)})
+		candidates = append(candidates, candidate{
+			index:            index,
+			host:             host,
+			port:             int32(port),
+			offSubnetPrivate: isOffSubnetPrivateHost(host, localSubnets),
+		})
 	}
 	if len(candidates) == 0 {
 		return &RouteProbe{Probe: &ServerProbe{Protocol: -1, ErrorCode: ErrorHostNotFound}}
@@ -123,9 +132,10 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 	defer cancel()
 
 	type outcome struct {
-		pos   int
-		index int
-		probe *ServerProbe
+		pos              int
+		index            int
+		offSubnetPrivate bool
+		probe            *ServerProbe
 	}
 	results := make(chan outcome, len(candidates))
 	for pos, entry := range candidates {
@@ -137,7 +147,7 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 				dialHost := resolveDialHost(probeCtx, entry.host)
 				if r.CheckOwnScreen {
 					if err := checkOwnScreen(probeCtx, dialHost, entry.port); err != nil {
-						results <- outcome{pos: pos, index: entry.index, probe: failedProbe(entry.port, err)}
+						results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, probe: failedProbe(entry.port, err)}
 						return
 					}
 				}
@@ -145,7 +155,7 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 			} else {
 				probe = probeRFBRoute(r, probeCtx, entry.host, entry.port)
 			}
-			results <- outcome{pos: pos, index: entry.index, probe: probe}
+			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, probe: probe}
 		}(pos, entry)
 	}
 
@@ -153,14 +163,24 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 	for i := range pending {
 		pending[i] = true
 	}
+	outcomeTier := func(item outcome) int {
+		if !item.probe.ViaProxyTunnel {
+			return 0
+		}
+		if !item.offSubnetPrivate {
+			return 1
+		}
+		return 2
+	}
 	isBetterOutcome := func(a, b outcome) bool {
-		if a.probe.ViaProxyTunnel != b.probe.ViaProxyTunnel {
-			return !a.probe.ViaProxyTunnel
+		aTier, bTier := outcomeTier(a), outcomeTier(b)
+		if aTier != bTier {
+			return aTier < bTier
 		}
 		return a.pos < b.pos
 	}
 	hasPendingBetter := func(best outcome) bool {
-		if best.probe.ViaProxyTunnel {
+		if outcomeTier(best) > 0 {
 			for _, isPending := range pending {
 				if isPending {
 					return true
@@ -211,7 +231,12 @@ func (r *ProbeRequest) ResolveRoute(remoteProtocol int32, targets string, truste
 				if untrustedMatch == nil || isBetterOutcome(result, *untrustedMatch) {
 					copied := *result.probe
 					copied.ErrorCode = ErrorCertificateChanged
-					untrustedMatch = &outcome{pos: result.pos, index: result.index, probe: &copied}
+					untrustedMatch = &outcome{
+						pos:              result.pos,
+						index:            result.index,
+						offSubnetPrivate: result.offSubnetPrivate,
+						probe:            &copied,
+					}
 				}
 			} else {
 				failures = append(failures, result)
@@ -872,6 +897,111 @@ func isProxyTunnelConn(conn net.Conn) bool {
 		return false
 	}
 	return isFakeIPv4Addr(conn.LocalAddr()) || isFakeIPv4Addr(conn.RemoteAddr())
+}
+
+func isDirectPhysicalInterfaceName(name string) bool {
+	for _, prefix := range []string{"ap", "awdl", "llw", "anpi", "pdp_ip"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// activeDirectSubnets returns the subnets bound to active, direct physical
+// interfaces (excluding loopback, point-to-point/tunnel, FakeIP, Tailscale,
+// and link-local addresses), matching IPv4Subnet.isPhysicalInterface in Swift.
+// Returns nil if interface enumeration fails (callers fail open); returns a
+// non-nil empty slice when enumeration succeeds with no physical LAN subnets
+// (e.g. cellular-only connectivity).
+func activeDirectSubnets() []netip.Prefix {
+	ifaces, err := net.Interfaces()
+	if err != nil || len(ifaces) == 0 {
+		return nil
+	}
+	subnets := make([]netip.Prefix, 0)
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 {
+			continue
+		}
+		if iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+			continue
+		}
+		if !isDirectPhysicalInterfaceName(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		isBridge := strings.HasPrefix(iface.Name, "bridge")
+		for _, raw := range addrs {
+			ipNet, ok := raw.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() ||
+				addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+				continue
+			}
+			if addr.Is4() && (fakeIPv4Prefix.Contains(addr) || tailscaleIPv4Prefix.Contains(addr)) {
+				continue
+			}
+			if addr.Is6() && tailscaleIPv6Prefix.Contains(addr) {
+				continue
+			}
+			if isBridge && !(addr.Is4() && hotspotIPv4Prefix.Contains(addr)) {
+				continue
+			}
+			ones, bits := ipNet.Mask.Size()
+			if bits == 0 || ones == 0 {
+				continue
+			}
+			if addr.Is4() && bits == 128 && ones >= 96 {
+				ones -= 96
+			}
+			prefix := netip.PrefixFrom(addr, ones).Masked()
+			if prefix.IsValid() {
+				subnets = append(subnets, prefix)
+			}
+		}
+	}
+	return subnets
+}
+
+func isOffSubnetPrivateHost(host string, localSubnets []netip.Prefix) bool {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return false
+	}
+	if addr.IsLinkLocalUnicast() {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsPrivate() {
+		return false
+	}
+	if addr.Is6() && tailscaleIPv6Prefix.Contains(addr) {
+		return false
+	}
+	if localSubnets == nil {
+		return false
+	}
+	for _, prefix := range localSubnets {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
 }
 
 func anyFakeIP(addrs []string) bool {
