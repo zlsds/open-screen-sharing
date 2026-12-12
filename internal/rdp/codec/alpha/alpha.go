@@ -17,6 +17,9 @@ const (
 )
 
 func Decode(src []byte, width, height int, dst *bgra.Image) error {
+	if width <= 0 || height <= 0 {
+		return E.New("alpha: invalid dimensions ", width, "x", height)
+	}
 	if len(src) < headerSize {
 		return E.New("alpha: truncated header: ", len(src), " of 4 bytes")
 	}
@@ -28,10 +31,10 @@ func Decode(src []byte, width, height int, dst *bgra.Image) error {
 	outWidth, outHeight := min(width, dst.Width), min(height, dst.Height)
 
 	if !compressed {
-		if len(data)/width < height {
+		if uint64(width)*uint64(height) > uint64(len(data)) {
 			return E.New("alpha: uncompressed ", width, "x", height, " plane of ", len(data), " bytes")
 		}
-		if outWidth <= 0 {
+		if outWidth <= 0 || outHeight <= 0 {
 			return nil
 		}
 		for y := range outHeight {
@@ -49,31 +52,31 @@ func Decode(src []byte, width, height int, dst *bgra.Image) error {
 		if len(data) < 2 {
 			return E.New("alpha: truncated run at ", x, ",", y)
 		}
-		value, count := data[0], int(data[1])
+		value, count := data[0], uint64(data[1])
 		data = data[2:]
 		if count == runLength16 {
 			if len(data) < 2 {
 				return E.New("alpha: truncated 16-bit run length at ", x, ",", y)
 			}
-			count = int(binary.LittleEndian.Uint16(data))
+			count = uint64(binary.LittleEndian.Uint16(data))
 			data = data[2:]
 			if count == runLength32 {
 				if len(data) < 4 {
 					return E.New("alpha: truncated 32-bit run length at ", x, ",", y)
 				}
-				count = int(binary.LittleEndian.Uint32(data))
+				count = uint64(binary.LittleEndian.Uint32(data))
 				data = data[4:]
 			}
 		}
 		for count > 0 && y < height {
-			n := min(count, width-x)
+			n := int(min(count, uint64(width-x)))
 			if y < outHeight && x < outWidth {
 				out := dst.Pix[y*dst.Stride+x*4:][:min(n, outWidth-x)*4]
 				for i := 3; i < len(out); i += 4 {
 					out[i] = value
 				}
 			}
-			count -= n
+			count -= uint64(n)
 			x += n
 			if x == width {
 				x = 0

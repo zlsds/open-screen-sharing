@@ -30,7 +30,10 @@ type Display struct {
 	Flags   uint32
 }
 
-const sessionStateOnConsole uint32 = 0x04
+const (
+	sessionStateOnConsole    uint32 = 0x04
+	sessionStateScreenLocked uint32 = 0x08 | 0x10
+)
 
 // ScreenSharing reads bit 2 of the session state as being on the console, and trusts it only
 // from layout version 3 (ScreenSharing 786.5, macOS 27.3 26C5035r, UUID 66328DDB-F81D-37BC-8D31-6BF1A28A3E87,
@@ -38,6 +41,10 @@ const sessionStateOnConsole uint32 = 0x04
 // -[SSSession handleDisplayInfo2b:screenFlags:screenConfiguration:newSelectedScreen:displayCountChanged:] 0x22f2a584c).
 func (l *DisplayLayout) onConsole() bool {
 	return l.Version <= 2 || l.SessionState&sessionStateOnConsole != 0
+}
+
+func (l *DisplayLayout) ScreenLocked() bool {
+	return l.SessionState&sessionStateScreenLocked != 0
 }
 
 const (

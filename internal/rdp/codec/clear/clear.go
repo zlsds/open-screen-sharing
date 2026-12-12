@@ -174,8 +174,8 @@ func (d *Decoder) Decode(src []byte, width, height int, dst *bgra.Image) error {
 	return nil
 }
 
-func readRunLength(data []byte, offset int) (int, int, bool) {
-	length := int(data[offset])
+func readRunLength(data []byte, offset int) (uint64, int, bool) {
+	length := uint64(data[offset])
 	offset++
 	if length < runLength16 {
 		return length, offset, true
@@ -183,7 +183,7 @@ func readRunLength(data []byte, offset int) (int, int, bool) {
 	if len(data) < offset+2 {
 		return 0, 0, false
 	}
-	length = int(binary.LittleEndian.Uint16(data[offset:]))
+	length = uint64(binary.LittleEndian.Uint16(data[offset:]))
 	offset += 2
 	if length < runLength32 {
 		return length, offset, true
@@ -191,7 +191,7 @@ func readRunLength(data []byte, offset int) (int, int, bool) {
 	if len(data) < offset+4 {
 		return 0, 0, false
 	}
-	return int(binary.LittleEndian.Uint32(data[offset:])), offset + 4, true
+	return uint64(binary.LittleEndian.Uint32(data[offset:])), offset + 4, true
 }
 
 func decodeResidual(data []byte, width, height int, dst *bgra.Image) error {
@@ -208,11 +208,11 @@ func decodeResidual(data []byte, width, height int, dst *bgra.Image) error {
 			return E.New("truncated run length after pixel ", written)
 		}
 		data = data[offset:]
-		if length > total-written {
+		if length > uint64(total-written) {
 			return E.New("run of ", length, " pixels overflows ", width, "x", height)
 		}
-		writer.fill(length, color)
-		written += length
+		writer.fill(int(length), color)
+		written += int(length)
 	}
 	if written != total {
 		return E.New("runs cover ", written, " of ", total, " pixels")
@@ -402,14 +402,14 @@ func decodeRLEX(data []byte, width, height int, dst *bgra.Image) error {
 		if startIndex < 0 || stopIndex >= paletteCount {
 			return E.New("palette suite ", startIndex, " to ", stopIndex, " outside ", paletteCount, " entries")
 		}
-		if length+suiteDepth+1 > total-written {
-			return E.New("segment of ", length+suiteDepth+1, " pixels overflows ", width, "x", height)
+		if length > uint64(total-written) || uint64(suiteDepth+1) > uint64(total-written)-length {
+			return E.New("segment of ", length+uint64(suiteDepth)+1, " pixels overflows ", width, "x", height)
 		}
-		writer.fill(length, palette[startIndex])
+		writer.fill(int(length), palette[startIndex])
 		for index := startIndex; index <= stopIndex; index++ {
 			writer.fill(1, palette[index])
 		}
-		written += length + suiteDepth + 1
+		written += int(length) + suiteDepth + 1
 	}
 	if written != total {
 		return E.New("segments cover ", written, " of ", total, " pixels")

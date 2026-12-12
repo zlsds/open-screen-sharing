@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"net"
 	"sync"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp/codec/zgfx"
@@ -200,6 +201,9 @@ func (d *drdynvc) respond(tunneled bool, data []byte) error {
 		send = d.tunnel
 	}
 	d.access.Unlock()
+	if send == nil {
+		return net.ErrClosed
+	}
 	return send(data)
 }
 
@@ -242,6 +246,9 @@ func (d *drdynvc) softSync(r *reader) error {
 	response := binary.LittleEndian.AppendUint32([]byte{dynamicHeader(dynvcSoftSyncResponse, 0, 0), 0}, uint32(len(tunnels)))
 	for _, tunnel := range tunnels {
 		response = binary.LittleEndian.AppendUint32(response, tunnel)
+	}
+	if d.send == nil {
+		return net.ErrClosed
 	}
 	err := d.send(response)
 	if err != nil {

@@ -38,6 +38,8 @@ var errRSAAESMessage = E.New("rfb: RSA-AES message authentication failed")
 type eax struct {
 	block  cipher.Block
 	double [2][16]byte
+	prefix [3][16]byte
+	mac    [16]byte
 }
 
 func newEAX(key []byte) (*eax, error) {
@@ -48,6 +50,12 @@ func newEAX(key []byte) (*eax, error) {
 	mode := &eax{block: block}
 	var value [16]byte
 	block.Encrypt(value[:], value[:])
+	mode.prefix[0] = value
+	for tag := 1; tag < len(mode.prefix); tag++ {
+		prefix := mode.prefix[tag][:]
+		prefix[15] = byte(tag)
+		block.Encrypt(prefix, prefix)
+	}
 	for i := range mode.double {
 		carry := value[0] >> 7
 		for j := range 15 {
@@ -60,17 +68,17 @@ func newEAX(key []byte) (*eax, error) {
 }
 
 func (e *eax) omac(tag byte, data []byte) [16]byte {
-	var mac [16]byte
-	mac[15] = tag
+	mac := e.mac[:]
 	if len(data) == 0 {
-		subtle.XORBytes(mac[:], mac[:], e.double[0][:])
-		e.block.Encrypt(mac[:], mac[:])
-		return mac
+		e.mac = [16]byte{15: tag}
+		subtle.XORBytes(mac, mac, e.double[0][:])
+		e.block.Encrypt(mac, mac)
+		return e.mac
 	}
-	e.block.Encrypt(mac[:], mac[:])
+	e.mac = e.prefix[tag]
 	for len(data) > 16 {
-		subtle.XORBytes(mac[:], mac[:], data[:16])
-		e.block.Encrypt(mac[:], mac[:])
+		subtle.XORBytes(mac, mac, data[:16])
+		e.block.Encrypt(mac, mac)
 		data = data[16:]
 	}
 	var last [16]byte
@@ -81,9 +89,9 @@ func (e *eax) omac(tag byte, data []byte) [16]byte {
 		last[len(data)] = 0x80
 		subtle.XORBytes(last[:], last[:], e.double[1][:])
 	}
-	subtle.XORBytes(mac[:], mac[:], last[:])
-	e.block.Encrypt(mac[:], mac[:])
-	return mac
+	subtle.XORBytes(mac, mac, last[:])
+	e.block.Encrypt(mac, mac)
+	return e.mac
 }
 
 func (e *eax) seal(dst, nonce, plaintext, header []byte) []byte {

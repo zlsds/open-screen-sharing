@@ -59,6 +59,10 @@ func (c *Client) SetHDR(enabled bool) error {
 }
 
 func (c *Client) reconfigureVirtualDisplayLocked() error {
+	return c.reconfigureVirtualDisplayForceLocked(false)
+}
+
+func (c *Client) reconfigureVirtualDisplayForceLocked(force bool) error {
 	if c.virtualDisplay == nil {
 		return nil
 	}
@@ -66,7 +70,7 @@ func (c *Client) reconfigureVirtualDisplayLocked() error {
 	if err != nil {
 		return err
 	}
-	return c.sendDisplayChangeLocked(message, false)
+	return c.sendDisplayChangeForceLocked(message, false, force)
 }
 
 type heldDisplayChange struct {
@@ -87,10 +91,14 @@ func (c *Client) holdsDisplayChangesLocked() bool {
 }
 
 func (c *Client) sendDisplayChangeLocked(message []byte, selection bool) error {
+	return c.sendDisplayChangeForceLocked(message, selection, false)
+}
+
+func (c *Client) sendDisplayChangeForceLocked(message []byte, selection bool, force bool) error {
 	c.heldDisplay = slices.DeleteFunc(c.heldDisplay, func(held heldDisplayChange) bool {
 		return held.selection == selection
 	})
-	if c.holdsDisplayChangesLocked() {
+	if !force && c.holdsDisplayChangesLocked() {
 		c.heldDisplay = append(c.heldDisplay, heldDisplayChange{selection: selection, message: message})
 		return nil
 	}

@@ -93,14 +93,27 @@ func pixel(y byte, red, green, blue int32) uint32 {
 }
 
 func reverseFilter(a, b, c, d byte) byte {
-	filtered := byte(min(max(4*int32(a)-int32(b)-int32(c)-int32(d), 0), 255))
-	if max(filtered, a)-min(filtered, a) < 30 {
-		return a
-	}
-	return filtered
+	sample := int32(a)
+	filtered := min(max(4*sample-int32(b)-int32(c)-int32(d), 0), 255)
+	delta := filtered - sample
+	sign := delta >> 31
+	distance := (delta ^ sign) - sign
+	// A distance below 30 keeps the original sample. Use a mask to
+	// avoid a data-dependent branch for each chroma sample.
+	keep := (distance - 30) >> 31
+	return byte(sample&keep | filtered&^keep)
 }
 
 func convertNV12(dst *bgra.Image, r image.Rectangle, p *picture) {
+	if !r.Empty() && !convertNV12Native(dst, r, p) {
+		convertNV12Go(dst, r, p)
+	}
+}
+
+func convertNV12Go(dst *bgra.Image, r image.Rectangle, p *picture) {
+	if r.Empty() {
+		return
+	}
 	width := r.Dx()
 	chromaStart := r.Min.X &^ 1
 	chromaEnd := (r.Min.X + width + 1) &^ 1

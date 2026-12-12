@@ -3,11 +3,13 @@ package media
 import (
 	"bytes"
 	"encoding/binary"
+	"math/bits"
 )
 
 const (
 	maxAccessUnitSize  = 32 << 20
 	maxNALUnitsPerUnit = 4096
+	initialHeldCap     = 256
 	maxHeldPackets     = 16384
 	hevcNALAggregation = 48
 	hevcNALFragment    = 49
@@ -24,6 +26,7 @@ const (
 	h264NALIDR         = 5
 	decodeOrderAbsent  = -1
 	maxSparePackets    = 1024
+	maxPFrameTargetCap = 256 << 10
 )
 
 type accessUnit struct {
@@ -34,6 +37,9 @@ type accessUnit struct {
 	parameterSets [][]byte
 	receivedAt    int64
 	completedAt   int64
+	sync          bool
+	frameEnd      bool
+	hasPicture    bool
 }
 
 func hevcNALType(nal []byte) int {
@@ -45,58 +51,27 @@ func nextNAL(data []byte) (nal []byte, rest []byte) {
 	return data[4:end], data[end:]
 }
 
-func (u *accessUnit) isSync(codec Codec) bool {
-	for rest := u.data; len(rest) > 0; {
-		var nal []byte
-		nal, rest = nextNAL(rest)
-		switch codec {
-		case CodecHEVC:
-			nalType := hevcNALType(nal)
-			if nalType >= 16 && nalType <= 23 {
-				return true
-			}
-		case CodecH264:
-			if nal[0]&0x1f == h264NALIDR {
-				return true
-			}
-		}
+func firstNALByte(header, body []byte) byte {
+	if len(header) > 0 {
+		return header[0]
 	}
-	return false
+	return body[0]
 }
 
-// With FLS EOD:1, VideoProcessing reads bit 1 of the last VCL NAL's
-// control byte, ignoring non-VCL NALs such as suffix SEI (VideoProcessing
-// 1395.65.1, macOS 27.0.1 26A434, UUID D87079FD-5315-32B1-8022-E6144A69A8EE,
-// sub_1b50c8bc0 0x1b50c8bc0..0x1b50c8dc4, sub_1b50c95c4 0x1b50c987c..0x1b50c9894;
-// VideoProcessing 1415.6.1, macOS 27.2 26B5101f, UUID
-// A6FC3A01-8834-335F-A877-FDACE2E1AECC, sub_1cb6f1744 0x1cb6f1744..0x1cb6f1948,
-// sub_1cb6f2148 0x1cb6f2400..0x1cb6f2418).
-func (u *accessUnit) frameEnd(codec Codec) (end, hasPicture bool) {
-	for rest := u.data; len(rest) > 0; {
-		var nal []byte
-		nal, rest = nextNAL(rest)
-		switch codec {
-		case CodecHEVC:
-			if len(nal) < 3 || hevcNALType(nal) >= 32 {
-				continue
-			}
-		default:
-			if len(nal) < 2 || nal[0]&0x1f < 1 || nal[0]&0x1f > 5 {
-				continue
-			}
-		}
-		end, hasPicture = nal[len(nal)-1]&0x02 != 0, true
+func lastNALByte(header, body []byte) byte {
+	if len(body) > 0 {
+		return body[len(body)-1]
 	}
-	return end, hasPicture
+	return header[len(header)-1]
 }
 
-func isParameterSet(codec Codec, nal []byte) bool {
+func isParameterSetByte(codec Codec, first byte) bool {
 	switch codec {
 	case CodecHEVC:
-		nalType := hevcNALType(nal)
+		nalType := int(first>>1) & 0x3f
 		return nalType == hevcNALVPS || nalType == hevcNALSPS || nalType == hevcNALPPS
 	default:
-		nalType := nal[0] & 0x1f
+		nalType := first & 0x1f
 		return nalType == h264NALSPS || nalType == h264NALPPS
 	}
 }
@@ -108,63 +83,186 @@ type ssrcDepacketizer struct {
 
 	started      bool
 	nextSequence uint16
-	held         map[uint16]heldPacket
+	held         []heldPacket
+	heldBits     []uint64
+	heldCount    int
 	gapSince     int64
 	newestHeld   uint32
+	havePacket   bool
 	lastPacketAt int64
+	lastSeen     int64
 	late         uint64
+	lateCounter  *uint64
 	spare        [][]byte
 
-	unit          *accessUnit
-	damaged       bool
-	nalUnits      []byte
-	count         int
-	fragmentStart int
-	inFragment    bool
-	avcC          [][]byte
+	unit            accessUnit
+	haveUnit        bool
+	haveParams      bool
+	damaged         bool
+	nalUnits        []byte
+	paramBuf        []byte
+	count           int
+	fragmentStart   int
+	inFragment      bool
+	fragmentInParam bool
+	avcC            [][]byte
 
-	emit func(unit *accessUnit, damaged bool)
+	emit               func(unit accessUnit, damaged bool)
+	takeUnit           func(minCap int) []byte
+	knownParameterSets func() [][]byte
+	resetPending       *bool
+	targetCap          int
 }
 
 type heldPacket struct {
-	raw       []byte
-	timestamp uint32
-	arrival   int64
+	packet  rtpPacket
+	arrival int64
 }
 
-func newSSRCDepacketizer(codec Codec, decodeOrders bool, ssrc uint32, emit func(*accessUnit, bool)) *ssrcDepacketizer {
+func newSSRCDepacketizer(codec Codec, decodeOrders bool, ssrc uint32, emit func(accessUnit, bool)) *ssrcDepacketizer {
 	return &ssrcDepacketizer{
 		codec:        codec,
 		decodeOrders: decodeOrders,
 		ssrc:         ssrc,
-		held:         make(map[uint16]heldPacket),
 		emit:         emit,
 	}
 }
 
-func (d *ssrcDepacketizer) push(packet rtpPacket, raw []byte, now int64) {
+func (d *ssrcDepacketizer) ensureHeldCap(dist uint16) {
+	need := int(dist) + 1
+	if need <= len(d.held) {
+		return
+	}
+	newCap := len(d.held)
+	if newCap == 0 {
+		newCap = initialHeldCap
+	}
+	for newCap < need && newCap < maxHeldPackets {
+		newCap *= 2
+	}
+	if newCap == len(d.held) {
+		return
+	}
+	newHeld := make([]heldPacket, newCap)
+	newBits := make([]uint64, newCap/64)
+	newMask := newCap - 1
+	if d.heldCount > 0 {
+		for wIdx, word := range d.heldBits {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				item := d.held[wIdx*64+bit]
+				newIdx := int(item.packet.sequence) & newMask
+				newHeld[newIdx] = item
+				newBits[newIdx>>6] |= 1 << (newIdx & 63)
+				word &= word - 1
+			}
+		}
+	}
+	d.held = newHeld
+	d.heldBits = newBits
+}
+
+func (d *ssrcDepacketizer) lowestHeldIndex() int {
+	mask := len(d.held) - 1
+	words := len(d.heldBits)
+	wordMask := words - 1
+	start := int(d.nextSequence) & mask
+	startWord := start >> 6
+	startBit := uint(start & 63)
+	if w := d.heldBits[startWord] & (^uint64(0) << startBit); w != 0 {
+		return startWord*64 + bits.TrailingZeros64(w)
+	}
+	for step := 1; step < words; step++ {
+		wIdx := (startWord + step) & wordMask
+		if w := d.heldBits[wIdx]; w != 0 {
+			return wIdx*64 + bits.TrailingZeros64(w)
+		}
+	}
+	if startBit > 0 {
+		if w := d.heldBits[startWord] & ((uint64(1) << startBit) - 1); w != 0 {
+			return startWord*64 + bits.TrailingZeros64(w)
+		}
+	}
+	return -1
+}
+
+func (d *ssrcDepacketizer) earliestHeldArrival(fallback int64) int64 {
+	earliest := fallback
+	first := true
+	for wIdx, word := range d.heldBits {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			arrival := d.held[wIdx*64+bit].arrival
+			if first || arrival < earliest {
+				earliest = arrival
+				first = false
+			}
+			word &= word - 1
+		}
+	}
+	return earliest
+}
+
+func (d *ssrcDepacketizer) noteLate() {
+	d.late++
+	if d.lateCounter != nil {
+		*d.lateCounter++
+	}
+}
+
+func (d *ssrcDepacketizer) push(packet rtpPacket, now int64) {
 	if !d.started {
 		d.started = true
 		d.nextSequence = packet.sequence
 	}
 	if packet.sequence != d.nextSequence {
 		if !sequenceNewer(packet.sequence, d.nextSequence) {
-			d.late++
+			d.noteLate()
 			return
 		}
-		if _, exists := d.held[packet.sequence]; exists {
+		dist := uint16(packet.sequence - d.nextSequence)
+		for dist >= maxHeldPackets && d.heldCount > 0 {
+			d.skipGap(now)
+			if (d.resetPending != nil && *d.resetPending) || !d.started {
+				return
+			}
+			if packet.sequence == d.nextSequence {
+				d.process(packet, now)
+				d.nextSequence++
+				d.drainHeld(now)
+				return
+			}
+			if !sequenceNewer(packet.sequence, d.nextSequence) {
+				d.noteLate()
+				return
+			}
+			dist = uint16(packet.sequence - d.nextSequence)
+		}
+		if dist >= maxHeldPackets {
+			d.damaged = true
+			d.dropFragment()
+			d.nextSequence = packet.sequence
+			d.process(packet, now)
+			d.nextSequence++
 			return
 		}
-		if len(d.held) == 0 {
+		d.ensureHeldCap(dist)
+		idx := int(packet.sequence) & (len(d.held) - 1)
+		wIdx := idx >> 6
+		bitMask := uint64(1) << (idx & 63)
+		if d.heldBits[wIdx]&bitMask != 0 {
+			return
+		}
+		if d.heldCount == 0 {
 			d.gapSince = now
 			d.newestHeld = packet.timestamp
 		} else if timestampNewer(packet.timestamp, d.newestHeld) {
 			d.newestHeld = packet.timestamp
 		}
-		d.held[packet.sequence] = heldPacket{raw: d.keep(raw), timestamp: packet.timestamp, arrival: now}
-		if len(d.held) > maxHeldPackets {
-			d.skipGap(now)
-		}
+		packet.payload = d.keep(packet.payload)
+		d.held[idx] = heldPacket{packet: packet, arrival: now}
+		d.heldBits[wIdx] |= bitMask
+		d.heldCount++
 		return
 	}
 	d.process(packet, now)
@@ -172,65 +270,53 @@ func (d *ssrcDepacketizer) push(packet rtpPacket, raw []byte, now int64) {
 	d.drainHeld(now)
 }
 
-func (d *ssrcDepacketizer) keep(raw []byte) []byte {
+func (d *ssrcDepacketizer) keep(payload []byte) []byte {
 	var buffer []byte
-	if last := len(d.spare) - 1; last >= 0 && cap(d.spare[last]) >= len(raw) {
+	if last := len(d.spare) - 1; last >= 0 {
 		buffer = d.spare[last]
 		d.spare[last] = nil
 		d.spare = d.spare[:last]
 	}
-	return append(buffer[:0], raw...)
+	return append(buffer[:0], payload...)
 }
 
-func (d *ssrcDepacketizer) recycle(raw []byte) {
+func (d *ssrcDepacketizer) recycle(payload []byte) {
 	if len(d.spare) < maxSparePackets {
-		d.spare = append(d.spare, raw)
+		d.spare = append(d.spare, payload)
 	}
 }
 
 func (d *ssrcDepacketizer) stalled() (timestamp uint32, since int64, newer bool, ok bool) {
 	switch {
-	case len(d.held) > 0:
-		if d.unit != nil {
+	case d.heldCount > 0:
+		if d.haveUnit {
 			timestamp = d.unit.timestamp
 		} else {
-			first := true
-			var lowest uint16
-			for sequence := range d.held {
-				if first || sequenceNewer(lowest, sequence) {
-					lowest = sequence
-					first = false
-				}
-			}
-			timestamp = d.held[lowest].timestamp
+			timestamp = d.held[d.lowestHeldIndex()].packet.timestamp
 		}
 		return timestamp, d.gapSince, timestampNewer(d.newestHeld, timestamp), true
-	case d.unit != nil:
+	case d.haveUnit:
 		return d.unit.timestamp, d.lastPacketAt, false, true
 	}
 	return 0, 0, false, false
 }
 
 func (d *ssrcDepacketizer) giveUp(now int64) {
-	if len(d.held) > 0 {
+	if d.heldCount > 0 {
 		d.skipGap(now)
 		return
 	}
-	if d.unit != nil {
+	if d.haveUnit {
 		d.damaged = true
 		d.finish()
 	}
 }
 
 func (d *ssrcDepacketizer) skipGap(now int64) {
-	var lowest uint16
-	first := true
-	for sequence := range d.held {
-		if first || sequenceNewer(lowest, sequence) {
-			lowest = sequence
-			first = false
-		}
+	if d.heldCount == 0 {
+		return
 	}
+	lowest := d.held[d.lowestHeldIndex()].packet.sequence
 	d.damaged = true
 	d.dropFragment()
 	d.nextSequence = lowest
@@ -238,21 +324,27 @@ func (d *ssrcDepacketizer) skipGap(now int64) {
 }
 
 func (d *ssrcDepacketizer) drainHeld(now int64) {
-	for len(d.held) > 0 {
-		held, found := d.held[d.nextSequence]
-		if !found {
-			d.gapSince = now
+	if d.heldCount == 0 {
+		return
+	}
+	mask := len(d.held) - 1
+	for d.heldCount > 0 {
+		if d.resetPending != nil && *d.resetPending {
 			return
 		}
-		delete(d.held, d.nextSequence)
-		packet, err := parseRTPHeader(held.raw)
-		if err == nil {
-			packet, err = parseRTPPayload(held.raw, packet)
+		idx := int(d.nextSequence) & mask
+		wIdx := idx >> 6
+		bitMask := uint64(1) << (idx & 63)
+		if d.heldBits[wIdx]&bitMask == 0 {
+			d.gapSince = d.earliestHeldArrival(now)
+			return
 		}
-		if err == nil {
-			d.process(packet, held.arrival)
-		}
-		d.recycle(held.raw)
+		held := d.held[idx]
+		d.held[idx] = heldPacket{}
+		d.heldBits[wIdx] &^= bitMask
+		d.heldCount--
+		d.process(held.packet, held.arrival)
+		d.recycle(held.packet.payload)
 		d.nextSequence++
 	}
 }
@@ -260,32 +352,56 @@ func (d *ssrcDepacketizer) drainHeld(now int64) {
 func (d *ssrcDepacketizer) reset() {
 	d.started = false
 	d.nextSequence = 0
-	for _, held := range d.held {
-		d.recycle(held.raw)
+	if d.heldCount > 0 {
+		for wIdx, word := range d.heldBits {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				idx := wIdx*64 + bit
+				d.recycle(d.held[idx].packet.payload)
+				d.held[idx] = heldPacket{}
+				word &= word - 1
+			}
+			d.heldBits[wIdx] = 0
+		}
+		d.heldCount = 0
 	}
-	clear(d.held)
+	if len(d.held) > initialHeldCap {
+		d.held = nil
+		d.heldBits = nil
+	}
 	d.gapSince = 0
-	d.unit = nil
+	d.havePacket = false
+	d.lastPacketAt = 0
+	d.haveUnit = false
+	d.haveParams = false
 	d.damaged = false
 	d.inFragment = false
+	d.fragmentInParam = false
 	d.nalUnits = d.nalUnits[:0]
+	d.paramBuf = d.paramBuf[:0]
 	d.count = 0
 }
 
 func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
-	d.lastPacketAt = max(d.lastPacketAt, arrival)
-	if d.unit != nil && d.unit.timestamp != packet.timestamp {
+	if !d.havePacket || arrival > d.lastPacketAt {
+		d.lastPacketAt = arrival
+		d.havePacket = true
+	}
+	if d.haveUnit && d.unit.timestamp != packet.timestamp {
 		d.finish()
 	}
-	if d.unit == nil {
-		d.unit = &accessUnit{
+	if !d.haveUnit {
+		d.haveUnit = true
+		d.unit = accessUnit{
 			ssrc:        d.ssrc,
 			timestamp:   packet.timestamp,
 			decodeOrder: decodeOrderAbsent,
 			receivedAt:  arrival,
+			completedAt: arrival,
 		}
+	} else if arrival > d.unit.completedAt {
+		d.unit.completedAt = arrival
 	}
-	d.unit.completedAt = max(d.unit.completedAt, arrival)
 	var ok bool
 	switch d.codec {
 	case CodecHEVC:
@@ -303,49 +419,78 @@ func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
 
 func (d *ssrcDepacketizer) finish() {
 	unit := d.unit
+	haveUnit := d.haveUnit
 	damaged := d.damaged || d.inFragment
 	empty := d.count == 0
-	if unit != nil && !damaged && !empty {
-		d.copyNALUnits(unit)
+	if haveUnit && !damaged && !empty {
+		d.copyNALUnits(&unit)
 	}
-	d.unit = nil
+	d.haveUnit = false
+	d.haveParams = false
 	d.damaged = false
 	d.inFragment = false
+	d.fragmentInParam = false
 	d.nalUnits = d.nalUnits[:0]
+	d.paramBuf = d.paramBuf[:0]
 	d.count = 0
-	if unit == nil || (empty && !damaged) {
+	if !haveUnit || (empty && !damaged) {
 		return
 	}
 	d.emit(unit, damaged)
 }
 
+func (d *ssrcDepacketizer) noteUnitSize(size int) {
+	if size <= 0 {
+		return
+	}
+	if size > maxPFrameTargetCap {
+		size = maxPFrameTargetCap
+	}
+	if size > d.targetCap {
+		d.targetCap = size
+	} else {
+		d.targetCap = (d.targetCap*15 + size) / 16
+	}
+}
+
 func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
-	size := 0
-	for rest := d.nalUnits; len(rest) > 0; {
-		var nal []byte
-		nal, rest = nextNAL(rest)
-		if isParameterSet(d.codec, nal) {
-			unit.parameterSets = append(unit.parameterSets, bytes.Clone(nal))
-		} else {
-			size += 4 + len(nal)
+	if d.haveParams {
+		var existing [][]byte
+		if d.knownParameterSets != nil {
+			existing = d.knownParameterSets()
 		}
+		paramCount := 0
+		paramsMatch := len(existing) > 0
+		for rest := d.paramBuf; len(rest) > 0; {
+			var nal []byte
+			nal, rest = nextNAL(rest)
+			if paramsMatch && (paramCount >= len(existing) || !bytes.Equal(nal, existing[paramCount])) {
+				paramsMatch = false
+			}
+			paramCount++
+		}
+		if paramsMatch && paramCount == len(existing) {
+			unit.parameterSets = existing
+		} else if paramCount > 0 {
+			unit.parameterSets = make([][]byte, 0, paramCount)
+			for rest := d.paramBuf; len(rest) > 0; {
+				var nal []byte
+				nal, rest = nextNAL(rest)
+				unit.parameterSets = append(unit.parameterSets, bytes.Clone(nal))
+			}
+		}
+	} else {
+		d.noteUnitSize(len(d.nalUnits))
 	}
-	if len(unit.parameterSets) == 0 {
-		unit.data = bytes.Clone(d.nalUnits)
+	if len(d.nalUnits) == 0 {
 		return
 	}
-	if size == 0 {
+	if d.takeUnit != nil {
+		unit.data = d.nalUnits
+		d.nalUnits = d.takeUnit(d.targetCap)
 		return
 	}
-	unit.data = make([]byte, 0, size)
-	for rest := d.nalUnits; len(rest) > 0; {
-		var nal []byte
-		nal, rest = nextNAL(rest)
-		if !isParameterSet(d.codec, nal) {
-			unit.data = binary.BigEndian.AppendUint32(unit.data, uint32(len(nal)))
-			unit.data = append(unit.data, nal...)
-		}
-	}
+	unit.data = bytes.Clone(d.nalUnits)
 }
 
 func (d *ssrcDepacketizer) setDecodeOrder(value uint16) {
@@ -354,30 +499,99 @@ func (d *ssrcDepacketizer) setDecodeOrder(value uint16) {
 	}
 }
 
+// With FLS EOD:1, VideoProcessing reads bit 1 of the last VCL NAL's
+// control byte, ignoring non-VCL NALs such as suffix SEI (VideoProcessing
+// 1395.65.1, macOS 27.0.1 26A434, UUID D87079FD-5315-32B1-8022-E6144A69A8EE,
+// sub_1b50c8bc0 0x1b50c8bc0..0x1b50c8dc4, sub_1b50c95c4 0x1b50c987c..0x1b50c9894;
+// VideoProcessing 1415.6.1, macOS 27.2 26B5101f, UUID
+// A6FC3A01-8834-335F-A877-FDACE2E1AECC, sub_1cb6f1744 0x1cb6f1744..0x1cb6f1948,
+// sub_1cb6f2148 0x1cb6f2400..0x1cb6f2418).
+func (d *ssrcDepacketizer) noteNAL(first, last byte, length int) {
+	switch d.codec {
+	case CodecHEVC:
+		nalType := int(first>>1) & 0x3f
+		if nalType >= 16 && nalType <= 23 {
+			d.unit.sync = true
+		}
+		if length >= 3 && nalType < 32 {
+			d.unit.frameEnd = last&0x02 != 0
+			d.unit.hasPicture = true
+		}
+	default:
+		nalType := first & 0x1f
+		if nalType == h264NALIDR {
+			d.unit.sync = true
+		}
+		if length >= 2 && nalType >= 1 && nalType <= 5 {
+			d.unit.frameEnd = last&0x02 != 0
+			d.unit.hasPicture = true
+		}
+	}
+}
+
 func (d *ssrcDepacketizer) appendNAL(header []byte, body []byte) bool {
 	length := len(header) + len(body)
-	if length == 0 || d.count >= maxNALUnitsPerUnit {
+	if length == 0 || d.count >= maxNALUnitsPerUnit || len(d.nalUnits)+len(d.paramBuf)+4+length > maxAccessUnitSize {
 		return false
+	}
+	first := firstNALByte(header, body)
+	if isParameterSetByte(d.codec, first) {
+		d.paramBuf = binary.BigEndian.AppendUint32(d.paramBuf, uint32(length))
+		d.paramBuf = append(d.paramBuf, header...)
+		d.paramBuf = append(d.paramBuf, body...)
+		d.count++
+		d.haveParams = true
+		return true
 	}
 	d.nalUnits = binary.BigEndian.AppendUint32(d.nalUnits, uint32(length))
 	d.nalUnits = append(d.nalUnits, header...)
 	d.nalUnits = append(d.nalUnits, body...)
 	d.count++
+	d.noteNAL(first, lastNALByte(header, body), length)
 	return true
 }
 
-func (d *ssrcDepacketizer) startFragment(header ...byte) {
+func (d *ssrcDepacketizer) startFragment(header ...byte) bool {
 	d.dropFragment()
-	d.fragmentStart = len(d.nalUnits)
-	d.nalUnits = append(d.nalUnits, 0, 0, 0, 0)
-	d.nalUnits = append(d.nalUnits, header...)
+	if len(header) == 0 || d.count >= maxNALUnitsPerUnit || len(d.nalUnits)+len(d.paramBuf)+4+len(header) > maxAccessUnitSize {
+		return false
+	}
+	if isParameterSetByte(d.codec, header[0]) {
+		d.fragmentInParam = true
+		d.fragmentStart = len(d.paramBuf)
+		d.paramBuf = append(d.paramBuf, 0, 0, 0, 0)
+		d.paramBuf = append(d.paramBuf, header...)
+	} else {
+		d.fragmentInParam = false
+		d.fragmentStart = len(d.nalUnits)
+		d.nalUnits = append(d.nalUnits, 0, 0, 0, 0)
+		d.nalUnits = append(d.nalUnits, header...)
+	}
 	d.inFragment = true
+	return true
 }
 
 func (d *ssrcDepacketizer) continueFragment(body []byte, end bool) bool {
-	if len(d.nalUnits)-d.fragmentStart-4+len(body) > maxAccessUnitSize {
+	if len(d.nalUnits)+len(d.paramBuf)+len(body) > maxAccessUnitSize {
 		d.dropFragment()
 		return false
+	}
+	if d.fragmentInParam {
+		d.paramBuf = append(d.paramBuf, body...)
+		if !end {
+			return true
+		}
+		d.inFragment = false
+		d.fragmentInParam = false
+		length := len(d.paramBuf) - d.fragmentStart - 4
+		if d.count >= maxNALUnitsPerUnit {
+			d.paramBuf = d.paramBuf[:d.fragmentStart]
+			return false
+		}
+		binary.BigEndian.PutUint32(d.paramBuf[d.fragmentStart:], uint32(length))
+		d.count++
+		d.haveParams = true
+		return true
 	}
 	d.nalUnits = append(d.nalUnits, body...)
 	if !end {
@@ -391,13 +605,22 @@ func (d *ssrcDepacketizer) continueFragment(body []byte, end bool) bool {
 	}
 	binary.BigEndian.PutUint32(d.nalUnits[d.fragmentStart:], uint32(length))
 	d.count++
+	nal := d.nalUnits[d.fragmentStart+4:]
+	if len(nal) > 0 {
+		d.noteNAL(nal[0], nal[len(nal)-1], len(nal))
+	}
 	return true
 }
 
 func (d *ssrcDepacketizer) dropFragment() {
 	if d.inFragment {
-		d.nalUnits = d.nalUnits[:d.fragmentStart]
+		if d.fragmentInParam {
+			d.paramBuf = d.paramBuf[:d.fragmentStart]
+		} else {
+			d.nalUnits = d.nalUnits[:d.fragmentStart]
+		}
 		d.inFragment = false
+		d.fragmentInParam = false
 	}
 }
 
@@ -458,7 +681,9 @@ func (d *ssrcDepacketizer) processHEVC(payload []byte) bool {
 			body = body[2:]
 		}
 		if start {
-			d.startFragment(payload[0]&0x81|(fragmentHeader&0x3f)<<1, payload[1])
+			if !d.startFragment(payload[0]&0x81|(fragmentHeader&0x3f)<<1, payload[1]) {
+				return false
+			}
 		} else if !d.inFragment {
 			return false
 		}
@@ -537,7 +762,9 @@ func (d *ssrcDepacketizer) processH264(payload []byte) bool {
 			body = body[2:]
 		}
 		if start {
-			d.startFragment(payload[0]&0xe0 | fragmentHeader&0x1f)
+			if !d.startFragment(payload[0]&0xe0 | fragmentHeader&0x1f) {
+				return false
+			}
 		} else if !d.inFragment {
 			return false
 		}

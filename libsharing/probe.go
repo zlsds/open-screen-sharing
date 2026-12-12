@@ -5,9 +5,16 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
 )
+
+var probeTimeout = 6 * time.Second
+
+func withProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, probeTimeout)
+}
 
 type ServerProbe struct {
 	Protocol int32
@@ -26,6 +33,9 @@ type ServerProbe struct {
 
 	ErrorCode    int32
 	ErrorMessage string
+
+	// Local fork extensions
+	ViaProxyTunnel bool
 }
 
 //ffi:async
@@ -39,15 +49,17 @@ func ProbeRDPServer(ctx context.Context, host string, port int32, checksOwnScree
 }
 
 func probeServer(ctx context.Context, host string, port int32, checksOwnScreen bool) ServerProbe {
+	ctx, cancel := withProbeTimeout(ctx)
+	defer cancel()
+	dialHost := resolveDialHost(ctx, host)
 	if checksOwnScreen {
-		err := checkOwnScreen(ctx, host, port)
+		err := checkOwnScreen(ctx, dialHost, port)
 		if err != nil {
 			code, message := classifyError(err)
 			return ServerProbe{ErrorCode: code, ErrorMessage: message}
 		}
 	}
-	dialHost := resolveDialHost(ctx, host)
-	methods, fingerprint, err := rfb.Probe(ctx, rfb.Options{
+	result, err := rfb.ProbeWithResult(ctx, rfb.Options{
 		Address: net.JoinHostPort(dialHost, strconv.Itoa(int(port))),
 		Logger:  newLogger(),
 	})
@@ -55,6 +67,7 @@ func probeServer(ctx context.Context, host string, port int32, checksOwnScreen b
 		code, message := classifyError(err)
 		return ServerProbe{ErrorCode: code, ErrorMessage: message}
 	}
+	methods := result.Methods
 	offers := func(preferred []rfb.Method) bool {
 		return slices.ContainsFunc(preferred, func(method rfb.Method) bool {
 			return slices.Contains(methods, method)
@@ -63,12 +76,13 @@ func probeServer(ctx context.Context, host string, port int32, checksOwnScreen b
 	return ServerProbe{
 		Protocol:               ProtocolRFB,
 		Port:                   port,
-		Fingerprint:            fingerprint,
+		Fingerprint:            result.Fingerprint,
 		SupportsAccount:        offers(rfb.AccountMethods(host)),
 		SupportsRequestControl: slices.Contains(methods, rfb.Method{Type: rfb.SecurityAskControl}),
 		SupportsRequestObserve: slices.Contains(methods, rfb.Method{Type: rfb.SecurityAskObserve}),
 		SupportsVNCPassword:    offers(rfb.PasswordMethods),
 		SupportsNoPassword:     offers(rfb.NoPasswordMethods),
+		ViaProxyTunnel:         result.ViaProxyTunnel,
 	}
 }
 

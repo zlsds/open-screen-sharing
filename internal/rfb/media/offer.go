@@ -322,6 +322,9 @@ func (o *Offer) requests60FPS() bool {
 	if o.options.MaximumFrameRate == 30 {
 		return false
 	}
+	if o.options.DecoderMaxPixelRate <= 0 {
+		return true
+	}
 	dimensions := o.decoderDimensions.Load()
 	return Supports60FPS(o.options.DecoderMaxPixelRate, int(dimensions>>32), int(dimensions&0xffffffff))
 }
@@ -429,6 +432,9 @@ func (o *Offer) appendBlobTail(blob *protoMessage, created uint64, video bool) {
 		{4, 6500, 0},
 		{0, 75000000, 524288},
 	} {
+		if video && o.options.MaximumBitrate > 0 && entry[0] == 0 && entry[2] != 0 {
+			entry[1] = min(entry[1], uint64(o.options.MaximumBitrate))
+		}
 		if video && o.videoMode == negotiatorModeNearbyScreenSharing && entry[2] == 12288 {
 			// AVConference bandwidthConfigurationWithArbiterMode:connectionType: returns
 			// 4096 for arbiter 4 / connection 4 (AVConference 2235.63.5.2, macOS 27.0.1

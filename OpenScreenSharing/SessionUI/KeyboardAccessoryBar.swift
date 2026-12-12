@@ -1,6 +1,7 @@
 #if os(iOS)
 import Perception
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct KeyboardAccessoryBar: View {
@@ -39,15 +40,20 @@ struct KeyboardAccessoryBar: View {
                             }
                             if !controller.usesHardwareKeyboard {
                                 group {
-                                    key("Left Arrow", systemImage: "arrowtriangle.left.fill") { controller.typeKey(.left) }
-                                    key("Up Arrow", systemImage: "arrowtriangle.up.fill") { controller.typeKey(.up) }
-                                    key("Down Arrow", systemImage: "arrowtriangle.down.fill") { controller.typeKey(.down) }
-                                    key("Right Arrow", systemImage: "arrowtriangle.right.fill") { controller.typeKey(.right) }
+                                    RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "arrowtriangle.left.fill", key: .left, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Up Arrow", systemImage: "arrowtriangle.up.fill", key: .up, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Down Arrow", systemImage: "arrowtriangle.down.fill", key: .down, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Right Arrow", systemImage: "arrowtriangle.right.fill", key: .right, height: keyHeight)
                                 }
                             }
                             group {
                                 menu("Function Keys", systemImage: "fn") { FunctionKeyItems(controller: controller) }
                                 menu("Quick Input", systemImage: "text.insert") { QuickInputItems(controller: controller) }
+                                if controller.isControlling {
+                                    key("Paste", systemImage: "doc.on.clipboard") {
+                                        controller.pasteFromDevice()
+                                    }
+                                }
                             }
                             if !divided, Self.showsInSession {
                                 group {
@@ -304,6 +310,94 @@ struct ModifierKeyButton: View {
             controller.toggleSticky(modifier)
         }
         lastTap = now
+    }
+}
+
+private struct RepeatingKeyButton: View {
+    private static let initialDelay: TimeInterval = 0.35
+    private static let repeatInterval: TimeInterval = 0.065
+
+    let controller: SessionController
+    let title: String.LocalizationValue
+    let systemImage: String
+    let key: MacKey
+    let height: CGFloat
+
+    @GestureState private var isTouching = false
+    @State private var moved = false
+    @State private var didRepeat = false
+    @State private var repeatTask: Task<Void, Never>?
+
+    var body: some View {
+        WithPerceptionTracking {
+            Label(String(localized: title), systemImage: systemImage)
+                .frame(width: ToolbarLayout.itemSize, height: height)
+                .background {
+                    if isTouching && !moved && controller.isControlling {
+                        Circle().fill(Color.primary.opacity(0.14)).frame(width: min(38, height), height: min(38, height))
+                    }
+                }
+                .contentShape(Rectangle())
+                .opacity(controller.isControlling ? 1 : 0.4)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($isTouching) { _, state, _ in state = true }
+                        .onChanged { value in
+                            if hypot(value.translation.width, value.translation.height) > 10 {
+                                moved = true
+                                stopRepeating()
+                            }
+                        }
+                        .onEnded { _ in
+                            let shouldTap = !moved && !didRepeat
+                            stopRepeating()
+                            if shouldTap, controller.isControlling {
+                                controller.typeKey(key)
+                            }
+                        }
+                )
+                .onChangeCompat(of: isTouching) { touching in
+                    touching ? touchBegan() : touchEnded()
+                }
+                .onDisappear {
+                    stopRepeating()
+                }
+                .allowsHitTesting(controller.isControlling)
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(String(localized: title)))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { controller.typeKey(key) }
+                .accessibilityShowsLargeContentViewer {
+                    Label(String(localized: title), systemImage: systemImage)
+                }
+                .disabled(!controller.isControlling)
+        }
+    }
+
+    private func touchBegan() {
+        moved = false
+        didRepeat = false
+        stopRepeating()
+        repeatTask = Task {
+            try? await Task.sleep(seconds: Self.initialDelay)
+            guard !Task.isCancelled, !moved, controller.isControlling else { return }
+            didRepeat = true
+            while !Task.isCancelled, !moved, controller.isControlling {
+                controller.typeKey(key)
+                try? await Task.sleep(seconds: Self.repeatInterval)
+            }
+        }
+    }
+
+    private func touchEnded() {
+        stopRepeating()
+    }
+
+    private func stopRepeating() {
+        repeatTask?.cancel()
+        repeatTask = nil
     }
 }
 #endif

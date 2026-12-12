@@ -1,8 +1,10 @@
 package rfb
 
 import (
+	"crypto/cipher"
 	"encoding/binary"
 	"math"
+	"net"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -33,8 +35,16 @@ const (
 )
 
 func (c *Client) sendInput(message []byte, motion bool) error {
-	c.lastInput.Store(time.Now().UnixNano())
 	c.access.Lock()
+	defer c.access.Unlock()
+	return c.sendInputLocked(message, motion)
+}
+
+func (c *Client) sendInputLocked(message []byte, motion bool) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	c.lastInput.Store(time.Now().UnixNano())
 	if !c.inputReady {
 		if motion && c.heldMotion {
 			c.heldInput[len(c.heldInput)-1] = message
@@ -42,10 +52,8 @@ func (c *Client) sendInput(message []byte, motion bool) error {
 			c.heldInput = append(c.heldInput, message)
 		}
 		c.heldMotion = motion
-		c.access.Unlock()
 		return nil
 	}
-	c.access.Unlock()
 	return c.outbox.Push(message, motion)
 }
 
@@ -66,22 +74,21 @@ func (c *Client) releaseInput() error {
 
 func (c *Client) SendPointer(x, y int, buttons uint8, clickCount int) error {
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.mode == ModeObserve {
-		c.access.Unlock()
 		return E.New("rfb: pointer events are not sent while observing")
 	}
 	motion := buttons == c.buttons
 	c.buttons = buttons
 	wireX, wireY := c.wirePositionLocked(x, y)
-	c.access.Unlock()
 	if !motion && c.info.Accepts(0x10) {
-		message, err := encryptedPointerMessage(c.wrapKey, c.wireButtons(buttons), clickCount, wireX, wireY)
+		message, err := encryptedPointerMessageWithBlock(c.wrapBlock, c.wrapKey, c.wireButtons(buttons), clickCount, wireX, wireY)
 		if err != nil {
 			return err
 		}
-		return c.sendInput(message, false)
+		return c.sendInputLocked(message, false)
 	}
-	return c.sendInput(pointerEventMessage(c.wireButtons(buttons), wireX, wireY), motion)
+	return c.sendInputLocked(pointerEventMessage(c.wireButtons(buttons), wireX, wireY), motion)
 }
 
 // screensharingd sends a drag's messages only to the viewer that sent the last encrypted or V2
@@ -99,6 +106,10 @@ func (c *Client) SendPointer(x, y int, buttons uint8, clickCount int) error {
 // 0x10003f548; ScreensharingAgent 756.36.5.2, UUID DA1CD9BA-97A1-3758-B425-00FA34B428A3,
 // sub_100024c78 0x100025050..0x1000250fc).
 func encryptedPointerMessage(key [16]byte, buttons uint8, clickCount, x, y int) ([]byte, error) {
+	return encryptedPointerMessageWithBlock(nil, key, buttons, clickCount, x, y)
+}
+
+func encryptedPointerMessageWithBlock(cipherBlock cipher.Block, key [16]byte, buttons uint8, clickCount, x, y int) ([]byte, error) {
 	message := make([]byte, 18)
 	message[0] = 0x10
 	if clickCount > 0 {
@@ -109,6 +120,10 @@ func encryptedPointerMessage(key [16]byte, buttons uint8, clickCount, x, y int) 
 	block[11] = buttons
 	binary.BigEndian.PutUint16(block[12:], clampUint16(x))
 	binary.BigEndian.PutUint16(block[14:], clampUint16(y))
+	if cipherBlock != nil {
+		cipherBlock.Encrypt(block, block)
+		return message, nil
+	}
 	err := encryptECB(key[:], block)
 	if err != nil {
 		return nil, err
@@ -200,12 +215,17 @@ func (c *Client) SendScroll(x, y int, deltaX, deltaY float64) error {
 }
 
 type scrollEvent struct {
-	phase      GesturePhase
-	momentum   uint32
-	continuous bool
+	phase          GesturePhase
+	momentum       uint32
+	continuous     bool
+	overridePoints bool
+	pointX         int32
+	pointY         int32
 }
 
-func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []byte {
+const scrollWheelMessageSize = 8 + 50
+
+func writeScrollWheelMessage(message []byte, x, y int, deltaX, deltaY float64, event scrollEvent) {
 	const pointsPerLine = 10
 	whole := func(points float64) uint16 {
 		lines := math.Round(points / pointsPerLine)
@@ -224,20 +244,34 @@ func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []b
 	if event.continuous {
 		count, flags = 0, 2
 	}
-	body := binary.BigEndian.AppendUint16(nil, whole(deltaX))
-	body = binary.BigEndian.AppendUint16(body, whole(deltaY))
-	body = binary.BigEndian.AppendUint16(body, 0)
-	body = binary.BigEndian.AppendUint32(body, fixed(deltaX))
-	body = binary.BigEndian.AppendUint32(body, fixed(deltaY))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, rounded(deltaX))
-	body = binary.BigEndian.AppendUint32(body, rounded(deltaY))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, uint32(event.phase))
-	body = binary.BigEndian.AppendUint32(body, event.momentum)
-	body = binary.BigEndian.AppendUint32(body, count)
-	body = binary.BigEndian.AppendUint32(body, flags)
-	return eventMessage(1, eventScrollWheel, appendPosition(body, x, y))
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+50)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], eventScrollWheel)
+	body := message[8:]
+	binary.BigEndian.PutUint16(body[0:], whole(deltaX))
+	binary.BigEndian.PutUint16(body[2:], whole(deltaY))
+	binary.BigEndian.PutUint32(body[6:], fixed(deltaX))
+	binary.BigEndian.PutUint32(body[10:], fixed(deltaY))
+	if event.overridePoints {
+		binary.BigEndian.PutUint32(body[18:], uint32(event.pointX))
+		binary.BigEndian.PutUint32(body[22:], uint32(event.pointY))
+	} else {
+		binary.BigEndian.PutUint32(body[18:], rounded(deltaX))
+		binary.BigEndian.PutUint32(body[22:], rounded(deltaY))
+	}
+	binary.BigEndian.PutUint32(body[30:], uint32(event.phase))
+	binary.BigEndian.PutUint32(body[34:], event.momentum)
+	binary.BigEndian.PutUint32(body[38:], count)
+	binary.BigEndian.PutUint32(body[42:], flags)
+	binary.BigEndian.PutUint16(body[46:], clampUint16(x))
+	binary.BigEndian.PutUint16(body[48:], clampUint16(y))
+}
+
+func scrollWheelMessage(x, y int, deltaX, deltaY float64, event scrollEvent) []byte {
+	var message [scrollWheelMessageSize]byte
+	writeScrollWheelMessage(message[:], x, y, deltaX, deltaY, event)
+	return message[:]
 }
 
 func clampFloat(value, low, high float64) float64 {

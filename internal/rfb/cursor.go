@@ -89,6 +89,9 @@ func (c *Client) clearCursor(id uint32) {
 
 func (c *Client) receiveRichCursor(rectangle Rectangle) error {
 	width, height := rectangle.Width, rectangle.Height
+	if width < 0 || height < 0 || width > maximumCursorSize || height > maximumCursorSize {
+		return E.New("rfb: rich cursor of ", width, "x", height, " is over the ", maximumCursorSize, "x", maximumCursorSize, " limit")
+	}
 	pixels, err := c.stream.bytes(width * height * 4)
 	if err != nil {
 		return err

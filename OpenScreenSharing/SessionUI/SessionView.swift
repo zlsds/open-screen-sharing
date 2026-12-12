@@ -83,6 +83,7 @@ struct SessionView: View {
             || controller.picture == .none
             || controller.isShowingResolution
             || controller.isCustomizingToolbar || controller.isEditingQuickInputs
+            || controller.isPromptingUnlockPassword || controller.isConfirmingUnverifiedBiometricUnlock
             || controller.credentialPrompt != nil || controller.alert != nil
     }
 
@@ -120,6 +121,21 @@ struct SessionView: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .overlay(alignment: .top) {
+                        if controller.showsBiometricUnlockBanner {
+                            BiometricUnlockBanner(controller: controller)
+                                .padding(.top, 12)
+                                .padding(.horizontal, 16)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        } else if let status = controller.biometricUnlockStatusMessage {
+                            BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
+                                .padding(.top, 12)
+                                .padding(.horizontal, 16)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
+                    .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
                     .overlay {
                         if isSelectedTab == nil, !inputToolbar {
                             FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
@@ -284,6 +300,30 @@ struct SessionView: View {
                             }
                     }
                 }
+                .sheet(isPresented: $controller.isPromptingUnlockPassword) {
+                    UnlockPasswordSheet(
+                        computerName: controller.title,
+                        canSave: controller.computerID != nil
+                    ) { password, remember in
+                        controller.submitUnlockPassword(password, remember: remember)
+                    } onCancel: {
+                        controller.isPromptingUnlockPassword = false
+                    }
+                }
+                .confirmationDialog(
+                    "Lock Screen Not Detected",
+                    isPresented: $controller.isConfirmingUnverifiedBiometricUnlock,
+                    titleVisibility: .visible
+                ) {
+                    Button("Authenticate & Unlock") {
+                        controller.confirmUnverifiedBiometricUnlock()
+                    }
+                    Button("Cancel", role: .cancel) {
+                        controller.cancelUnverifiedBiometricUnlock()
+                    }
+                } message: {
+                    Text("Only continue if your Mac’s lock screen or password field is currently active.")
+                }
                 .alert($controller.alert)
                 .sheet(
                     item: Binding(
@@ -368,17 +408,28 @@ struct SessionView: View {
                 controller.isToolbarDocked = docked
             }
             .overlay(alignment: .top) {
-                if showsPointerLockHint {
-                    Text("Press \(EventModifiers(KeyShortcuts.shared.pointerRelease).symbols) to release the pointer")
-                        .font(.callout)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                        .padding(.top, 12)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
+                VStack(spacing: 8) {
+                    if showsPointerLockHint {
+                        Text("Press \(EventModifiers(KeyShortcuts.shared.pointerRelease).symbols) to release the pointer")
+                            .font(.callout)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                    if controller.showsBiometricUnlockBanner {
+                        BiometricUnlockBanner(controller: controller)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    } else if let status = controller.biometricUnlockStatusMessage {
+                        BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .padding(.top, 12)
             }
+            .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
+            .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
             .frame(minWidth: minimumWindowSize.width, minHeight: minimumWindowSize.height)
             .navigationTitle(controller.title)
             .navigationSubtitle(controller.mode == .observe ? String(localized: "Observing") : "")
@@ -406,6 +457,30 @@ struct SessionView: View {
                 withAnimation { showsPointerLockHint = false }
             }
             .focusedSceneValue(\.sessionController, controller)
+            .sheet(isPresented: $controller.isPromptingUnlockPassword) {
+                UnlockPasswordSheet(
+                    computerName: controller.title,
+                    canSave: controller.computerID != nil
+                ) { password, remember in
+                    controller.submitUnlockPassword(password, remember: remember)
+                } onCancel: {
+                    controller.isPromptingUnlockPassword = false
+                }
+            }
+            .confirmationDialog(
+                "Lock Screen Not Detected",
+                isPresented: $controller.isConfirmingUnverifiedBiometricUnlock,
+                titleVisibility: .visible
+            ) {
+                Button("Authenticate & Unlock") {
+                    controller.confirmUnverifiedBiometricUnlock()
+                }
+                Button("Cancel", role: .cancel) {
+                    controller.cancelUnverifiedBiometricUnlock()
+                }
+            } message: {
+                Text("Only continue if your Mac’s lock screen or password field is currently active.")
+            }
             .alert($controller.alert)
             .sheet(
                 item: Binding(
@@ -453,6 +528,166 @@ struct SessionView: View {
             SessionStatusOverlay(controller: controller, onClose: controller.close)
                 .environment(\.colorScheme, .dark)
         }
+    }
+}
+
+private struct BiometricUnlockBanner: View {
+    let controller: SessionController
+
+    private var subtitle: String? {
+        if let status = controller.biometricUnlockStatusMessage, !status.isEmpty {
+            return status
+        }
+        if !controller.hasUnlockPassword {
+            return String(localized: "Tap to save & unlock")
+        }
+        return nil
+    }
+
+    var body: some View {
+        WithPerceptionTracking {
+            let biometry = BiometricUnlock.biometryKind
+            HStack(spacing: 4) {
+                Button {
+                    controller.unlockMacWithBiometrics()
+                } label: {
+                    HStack(spacing: 10) {
+                        if controller.isUnlockingWithBiometrics {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 24, height: 24)
+                        } else {
+                            Image(systemName: biometry.systemImage)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 24, height: 24)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: biometry.unlockBannerTitle))
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if let subtitle {
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .padding(.leading, 16)
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isUnlockingWithBiometrics)
+
+                Button {
+                    controller.dismissUnlockBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Dismiss"))
+                .padding(.trailing, 6)
+            }
+            .glassEffectCompat(in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+        }
+    }
+}
+
+private struct BiometricUnlockStatusPill: View {
+    let message: String
+    let isWorking: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isWorking {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: BiometricUnlock.biometryKind.systemImage)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Text(message)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .glassEffectCompat(in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct UnlockPasswordSheet: View {
+    let computerName: String
+    let canSave: Bool
+    let onSubmit: (String, Bool) -> Void
+    let onCancel: () -> Void
+
+    @State private var password = ""
+    @State private var remember = true
+    @FocusState private var isPasswordFocused: Bool
+
+    var body: some View {
+        NavigationStackCompat {
+            SheetForm(Text("Unlock “\(computerName)”")) {
+                Section {
+                    SecureField("Mac Login Password", text: $password)
+                        .textContentType(.password)
+                        .focused($isPasswordFocused)
+                        .onSubmit(submit)
+                    if canSave {
+                        Toggle("Save in Keychain", isOn: $remember)
+                    }
+                } footer: {
+                    Text("Used to unlock the Mac lock screen after biometric authentication.")
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel, action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Unlock", role: .confirmCompat, action: submit)
+                        .disabled(password.isEmpty)
+                }
+            }
+            #if os(macOS)
+            .frame(width: 380)
+            .fixedSize(horizontal: false, vertical: true)
+            #endif
+        }
+        .phonePresentationDetents([.medium])
+        .onAppear {
+            isPasswordFocused = true
+        }
+    }
+
+    private func submit() {
+        guard !password.isEmpty else { return }
+        onSubmit(password, canSave && remember)
     }
 }
 

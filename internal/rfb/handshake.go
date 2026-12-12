@@ -10,7 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -95,15 +96,111 @@ type handshake struct {
 // screensharingd's "Remove viewer"; screensharingd 756.36.5.2, macOS 27.0.1 26A434,
 // UUID 44908B06-F788-3822-ABC4-2285001F6A8D, sub_100007ab8 0x100007bdc..0x100007bf4,
 // sub_10002fcb4 0x10002fd14..0x10002fdb0).
-const loginCheckRemoval = time.Second
+const maxCooldownTargets = 32
 
-var loginCheckClosed atomic.Int64
+var (
+	loginCheckRemoval          = time.Second
+	appleSessionRemoval        = 1500 * time.Millisecond
+	appleCooldownMu            sync.Mutex
+	loginCheckClosedByTarget   = make(map[string]time.Time)
+	appleSessionClosedByTarget = make(map[string]time.Time)
+)
+
+func normalizeCooldownTarget(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return strings.ToLower(address)
+	}
+	return net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), port)
+}
+
+func recordTargetTimestampLocked(targets map[string]time.Time, target string, now time.Time) {
+	if target == "" {
+		return
+	}
+	if prev, ok := targets[target]; ok && prev.After(now) {
+		return
+	}
+	if _, exists := targets[target]; !exists && len(targets) >= maxCooldownTargets {
+		var oldestKey string
+		var oldestTime time.Time
+		for key, ts := range targets {
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey = key
+				oldestTime = ts
+			}
+		}
+		if oldestKey != "" {
+			delete(targets, oldestKey)
+		}
+	}
+	targets[target] = now
+}
+
+func recordLoginCheckClose(address string, now time.Time) {
+	target := normalizeCooldownTarget(address)
+	if target == "" {
+		return
+	}
+	appleCooldownMu.Lock()
+	recordTargetTimestampLocked(loginCheckClosedByTarget, target, now)
+	appleCooldownMu.Unlock()
+}
+
+func recordAppleSessionClose(address string, now time.Time) {
+	target := normalizeCooldownTarget(address)
+	if target == "" {
+		return
+	}
+	appleCooldownMu.Lock()
+	recordTargetTimestampLocked(appleSessionClosedByTarget, target, now)
+	appleCooldownMu.Unlock()
+}
+
+func appleCooldownRemaining(address string, now time.Time) time.Duration {
+	target := normalizeCooldownTarget(address)
+	if target == "" {
+		return 0
+	}
+	appleCooldownMu.Lock()
+	loginClosed := loginCheckClosedByTarget[target]
+	sessionClosed := appleSessionClosedByTarget[target]
+	appleCooldownMu.Unlock()
+
+	var wait time.Duration
+	if !loginClosed.IsZero() {
+		if remaining := loginClosed.Add(loginCheckRemoval).Sub(now); remaining > wait {
+			wait = remaining
+		}
+	}
+	if !sessionClosed.IsZero() {
+		if remaining := sessionClosed.Add(appleSessionRemoval).Sub(now); remaining > wait {
+			wait = remaining
+		}
+	}
+	return wait
+}
 
 func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt func(h *handshake) error) error {
-	select {
-	case <-time.After(time.Until(time.Unix(0, loginCheckClosed.Load()).Add(loginCheckRemoval))):
-	case <-ctx.Done():
-		return ctx.Err()
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	for {
+		wait := appleCooldownRemaining(options.Address, time.Now())
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
 	}
 	dialer := net.Dialer{
 		KeepAliveConfig: net.KeepAliveConfig{
@@ -112,6 +209,9 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 			Interval: 5 * time.Second,
 			Count:    3,
 		},
+		Control: func(network, address string, raw syscall.RawConn) error {
+			return raw.Control(configureTCPSocket)
+		},
 	}
 	var fallback securityFallback
 	for {
@@ -119,6 +219,10 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 		if err != nil {
 			return err
 		}
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.SetNoDelay(true)
+		}
+		logger.Debug("tcp connected", "local", conn.LocalAddr(), "remote", conn.RemoteAddr())
 		stop := context.AfterFunc(ctx, func() {
 			conn.Close()
 		})

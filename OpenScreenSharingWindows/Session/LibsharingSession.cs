@@ -492,11 +492,15 @@ public sealed class LibsharingSession
         }
     }
 
-    private void MediaStopped()
+    private void MediaStopped(int errorCode)
     {
         lock (_gate)
         {
-            if (_restartingHighPerformance)
+            if (errorCode == GoLibsharing.MediaErrorRestarting)
+            {
+                _restartingHighPerformance = false;
+            }
+            else if (_restartingHighPerformance)
             {
                 _restartingHighPerformance = false;
             }
@@ -1009,7 +1013,7 @@ public sealed class LibsharingSession
         {
             if (_owner.TryGetTarget(out var owner))
             {
-                owner.MediaStopped();
+                owner.MediaStopped(errorCode);
             }
             UpdateInfo(info => info with { VideoCodec = null });
             Sink()?.VideoStopped(LibsharingValues.MediaFailure(errorCode, message));

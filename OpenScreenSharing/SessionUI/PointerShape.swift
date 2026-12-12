@@ -14,6 +14,78 @@ enum PointerShape {
     private static let shapeIntensity: CGFloat = 0.85
     private static let beamIntensity: CGFloat = 1
     private static let accessoryIntensity: CGFloat = 1
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let maxCacheEntries = 64
+
+    private enum CursorKey: Hashable {
+        case arrow
+        case contextualMenu
+        case pointingHand
+        case openHand
+        case closedHand
+        case dragLink
+        case dragCopy
+        case operationNotAllowed
+        case iBeam
+        case verticalIBeam
+        case crosshair
+        case zoomIn
+        case zoomOut
+        case resize(StandardCursor.ResizeDirections)
+
+        init(_ cursor: StandardCursor) {
+            switch cursor {
+            case .arrow: self = .arrow
+            case .contextualMenu: self = .contextualMenu
+            case .pointingHand: self = .pointingHand
+            case .openHand: self = .openHand
+            case .closedHand: self = .closedHand
+            case .dragLink: self = .dragLink
+            case .dragCopy: self = .dragCopy
+            case .operationNotAllowed: self = .operationNotAllowed
+            case .iBeam: self = .iBeam
+            case .verticalIBeam: self = .verticalIBeam
+            case .crosshair: self = .crosshair
+            case .zoomIn: self = .zoomIn
+            case .zoomOut: self = .zoomOut
+            case .resize(let directions): self = .resize(directions)
+            }
+        }
+
+        var usesBeamLength: Bool {
+            self == .iBeam || self == .verticalIBeam
+        }
+    }
+
+    private struct StyleCacheKey: Hashable {
+        let cursor: CursorKey
+        let beamLengthBits: UInt64
+    }
+
+    private struct MaskCacheKey: Hashable {
+        let cursor: CursorKey
+        let clampedBeamLengthBits: UInt64
+        let scaleBits: UInt64
+    }
+
+    private static var styleCache: [StyleCacheKey: UIPointerStyle] = [:]
+    private static var maskCache: [MaskCacheKey: (image: CGImage, hotspot: CGPoint)] = [:]
+
+    private static let crosshairPath = cross(length: 20, thickness: 2)
+    private static let plusAccessoryPath = cross(length: 8, thickness: 2)
+    private static let minusAccessoryPath = UIBezierPath(rect: CGRect(x: -4, y: -1, width: 8, height: 2))
+    private static let notAllowedAccessoryPath: UIBezierPath = {
+        let path = UIBezierPath(ovalIn: CGRect(x: -4.5, y: -4.5, width: 9, height: 9))
+        path.append(UIBezierPath(ovalIn: CGRect(x: -3, y: -3, width: 6, height: 6)).reversing())
+        let slash = UIBezierPath(rect: CGRect(x: -2.8, y: -0.75, width: 5.6, height: 1.5))
+        slash.apply(CGAffineTransform(rotationAngle: .pi / 4))
+        path.append(slash)
+        return path
+    }()
+    private static let resizeHorizontalPath = resizeArrows(angle: 0)
+    private static let resizeVerticalPath = resizeArrows(angle: .pi / 2)
+    private static let resizeDiagonalDownPath = resizeArrows(angle: .pi / 4)
+    private static let resizeDiagonalUpPath = resizeArrows(angle: -.pi / 4)
 
     private enum Shape {
         case system
@@ -28,6 +100,11 @@ enum PointerShape {
     }
 
     static func style(for cursor: StandardCursor, beamLength: CGFloat) -> UIPointerStyle {
+        let cursorKey = CursorKey(cursor)
+        let key = StyleCacheKey(cursor: cursorKey, beamLengthBits: cursorKey.usesBeamLength ? Double(beamLength).bitPattern : 0)
+        if let cached = styleCache[key] {
+            return cached
+        }
         let (shape, accessories) = parts(for: cursor, beamLength: beamLength)
         let style =
             switch shape {
@@ -36,17 +113,33 @@ enum PointerShape {
             case .horizontalBeam(let length): UIPointerStyle(shape: .horizontalBeam(length: length), constrainedAxes: [])
             case .path(let path): UIPointerStyle(shape: .path(path), constrainedAxes: [])
             }
-        style.accessories = accessories.map { position, accessory in
-            switch accessory {
-            case .arrow: .arrow(position)
-            case .path(let path): UIPointerAccessory(.path(path), position: position)
+        if !accessories.isEmpty {
+            style.accessories = accessories.map { position, accessory in
+                switch accessory {
+                case .arrow: .arrow(position)
+                case .path(let path): UIPointerAccessory(.path(path), position: position)
+                }
             }
         }
+        if styleCache.count >= maxCacheEntries {
+            styleCache.removeAll(keepingCapacity: true)
+        }
+        styleCache[key] = style
         return style
     }
 
     static func mask(for cursor: StandardCursor, beamLength: CGFloat, scale: CGFloat) -> (image: CGImage, hotspot: CGPoint)? {
-        let (shape, accessories) = parts(for: cursor, beamLength: beamLength)
+        let cursorKey = CursorKey(cursor)
+        let clampedBeamLength = cursorKey.usesBeamLength ? min(max(beamLength, beamLengths.lowerBound), beamLengths.upperBound) : 0
+        let key = MaskCacheKey(
+            cursor: cursorKey,
+            clampedBeamLengthBits: Double(clampedBeamLength).bitPattern,
+            scaleBits: Double(scale).bitPattern
+        )
+        if let cached = maskCache[key] {
+            return cached
+        }
+        let (shape, accessories) = parts(for: cursor, beamLength: clampedBeamLength)
         let body: CGPath
         let intensity: CGFloat
         switch shape {
@@ -54,13 +147,11 @@ enum PointerShape {
             body = arrow
             intensity = shapeIntensity
         case .verticalBeam(let length):
-            let length = min(max(length, beamLengths.lowerBound), beamLengths.upperBound)
             body = CGPath(
                 roundedRect: CGRect(x: -beamThickness / 2, y: -length / 2, width: beamThickness, height: length),
                 cornerWidth: beamThickness / 2, cornerHeight: beamThickness / 2, transform: nil)
             intensity = beamIntensity
         case .horizontalBeam(let length):
-            let length = min(max(length, beamLengths.lowerBound), beamLengths.upperBound)
             body = CGPath(
                 roundedRect: CGRect(x: -length / 2, y: -beamThickness / 2, width: length, height: beamThickness),
                 cornerWidth: beamThickness / 2, cornerHeight: beamThickness / 2, transform: nil)
@@ -74,23 +165,27 @@ enum PointerShape {
         // iPadOS 27.2 24B5110a, UUID DC5440B7-2A3E-3CB1-BFC8-F86EEB565E5C, sub_10001a034 0x10001a05c..0x10001a11c;
         // UIKitCore 9127.1.13.1.106, UUID 56EB6C8F-D489-378F-AABA-81975A6D213E,
         // +[UIPointerAccessory arrowAccessoryWithPosition:] 0x18506f8f8..0x18506f8fc).
-        let accessoryPaths = accessories.map { position, accessory -> CGPath in
-            let path: CGPath
-            let rotation: CGFloat
-            switch accessory {
-            case .arrow:
-                path = arrowAccessory
-                rotation = position.angle
-            case .path(let shape):
-                path = shape.cgPath
-                rotation = 0
+        var accessoryPaths: [CGPath] = []
+        if !accessories.isEmpty {
+            accessoryPaths.reserveCapacity(accessories.count)
+            for (position, accessory) in accessories {
+                let path: CGPath
+                let rotation: CGFloat
+                switch accessory {
+                case .arrow:
+                    path = arrowAccessory
+                    rotation = position.angle
+                case .path(let shape):
+                    path = shape.cgPath
+                    rotation = 0
+                }
+                let bounds = path.boundingBoxOfPath
+                let distance = position.offset + bounds.height / 2
+                var transform = CGAffineTransform(translationX: sin(position.angle) * distance, y: -cos(position.angle) * distance)
+                    .rotated(by: rotation)
+                    .translatedBy(x: -bounds.midX, y: -bounds.midY)
+                accessoryPaths.append(path.copy(using: &transform) ?? path)
             }
-            let bounds = path.boundingBoxOfPath
-            let distance = position.offset + bounds.height / 2
-            var transform = CGAffineTransform(translationX: sin(position.angle) * distance, y: -cos(position.angle) * distance)
-                .rotated(by: rotation)
-                .translatedBy(x: -bounds.midX, y: -bounds.midY)
-            return path.copy(using: &transform) ?? path
         }
         let bounds = accessoryPaths.reduce(body.boundingBoxOfPath) { $0.union($1.boundingBoxOfPath) }.insetBy(dx: -1, dy: -1).integral
         let width = Int((bounds.width * scale).rounded(.up))
@@ -98,7 +193,7 @@ enum PointerShape {
         guard
             let context = CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                space: sRGB,
                 bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
@@ -107,10 +202,12 @@ enum PointerShape {
         context.scaleBy(x: scale, y: -scale)
         context.translateBy(x: -bounds.minX, y: -bounds.minY)
         context.setBlendMode(.plusLighter)
-        context.setFillColor(red: 0, green: accessoryIntensity, blue: 0, alpha: 1)
-        for path in accessoryPaths {
-            context.addPath(path)
-            context.fillPath()
+        if !accessoryPaths.isEmpty {
+            context.setFillColor(red: 0, green: accessoryIntensity, blue: 0, alpha: 1)
+            for path in accessoryPaths {
+                context.addPath(path)
+                context.fillPath()
+            }
         }
         context.setFillColor(red: intensity, green: 0, blue: 0, alpha: 1)
         context.addPath(body)
@@ -120,7 +217,12 @@ enum PointerShape {
             context.fillPath()
         }
         guard let image = context.makeImage() else { return nil }
-        return (image, CGPoint(x: -bounds.minX, y: -bounds.minY))
+        let result = (image, CGPoint(x: -bounds.minX, y: -bounds.minY))
+        if maskCache.count >= maxCacheEntries {
+            maskCache.removeAll(keepingCapacity: true)
+        }
+        maskCache[key] = result
+        return result
     }
 
     static func preview(for cursor: StandardCursor, backdrop: SIMD3<Float>, material: CursorMaterial, scale: CGFloat) -> CGImage? {
@@ -131,21 +233,35 @@ enum PointerShape {
         let matrix = material.matrix(lightPointer: material.isDarkInterface)
         let tinted = (matrix[0] * backdrop.x + matrix[1] * backdrop.y + matrix[2] * backdrop.z + matrix[3])
             .clamped(lowerBound: SIMD4(repeating: 0), upperBound: SIMD4(repeating: 1))
+        let tintWeight = tinted.w / 255
+        let tintR = tinted.x * 255
+        let tintG = tinted.y * 255
+        let tintB = tinted.z * 255
         return pixels.withUnsafeMutableBytes { raw -> CGImage? in
             guard
                 let context = CGContext(
                     data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                    space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { return nil }
             context.draw(mask, in: CGRect(x: 0, y: 0, width: width, height: height))
-            for offset in stride(from: 0, to: raw.count, by: 4) {
-                let body = tinted.w * Float(raw[offset]) / 255
-                let accessory = tinted.w * Float(raw[offset + 1]) / 255
-                let alpha = 1 - (1 - body) * (1 - accessory)
-                raw[offset] = UInt8((tinted.x * alpha * 255).rounded())
-                raw[offset + 1] = UInt8((tinted.y * alpha * 255).rounded())
-                raw[offset + 2] = UInt8((tinted.z * alpha * 255).rounded())
-                raw[offset + 3] = UInt8((alpha * 255).rounded())
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var offset = 0
+            let count = bytes.count
+            while offset < count {
+                let r = bytes[offset]
+                let g = bytes[offset + 1]
+                if r == 0 && g == 0 {
+                    bytes[offset + 3] = 0
+                } else {
+                    let body = tintWeight * Float(r)
+                    let accessory = tintWeight * Float(g)
+                    let alpha = 1 - (1 - body) * (1 - accessory)
+                    bytes[offset] = UInt8((tintR * alpha).rounded())
+                    bytes[offset + 1] = UInt8((tintG * alpha).rounded())
+                    bytes[offset + 2] = UInt8((tintB * alpha).rounded())
+                    bytes[offset + 3] = UInt8((alpha * 255).rounded())
+                }
+                offset += 4
             }
             return context.makeImage()
         }
@@ -160,33 +276,37 @@ enum PointerShape {
         case .verticalIBeam:
             return (.horizontalBeam(beamLength), [])
         case .crosshair:
-            return (.path(cross(length: 20, thickness: 2)), [])
+            return (.path(crosshairPath), [])
         case .arrow, .contextualMenu, .pointingHand, .openHand, .closedHand, .dragLink:
             return (.system, [])
         case .dragCopy, .zoomIn:
-            return (.system, [(.bottomRight, .path(cross(length: 8, thickness: 2)))])
+            return (.system, [(.bottomRight, .path(plusAccessoryPath))])
         case .zoomOut:
-            return (.system, [(.bottomRight, .path(UIBezierPath(rect: CGRect(x: -4, y: -1, width: 8, height: 2))))])
+            return (.system, [(.bottomRight, .path(minusAccessoryPath))])
         case .operationNotAllowed:
-            let path = UIBezierPath(ovalIn: CGRect(x: -4.5, y: -4.5, width: 9, height: 9))
-            path.append(UIBezierPath(ovalIn: CGRect(x: -3, y: -3, width: 6, height: 6)).reversing())
-            let slash = UIBezierPath(rect: CGRect(x: -2.8, y: -0.75, width: 5.6, height: 1.5))
-            slash.apply(CGAffineTransform(rotationAngle: .pi / 4))
-            path.append(slash)
-            return (.system, [(.bottomRight, .path(path))])
+            return (.system, [(.bottomRight, .path(notAllowedAccessoryPath))])
         case .resize(let directions):
-            let axes: [(directions: StandardCursor.ResizeDirections, angle: CGFloat)] = [
-                ([.left, .right], 0), ([.up, .down], .pi / 2), ([.upLeft, .downRight], .pi / 4), ([.upRight, .downLeft], -.pi / 4),
-            ]
-            let angles = axes.filter { !directions.isDisjoint(with: $0.directions) }.map(\.angle)
-            guard angles.count == 1 else {
-                let positions: [(StandardCursor.ResizeDirections, UIPointerAccessory.Position)] = [
-                    (.up, .top), (.down, .bottom), (.left, .left), (.right, .right),
-                    (.upLeft, .topLeft), (.upRight, .topRight), (.downLeft, .bottomLeft), (.downRight, .bottomRight),
-                ]
-                return (.system, positions.filter { directions.contains($0.0) }.map { ($0.1, .arrow) })
+            let hasHorizontal = !directions.isDisjoint(with: [.left, .right])
+            let hasVertical = !directions.isDisjoint(with: [.up, .down])
+            let hasDiagonalDown = !directions.isDisjoint(with: [.upLeft, .downRight])
+            let hasDiagonalUp = !directions.isDisjoint(with: [.upRight, .downLeft])
+            let axisCount = (hasHorizontal ? 1 : 0) + (hasVertical ? 1 : 0) + (hasDiagonalDown ? 1 : 0) + (hasDiagonalUp ? 1 : 0)
+            if axisCount == 1 {
+                if hasHorizontal { return (.path(resizeHorizontalPath), []) }
+                if hasVertical { return (.path(resizeVerticalPath), []) }
+                if hasDiagonalDown { return (.path(resizeDiagonalDownPath), []) }
+                return (.path(resizeDiagonalUpPath), [])
             }
-            return (.path(resizeArrows(angle: angles[0])), [])
+            var accessories: [(UIPointerAccessory.Position, Accessory)] = []
+            if directions.contains(.up) { accessories.append((.top, .arrow)) }
+            if directions.contains(.down) { accessories.append((.bottom, .arrow)) }
+            if directions.contains(.left) { accessories.append((.left, .arrow)) }
+            if directions.contains(.right) { accessories.append((.right, .arrow)) }
+            if directions.contains(.upLeft) { accessories.append((.topLeft, .arrow)) }
+            if directions.contains(.upRight) { accessories.append((.topRight, .arrow)) }
+            if directions.contains(.downLeft) { accessories.append((.bottomLeft, .arrow)) }
+            if directions.contains(.downRight) { accessories.append((.bottomRight, .arrow)) }
+            return (.system, accessories)
         }
     }
 

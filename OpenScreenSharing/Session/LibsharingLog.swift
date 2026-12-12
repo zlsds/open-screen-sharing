@@ -8,6 +8,7 @@ nonisolated final class LibsharingLog: LogHandler {
     static let installed: Void = setLogHandler(LibsharingLog(), -4)
 
     func log(_ level: Int32, _ message: String) {
+        Diagnostics.recordLog(level: level, message: message)
         switch level {
         case ..<0: Self.logger.debug("\(message, privacy: .public)")
         case ..<4: Self.logger.info("\(message, privacy: .public)")

@@ -110,10 +110,10 @@ private struct ClipboardCommandItems: View {
                     .disabled(session == nil)
                 Button { session?.getClipboardFromMac() } label: { Label("Receive Clipboard", systemImage: "doc.on.clipboard") }
                     .modifier(ActionShortcut(action: .receiveClipboard))
-                    .disabled(session?.phase != .connected || session?.clipboardSharing == true)
+                    .disabled(session?.phase != .connected || session?.capabilities.contains(.clipboardRequest) == false)
                 Button { session?.sendClipboardToMac() } label: { Label("Send Clipboard", systemImage: "arrow.up.doc.on.clipboard") }
                     .modifier(ActionShortcut(action: .sendClipboard))
-                    .disabled(session?.phase != .connected || session?.clipboardSharing == true)
+                    .disabled(session?.phase != .connected)
             }
         }
     }
@@ -185,6 +185,12 @@ private struct ViewCommandItems: View {
                 Toggle("High Dynamic Range", isOn: Binding(get: { session?.hdrEnabled ?? false }, set: { session?.setHDR($0) }))
                     .modifier(ActionShortcut(action: .hdr))
                     .disabled(!(session?.canUseHDR ?? false))
+                if let session, SessionCommand.streamMode.isOffered(by: session) {
+                    Menu(String(localized: "Stream Mode", table: "LocalOptimizations")) {
+                        StreamModeOptions(controller: session)
+                    }
+                    .disabled(!SessionCommand.streamMode.isEnabled(in: session))
+                }
             }
             Section {
                 #if os(iOS)
@@ -246,6 +252,15 @@ private struct ControlCommandItems: View {
                     }
                 }
                 .disabled(!controlling)
+                if session?.info.platform == .mac, BiometricUnlock.canAuthenticate {
+                    let biometry = BiometricUnlock.biometryKind
+                    Button {
+                        session?.unlockMacWithBiometrics()
+                    } label: {
+                        Label(String(localized: biometry.unlockActionTitle), systemImage: biometry.systemImage)
+                    }
+                    .disabled(!(session?.canUnlockWithBiometrics ?? false))
+                }
             }
             if session?.info.platform != .pc {
                 Section {

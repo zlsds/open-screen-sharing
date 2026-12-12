@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -20,7 +21,20 @@ type zlibStream struct {
 	input    bytes.Reader
 }
 
+func (z *zlibStream) trim(retain int) {
+	if retain < maximumRetainedBuffer {
+		retain = maximumRetainedBuffer
+	}
+	if cap(z.output) > retain {
+		z.output = nil
+	}
+}
+
 func (z *zlibStream) inflate(compressed []byte, limit int) ([]byte, error) {
+	return z.inflateRetained(compressed, limit, 0)
+}
+
+func (z *zlibStream) inflateRetained(compressed []byte, limit int, retain int) ([]byte, error) {
 	if !z.started {
 		if len(compressed) < 2 {
 			return nil, E.New("rfb: zlib stream of ", len(compressed), " bytes has no header")
@@ -33,6 +47,7 @@ func (z *zlibStream) inflate(compressed []byte, limit int) ([]byte, error) {
 		z.started = true
 	}
 	z.input.Reset(compressed)
+	defer z.input.Reset(nil)
 	if z.inflater == nil {
 		z.inflater = flate.NewReaderDict(&z.input, z.history)
 	} else {
@@ -44,11 +59,26 @@ func (z *zlibStream) inflate(compressed []byte, limit int) ([]byte, error) {
 	z.output = z.output[:0]
 	for {
 		if len(z.output) == cap(z.output) {
-			z.output = append(z.output, make([]byte, max(64*1024, len(z.output)))...)[:len(z.output)]
+			growth := min(limit+1-len(z.output), max(64*1024, len(z.output)))
+			nextCap := len(z.output) + growth
+			if nextCap >= limit+1 {
+				grown := make([]byte, len(z.output), limit+1)
+				copy(grown, z.output)
+				z.output = grown
+			} else if retain > len(z.output) && cap(z.output) < retain && nextCap > retain && retain <= limit+1 {
+				// Step cleanly to the retention cap so common frames (e.g. 1080p ZRLE)
+				// do not overshoot retain via slice doubling and thrash every frame.
+				grown := make([]byte, len(z.output), retain)
+				copy(grown, z.output)
+				z.output = grown
+			} else {
+				z.output = slices.Grow(z.output, growth)
+			}
 		}
-		n, err := z.inflater.Read(z.output[len(z.output):cap(z.output)])
+		n, err := z.inflater.Read(z.output[len(z.output):min(cap(z.output), limit+1)])
 		z.output = z.output[:len(z.output)+n]
 		if len(z.output) > limit {
+			z.trim(maximumRetainedBuffer)
 			return nil, E.New("rfb: rectangle inflates past ", limit, " bytes")
 		}
 		if err == nil {
@@ -57,6 +87,7 @@ func (z *zlibStream) inflate(compressed []byte, limit int) ([]byte, error) {
 		if E.IsMulti(err, io.ErrUnexpectedEOF, io.EOF) && z.input.Len() == 0 {
 			break
 		}
+		z.trim(maximumRetainedBuffer)
 		return nil, err
 	}
 	if len(z.output) >= zlibWindow {

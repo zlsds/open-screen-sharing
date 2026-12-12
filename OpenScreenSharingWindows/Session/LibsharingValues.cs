@@ -129,7 +129,7 @@ internal static class LibsharingValues
     {
         MediaFailureKind? kind = errorCode switch
         {
-            GoLibsharing.MediaErrorNone => null,
+            GoLibsharing.MediaErrorNone or GoLibsharing.MediaErrorRestarting => null,
             GoLibsharing.MediaErrorBusy => MediaFailureKind.Busy,
             GoLibsharing.MediaErrorNetwork => MediaFailureKind.Network,
             GoLibsharing.MediaErrorRefused => MediaFailureKind.Refused,

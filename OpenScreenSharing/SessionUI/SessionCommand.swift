@@ -2,14 +2,14 @@ import Perception
 import SwiftUI
 
 enum SessionCommand: String, CaseIterable, Identifiable {
-    case zoomMode, scale, displays, quality, resolution, hdr
+    case zoomMode, scale, displays, quality, resolution, hdr, streamMode
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
-    case pointerLock, keyboard, quickInput
+    case pointerLock, keyboard, quickInput, unlockWithBiometrics
     case missionControl, appWindows, showDesktop, launchpad
     case clipboard
-    case debugInfo
+    case debugInfo, diagnostics
 
     var id: Self { self }
 
@@ -21,6 +21,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "Quality"
         case .resolution: "Resolution"
         case .hdr: "High Dynamic Range"
+        case .streamMode: "Stream Mode"
         case .audio: "Receive Audio"
         case .sendAudio: "Send Audio"
         case .observe: "Observe Mode"
@@ -28,9 +29,11 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "Native Touch"
         case .keyboard: "Keyboard"
         case .quickInput: "Quick Input"
+        case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
         case .clipboard: "Clipboard"
         case .debugInfo: "Debug Panel"
+        case .diagnostics: "Collect Diagnostics"
         }
     }
 
@@ -42,6 +45,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "sparkles.tv"
         case .resolution: "aspectratio"
         case .hdr: "sun.max"
+        case .streamMode: "rectangle.split.1x2"
         case .audio: "speaker.wave.2"
         case .sendAudio: "mic"
         case .observe: "eye"
@@ -49,19 +53,21 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "hand.tap"
         case .keyboard: "keyboard"
         case .quickInput: "text.insert"
+        case .unlockWithBiometrics: BiometricUnlock.biometryKind.systemImage
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.systemImage
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
         case .debugInfo: if #available(iOS 17, *) { "gauge.with.dots.needle.67percent" } else { "gauge" }
+        case .diagnostics: "waveform.path.ecg"
         }
     }
 
     var category: SessionCommandCategory {
         switch self {
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr: .view
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode: .view
         case .audio, .sendAudio: .sound
-        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad: .control
+        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard: .clipboard
-        case .debugInfo: .debug
+        case .debugInfo, .diagnostics: .debug
         }
     }
 
@@ -77,9 +83,9 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     func applies(to platform: RemotePlatform) -> Bool {
         switch self {
-        case .missionControl, .appWindows, .showDesktop, .launchpad: platform == .mac
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
-            .debugInfo:
+        case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
+            .debugInfo, .diagnostics:
             true
         #if os(iOS)
         case .keyboard, .nativeTouch: true
@@ -97,7 +103,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         let known = !capabilities.isEmpty
         func offers(_ capability: SessionCapabilities) -> Bool { !known || capabilities.contains(capability) }
         switch self {
-        case .zoomMode, .debugInfo: return true
+        case .zoomMode, .debugInfo, .diagnostics: return true
         case .scale: return !controller.pictureMatchesWindow
         case .quality: return !controller.usesHighPerformance && offers(.quality)
         case .audio: return controller.usesHighPerformance || capabilities.contains(.audio)
@@ -107,9 +113,12 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .hdr:
             return controller.usesHighPerformance && controller.displaySupportsHDR && offers(.highPerformance)
                 && controller.networkSupportsHDR
+        case .streamMode:
+            return controller.canSwitchStreamBandMode && offers(.highPerformance)
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
         case .nativeTouch: return capabilities.contains(.touch) && !controller.automaticallyUsesNativeTouch
+        case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
         #if os(iOS)
         case .pointerLock: return offers(.control) && PointerLock.hasMouse
         #else
@@ -124,14 +133,17 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     func isEnabled(in controller: SessionController) -> Bool {
         let connected = controller.phase == .connected
         switch self {
-        case .zoomMode, .scale, .quality, .audio, .sendAudio, .debugInfo: return true
+        case .zoomMode, .scale, .quality, .audio, .sendAudio, .debugInfo, .diagnostics: return true
         case .displays, .clipboard: return connected
         case .resolution: return controller.isControlling
         case .hdr: return controller.canUseHDR
+        case .streamMode: return connected && controller.canSwitchStreamBandMode
         case .observe: return controller.capabilities.contains(.control)
         case .pointerLock: return controller.canLockPointer
         case .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad:
             return controller.isControlling
+        case .unlockWithBiometrics:
+            return controller.canUnlockWithBiometrics
         }
     }
 }
@@ -225,6 +237,10 @@ struct SessionCommandView: View {
             }
         case .hdr:
             toggle(isOn: Binding(get: { controller.hdrEnabled && controller.canUseHDR }, set: { controller.setHDR($0) }))
+        case .streamMode:
+            items(isOn: controller.effectiveStreamBands == 1) {
+                StreamModePicker(controller: controller, inOwnMenu: style.isBar).pickerStyle(.inline)
+            }
         case .audio:
             toggle(isOn: Binding(get: { controller.receivesAudio }, set: { controller.setReceivesAudio($0) }))
         case .sendAudio:
@@ -251,10 +267,16 @@ struct SessionCommandView: View {
             } label: { label }
         case .quickInput:
             Menu { QuickInputItems(controller: controller) } label: { label }
+        case .unlockWithBiometrics:
+            Button {
+                controller.unlockMacWithBiometrics(fromMenu: style == .menuItem)
+            } label: { label }
         case .clipboard:
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }
         case .debugInfo:
             toggle(isOn: Binding(get: { settings.showsDebugInfo }, set: { settings.showsDebugInfo = $0 }))
+        case .diagnostics:
+            toggle(isOn: Binding(get: { settings.collectDiagnostics }, set: { settings.collectDiagnostics = $0 }))
         }
     }
 

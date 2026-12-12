@@ -118,7 +118,7 @@ func readSizedMessage(h *handshake, limit int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if int(size) > limit {
+	if limit < 0 || uint64(size) > uint64(limit) {
 		return nil, E.New("rfb: security message of ", size, " bytes is over the ", limit, "-byte limit")
 	}
 	return h.stream.bytes(int(size))

@@ -124,9 +124,10 @@ type inputQueue struct {
 	logger    *slog.Logger
 	keepAlive bool
 
-	access    sync.Mutex
-	pending   []inputGroup
-	next      time.Time
+	access      sync.Mutex
+	pending     []inputGroup
+	pendingHead int
+	next        time.Time
 	last      time.Time
 	pointer   bool
 	unicode   bool
@@ -166,9 +167,10 @@ func encodeInputEvents(events []inputEvent) []byte {
 }
 
 func encodeFastPathInput(events []inputEvent) []byte {
-	var body []byte
+	const maxHeader = 3
+	buf := make([]byte, maxHeader, maxHeader+1+len(events)*7)
 	if len(events) > fastPathInputCountLimit {
-		body = append(body, byte(len(events)))
+		buf = append(buf, byte(len(events)))
 	}
 	for _, event := range events {
 		var flags byte
@@ -177,7 +179,7 @@ func encodeFastPathInput(events []inputEvent) []byte {
 		}
 		switch event.kind {
 		case inputSynchronize:
-			body = append(body, fastPathInputSync<<fastPathInputCodeShift|byte(event.a)&fastPathInputFlagsMask)
+			buf = append(buf, fastPathInputSync<<fastPathInputCodeShift|byte(event.a)&fastPathInputFlagsMask)
 		case inputScancode:
 			if event.flags&keyExtended != 0 {
 				flags |= fastPathInputExtended
@@ -185,25 +187,31 @@ func encodeFastPathInput(events []inputEvent) []byte {
 			if event.flags&keyExtended1 != 0 {
 				flags |= fastPathInputExtended1
 			}
-			body = append(body, fastPathInputScancode<<fastPathInputCodeShift|flags, byte(event.a))
+			buf = append(buf, fastPathInputScancode<<fastPathInputCodeShift|flags, byte(event.a))
 		case inputUnicode:
-			body = binary.LittleEndian.AppendUint16(append(body, fastPathInputUnicode<<fastPathInputCodeShift|flags), event.a)
+			buf = binary.LittleEndian.AppendUint16(append(buf, fastPathInputUnicode<<fastPathInputCodeShift|flags), event.a)
 		case inputMouse:
-			body = append(body, fastPathInputMouse<<fastPathInputCodeShift)
-			body = binary.LittleEndian.AppendUint16(body, event.flags)
-			body = binary.LittleEndian.AppendUint16(body, event.a)
-			body = binary.LittleEndian.AppendUint16(body, event.b)
+			buf = append(buf, fastPathInputMouse<<fastPathInputCodeShift)
+			buf = binary.LittleEndian.AppendUint16(buf, event.flags)
+			buf = binary.LittleEndian.AppendUint16(buf, event.a)
+			buf = binary.LittleEndian.AppendUint16(buf, event.b)
 		}
 	}
+	bodyLen := len(buf) - maxHeader
 	var header byte
 	if len(events) <= fastPathInputCountLimit {
 		header = byte(len(events)) << fastPathInputCountShift
 	}
-	if length := len(body) + 2; length < fastPathLengthLong {
-		return append([]byte{header, byte(length)}, body...)
+	if length := bodyLen + 2; length < fastPathLengthLong {
+		buf[1] = header
+		buf[2] = byte(length)
+		return buf[1:]
 	}
-	length := len(body) + 3
-	return append([]byte{header, fastPathLengthLong | byte(length>>8), byte(length)}, body...)
+	length := bodyLen + 3
+	buf[0] = header
+	buf[1] = fastPathLengthLong | byte(length>>8)
+	buf[2] = byte(length)
+	return buf
 }
 
 func scancodeEvent(code uint16, down bool) inputEvent {
@@ -264,11 +272,26 @@ func (q *inputQueue) deliver(group inputGroup) error {
 	return nil
 }
 
-func (q *inputQueue) enqueue(groups ...inputGroup) error {
-	if len(q.pending)+len(groups) > maximumPendingInput {
-		return E.New("rdp: ", len(groups), " input groups do not fit behind ", len(q.pending), " waiting ones, limit ", maximumPendingInput)
+func (q *inputQueue) pendingLen() int {
+	return len(q.pending) - q.pendingHead
+}
+
+func (q *inputQueue) popPending() inputGroup {
+	head := q.pending[q.pendingHead]
+	q.pending[q.pendingHead] = inputGroup{}
+	q.pendingHead++
+	if q.pendingHead == len(q.pending) {
+		q.pendingHead = 0
+		q.pending = q.pending[:0]
 	}
-	for len(q.pending) == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(groups[0]) <= 0 {
+	return head
+}
+
+func (q *inputQueue) enqueue(groups ...inputGroup) error {
+	if q.pendingLen()+len(groups) > maximumPendingInput {
+		return E.New("rdp: ", len(groups), " input groups do not fit behind ", q.pendingLen(), " waiting ones, limit ", maximumPendingInput)
+	}
+	for q.pendingLen() == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(groups[0]) <= 0 {
 		err := q.deliver(groups[0])
 		if err != nil {
 			return err
@@ -279,10 +302,15 @@ func (q *inputQueue) enqueue(groups ...inputGroup) error {
 		return nil
 	}
 	for _, group := range groups {
-		last := len(q.pending) - 1
-		if group.motion && last >= 0 && q.pending[last].motion {
-			q.pending[last] = group
+		if group.motion && q.pendingLen() > 0 && q.pending[len(q.pending)-1].motion {
+			q.pending[len(q.pending)-1] = group
 		} else {
+			if q.pendingHead > 0 && len(q.pending) == cap(q.pending) {
+				remaining := copy(q.pending, q.pending[q.pendingHead:])
+				clear(q.pending[remaining:])
+				q.pending = q.pending[:remaining]
+				q.pendingHead = 0
+			}
 			q.pending = append(q.pending, group)
 		}
 	}
@@ -294,12 +322,16 @@ func (q *inputQueue) enqueue(groups ...inputGroup) error {
 }
 
 func (q *inputQueue) run() {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		q.access.Lock()
-		var timer <-chan time.Time
+		var timerC <-chan time.Time
 		var gate <-chan error
-		if len(q.pending) == 0 {
+		if q.pendingLen() == 0 {
 			q.pending = nil
+			q.pendingHead = 0
 			if q.keepAlive {
 				idle := time.Since(q.last)
 				if idle >= keepAliveInterval {
@@ -312,14 +344,16 @@ func (q *inputQueue) run() {
 					}
 					continue
 				}
-				timer = time.After(keepAliveInterval - idle)
+				timer.Reset(keepAliveInterval - idle)
+				timerC = timer.C
 			}
-		} else if head := q.pending[0]; head.gate != nil {
+		} else if head := q.pending[q.pendingHead]; head.gate != nil {
 			gate = head.gate
 		} else if wait := q.delay(head); wait > 0 {
-			timer = time.After(wait)
+			timer.Reset(wait)
+			timerC = timer.C
 		} else {
-			q.pending = q.pending[1:]
+			head = q.popPending()
 			err := q.deliver(head)
 			q.access.Unlock()
 			if err != nil {
@@ -330,8 +364,10 @@ func (q *inputQueue) run() {
 		q.access.Unlock()
 		select {
 		case <-q.wake:
-		case <-timer:
+			timer.Stop()
+		case <-timerC:
 		case err := <-gate:
+			timer.Stop()
 			q.open(gate, err)
 		case <-q.done:
 			return
@@ -342,24 +378,26 @@ func (q *inputQueue) run() {
 func (q *inputQueue) open(gate <-chan error, err error) {
 	q.access.Lock()
 	defer q.access.Unlock()
-	if len(q.pending) == 0 || q.pending[0].gate != gate {
+	if q.pendingLen() == 0 || q.pending[q.pendingHead].gate != gate {
 		return
 	}
 	if err != nil {
-		q.pending = q.pending[1:]
+		q.popPending()
 		q.logger.Warn("drop input that waited for the server", "error", err)
 		return
 	}
-	q.pending[0].gate = nil
+	q.pending[q.pendingHead].gate = nil
 }
 
 func (q *inputQueue) reactivate(unicode bool) []inputEvent {
 	q.access.Lock()
 	defer q.access.Unlock()
-	if len(q.pending) > 0 {
-		q.logger.Warn("drop input queued before reactivation", "groups", len(q.pending))
+	if n := q.pendingLen(); n > 0 {
+		q.logger.Warn("drop input queued before reactivation", "groups", n)
 	}
+	clear(q.pending[q.pendingHead:])
 	q.pending = nil
+	q.pendingHead = 0
 	q.locksDown = 0
 	q.unicode = unicode
 	return q.synchronize(q.locks)

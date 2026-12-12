@@ -55,6 +55,7 @@ import io.nekohasekai.libsharing.MediaErrorBusy
 import io.nekohasekai.libsharing.MediaErrorNetwork
 import io.nekohasekai.libsharing.MediaErrorNone
 import io.nekohasekai.libsharing.MediaErrorRefused
+import io.nekohasekai.libsharing.MediaErrorRestarting
 import io.nekohasekai.libsharing.MediaErrorSilent
 import io.nekohasekai.libsharing.ModeControl
 import io.nekohasekai.libsharing.ModeObserve
@@ -140,10 +141,12 @@ class LibsharingRemoteSession(private val configuration: SessionConfiguration, d
         handler.session = WeakReference(session)
         val owner = WeakReference(this)
         handler.connected = { supportsHighPerformance -> owner.get()?.connected(supportsHighPerformance) }
-        handler.mediaStopped = {
+        handler.mediaStopped = { errorCode ->
             owner.get()?.let { self ->
                 synchronized(self.lock) {
-                    if (self.restartingHighPerformance) {
+                    if (errorCode == MediaErrorRestarting) {
+                        self.restartingHighPerformance = false
+                    } else if (self.restartingHighPerformance) {
                         self.restartingHighPerformance = false
                     } else {
                         self.highPerformanceRunning = false
@@ -556,7 +559,7 @@ private class LibsharingHandler(
     var connected: ((Boolean) -> Unit)? = null
 
     @Volatile
-    var mediaStopped: (() -> Unit)? = null
+    var mediaStopped: ((Int) -> Unit)? = null
 
     private val cursorLock = Any()
     private var cursorAssets: MacCursorAssets? = null
@@ -912,10 +915,10 @@ private class LibsharingHandler(
     }
 
     override fun onMediaStopped(errorCode: Int, message: String) {
-        mediaStopped?.invoke()
+        mediaStopped?.invoke(errorCode)
         updateInfo { it.copy(videoCodec = null) }
         val kind = when (errorCode) {
-            MediaErrorNone -> null
+            MediaErrorNone, MediaErrorRestarting -> null
             MediaErrorBusy -> MediaFailure.Kind.Busy
             MediaErrorNetwork -> MediaFailure.Kind.Network
             MediaErrorRefused -> MediaFailure.Kind.Refused

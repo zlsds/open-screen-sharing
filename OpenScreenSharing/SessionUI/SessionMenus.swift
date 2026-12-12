@@ -66,6 +66,68 @@ struct QualityPicker: View {
     }
 }
 
+extension StreamBandMode {
+    var title: String.LocalizationValue {
+        switch self {
+        case .automatic: "Auto"
+        case .multiBand: "4-Band (4:4:4)"
+        case .singleBand: "Single-Band (Low Latency)"
+        }
+    }
+
+    var shortTitle: String.LocalizationValue {
+        switch self {
+        case .automatic: "Auto"
+        case .multiBand: "4-Band"
+        case .singleBand: "Single-Band"
+        }
+    }
+}
+
+private func streamBandModeTitle(_ mode: StreamBandMode, controller: SessionController, short: Bool) -> String {
+    if mode == .automatic, controller.phase == .connected, controller.streamBandMode == .automatic {
+        return controller.effectiveStreamBands == 1
+            ? String(localized: "Auto (Single-Band)", table: "LocalOptimizations")
+            : String(localized: "Auto (4-Band)", table: "LocalOptimizations")
+    }
+    return String(localized: short ? mode.shortTitle : mode.title, table: "LocalOptimizations")
+}
+
+struct StreamModePicker: View {
+    let controller: SessionController
+    var inOwnMenu = false
+
+    var body: some View {
+        WithPerceptionTracking {
+            Picker(selection: Binding(get: { controller.streamBandMode }, set: { controller.setStreamBandMode($0) })) {
+                ForEach(StreamBandMode.allCases) { mode in
+                    Text(streamBandModeTitle(mode, controller: controller, short: inOwnMenu)).tag(mode)
+                }
+            } label: {
+                Label(String(localized: "Stream Mode", table: "LocalOptimizations"), systemImage: SessionCommand.streamMode.systemImage)
+            }
+        }
+    }
+}
+
+struct StreamModeOptions: View {
+    let controller: SessionController
+
+    var body: some View {
+        ForEach(StreamBandMode.allCases) { mode in
+            WithPerceptionTracking {
+                Toggle(
+                    streamBandModeTitle(mode, controller: controller, short: false),
+                    isOn: Binding(
+                        get: { controller.streamBandMode == mode },
+                        set: { _ in controller.setStreamBandMode(mode) }
+                    )
+                )
+            }
+        }
+    }
+}
+
 struct ResolutionOptions: View {
     let controller: SessionController
 
@@ -152,11 +214,13 @@ struct ClipboardMenuItems: View {
         WithPerceptionTracking {
             Toggle(isOn: Binding(get: { controller.clipboardSharing }, set: { controller.setClipboardSharing($0) })) { Label("Sync Clipboard", systemImage: "arrow.up.arrow.down") }
             Section {
+                if controller.isControlling {
+                    Button { controller.pasteFromDeviceAsync() } label: { Label("Paste", systemImage: "doc.on.clipboard.fill") }
+                }
                 Button { controller.getClipboardFromMac() } label: { Label("Receive Clipboard", systemImage: "doc.on.clipboard") }
                     .disabled(!controller.capabilities.contains(.clipboardRequest))
                 Button { controller.sendClipboardToMac() } label: { Label("Send Clipboard", systemImage: "arrow.up.doc.on.clipboard") }
             }
-            .disabled(controller.clipboardSharing)
         }
     }
 }
@@ -255,14 +319,15 @@ struct SessionMoreMenuContent: View {
                     Menu {
                         if category == .control {
                             let local: [SessionCommand] = [.observe, .pointerLock, .nativeTouch, .keyboard]
+                            let actions: [SessionCommand] = [.quickInput, .unlockWithBiometrics]
                             Section {
                                 items(commands.filter { local.contains($0) })
                             }
                             Section {
-                                items(commands.filter { $0 == .quickInput })
+                                items(commands.filter { actions.contains($0) })
                             }
                             Section {
-                                items(commands.filter { !local.contains($0) && $0 != .quickInput })
+                                items(commands.filter { !local.contains($0) && !actions.contains($0) })
                             }
                         } else {
                             items(commands)

@@ -90,53 +90,78 @@ type gestureState struct {
 }
 
 type scrollMomentum struct {
-	stop chan struct{}
-	done chan struct{}
+	stop  chan struct{}
+	done  chan struct{}
+	x, y  int
+	ended bool
 }
 
 func eventMessage(version, subtype uint16, body []byte) []byte {
-	message := []byte{0x17, 0}
-	message = binary.BigEndian.AppendUint16(message, uint16(4+len(body)))
-	message = binary.BigEndian.AppendUint16(message, version)
-	message = binary.BigEndian.AppendUint16(message, subtype)
-	return append(message, body...)
-}
-
-func appendPosition(body []byte, x, y int) []byte {
-	body = binary.BigEndian.AppendUint16(body, clampUint16(x))
-	return binary.BigEndian.AppendUint16(body, clampUint16(y))
+	message := make([]byte, 8+len(body))
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], uint16(4+len(body)))
+	binary.BigEndian.PutUint16(message[4:], version)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	copy(message[8:], body)
+	return message
 }
 
 func gestureBoundaryMessage(subtype uint16, seriesType uint32, x, y int) []byte {
-	body := binary.LittleEndian.AppendUint32(nil, seriesType)
-	return eventMessage(1, subtype, appendPosition(body, x, y))
+	var message [16]byte
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+8)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	binary.LittleEndian.PutUint32(message[8:], seriesType)
+	binary.BigEndian.PutUint16(message[12:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[14:], clampUint16(y))
+	return message[:]
 }
 
 func amountMessage(subtype uint16, amount float64, x, y int, phase GesturePhase, mask uint64) []byte {
-	body := binary.BigEndian.AppendUint64(nil, math.Float64bits(amount))
-	body = appendPosition(body, x, y)
-	body = binary.BigEndian.AppendUint64(body, uint64(phase))
-	body = binary.BigEndian.AppendUint64(body, mask)
-	return eventMessage(2, subtype, body)
+	var message [36]byte
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+28)
+	binary.BigEndian.PutUint16(message[4:], 2)
+	binary.BigEndian.PutUint16(message[6:], subtype)
+	binary.BigEndian.PutUint64(message[8:], math.Float64bits(amount))
+	binary.BigEndian.PutUint16(message[16:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[18:], clampUint16(y))
+	binary.BigEndian.PutUint64(message[20:], uint64(phase))
+	binary.BigEndian.PutUint64(message[28:], mask)
+	return message[:]
+}
+
+const gestureScrollMessageSize = 8 + 28
+
+func writeGestureScrollMessage(message []byte, deltaX, deltaY float64, phase GesturePhase, x, y int) {
+	message[0] = 0x17
+	binary.BigEndian.PutUint16(message[2:], 4+28)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	binary.BigEndian.PutUint16(message[6:], eventGestureScroll)
+	binary.BigEndian.PutUint32(message[8:], math.Float32bits(float32(deltaX)))
+	binary.BigEndian.PutUint32(message[12:], math.Float32bits(float32(deltaY)))
+	binary.BigEndian.PutUint32(message[24:], uint32(phase))
+	binary.BigEndian.PutUint16(message[32:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[34:], clampUint16(y))
 }
 
 func gestureScrollMessage(deltaX, deltaY float64, phase GesturePhase, x, y int) []byte {
-	body := binary.BigEndian.AppendUint32(nil, math.Float32bits(float32(deltaX)))
-	body = binary.BigEndian.AppendUint32(body, math.Float32bits(float32(deltaY)))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, 0)
-	body = binary.BigEndian.AppendUint32(body, uint32(phase))
-	body = binary.BigEndian.AppendUint32(body, 0)
-	return eventMessage(1, eventGestureScroll, appendPosition(body, x, y))
+	var message [gestureScrollMessageSize]byte
+	writeGestureScrollMessage(message[:], deltaX, deltaY, phase, x, y)
+	return message[:]
 }
 
 func assistCursorMessage(visible bool, x, y int, flags uint32) []byte {
-	message := []byte{0x16, 0}
-	message = binary.BigEndian.AppendUint16(message, 12)
-	message = binary.BigEndian.AppendUint16(message, 1)
-	message = append(message, boolByte(visible), 0)
-	message = appendPosition(message, x, y)
-	return binary.BigEndian.AppendUint32(message, flags)
+	var message [16]byte
+	message[0] = 0x16
+	binary.BigEndian.PutUint16(message[2:], 12)
+	binary.BigEndian.PutUint16(message[4:], 1)
+	message[6] = boolByte(visible)
+	binary.BigEndian.PutUint16(message[8:], clampUint16(x))
+	binary.BigEndian.PutUint16(message[10:], clampUint16(y))
+	binary.BigEndian.PutUint32(message[12:], flags)
+	return message[:]
 }
 
 func (c *Client) gestureTargetLocked(x, y int) (int, int, error) {
@@ -152,9 +177,9 @@ func (c *Client) gestureTargetLocked(x, y int) (int, int, error) {
 
 func (c *Client) sendSeriesGesture(kind uint8, subtype uint16, amount float64, x, y int, phase GesturePhase, mask uint64) error {
 	c.access.Lock()
+	defer c.access.Unlock()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	if err != nil {
-		c.access.Unlock()
 		return err
 	}
 	var messages []byte
@@ -171,8 +196,7 @@ func (c *Client) sendSeriesGesture(kind uint8, subtype uint16, amount float64, x
 			messages = append(messages, gestureBoundaryMessage(eventGestureEnd, 0, wireX, wireY)...)
 		}
 	}
-	c.access.Unlock()
-	return c.sendInput(messages, false)
+	return c.sendInputLocked(messages, false)
 }
 
 func (c *Client) SetKeepsAwake(enabled bool) {
@@ -200,13 +224,19 @@ func (c *Client) SendRotate(x, y int, degrees float64, phase GesturePhase) error
 }
 
 func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase GesturePhase) error {
-	if phase == PhaseMayBegin || phase == PhaseBegan {
-		c.StopScrollMomentum()
-	}
 	c.access.Lock()
+	var stopped *scrollMomentum
+	if phase == PhaseMayBegin || phase == PhaseBegan {
+		stopped = c.stopScrollMomentumLocked()
+	}
+	defer func() {
+		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
+	}()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
 	if err != nil {
-		c.access.Unlock()
 		return err
 	}
 	if phase == PhaseMayBegin || phase == PhaseBegan {
@@ -216,10 +246,10 @@ func (c *Client) SendScrollPhase(x, y int, deltaX, deltaY float64, phase Gesture
 	pointsY := math.Round(deltaY + c.gestures.scrollRemainderY)
 	c.gestures.scrollRemainderX += deltaX - pointsX
 	c.gestures.scrollRemainderY += deltaY - pointsY
-	c.access.Unlock()
-	message := scrollWheelMessage(wireX, wireY, pointsX, pointsY, scrollEvent{phase: phase, continuous: true})
-	message = append(message, gestureScrollMessage(deltaX, deltaY, phase, wireX, wireY)...)
-	return c.sendInput(message, false)
+	var message [scrollWheelMessageSize + gestureScrollMessageSize]byte
+	writeScrollWheelMessage(message[:scrollWheelMessageSize], wireX, wireY, pointsX, pointsY, scrollEvent{phase: phase, continuous: true})
+	writeGestureScrollMessage(message[scrollWheelMessageSize:], deltaX, deltaY, phase, wireX, wireY)
+	return c.sendInputLocked(message[:], false)
 }
 
 const (
@@ -228,43 +258,112 @@ const (
 	momentumStopVelocity = 10
 )
 
+func scrollWheelFixedDelta(points float64) int32 {
+	const pointsPerLine = 10
+	return int32(clampFloat(points/pointsPerLine*65536, math.MinInt32, math.MaxInt32))
+}
+
+func scrollWheelHasMotion(deltaX, deltaY float64) bool {
+	return scrollWheelFixedDelta(deltaX) != 0 || scrollWheelFixedDelta(deltaY) != 0
+}
+
+func takeScrollPoints(delta float64, remainder *float64) int32 {
+	*remainder += delta
+	whole := math.Trunc(*remainder)
+	*remainder -= whole
+	return int32(clampFloat(whole, math.MinInt32, math.MaxInt32))
+}
+
 func (c *Client) StartScrollMomentum(x, y int, velocityX, velocityY float64) error {
-	c.StopScrollMomentum()
 	c.access.Lock()
+	stopped := c.stopScrollMomentumLocked()
 	wireX, wireY, err := c.gestureTargetLocked(x, y)
-	if err != nil || math.Hypot(velocityX, velocityY) < momentumStopVelocity {
+	speed := math.Hypot(velocityX, velocityY)
+	seconds := momentumFrame.Seconds()
+	deltaX := velocityX * seconds
+	deltaY := velocityY * seconds
+	if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) || speed < momentumStopVelocity || !scrollWheelHasMotion(deltaX, deltaY) {
 		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
 		return err
 	}
-	momentum := &scrollMomentum{stop: make(chan struct{}), done: make(chan struct{})}
+	var remX, remY float64
+	pointX := takeScrollPoints(deltaX, &remX)
+	pointY := takeScrollPoints(deltaY, &remY)
+	if err := c.sendInputLocked(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{
+		momentum:       momentumBegin,
+		continuous:     true,
+		overridePoints: true,
+		pointX:         pointX,
+		pointY:         pointY,
+	}), false); err != nil {
+		c.access.Unlock()
+		if stopped != nil {
+			close(stopped.stop)
+		}
+		return err
+	}
+	decay := math.Pow(momentumDecayPerMs, float64(momentumFrame)/float64(time.Millisecond))
+	momentum := &scrollMomentum{
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+		x:    wireX,
+		y:    wireY,
+	}
 	c.gestures.momentum = momentum
 	c.access.Unlock()
-	go c.runMomentum(momentum, wireX, wireY, velocityX, velocityY)
+	if stopped != nil {
+		close(stopped.stop)
+	}
+	go c.runMomentum(momentum, velocityX*decay, velocityY*decay, remX, remY)
 	return nil
+}
+
+func (c *Client) stopScrollMomentumLocked() *scrollMomentum {
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil && !momentum.ended {
+		momentum.ended = true
+		_ = c.sendInputLocked(scrollWheelMessage(momentum.x, momentum.y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
+	}
+	return momentum
 }
 
 func (c *Client) StopScrollMomentum() {
 	c.access.Lock()
-	momentum := c.gestures.momentum
-	c.gestures.momentum = nil
+	momentum := c.stopScrollMomentumLocked()
 	c.access.Unlock()
 	if momentum != nil {
 		close(momentum.stop)
-		<-momentum.done
 	}
 }
 
-func (c *Client) runMomentum(momentum *scrollMomentum, x, y int, velocityX, velocityY float64) {
+func (c *Client) abortScrollMomentum() {
+	c.access.Lock()
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil {
+		momentum.ended = true
+	}
+	c.access.Unlock()
+	if momentum != nil {
+		close(momentum.stop)
+	}
+}
+
+func (c *Client) runMomentum(momentum *scrollMomentum, velocityX, velocityY, remX, remY float64) {
 	defer close(momentum.done)
 	ticker := time.NewTicker(momentumFrame)
 	defer ticker.Stop()
 	decay := math.Pow(momentumDecayPerMs, float64(momentumFrame)/float64(time.Millisecond))
 	seconds := momentumFrame.Seconds()
-	momentumPhase := momentumBegin
-	var remainderX, remainderY float64
 	for {
-		stopped := momentumPhase != momentumBegin && math.Hypot(velocityX, velocityY) < momentumStopVelocity
-		if !stopped && momentumPhase != momentumBegin {
+		deltaX := velocityX * seconds
+		deltaY := velocityY * seconds
+		stopped := math.Hypot(velocityX, velocityY) < momentumStopVelocity || !scrollWheelHasMotion(deltaX, deltaY)
+		if !stopped {
 			select {
 			case <-momentum.stop:
 				stopped = true
@@ -272,24 +371,41 @@ func (c *Client) runMomentum(momentum *scrollMomentum, x, y int, velocityX, velo
 			}
 		}
 		if stopped {
-			c.sendInput(scrollWheelMessage(x, y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
 			c.access.Lock()
+			if !momentum.ended {
+				momentum.ended = true
+				_ = c.sendInputLocked(scrollWheelMessage(momentum.x, momentum.y, 0, 0, scrollEvent{momentum: momentumEnd, continuous: true}), false)
+			}
 			if c.gestures.momentum == momentum {
 				c.gestures.momentum = nil
 			}
 			c.access.Unlock()
 			return
 		}
-		deltaX := math.Round(velocityX*seconds + remainderX)
-		deltaY := math.Round(velocityY*seconds + remainderY)
-		remainderX += velocityX*seconds - deltaX
-		remainderY += velocityY*seconds - deltaY
-		message := scrollWheelMessage(x, y, deltaX, deltaY, scrollEvent{momentum: momentumPhase, continuous: true})
-		err := c.sendInput(message, false)
-		if err != nil {
+		pointX := takeScrollPoints(deltaX, &remX)
+		pointY := takeScrollPoints(deltaY, &remY)
+		message := scrollWheelMessage(momentum.x, momentum.y, deltaX, deltaY, scrollEvent{
+			momentum:       momentumContinue,
+			continuous:     true,
+			overridePoints: true,
+			pointX:         pointX,
+			pointY:         pointY,
+		})
+		c.access.Lock()
+		if momentum.ended {
+			c.access.Unlock()
 			return
 		}
-		momentumPhase = momentumContinue
+		err := c.sendInputLocked(message, false)
+		if err != nil {
+			momentum.ended = true
+			if c.gestures.momentum == momentum {
+				c.gestures.momentum = nil
+			}
+			c.access.Unlock()
+			return
+		}
+		c.access.Unlock()
 		velocityX *= decay
 		velocityY *= decay
 	}
@@ -345,7 +461,7 @@ func (c *Client) SendSystemCommand(command SystemCommand) error {
 	if !supported {
 		return E.New("rfb: the server does not offer system command ", command)
 	}
-	message, err := encryptedKeyMessage(c.wrapKey, 0, uint32(command), true, 0, 0)
+	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, 0, uint32(command), true, 0, 0)
 	if err != nil {
 		return err
 	}

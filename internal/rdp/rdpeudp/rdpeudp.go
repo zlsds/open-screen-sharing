@@ -99,7 +99,8 @@ func (c *Conn) receiveAck(sourceAck uint32, vector []byte, delayed bool, now tim
 	}
 	lowest := c.oldestSource()
 	type span struct{ low, high uint64 }
-	var received []span
+	var receivedBuf [maxVectorEntries]span
+	received := receivedBuf[:0]
 	top := highest
 	for _, element := range vector {
 		if top < lowest {
@@ -120,7 +121,12 @@ func (c *Conn) receiveAck(sourceAck uint32, vector []byte, delayed bool, now tim
 		return slices.ContainsFunc(received, func(s span) bool { return p.seq >= s.low && p.seq <= s.high })
 	}
 	newest := c.acknowledge(acknowledged)
-	c.lost = slices.DeleteFunc(c.lost, acknowledged)
+	if len(c.lost) > 0 {
+		c.lost = slices.DeleteFunc(c.lost, acknowledged)
+		if len(c.lost) == 0 {
+			c.lost = nil
+		}
+	}
 	if newest != nil && newest.transmits == 1 && !delayed {
 		c.sample(now.Sub(newest.sent))
 	}
@@ -152,8 +158,7 @@ func (c *Conn) receiveAckOfAcks(wire uint32) {
 	if reset > c.receiveHighest || reset < c.receiveBase {
 		return
 	}
-	c.receiveState = c.receiveState[reset+1-c.receiveBase:]
-	c.receiveBase = reset + 1
+	c.advanceReceiveState(reset + 1 - c.receiveBase)
 }
 
 func (c *Conn) receiveData(sourceStart uint32, payload []byte, now time.Time) {
@@ -203,8 +208,7 @@ func (c *Conn) receiveData(sourceStart uint32, payload []byte, now time.Time) {
 		for released < extra && c.receiveState[released] {
 			released++
 		}
-		c.receiveState = c.receiveState[released:]
-		c.receiveBase += uint64(released)
+		c.advanceReceiveState(uint64(released))
 	}
 	c.deliver(seq, payload)
 }
@@ -228,7 +232,10 @@ func (c *Conn) sendDatagram(p *outgoing, now time.Time) {
 		c.sinceAckOfAcks = 0
 		c.ackOfAcksSent = reset
 	}
-	b := binary.BigEndian.AppendUint32(make([]byte, 0, mtu), uint32(c.receiveHighest))
+	if cap(c.sendBuf) < mtu {
+		c.sendBuf = make([]byte, 0, mtu)
+	}
+	b := binary.BigEndian.AppendUint32(c.sendBuf[:0], uint32(c.receiveHighest))
 	b = binary.BigEndian.AppendUint16(b, window)
 	b = binary.BigEndian.AppendUint16(b, flags)
 	b = c.appendAckVector(b)
@@ -242,11 +249,13 @@ func (c *Conn) sendDatagram(p *outgoing, now time.Time) {
 		c.nextCoded++
 		c.congestionReduced = false
 	}
+	c.sendBuf = b
 	c.write(b)
 }
 
 func (c *Conn) appendAckVector(b []byte) []byte {
-	var elements []byte
+	var elementsBuf [maxVectorEntries]byte
+	elements := elementsBuf[:0]
 	for i := len(c.receiveState) - 1; i >= 0 && len(elements) < maxVectorEntries; {
 		j := ackRun(c.receiveState, i)
 		element := byte(vectorMissing << 6)
@@ -261,7 +270,8 @@ func (c *Conn) appendAckVector(b []byte) []byte {
 	}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(elements)))
 	b = append(b, elements...)
-	return append(b, make([]byte, padding(len(elements)))...)
+	var zeros [4]byte
+	return append(b, zeros[:padding(len(elements))]...)
 }
 
 func ackRun(state []bool, i int) int {

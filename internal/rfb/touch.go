@@ -72,8 +72,7 @@ func touchCoordinate(position, size int) uint16 {
 // (UniversalHID 94.2.1, macOS 27.3 26C5035r, UUID FEA7258E-2578-3BE6-92DC-90573A479B21,
 // DigitizerReport.init(_report:) 0x23717596c, contactRange(index) 0x237176160,
 // setContactCancel(_:atIndex:) 0x237176db4, DigitizerGesture 0x23716b954 and 0x23716c0c0).
-func digitizerReport(contacts []*touchContact) []byte {
-	report := make([]byte, digitizerReportSize)
+func writeDigitizerReport(report []byte, contacts []*touchContact) {
 	report[0] = digitizerReportID
 	report[2] = digitizerContactCount
 	position := 0
@@ -95,23 +94,23 @@ func digitizerReport(contacts []*touchContact) []byte {
 		position++
 	}
 	report[1] = byte(position)
-	return report
 }
 
-// Unlike the rest of the protocol, message 0x26 is little-endian. screensharingd hands the report
-// unread to the digitizer that ScreensharingAgent keeps for the display ID
-// (ScreenSharing 786.5, macOS 27.3 26C5035r, UUID 66328DDB-F81D-37BC-8D31-6BF1A28A3E87,
-// _RFBSendHIDReport 0x22f3107c8..0x22f310814; screensharingd 768.2.15.1,
-// UUID C204A2B3-CA54-3094-BF76-DD1A007EDF34, HandleHIDReport 0x100037434..0x100037524,
-// 0x10003ab34..0x10003ab5c).
-func hidReportMessage(display uint32, report []byte) []byte {
-	message := make([]byte, 20, 20+len(report))
+const hidDigitizerMessageSize = 20 + digitizerReportSize
+
+func writeHIDDigitizerMessage(message []byte, display uint32, contacts []*touchContact) {
 	message[0] = messageHIDReport
-	binary.LittleEndian.PutUint16(message[2:], uint16(16+len(report)))
+	binary.LittleEndian.PutUint16(message[2:], uint16(16+digitizerReportSize))
 	binary.LittleEndian.PutUint16(message[4:], 1)
 	binary.LittleEndian.PutUint32(message[14:], display)
-	binary.LittleEndian.PutUint16(message[18:], uint16(len(report)))
-	return append(message, report...)
+	binary.LittleEndian.PutUint16(message[18:], uint16(digitizerReportSize))
+	writeDigitizerReport(message[20:], contacts)
+}
+
+func hidDigitizerMessage(display uint32, contacts []*touchContact) []byte {
+	var message [hidDigitizerMessageSize]byte
+	writeHIDDigitizerMessage(message[:], display, contacts)
+	return message[:]
 }
 
 // ScreensharingAgent keeps one digitizer for each display, so all contacts of a report belong to
@@ -157,8 +156,8 @@ func (c *Client) SendTouches(touches []Touch) error {
 		return E.New("rfb: the server does not take Apple's HID reports")
 	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.mode == ModeObserve {
-		c.access.Unlock()
 		return E.New("rfb: touches are not sent while observing")
 	}
 	state := &c.touch
@@ -206,30 +205,27 @@ func (c *Client) SendTouches(touches []Touch) error {
 			changed, motion = true, false
 			leaving = append(leaving, index)
 		default:
-			c.access.Unlock()
 			return E.New("rfb: unknown touch phase ", int(touch.Phase))
 		}
 	}
 	display := state.display
-	var update, release []byte
+	if changed && len(leaving) > 0 {
+		var message [2 * hidDigitizerMessageSize]byte
+		writeHIDDigitizerMessage(message[:hidDigitizerMessageSize], display, state.contacts[:])
+		for _, index := range leaving {
+			state.contacts[index] = nil
+		}
+		writeHIDDigitizerMessage(message[hidDigitizerMessageSize:], display, state.contacts[:])
+		return c.sendInputLocked(message[:], false)
+	}
 	if changed {
-		update = hidReportMessage(display, digitizerReport(state.contacts[:]))
+		return c.sendInputLocked(hidDigitizerMessage(display, state.contacts[:]), motion)
 	}
 	if len(leaving) > 0 {
 		for _, index := range leaving {
 			state.contacts[index] = nil
 		}
-		release = hidReportMessage(display, digitizerReport(state.contacts[:]))
-	}
-	c.access.Unlock()
-	if update != nil {
-		err := c.sendInput(update, motion)
-		if err != nil {
-			return err
-		}
-	}
-	if release != nil {
-		return c.sendInput(release, false)
+		return c.sendInputLocked(hidDigitizerMessage(display, state.contacts[:]), false)
 	}
 	return nil
 }

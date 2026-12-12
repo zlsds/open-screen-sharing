@@ -14,6 +14,12 @@ final class AppSettings {
         static let showsDebugInfo = "showsDebugInfo"
         static let cursorStyle = "cursorStyle"
         static let pinchZooms = "pinchZooms"
+        static let autoShowKeyboard = "autoShowKeyboard"
+        static let autoHideKeyboard = "autoHideKeyboard"
+        static let biometricUnlock = "biometricUnlock"
+        static let biometricAutoUnlock = "biometricAutoUnlock"
+        static let collectDiagnostics = "collectDiagnostics"
+        static let liveDiagnosticsServer = "liveDiagnosticsServer"
         static let pictureFillsScreen = "pictureFillsScreen"
         static let usesTabBar = "usesTabBar"
         static let floatingToolbarAnchor = "floatingToolbarAnchor"
@@ -46,6 +52,14 @@ final class AppSettings {
         didSet { store.set(pinchZooms, for: Key.pinchZooms) }
     }
 
+    var autoShowKeyboard: Bool {
+        didSet { store.set(autoShowKeyboard, for: Key.autoShowKeyboard) }
+    }
+
+    var autoHideKeyboard: Bool {
+        didSet { store.set(autoHideKeyboard, for: Key.autoHideKeyboard) }
+    }
+
     var usesTabBar: Bool {
         didSet { store.set(usesTabBar, for: Key.usesTabBar) }
     }
@@ -73,6 +87,32 @@ final class AppSettings {
         didSet { store.set(floatingToolbarAnchor, for: Key.floatingToolbarAnchor) }
     }
 
+    static let defaultDiagnosticsPort: UInt16 = 19847
+
+    var biometricUnlock: Bool {
+        didSet { store.set(biometricUnlock, for: Key.biometricUnlock) }
+    }
+
+    var biometricAutoUnlock: Bool {
+        didSet { store.set(biometricAutoUnlock, for: Key.biometricAutoUnlock) }
+    }
+
+    var collectDiagnostics: Bool {
+        didSet {
+            store.set(collectDiagnostics, for: Key.collectDiagnostics)
+            NotificationCenter.default.post(name: Self.diagnosticsSettingsDidChange, object: nil)
+        }
+    }
+
+    var liveDiagnosticsServer: Bool {
+        didSet {
+            store.set(liveDiagnosticsServer, for: Key.liveDiagnosticsServer)
+            NotificationCenter.default.post(name: Self.diagnosticsSettingsDidChange, object: nil)
+        }
+    }
+
+    static let diagnosticsSettingsDidChange = Notification.Name("AppSettings.diagnosticsSettingsDidChange")
+
     var computerLayout: ComputerLayout {
         didSet { store.set(computerLayout, for: Key.computerLayout) }
     }
@@ -93,11 +133,17 @@ final class AppSettings {
         pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
         #if os(iOS)
         pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && DeviceModel.identifier != "iPhone19,4")
+        autoShowKeyboard = store.value(Bool.self, for: Key.autoShowKeyboard) ?? true
+        autoHideKeyboard = store.value(Bool.self, for: Key.autoHideKeyboard) ?? true
         usesTabBar = store.value(Bool.self, for: Key.usesTabBar) ?? false
         #else
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
         floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
+        biometricUnlock = store.value(Bool.self, for: Key.biometricUnlock) ?? true
+        biometricAutoUnlock = store.value(Bool.self, for: Key.biometricAutoUnlock) ?? true
+        collectDiagnostics = store.value(Bool.self, for: Key.collectDiagnostics) ?? true
+        liveDiagnosticsServer = store.value(Bool.self, for: Key.liveDiagnosticsServer) ?? false
         computerLayout = store.value(ComputerLayout.self, for: Key.computerLayout) ?? .grid
         computerOrder = store.value([UUID].self, for: Key.computerOrder) ?? []
         seenTutorials = store.value(Set<SessionTutorial>.self, for: Key.seenTutorials) ?? []

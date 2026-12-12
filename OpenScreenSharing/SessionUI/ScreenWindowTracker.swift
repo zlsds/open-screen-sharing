@@ -2,6 +2,39 @@
 import UIKit
 
 final class ScreenWindowTracker {
+    private static let emptyOcclusions: [CGRect] = []
+
+    private struct ScreenAreaCache {
+        weak var window: UIWindow?
+        var windowBounds: CGRect
+        var viewBounds: CGRect
+        var viewInWindow: CGRect
+        var fillsScreen: Bool
+        var isPhone: Bool
+        var safeAreaInsets: UIEdgeInsets
+        var orientation: UIInterfaceOrientation
+        var obstructionsVersion: UInt64
+        var value: CGRect?
+    }
+
+    private struct DisplayShapeCache {
+        weak var screen: UIScreen?
+        var screenBounds: CGSize
+        var orientation: UIInterfaceOrientation
+        var shape: DisplayShape?
+    }
+
+    private struct CutoutConversionCache {
+        weak var scene: UIWindowScene?
+        var cutout: CGRect
+        var screenBounds: CGSize
+        var orientation: UIInterfaceOrientation
+        var windowBounds: CGRect
+        var viewBounds: CGRect
+        var viewInScreen: CGRect
+        var occlusions: [CGRect]
+    }
+
     private unowned let view: UIView
     private let report: (_ area: CGSize, _ scale: CGFloat, _ screen: CGSize) -> Void
     private weak var scene: UIWindowScene?
@@ -12,6 +45,10 @@ final class ScreenWindowTracker {
     private var matchesWindow = false
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
+    private var obstructionsVersion: UInt64 = 0
+    private var screenAreaCache: ScreenAreaCache?
+    private var displayShapeCache: DisplayShapeCache?
+    private var cutoutConversionCache: CutoutConversionCache?
     private var replacedMinimumSize: CGSize?
 
     init(view: UIView, report: @escaping (_ area: CGSize, _ scale: CGFloat, _ screen: CGSize) -> Void) {
@@ -24,15 +61,34 @@ final class ScreenWindowTracker {
 
     var screenArea: CGRect? {
         guard let window = view.window else { return nil }
-        var area = window.bounds
+        let windowBounds = window.bounds
+        let viewBounds = view.bounds
+        let viewInWindow = view.convert(viewBounds, to: window)
+        let isPhone = !fillsScreen && view.traitCollection.userInterfaceIdiom == .phone
+        let safeAreaInsets = isPhone ? window.safeAreaInsets : .zero
+        let orientation: UIInterfaceOrientation = isPhone ? (window.windowScene?.interfaceOrientationCompat ?? .unknown) : .unknown
+
+        if let cache = screenAreaCache,
+            cache.window === window,
+            cache.windowBounds == windowBounds,
+            cache.viewBounds == viewBounds,
+            cache.viewInWindow == viewInWindow,
+            cache.fillsScreen == fillsScreen,
+            cache.isPhone == isPhone,
+            cache.obstructionsVersion == obstructionsVersion,
+            !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
+        {
+            return cache.value
+        }
+
+        var area = windowBounds
         if !fillsScreen {
             var insets = UIEdgeInsets.zero
-            if view.traitCollection.userInterfaceIdiom == .phone {
-                let safeArea = window.safeAreaInsets
-                switch window.windowScene?.interfaceOrientationCompat {
+            if isPhone {
+                switch orientation {
                 case .landscapeLeft, .landscapeRight:
-                    insets.left = safeArea.left
-                    insets.right = safeArea.right
+                    insets.left = safeAreaInsets.left
+                    insets.right = safeAreaInsets.right
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
                         if rect.midX < area.midX {
@@ -42,7 +98,7 @@ final class ScreenWindowTracker {
                         }
                     }
                 case .portraitUpsideDown:
-                    insets.bottom = safeArea.bottom
+                    insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
                         if rect.midY >= area.midY {
@@ -50,7 +106,7 @@ final class ScreenWindowTracker {
                         }
                     }
                 default:
-                    insets.top = safeArea.top
+                    insets.top = safeAreaInsets.top
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
                         if rect.midY < area.midY {
@@ -61,11 +117,26 @@ final class ScreenWindowTracker {
             }
             area = area.inset(by: obstructions.clearingCorners(insets))
         }
-        let visible = view.convert(area, from: window).intersection(view.bounds)
-        return visible.isNull || visible.isEmpty ? nil : visible
+        let visible = view.convert(area, from: window).intersection(viewBounds)
+        let result = visible.isNull || visible.isEmpty ? nil : visible
+        screenAreaCache = ScreenAreaCache(
+            window: window,
+            windowBounds: windowBounds,
+            viewBounds: viewBounds,
+            viewInWindow: viewInWindow,
+            fillsScreen: fillsScreen,
+            isPhone: isPhone,
+            safeAreaInsets: safeAreaInsets,
+            orientation: orientation,
+            obstructionsVersion: obstructionsVersion,
+            value: result
+        )
+        return result
     }
 
     func windowDidChange() {
+        screenAreaCache = nil
+        cutoutConversionCache = nil
         let newScene = view.window?.windowScene
         if newScene !== scene {
             detach()
@@ -83,14 +154,46 @@ final class ScreenWindowTracker {
     }
 
     func geometryDidChange() {
-        let previousObstructions = obstructions
-        let shape = scene.flatMap { DisplayShape(screen: $0.screen, orientation: $0.interfaceOrientationCompat) }
-        var occlusions: [CGRect] = []
+        screenAreaCache = nil
+        let orientation = scene?.interfaceOrientationCompat ?? .unknown
+        let shape = cachedDisplayShape(for: scene, orientation: orientation)
+        let occlusions: [CGRect]
         if let scene, let cutout = shape?.cutout {
-            occlusions = [view.convert(cutout, from: scene.screen.coordinateSpace)]
+            let screenBounds = scene.screen.bounds.size
+            let windowBounds = view.window?.bounds ?? .zero
+            let viewBounds = view.bounds
+            let viewInScreen = view.convert(viewBounds, to: scene.screen.coordinateSpace)
+            if let cache = cutoutConversionCache,
+                cache.scene === scene,
+                cache.cutout == cutout,
+                cache.screenBounds == screenBounds,
+                cache.orientation == orientation,
+                cache.windowBounds == windowBounds,
+                cache.viewBounds == viewBounds,
+                cache.viewInScreen == viewInScreen
+            {
+                occlusions = cache.occlusions
+            } else {
+                let converted = [view.convert(cutout, from: scene.screen.coordinateSpace)]
+                cutoutConversionCache = CutoutConversionCache(
+                    scene: scene,
+                    cutout: cutout,
+                    screenBounds: screenBounds,
+                    orientation: orientation,
+                    windowBounds: windowBounds,
+                    viewBounds: viewBounds,
+                    viewInScreen: viewInScreen,
+                    occlusions: converted
+                )
+                occlusions = converted
+            }
+        } else {
+            cutoutConversionCache = nil
+            occlusions = Self.emptyOcclusions
         }
+        let nextObstructions: ScreenObstructions
         if #available(iOS 26, *) {
-            obstructions = ScreenObstructions(
+            nextObstructions = ScreenObstructions(
                 occlusions: occlusions,
                 topLeft: view.effectiveRadius(corner: .topLeft),
                 topRight: view.effectiveRadius(corner: .topRight),
@@ -99,13 +202,22 @@ final class ScreenWindowTracker {
             )
         } else {
             let radius = windowCoversScreen ? shape?.cornerRadius ?? 0 : 0
-            obstructions = ScreenObstructions(
+            nextObstructions = ScreenObstructions(
                 occlusions: occlusions, topLeft: radius, topRight: radius, bottomLeft: radius, bottomRight: radius)
         }
-        if obstructions != previousObstructions {
+        if nextObstructions != obstructions {
+            obstructions = nextObstructions
+            obstructionsVersion &+= 1
             view.setNeedsLayout()
         }
         guard let scene, !scene.isInteractivelyResizingCompat else {
+            reportTask?.cancel()
+            reportTask = nil
+            return
+        }
+        guard let area = screenArea?.size else { return }
+        let scale = view.traitCollection.displayScale
+        guard area != reportedArea || scale != reportedScale else {
             reportTask?.cancel()
             reportTask = nil
             return
@@ -116,6 +228,25 @@ final class ScreenWindowTracker {
             self.reportTask = nil
             self.reportArea()
         }
+    }
+
+    private func cachedDisplayShape(for scene: UIWindowScene?, orientation: UIInterfaceOrientation) -> DisplayShape? {
+        guard let screen = scene?.screen else {
+            displayShapeCache = nil
+            return nil
+        }
+        let screenBounds = screen.bounds.size
+        if let cache = displayShapeCache,
+            cache.screen === screen,
+            cache.screenBounds == screenBounds,
+            cache.orientation == orientation
+        {
+            return cache.shape
+        }
+        let shape = DisplayShape(screen: screen, orientation: orientation)
+        displayShapeCache = DisplayShapeCache(
+            screen: screen, screenBounds: screenBounds, orientation: orientation, shape: shape)
+        return shape
     }
 
     func setFillsScreen(_ fills: Bool) {
@@ -132,6 +263,9 @@ final class ScreenWindowTracker {
     }
 
     func detach() {
+        screenAreaCache = nil
+        displayShapeCache = nil
+        cutoutConversionCache = nil
         geometryObservation = nil
         reportTask?.cancel()
         reportTask = nil

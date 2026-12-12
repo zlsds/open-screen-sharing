@@ -3,6 +3,24 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
+nonisolated protocol RemoteSessionFramebufferSink: AnyObject {
+    func sessionFramebufferUpdated(_ dirtyRect: CGRect, arrival: CFTimeInterval)
+    func sessionFramebufferUpdated(_ dirtyRects: [CGRect], arrival: CFTimeInterval)
+}
+
+nonisolated extension RemoteSessionFramebufferSink {
+    func sessionFramebufferUpdated(_ dirtyRects: [CGRect], arrival: CFTimeInterval) {
+        guard let first = dirtyRects.first else { return }
+        var union = first
+        for rect in dirtyRects.dropFirst() {
+            union = union.union(rect)
+        }
+        sessionFramebufferUpdated(union, arrival: arrival)
+    }
+}
+
+nonisolated extension SessionEventSink: RemoteSessionFramebufferSink {}
+
 nonisolated protocol RemoteSession: AnyObject, Sendable {
     var displayWidthMultiple: Int { get }
 
@@ -28,6 +46,7 @@ nonisolated protocol RemoteSession: AnyObject, Sendable {
     func setMode(_ mode: SessionMode)
     func selectDisplay(_ selection: DisplaySelection)
     func setQuality(_ quality: SessionQuality)
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool)
     func startHighPerformance()
     func startHighPerformanceWithConnection()
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64
@@ -50,6 +69,7 @@ nonisolated protocol RemoteSession: AnyObject, Sendable {
     func setUpdateRate(_ rate: Int)
     func setClipboardSharing(_ enabled: Bool)
     func sendClipboard(_ content: ClipboardContent, pasting: Bool) throws
+    func sendClipboardSync(_ content: ClipboardContent) throws
     func requestClipboard() throws
 }
 
@@ -297,6 +317,8 @@ nonisolated struct SessionInfo: Equatable, Sendable {
     var dialect: ServerDialect
     var platform: RemotePlatform
     var fingerprint: String = ""
+    var viaProxyTunnel: Bool = false
+    var hasServerInfo: Bool = false
 
     init(remoteProtocol: RemoteProtocol, platform: RemotePlatform?) {
         dialect = remoteProtocol == .rdp ? .rdp : .apple
@@ -450,4 +472,7 @@ nonisolated struct PacketStatistics: Sendable {
 
 nonisolated struct VideoStreamStatistics: Sendable {
     var losses: Int64
+    var keyframeRequests: Int64 = 0
+    var videoLatePackets: Int64 = 0
+    var oneWayDelayMilliseconds: Double? = nil
 }

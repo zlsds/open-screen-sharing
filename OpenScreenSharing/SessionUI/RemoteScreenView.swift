@@ -58,6 +58,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         }
     }
 
+    private var keyboardVisible = false
+    private var keyboardVisibilityGeneration: UInt64 = 0
+
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
     init(controller: SessionController) {
@@ -107,7 +110,10 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if let window {
             window.windowScene?.title = controller.title
             if #available(iOS 16, *) {
-                controller.displaySupportsHDR = (window.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1
+                let supportsHDR = (window.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1
+                if controller.displaySupportsHDR != supportsHDR {
+                    controller.displaySupportsHDR = supportsHDR
+                }
             }
             presenter.start(CADisplayLink.init(target:selector:))
             presenter.setRefreshRate(window.windowScene?.screen.maximumFramesPerSecond ?? 0)
@@ -115,6 +121,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
                 self?.takeKeyFocus()
             }
         } else {
+            input.cancelActiveInput()
+            keyboardVisibilityGeneration &+= 1
+            keyboardVisible = false
             presenter.stop()
             controller.releaseAllKeys()
         }
@@ -154,8 +163,16 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         controller.sceneInBackground
     }
 
+    private var lastCursorShownBySystem = false
+
+    var canSkipCursorPositionRedraw: Bool {
+        lastCursorShownBySystem && input.canSkipCursorPositionRedraw && !windowTracker.fillsScreen
+            && pressIndicator.layer.opacity == 0 && pressIndicator.layer.animation(forKey: "opacity") == nil
+    }
+
     func drawnCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) -> (shape: CursorShape, shownBySystem: Bool)? {
         let shownBySystem = input.showsCursorAsPointer(shape, visible: visible, scale: scale)
+        lastCursorShownBySystem = shownBySystem
         guard let cursor = input.localPointer(for: shape, scale: scale) ?? shape else { return nil }
         return (cursor, shownBySystem)
     }
@@ -182,8 +199,15 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         return aligned
     }
 
+    func cancelActiveInput() {
+        input.cancelActiveInput()
+    }
+
     func backgroundStateDidChange() {
+        keyboardVisibilityGeneration &+= 1
         if controller.sceneInBackground {
+            input.cancelActiveInput()
+            keyboardVisible = false
             presenter.pause()
         } else {
             setNeedsRender()
@@ -197,15 +221,20 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if controller.screenObstructions != obstructions {
             controller.screenObstructions = obstructions
         }
-        controller.debugInfoInset =
+        let debugInfoInset =
             windowTracker.fillsScreen
             ? windowTracker.obstructions.topCornerInset(left: effectiveUserInterfaceLayoutDirection == .rightToLeft, in: bounds) : nil
+        if controller.debugInfoInset != debugInfoInset {
+            controller.debugInfoInset = debugInfoInset
+        }
         presenter.setNeedsRender()
     }
 
     private func updateLetterbox() {
         let letterbox = measureLetterbox()
-        controller.letterbox = letterbox
+        if controller.letterbox != letterbox {
+            controller.letterbox = letterbox
+        }
     }
 
     private func measureLetterbox() -> Letterbox? {
@@ -321,6 +350,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private func clampCenter() {
         guard let center = viewportCenter else { return }
         let scale = displayScale
+        guard scale > 0 else { return }
         let area = fitArea
         func clamp(_ center: CGFloat, image: CGFloat, area: ClosedRange<CGFloat>, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
@@ -346,12 +376,14 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private func currentCenter() -> CGPoint {
         let rect = imageRect.offsetBy(dx: 0, dy: keyboardLift)
         let scale = displayScale
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (bounds.midX - rect.minX) / scale, y: (bounds.midY - rect.minY) / scale)
     }
 
     func imagePoint(for viewPoint: CGPoint) -> CGPoint {
         let rect = imageRect
         let scale = displayScale
+        guard scale > 0 else { return .zero }
         return CGPoint(x: (viewPoint.x - rect.minX) / scale, y: (viewPoint.y - rect.minY) / scale)
     }
 
@@ -380,7 +412,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         case .custom:
             break
         }
-        controller.scaleMode = scale
+        if controller.scaleMode != scale {
+            controller.scaleMode = scale
+        }
         liftAboveKeyboard()
         setNeedsRender()
     }
@@ -396,6 +430,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     func setZoom(_ newZoom: CGFloat, keeping imageAnchor: CGPoint, at viewAnchor: CGPoint) {
         zoom = min(max(newZoom, Self.minimumZoom), maximumZoom)
         let scale = displayScale
+        guard scale > 0 else { return }
         viewportCenter = CGPoint(
             x: imageAnchor.x + (bounds.midX - viewAnchor.x) / scale,
             y: imageAnchor.y + (bounds.midY - viewAnchor.y - keyboardLift) / scale
@@ -408,7 +443,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     private func updateScaleMode() {
         let mode: ScaleMode = abs(zoom - 1) < 0.01 ? .fit : (abs(zoom - actualSizeZoom) < 0.01 ? .actualSize : .custom)
-        controller.scaleMode = mode
+        if controller.scaleMode != mode {
+            controller.scaleMode = mode
+        }
     }
 
     func keepPointerVisible() {
@@ -427,6 +464,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
         guard shift != .zero else { return }
         let scale = displayScale
+        guard scale > 0 else { return }
         let current = currentCenter()
         viewportCenter = CGPoint(x: current.x + shift.x / scale, y: current.y + shift.y / scale)
         clampCenter()
@@ -435,6 +473,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     func panViewport(by delta: CGPoint) {
         let scale = displayScale
+        guard scale > 0 else { return }
         let current = currentCenter()
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
@@ -478,11 +517,20 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func setKeyboardVisible(_ visible: Bool) {
+        keyboardVisibilityGeneration &+= 1
+        keyboardVisible = visible
         guard window != nil else { return }
         if visible {
             guard !keyInput.isFirstResponder, !keyInput.becomeFirstResponder() else { return }
+            let generation = keyboardVisibilityGeneration
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil, !self.keyInput.isFirstResponder else { return }
+                guard let self,
+                    self.keyboardVisibilityGeneration == generation,
+                    self.keyboardVisible,
+                    !self.controller.sceneInBackground,
+                    self.window != nil,
+                    !self.keyInput.isFirstResponder
+                else { return }
                 self.keyInput.becomeFirstResponder()
             }
         } else if keyInput.isFirstResponder, !becomeFirstResponder() {
@@ -520,6 +568,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     @objc private func sceneWillDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
+        input.cancelActiveInput()
         controller.releaseAllKeys()
     }
 

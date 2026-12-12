@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -12,8 +14,12 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/nekohasekai/open-screen-sharing/internal/udpbatch"
+
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -30,8 +36,11 @@ const (
 	headerLength  = 8
 	synDataLength = 8
 
-	mtu    = 1232
-	window = 256
+	mtu               = 1232
+	window            = 256
+	socketReadBuffer  = 8 << 20
+	receiveBatchSize  = 16
+	receivePacketSize = 2 * mtu
 
 	initialRTO       = time.Second
 	minimumRTO       = 300 * time.Millisecond
@@ -95,9 +104,11 @@ type Conn struct {
 	nextOrder         uint64
 	nextCoded         uint32
 	queue             [][]byte
+	queueHead         int
 	inflight          []*outgoing
 	lost              []*outgoing
 	inflightBytes     int
+	ptoProbes         int
 	congestionWindow  int
 	slowStart         int
 	avoidance         int
@@ -117,6 +128,8 @@ type Conn struct {
 	nextDelivery   uint64
 	reorder        map[uint64][]byte
 	readQueue      [][]byte
+	readHead       int
+	readOffset     int
 	unacknowledged int
 	ackEvery       int
 	ackTimeout     time.Duration
@@ -127,19 +140,35 @@ type Conn struct {
 	receivedPackets  uint64
 	sequencedPackets uint64
 	missedPackets    uint64
+
+	sendBuf []byte
+}
+
+func setReadBufferBestEffort(conn *net.UDPConn, target int) {
+	const minBuffer = 256 << 10
+	for size := target; size >= minBuffer; size /= 2 {
+		if conn.SetReadBuffer(size) == nil {
+			return
+		}
+	}
+	_ = conn.SetReadBuffer(target)
 }
 
 func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logger) (*Conn, error) {
-	var dialer net.Dialer
+	dialer := net.Dialer{Control: func(network, address string, raw syscall.RawConn) error {
+		return raw.Control(configureSocket)
+	}}
 	conn, err := dialer.DialContext(ctx, "udp", address)
 	if err != nil {
 		return nil, err
 	}
+	socket := conn.(*net.UDPConn)
+	setReadBufferBestEffort(socket, socketReadBuffer)
 	var isn [4]byte
 	_, _ = rand.Read(isn[:])
 	now := time.Now()
 	c := &Conn{
-		socket:           conn.(*net.UDPConn),
+		socket:           socket,
 		logger:           logger,
 		established:      make(chan struct{}),
 		done:             make(chan struct{}),
@@ -192,18 +221,24 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 func (c *Conn) Read(b []byte) (int, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
-	for len(c.readQueue) == 0 {
+	for c.readHead == len(c.readQueue) {
 		if c.err != nil {
 			return 0, c.err
 		}
 		c.readable.Wait()
 	}
-	n := copy(b, c.readQueue[0])
-	if n == len(c.readQueue[0]) {
-		c.readQueue[0] = nil
-		c.readQueue = c.readQueue[1:]
-	} else {
-		c.readQueue[0] = c.readQueue[0][n:]
+	packet := c.readQueue[c.readHead]
+	n := copy(b, packet[c.readOffset:])
+	c.readOffset += n
+	if c.readOffset == len(packet) {
+		_ = buf.Put(packet)
+		c.readQueue[c.readHead] = nil
+		c.readHead++
+		c.readOffset = 0
+		if c.readHead == len(c.readQueue) {
+			c.readHead = 0
+			c.readQueue = c.readQueue[:0]
+		}
 	}
 	return n, nil
 }
@@ -215,6 +250,10 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, c.err
 	}
 	for chunk := range slices.Chunk(b, c.maxPayload) {
+		if c.queueHead > 0 && len(c.queue) == cap(c.queue) {
+			c.queue = slices.Delete(c.queue, 0, c.queueHead)
+			c.queueHead = 0
+		}
 		c.queue = append(c.queue, slices.Clone(chunk))
 	}
 	now := time.Now()
@@ -227,6 +266,7 @@ func (c *Conn) Close() error {
 	c.access.Lock()
 	defer c.access.Unlock()
 	c.fail(net.ErrClosed)
+	c.clearReadQueueLocked()
 	return nil
 }
 
@@ -262,6 +302,18 @@ func (c *Conn) Packets() (expected, missed uint64) {
 	return c.sequencedPackets, c.missedPackets
 }
 
+func (c *Conn) clearReadQueueLocked() {
+	for i := c.readHead; i < len(c.readQueue); i++ {
+		if len(c.readQueue[i]) > 0 {
+			_ = buf.Put(c.readQueue[i])
+		}
+		c.readQueue[i] = nil
+	}
+	c.readQueue = nil
+	c.readHead = 0
+	c.readOffset = 0
+}
+
 func (c *Conn) fail(err error) {
 	if c.err != nil {
 		return
@@ -269,6 +321,15 @@ func (c *Conn) fail(err error) {
 	c.err = err
 	close(c.done)
 	c.timer.Stop()
+	for _, packet := range c.reorder {
+		if len(packet) > 0 {
+			_ = buf.Put(packet)
+		}
+	}
+	clear(c.reorder)
+	if !errors.Is(err, io.EOF) {
+		c.clearReadQueueLocked()
+	}
 	_ = c.socket.Close()
 	c.readable.Broadcast()
 	c.logger.Debug("close the UDP transport", "error", err, "version", c.version, "sent", c.sentPackets, "retransmitted", c.retransmits, "received", c.receivedPackets, "rtt", c.srtt)
@@ -281,36 +342,115 @@ func (c *Conn) write(datagram []byte) {
 	}
 }
 
+func isTransientUDPError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EINTR)
+}
+
 func (c *Conn) receive() {
-	buffer := make([]byte, 2*mtu)
+	batch, ok := udpbatch.New(c.socket, receivePacketSize, receiveBatchSize)
+	if !ok {
+		c.receiveSingle()
+		return
+	}
+	defer batch.Release()
+	for {
+		datagrams, err := batch.Read()
+		now := time.Now()
+		transient := err != nil && isTransientUDPError(err)
+		c.access.Lock()
+		received, flushPending := false, false
+		for _, datagram := range datagrams {
+			if c.err != nil {
+				break
+			}
+			if c.receiveOne(datagram, now) {
+				received, flushPending = true, true
+				// Honor the negotiated ACK count and prompt loss feedback even
+				// when the kernel returns several datagrams at once.
+				if c.ackNow || c.unacknowledged > 0 && c.unacknowledged >= c.ackEvery {
+					c.flush(now)
+					flushPending = false
+				}
+			}
+		}
+		if err != nil && !transient {
+			c.fail(err)
+		}
+		if received && c.err == nil {
+			if flushPending {
+				c.flush(now)
+			}
+			c.arm(time.Now())
+		}
+		closed := c.err != nil
+		c.access.Unlock()
+		batch.Release()
+		if closed {
+			return
+		}
+		if transient {
+			select {
+			case <-c.done:
+				return
+			case <-time.After(ackDelayMinimum):
+			}
+		}
+	}
+}
+
+func (c *Conn) receiveSingle() {
+	buffer := make([]byte, receivePacketSize)
 	for {
 		n, err := c.socket.Read(buffer)
 		now := time.Now()
+		transient := err != nil && isTransientUDPError(err)
 		c.access.Lock()
-		if err != nil {
+		if err != nil && !transient {
 			c.fail(err)
-			c.access.Unlock()
-			return
 		}
-		if c.err == nil && n >= headerLength {
-			c.idleAt = now.Add(idleTimeout)
-			switch {
-			case !c.connected:
-				c.receiveSynAck(buffer[:n], now)
-			case c.synAckRepeated(buffer[:n]):
-				if c.version != version3 {
-					c.write(c.handshake)
-				}
-			case c.version == version3:
-				c.receivePacket(buffer[:n], now)
-			case binary.BigEndian.Uint16(buffer[6:])&flagSYN == 0:
-				c.receiveDatagram(buffer[:n], now)
-			}
+		if c.err == nil && err == nil && c.receiveOne(buffer[:n], now) {
 			c.flush(now)
 			c.arm(now)
 		}
+		closed := c.err != nil
 		c.access.Unlock()
+		if closed {
+			return
+		}
+		if transient {
+			select {
+			case <-c.done:
+				return
+			case <-time.After(ackDelayMinimum):
+			}
+		}
 	}
+}
+
+func (c *Conn) receiveOne(datagram []byte, now time.Time) bool {
+	if len(datagram) < headerLength {
+		return false
+	}
+	c.idleAt = now.Add(idleTimeout)
+	switch {
+	case !c.connected:
+		c.receiveSynAck(datagram, now)
+	case c.synAckRepeated(datagram):
+		if c.version != version3 {
+			c.write(c.handshake)
+		}
+	case c.version == version3:
+		c.receivePacket(datagram, now)
+	case binary.BigEndian.Uint16(datagram[6:])&flagSYN == 0:
+		c.receiveDatagram(datagram, now)
+	}
+	return true
 }
 
 func (c *Conn) receiveSynAck(datagram []byte, now time.Time) {
@@ -386,6 +526,7 @@ func (c *Conn) acknowledge(received func(p *outgoing) bool) *outgoing {
 	c.inflight = inflight
 	if newly > 0 {
 		c.inflightBytes -= newly
+		c.ptoProbes = 0
 		if c.congestionWindow < c.slowStart {
 			c.congestionWindow += newly
 		} else {
@@ -415,16 +556,31 @@ func (c *Conn) detectLoss(now time.Time) {
 }
 
 func (c *Conn) declareLost(count int) {
-	lost := c.inflight[:count]
-	c.inflight = slices.Clone(c.inflight[count:])
-	for _, p := range lost {
+	firstOrder := c.inflight[0].order
+	for _, p := range c.inflight[:count] {
 		c.inflightBytes -= len(p.data)
+		c.lost = append(c.lost, p)
 	}
-	c.lost = append(c.lost, lost...)
-	if lost[0].order >= c.recovery {
+	remaining := copy(c.inflight, c.inflight[count:])
+	clear(c.inflight[remaining:])
+	c.inflight = c.inflight[:remaining]
+	if firstOrder >= c.recovery {
 		c.recovery = c.nextOrder
 		c.reduce()
 	}
+}
+
+func (c *Conn) advanceReceiveState(n uint64) {
+	if n == 0 {
+		return
+	}
+	if n >= uint64(len(c.receiveState)) {
+		c.receiveState = c.receiveState[:0]
+	} else {
+		remaining := copy(c.receiveState, c.receiveState[n:])
+		c.receiveState = c.receiveState[:remaining]
+	}
+	c.receiveBase += n
 }
 
 func (c *Conn) reduce() {
@@ -452,19 +608,46 @@ func (c *Conn) deliver(seq uint64, payload []byte) {
 	if seq < c.nextDelivery {
 		return
 	}
-	c.reorder[seq] = slices.Clone(payload)
+	packet, queued := c.reorder[seq]
+	if len(payload) == 0 {
+		if len(packet) > 0 {
+			_ = buf.Put(packet)
+		}
+		packet = nil
+	} else {
+		if cap(packet) < len(payload) {
+			if len(packet) > 0 {
+				_ = buf.Put(packet)
+			}
+			packet = buf.Get(len(payload))
+		}
+		packet = packet[:len(payload)]
+		copy(packet, payload)
+	}
+	if seq != c.nextDelivery {
+		c.reorder[seq] = packet
+		return
+	}
+	if queued {
+		delete(c.reorder, seq)
+	}
 	delivered := false
 	for {
-		data, found := c.reorder[c.nextDelivery]
+		c.nextDelivery = c.following(c.nextDelivery)
+		if len(packet) > 0 {
+			if c.readHead > 0 && len(c.readQueue) == cap(c.readQueue) {
+				c.readQueue = slices.Delete(c.readQueue, 0, c.readHead)
+				c.readHead = 0
+			}
+			c.readQueue = append(c.readQueue, packet)
+			delivered = true
+		}
+		var found bool
+		packet, found = c.reorder[c.nextDelivery]
 		if !found {
 			break
 		}
 		delete(c.reorder, c.nextDelivery)
-		c.nextDelivery = c.following(c.nextDelivery)
-		if len(data) > 0 {
-			c.readQueue = append(c.readQueue, data)
-			delivered = true
-		}
 	}
 	if delivered {
 		c.readable.Broadcast()
@@ -510,6 +693,7 @@ func (c *Conn) expire() {
 	}
 	if !c.retransmitAt.IsZero() && !now.Before(c.retransmitAt) {
 		c.retransmitAt = time.Time{}
+		oldRTO := c.rto
 		c.rto = min(2*c.rto, maximumRTO)
 		if !c.connected {
 			if c.handshakeRetries >= handshakeRetries {
@@ -521,7 +705,14 @@ func (c *Conn) expire() {
 			c.retransmitAt = now.Add(c.rto)
 		} else {
 			if len(c.inflight) > 0 {
-				c.declareLost(1)
+				expired := 1
+				for expired < len(c.inflight) && now.Sub(c.inflight[expired].sent) >= oldRTO {
+					expired++
+				}
+				c.declareLost(expired)
+			}
+			if len(c.lost) > 0 {
+				c.ptoProbes = max(c.ptoProbes, 2)
 			}
 			c.updateRetransmit(now)
 		}
@@ -550,18 +741,29 @@ func (c *Conn) flush(now time.Time) {
 	if c.err != nil || !c.connected {
 		return
 	}
-	for c.inflightBytes < c.congestionWindow {
+	for c.inflightBytes < c.congestionWindow || (c.ptoProbes > 0 && len(c.lost) > 0) {
 		var p *outgoing
 		if len(c.lost) > 0 {
+			overWindow := c.inflightBytes >= c.congestionWindow
 			p = c.lost[0]
 			c.lost[0] = nil
 			c.lost = c.lost[1:]
+			if len(c.lost) == 0 {
+				c.lost = nil
+			}
+			if overWindow {
+				c.ptoProbes--
+			}
 			c.retransmits++
 			c.retransmitAt = now.Add(c.rto)
-		} else if len(c.queue) > 0 && c.windowOpen() {
-			p = &outgoing{seq: c.nextSeq, data: c.queue[0]}
-			c.queue[0] = nil
-			c.queue = c.queue[1:]
+		} else if c.inflightBytes < c.congestionWindow && c.queueHead < len(c.queue) && c.windowOpen() {
+			p = &outgoing{seq: c.nextSeq, data: c.queue[c.queueHead]}
+			c.queue[c.queueHead] = nil
+			c.queueHead++
+			if c.queueHead == len(c.queue) {
+				c.queueHead = 0
+				c.queue = c.queue[:0]
+			}
 			c.nextSeq = c.following(c.nextSeq)
 			if c.retransmitAt.IsZero() {
 				c.retransmitAt = now.Add(c.rto)
@@ -576,6 +778,9 @@ func (c *Conn) flush(now time.Time) {
 		c.inflight = append(c.inflight, p)
 		c.inflightBytes += len(p.data)
 		c.send(p, now)
+	}
+	if len(c.lost) == 0 {
+		c.ptoProbes = 0
 	}
 	if c.ackNow || c.unacknowledged >= c.ackEvery || c.unacknowledged > 0 && !now.Before(c.ackAt) || !now.Before(c.keepAliveAt) {
 		c.send(nil, now)

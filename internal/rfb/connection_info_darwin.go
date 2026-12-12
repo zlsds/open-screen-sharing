@@ -19,5 +19,11 @@ func tcpConnectionInfo(conn *net.TCPConn) (ConnectionInfo, bool) {
 	if controlErr != nil || err != nil {
 		return ConnectionInfo{}, false
 	}
-	return ConnectionInfo{RoundTrip: time.Duration(info.Srtt) * time.Millisecond, ReceivedBytes: info.Rxbytes}, true
+	rtt := info.Rttcur
+	if rtt == 0 {
+		rtt = info.Srtt
+	} else if info.Srtt > 0 && rtt > info.Srtt*3 && rtt > 100 {
+		rtt = info.Srtt
+	}
+	return ConnectionInfo{RoundTrip: time.Duration(rtt) * time.Millisecond, ReceivedBytes: info.Rxbytes}, true
 }

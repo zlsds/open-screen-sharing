@@ -79,9 +79,10 @@ func (c *Client) receiveStatus() error {
 	case StatusPasteboardChanged:
 		c.access.Lock()
 		sharedClipboard := c.sharedClipboard
+		hasPendingPaste := c.keyboard.paste != nil
 		own := c.takeOwnPasteboardEchoLocked()
 		c.access.Unlock()
-		if sharedClipboard && c.running && !own {
+		if c.running && (hasPendingPaste || (sharedClipboard && !own)) {
 			err = c.RequestClipboard()
 			if err != nil {
 				return err
@@ -90,7 +91,11 @@ func (c *Client) receiveStatus() error {
 	case StatusObserveOnly:
 		c.access.Lock()
 		c.mode = ModeObserve
+		momentum := c.resetObserveInputLocked()
 		c.access.Unlock()
+		if momentum != nil {
+			close(momentum.stop)
+		}
 	case StatusDisplaysSleep, StatusDisplaysWake:
 		asleep := status == StatusDisplaysSleep
 		c.access.Lock()

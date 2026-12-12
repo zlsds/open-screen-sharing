@@ -1,3 +1,4 @@
+import Atomics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -6,8 +7,9 @@ import VideoToolbox
 import os
 
 nonisolated final class VideoDecoder: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.video-decoder")
+    private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.video-decoder", qos: .userInteractive)
     private var session: VTDecompressionSession?
+    private var sessionCallbackContext: Unmanaged<CallbackContext>?
     private var formatDescription: CMVideoFormatDescription?
     private var codec: VideoCodec?
     private var parameterSets: [Data] = []
@@ -16,23 +18,100 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var bands = 1
     private var isHDR = false
     private var suspended = false
+    private let suspendedFlag = ManagedAtomic<Bool>(false)
     private var generation: UInt64 = 0
+    private let formatGeneration = ManagedAtomic<UInt64>(0)
+    private var appliedFormatGeneration: UInt64 = 0
+    private var discardedForFormatChange = false
     private var nextTicket: UInt64 = 0
     private var inFlight: [UInt64: Submission] = [:]
     private var pending: [PendingFrame] = []
     private var base: [CVPixelBuffer?] = []
+    private var incompleteBaseSince: CFTimeInterval?
     private var lastSubmittedFrameID: Int64?
     private var lastSubmissionEnded = true
+    private var lastSyncRequest: CFTimeInterval = 0
     private var rejections = 0
+    private var transientResets = 0
     private var reportedUnsupported = false
+    private var reportedUnsupportedOnTransient = false
     private let completions = LockedState(initialState: [Completion]())
+    private var completionBatch: [Completion] = []
     private let output: @Sendable (DecodedVideoFrame) -> Void
     private let failure: @Sendable () -> Void
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
 
-    private static let maxInFlight = 8
-    private static let maxPendingFrames = 4
+    private static let maxInFlight = 16
+    private static let maxPendingFrames = 8
     private static let rejectionLimit = 10
+    private static let transientResetLimit = 20
+    private static let partialRefreshTimeout: CFTimeInterval = 0.25
+    private static let syncRetryInterval: CFTimeInterval = 0.35
+
+    private final class CallbackContext: @unchecked Sendable {
+        private(set) weak var decoder: VideoDecoder?
+        let completions: LockedState<[Completion]>
+        let queue: DispatchQueue
+
+        init(decoder: VideoDecoder, completions: LockedState<[Completion]>, queue: DispatchQueue) {
+            self.decoder = decoder
+            self.completions = completions
+            self.queue = queue
+        }
+    }
+
+    private static let decompressionOutputCallback: VTDecompressionOutputCallback = {
+        decompressionOutputRefCon, sourceFrameRefCon, status, _, imageBuffer, _, _ in
+        guard let decompressionOutputRefCon else { return }
+        let context = Unmanaged<CallbackContext>.fromOpaque(decompressionOutputRefCon).takeUnretainedValue()
+        let ticket = UInt64(UInt(bitPattern: sourceFrameRefCon))
+        let completion = Completion(ticket: ticket, status: status, pixelBuffer: imageBuffer)
+        let needsDrain = context.completions.withLock { values in
+            let wasEmpty = values.isEmpty
+            values.append(completion)
+            return wasEmpty
+        }
+        if needsDrain {
+            context.queue.async { [context] in
+                context.decoder?.drainCompletions()
+            }
+        }
+    }
+
+    private struct Inline4<Element> {
+        var slot0: Element
+        var slot1: Element
+        var slot2: Element
+        var slot3: Element
+
+        init(repeating value: Element) {
+            slot0 = value
+            slot1 = value
+            slot2 = value
+            slot3 = value
+        }
+
+        subscript(index: Int) -> Element {
+            get {
+                switch index {
+                case 0: slot0
+                case 1: slot1
+                case 2: slot2
+                case 3: slot3
+                default: preconditionFailure("Inline4 index out of range: \(index)")
+                }
+            }
+            set {
+                switch index {
+                case 0: slot0 = newValue
+                case 1: slot1 = newValue
+                case 2: slot2 = newValue
+                case 3: slot3 = newValue
+                default: preconditionFailure("Inline4 index out of range: \(index)")
+                }
+            }
+        }
+    }
 
     private struct Submission {
         var frameID: Int64
@@ -47,12 +126,11 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         var submittedMask = 0
         var ended = false
         var remaining = 0
-        var latestTickets: [UInt64?]
-        var strips: [CVPixelBuffer?]
+        var latestTickets = Inline4<UInt64>(repeating: 0)
+        var strips = Inline4<CVPixelBuffer?>(repeating: nil)
     }
 
     private struct Completion: @unchecked Sendable {
-        var generation: UInt64
         var ticket: UInt64
         var status: OSStatus
         var pixelBuffer: CVPixelBuffer?
@@ -69,70 +147,116 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     deinit {
-        if let session {
-            VTDecompressionSessionInvalidate(session)
-        }
+        destroySession()
     }
 
     func reset() {
-        queue.sync {
-            invalidateSession()
-            formatDescription = nil
-            parameterSets = []
-            codec = nil
+        let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.appliedFormatGeneration = targetFormatGeneration
+            self.discardedForFormatChange = false
+            self.invalidateSession()
+            self.lastSyncRequest = 0
+            self.formatDescription = nil
+            self.parameterSets = []
+            self.codec = nil
         }
     }
 
     func setFormat(_ format: VideoFormat) {
-        queue.sync {
-            let changed =
-                format.codec != codec || format.parameterSets != parameterSets || format.isHDR != isHDR
-                || format.bands != bands || format.canvasHeight != canvasHeight
-            guard changed || formatDescription == nil else { return }
-            if changed {
-                rejections = 0
-                reportedUnsupported = false
-            }
+        let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        queue.async { [weak self] in
+            self?.applyFormat(format, formatGeneration: targetFormatGeneration)
+        }
+    }
+
+    private func applyFormat(_ format: VideoFormat, formatGeneration targetFormatGeneration: UInt64) {
+        let hadDiscarded = discardedForFormatChange
+        discardedForFormatChange = false
+        appliedFormatGeneration = targetFormatGeneration
+        guard targetFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
             invalidateSession()
-            formatDescription = nil
-            parameterSets = format.parameterSets
-            codec = format.codec
-            canvasHeight = format.canvasHeight
-            bands = format.bands
-            isHDR = format.isHDR
-            do {
-                guard bands == 1 || bands == 4, bands == 1 || canvasHeight > 0 else {
-                    throw MessageError("the video stream has an invalid band layout")
-                }
-                formatDescription = try Self.makeFormatDescription(format)
-            } catch {
-                reportUnsupported(error)
+            return
+        }
+        let changed =
+            format.codec != codec || format.isHDR != isHDR || format.bands != bands
+            || format.canvasHeight != canvasHeight || format.parameterSets != parameterSets
+        guard changed || formatDescription == nil else {
+            if hadDiscarded {
+                recover()
             }
+            return
+        }
+        if changed {
+            rejections = 0
+            transientResets = 0
+            reportedUnsupported = false
+            reportedUnsupportedOnTransient = false
+        }
+        invalidateSession()
+        lastSyncRequest = 0
+        formatDescription = nil
+        parameterSets = format.parameterSets
+        codec = format.codec
+        canvasHeight = format.canvasHeight
+        bands = format.bands
+        isHDR = format.isHDR
+        do {
+            guard bands == 1 || bands == 4, bands == 1 || canvasHeight > 0 else {
+                throw MessageError("the video stream has an invalid band layout")
+            }
+            formatDescription = try Self.makeFormatDescription(format)
+        } catch {
+            reportUnsupported(error)
         }
     }
 
     func setSuspended(_ suspended: Bool) {
-        queue.sync {
-            guard suspended != self.suspended else { return }
+        let previous = suspendedFlag.exchange(suspended, ordering: .acquiringAndReleasing)
+        guard suspended != previous else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
             self.suspended = suspended
             if suspended {
-                invalidateSession()
+                self.invalidateSession()
+                self.lastSyncRequest = 0
+            } else {
+                self.transientResets = 0
+                self.rejections = 0
+                if self.reportedUnsupportedOnTransient {
+                    self.reportedUnsupported = false
+                    self.reportedUnsupportedOnTransient = false
+                }
             }
         }
     }
 
     func decode(_ unit: VideoAccessUnit) {
-        queue.sync { submit(unit) }
+        queue.async { [weak self] in self?.submit(unit) }
+    }
+
+    private var isSuspendedNow: Bool {
+        suspended || suspendedFlag.load(ordering: .acquiring)
     }
 
     private func submit(_ unit: VideoAccessUnit) {
-        guard !suspended else { return }
-        if unit.discontinuity {
-            invalidateSession()
+        guard !isSuspendedNow else { return }
+        guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+            discardedForFormatChange = true
+            return
         }
+        if unit.discontinuity {
+            resetForDiscontinuity()
+        }
+        drainCompletions()
+        guard !isSuspendedNow else { return }
         if waitingForSync {
             guard unit.isSync else {
-                if unit.discontinuity { failure() }
+                let now = CACurrentMediaTime()
+                if unit.discontinuity || now - lastSyncRequest >= Self.syncRetryInterval {
+                    requestSyncKeyframe(now: now)
+                }
                 return
             }
         }
@@ -148,23 +272,38 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         if session == nil {
             do {
                 try createSession()
+            } catch SessionCreateError.status(let status) where Self.isTransientSessionReset(status) {
+                rejected(status)
+                return
+            } catch SessionCreateError.status(let status) {
+                if isSuspendedNow {
+                    invalidateSession()
+                    return
+                }
+                reportUnsupported(MessageError("VTDecompressionSessionCreate", status: status))
+                return
             } catch {
+                if isSuspendedNow {
+                    invalidateSession()
+                    return
+                }
                 reportUnsupported(error)
                 return
             }
         }
-        guard let session else { return }
+        guard let session = self.session else { return }
         let epoch = generation
-        if inFlight.count >= Self.maxInFlight || lastSubmittedFrameID != unit.frameID && pending.count >= Self.maxPendingFrames {
+        let maxInFlight = max(Self.maxInFlight, Self.maxPendingFrames * max(bands, 1))
+        if inFlight.count >= maxInFlight || lastSubmittedFrameID != unit.frameID && pending.count >= Self.maxPendingFrames {
             let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
             drainCompletions()
-            guard generation == epoch else { return }
+            guard generation == epoch, self.session != nil, !isSuspendedNow else { return }
             guard status == noErr else {
                 rejected(status)
                 return
             }
-            guard inFlight.count < Self.maxInFlight else {
-                recover()
+            guard inFlight.count < maxInFlight else {
+                recover(invalidate: true)
                 return
             }
         }
@@ -184,8 +323,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 return
             }
             pending.append(PendingFrame(
-                id: unit.frameID, arrival: unit.arrival, capture: unit.presentationTime.seconds, composed: unit.composed,
-                latestTickets: Array(repeating: nil, count: bands), strips: Array(repeating: nil, count: bands)))
+                id: unit.frameID, arrival: unit.arrival, capture: unit.presentationTime.seconds, composed: unit.composed))
             lastSubmittedFrameID = unit.frameID
             lastSubmissionEnded = false
         }
@@ -200,6 +338,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             return
         }
         nextTicket &+= 1
+        if nextTicket == 0 {
+            nextTicket = 1
+        }
         let ticket = nextTicket
         pending[index].remaining += 1
         pending[index].latestTickets[unit.band] = ticket
@@ -208,27 +349,40 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         inFlight[ticket] = Submission(frameID: unit.frameID, band: unit.band)
         if waitingForSync {
             waitingForSync = false
+            lastSyncRequest = 0
             base = Array(repeating: nil, count: bands)
+            incompleteBaseSince = bands > 1 ? CACurrentMediaTime() : nil
         }
-        let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) {
-            [weak self, completions, queue] status, _, imageBuffer, _, _ in
-            let completion = Completion(generation: epoch, ticket: ticket, status: status, pixelBuffer: imageBuffer)
-            completions.withLock { $0.append(completion) }
-            queue.async { [weak self] in self?.drainCompletions() }
-        }
+        let frameRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: ticket))
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: [._EnableAsynchronousDecompression],
+            frameRefcon: frameRefcon,
+            infoFlagsOut: nil
+        )
         if status != noErr {
             rejected(status)
         }
     }
 
     private func drainCompletions() {
-        let ready = completions.withLock { values in
-            let ready = values
-            values.removeAll(keepingCapacity: true)
-            return ready
+        completions.withLock { swap(&$0, &completionBatch) }
+        defer { completionBatch.removeAll(keepingCapacity: true) }
+        guard !isSuspendedNow else { return }
+        guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+            if !completionBatch.isEmpty {
+                discardedForFormatChange = true
+            }
+            return
         }
-        for completion in ready {
-            guard completion.generation == generation, let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
+        for completion in completionBatch {
+            guard !isSuspendedNow else { return }
+            guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+                discardedForFormatChange = true
+                return
+            }
+            guard let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
             guard completion.status == noErr else {
                 rejected(completion.status)
                 continue
@@ -237,7 +391,6 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 recover()
                 continue
             }
-            rejections = 0
             pending[index].remaining -= 1
             if pending[index].latestTickets[submission.band] == completion.ticket {
                 pending[index].strips[submission.band] = pixelBuffer
@@ -248,6 +401,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func publishCompletedFrames() {
         while let first = pending.first, first.ended, first.remaining == 0 {
+            guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+                discardedForFormatChange = true
+                return
+            }
             for band in 0..<bands where first.submittedMask & (1 << band) != 0 {
                 guard let strip = first.strips[band] else {
                     recover()
@@ -256,8 +413,21 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 base[band] = strip
             }
             pending.removeFirst()
+            let timing = FrameTiming(arrival: first.arrival, capture: first.capture, composed: first.composed)
+            if bands == 1, let pixelBuffer = base[0] {
+                base[0] = nil
+                guard CVPixelBufferGetWidth(pixelBuffer) > 0, CVPixelBufferGetHeight(pixelBuffer) > 0 else {
+                    recover()
+                    return
+                }
+                rejections = 0
+                transientResets = 0
+                output(DecodedVideoFrame(pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing))
+                continue
+            }
             let strips = base.compactMap { $0 }
             if strips.count == bands {
+                incompleteBaseSince = nil
                 let width = CVPixelBufferGetWidth(strips[0])
                 let height = CVPixelBufferGetHeight(strips[0])
                 guard width > 0, height > 0,
@@ -266,79 +436,182 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     recover()
                     return
                 }
-                let frame = DecodedVideoFrame(
-                    pixelBuffer: bands == 1 ? strips[0] : nil,
-                    strips: bands == 1 ? [] : strips,
-                    canvasHeight: canvasHeight,
-                    timing: FrameTiming(arrival: first.arrival, capture: first.capture, composed: first.composed))
-                output(frame)
+                rejections = 0
+                transientResets = 0
+                output(DecodedVideoFrame(pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing))
+            } else if let since = incompleteBaseSince {
+                let now = CACurrentMediaTime()
+                if now - since >= Self.partialRefreshTimeout {
+                    incompleteBaseSince = now
+                    requestSyncKeyframe(now: now)
+                }
             }
         }
     }
 
-    private func recover() {
-        invalidateSession()
+    private static func requiresSessionInvalidation(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr
+            || status == kVTVideoDecoderMalfunctionErr
+            || status == kVTVideoDecoderNotAvailableNowErr
+            || status == kVTFormatDescriptionChangeNotSupportedErr
+    }
+
+    private static func isTransientSessionReset(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr
+            || status == kVTVideoDecoderNotAvailableNowErr
+            || status == kVTVideoDecoderMalfunctionErr
+    }
+
+    private func requestSyncKeyframe(now: CFTimeInterval = CACurrentMediaTime()) {
+        lastSyncRequest = now
         failure()
     }
 
+    private func recover(invalidate: Bool = false) {
+        if invalidate {
+            invalidateSession()
+        } else {
+            resetForDiscontinuity()
+        }
+        requestSyncKeyframe()
+    }
+
     private func rejected(_ status: OSStatus) {
+        if isSuspendedNow {
+            invalidateSession()
+            return
+        }
         LibsharingLog.logger.error("VideoToolbox rejected a frame: OSStatus \(status, privacy: .public)")
+        if Self.isTransientSessionReset(status) {
+            transientResets += 1
+            recover(invalidate: true)
+            if transientResets >= Self.transientResetLimit {
+                reportUnsupported(MessageError("VTDecompressionSessionDecodeFrame", status: status), transient: true)
+            }
+            return
+        }
         rejections += 1
-        recover()
+        let invalidate = rejections >= 2 || Self.requiresSessionInvalidation(status)
+        recover(invalidate: invalidate)
         if rejections >= Self.rejectionLimit {
-            reportUnsupported(MessageError("VTDecompressionSessionDecodeFrame", status: status))
+            reportUnsupported(MessageError("VTDecompressionSessionDecodeFrame", status: status), transient: true)
         }
     }
 
-    private func reportUnsupported(_ error: any Error) {
+    private func reportUnsupported(_ error: any Error, transient: Bool = false) {
         guard !reportedUnsupported else { return }
         reportedUnsupported = true
+        reportedUnsupportedOnTransient = transient
         unsupported(isHDR, error)
     }
 
-    private func invalidateSession() {
+    private func resetPipelineState() {
         generation &+= 1
-        pending = []
+        pending.removeAll(keepingCapacity: true)
         base = []
+        incompleteBaseSince = nil
         lastSubmittedFrameID = nil
         lastSubmissionEnded = true
-        inFlight = [:]
+        inFlight.removeAll(keepingCapacity: true)
         completions.withLock { $0.removeAll(keepingCapacity: true) }
         waitingForSync = true
+    }
+
+    private func destroySession() {
         if let session {
             VTDecompressionSessionInvalidate(session)
+            self.session = nil
         }
-        session = nil
+        if let context = sessionCallbackContext {
+            context.release()
+            sessionCallbackContext = nil
+        }
+    }
+
+    private func resetForDiscontinuity() {
+        let hadInFlight = !inFlight.isEmpty
+        resetPipelineState()
+        guard let session, hadInFlight else { return }
+        let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
+        completions.withLock { $0.removeAll(keepingCapacity: true) }
+        if status != noErr {
+            destroySession()
+        }
+    }
+
+    private func invalidateSession() {
+        resetPipelineState()
+        destroySession()
+    }
+
+    private static let preferredSDRPixelFormats: [OSType] = [
+        kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_32BGRA,
+    ]
+
+    private static let preferredHDRPixelFormats: [OSType] = [
+        kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_64RGBAHalf,
+    ]
+
+    private enum SessionCreateError: Error {
+        case status(OSStatus)
     }
 
     private func createSession() throws {
         guard let formatDescription else { return }
+        var decoderSpecification: [CFString: Any] = [:]
+        if #available(iOS 17, *) {
+            decoderSpecification[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = kCFBooleanTrue
+        }
         let attributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: isHDR ? Self.preferredHDRPixelFormats : Self.preferredSDRPixelFormats,
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
+        let context = CallbackContext(decoder: self, completions: completions, queue: queue)
+        let retainedContext = Unmanaged.passRetained(context)
+        var callbackRecord = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: Self.decompressionOutputCallback,
+            decompressionOutputRefCon: retainedContext.toOpaque()
+        )
         var created: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(
-            allocator: nil, formatDescription: formatDescription, decoderSpecification: nil,
-            imageBufferAttributes: attributes as CFDictionary, outputCallback: nil, decompressionSessionOut: &created
+            allocator: nil, formatDescription: formatDescription,
+            decoderSpecification: decoderSpecification.isEmpty ? nil : decoderSpecification as CFDictionary,
+            imageBufferAttributes: attributes as CFDictionary, outputCallback: &callbackRecord, decompressionSessionOut: &created
         )
-        guard status == noErr, let created else { throw MessageError("VTDecompressionSessionCreate", status: status) }
+        guard status == noErr, let created else {
+            retainedContext.release()
+            throw SessionCreateError.status(status)
+        }
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         session = created
+        sessionCallbackContext = retainedContext
     }
 
     static func makeFormatDescription(_ format: VideoFormat) throws -> CMVideoFormatDescription {
-        let buffers = format.parameterSets.map { [UInt8]($0) }
+        let buffers = format.parameterSets.map { $0 as NSData }
         guard !buffers.isEmpty else { throw MessageError("the \(format.codec.rawValue.uppercased()) stream came without parameter sets") }
-        let copies = buffers.map { buffer -> UnsafeMutablePointer<UInt8> in
-            let pointer = UnsafeMutablePointer<UInt8>.allocate(capacity: max(buffer.count, 1))
-            pointer.initialize(from: buffer, count: buffer.count)
-            return pointer
-        }
-        defer { copies.forEach { $0.deallocate() } }
-        let pointers = copies.map { UnsafePointer($0) }
-        let sizes = buffers.map(\.count)
+        defer { withExtendedLifetime(buffers) {} }
+        let pointers = buffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let sizes = buffers.map(\.length)
         var description: CMVideoFormatDescription?
         let status: OSStatus
         let operation: String
@@ -362,18 +635,28 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     static func makeSampleBuffer(_ payload: Data, time: CMTime, format: CMVideoFormatDescription) -> CMSampleBuffer? {
         guard !payload.isEmpty else { return nil }
-        var blockBuffer: CMBlockBuffer?
-        let count = payload.count
-        guard
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: nil, memoryBlock: nil, blockLength: count, blockAllocator: nil, customBlockSource: nil,
-                offsetToData: 0, dataLength: count, flags: 0, blockBufferOut: &blockBuffer
-            ) == noErr, let blockBuffer
-        else { return nil }
-        let copied = payload.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: count)
+        // Retain the bridged storage for as long as CoreMedia (including asynchronous VideoToolbox) uses it.
+        // AssureMemoryNow makes AllocateBlock take that retain while storage is still alive here.
+        let storage = payload as CFData
+        var source = CMBlockBufferCustomBlockSource()
+        source.version = UInt32(kCMBlockBufferCustomBlockSourceVersion)
+        source.refCon = Unmanaged.passUnretained(storage).toOpaque()
+        source.AllocateBlock = { context, _ in
+            let storage = Unmanaged<CFData>.fromOpaque(context!)
+            guard let bytes = CFDataGetBytePtr(storage.takeUnretainedValue()) else { return nil }
+            _ = storage.retain()
+            return UnsafeMutableRawPointer(mutating: bytes)
         }
-        guard copied == noErr else { return nil }
+        source.FreeBlock = { context, _, _ in Unmanaged<CFData>.fromOpaque(context!).release() }
+        let count = payload.count
+        var blockBuffer: CMBlockBuffer?
+        let status = withExtendedLifetime(storage) {
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: nil, memoryBlock: nil, blockLength: count, blockAllocator: nil, customBlockSource: &source,
+                offsetToData: 0, dataLength: count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &blockBuffer
+            )
+        }
+        guard status == noErr, let blockBuffer else { return nil }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleSize = count
         var sampleBuffer: CMSampleBuffer?

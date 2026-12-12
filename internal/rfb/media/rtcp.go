@@ -8,16 +8,21 @@ import (
 )
 
 const (
-	rtcpFullIntraRequest = 192
-	rtcpSenderReport     = 200
-	rtcpReceiverReport   = 201
-	rtcpApplication      = 204
-	maxReportBlocks      = 8
-	senderClockWindow    = 30 * time.Second
+	rtcpFullIntraRequest    = 192
+	rtcpSenderReport        = 200
+	rtcpReceiverReport      = 201
+	rtcpApplication         = 204
+	maxReportBlocks         = 8
+	senderClockWindow       = 30 * time.Second
+	maxRateLossGaps         = 64
+	maxRateLossExtraGaps    = 512
+	rateLossReorderGrace    = 35 * time.Millisecond
+	maxRateLossReorderGrace = 95 * time.Millisecond
 )
 
 type receptionStats struct {
 	started          bool
+	epoch            time.Time
 	baseSequence     uint32
 	highestSequence  uint32
 	received         uint32
@@ -34,10 +39,11 @@ func (r *receptionStats) record(sequence uint16, timestamp uint32, clockRate flo
 	r.lastPacketAt = arrival
 	if !r.started {
 		r.started = true
+		r.epoch = arrival
 		r.baseSequence = uint32(sequence)
 		r.highestSequence = uint32(sequence)
 		r.received = 1
-		r.lastTransit = float64(arrival.UnixNano())/1e9*clockRate - float64(timestamp)
+		r.lastTransit = -float64(timestamp)
 		return 1
 	}
 	previousHighest := r.highestSequence
@@ -50,7 +56,7 @@ func (r *receptionStats) record(sequence uint16, timestamp uint32, clockRate flo
 		r.highestSequence = cycles | uint32(sequence)
 	}
 	r.received++
-	transit := float64(arrival.UnixNano())/1e9*clockRate - float64(timestamp)
+	transit := arrival.Sub(r.epoch).Seconds()*clockRate - float64(timestamp)
 	difference := math.Abs(transit - r.lastTransit)
 	r.lastTransit = transit
 	if difference < clockRate*10 {
@@ -89,11 +95,14 @@ func appendReceiverReport(out []byte, sender uint32, sources map[uint32]*recepti
 	out = append(out, make([]byte, 8)...)
 	count := 0
 	for ssrc, stats := range sources {
-		if count == maxReportBlocks || now.Sub(stats.lastPacketAt) > 5*time.Second {
+		if now.Sub(stats.lastPacketAt) > 5*time.Second {
 			continue
 		}
 		out = stats.appendBlock(out, ssrc, now)
 		count++
+		if count == maxReportBlocks {
+			break
+		}
 	}
 	report := out[start:]
 	report[0] = 0x80 | byte(count)
@@ -170,17 +179,23 @@ func (c *senderClock) observe(ssrc uint32, timestamp uint32, at int64) {
 	c.reports = append(c.reports, clockReport{ssrc: ssrc, timestamp: timestamp, at: at})
 }
 
-func (c *senderClock) localTime(base uint32, bands int, timestamp uint32) (local int64) {
+func (c *senderClock) localTime(base uint32, bands int, timestamp uint32) (local int64, ok bool) {
 	for _, report := range c.reports {
 		if report.ssrc-base >= uint32(bands) {
 			continue
 		}
 		estimate := report.at - rtpDuration(int64(int32(report.timestamp-timestamp)))
-		if local == 0 || estimate < local {
+		if !ok || estimate < local {
 			local = estimate
+			ok = true
 		}
 	}
 	return
+}
+
+type rateWindowSlot struct {
+	ssrc   uint32
+	window *rateLossWindow
 }
 
 type rateFeedback struct {
@@ -191,34 +206,165 @@ type rateFeedback struct {
 	sampleReceived  uint32
 	received        uint32
 	delay           owrdEstimator
-	burstLoss       uint32
-	highest         map[uint32]uint16
+	sequences       map[uint32]*rateLossWindow
+	seqCache        [4]rateWindowSlot
 	videoArrived    bool
 }
 
+type rateLossGap struct {
+	start uint16
+	count uint32
+	at    time.Duration
+}
+
+type rateLossWindow struct {
+	highest uint16
+	gaps    [maxRateLossGaps]rateLossGap
+	gapLen  int
+	extra   []rateLossGap
+}
+
+func (w *rateLossWindow) appendGap(gap rateLossGap) {
+	if gap.count == 0 {
+		return
+	}
+	if w.gapLen < maxRateLossGaps {
+		w.gaps[w.gapLen] = gap
+		w.gapLen++
+		return
+	}
+	if len(w.extra) < maxRateLossExtraGaps {
+		w.extra = append(w.extra, gap)
+	}
+}
+
+func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) {
+	if sequenceNewer(sequence, w.highest) {
+		if missed := uint32(sequence-w.highest) - 1; missed > 0 {
+			w.appendGap(rateLossGap{start: w.highest + 1, count: missed, at: arrival})
+		}
+		w.highest = sequence
+		return
+	}
+	for i := 0; i < w.gapLen; i++ {
+		gap := w.gaps[i]
+		offset := uint32(sequence - gap.start)
+		if offset >= gap.count {
+			continue
+		}
+		switch {
+		case gap.count == 1:
+			copy(w.gaps[i:], w.gaps[i+1:w.gapLen])
+			w.gapLen--
+		case offset == 0:
+			w.gaps[i] = rateLossGap{start: gap.start + 1, count: gap.count - 1, at: gap.at}
+		case offset == gap.count-1:
+			w.gaps[i].count--
+		default:
+			rightCount := gap.count - offset - 1
+			w.gaps[i].count = offset
+			w.appendGap(rateLossGap{
+				start: sequence + 1,
+				count: rightCount,
+				at:    gap.at,
+			})
+		}
+		return
+	}
+	for i := 0; i < len(w.extra); i++ {
+		gap := w.extra[i]
+		offset := uint32(sequence - gap.start)
+		if offset >= gap.count {
+			continue
+		}
+		switch {
+		case gap.count == 1:
+			copy(w.extra[i:], w.extra[i+1:])
+			w.extra = w.extra[:len(w.extra)-1]
+		case offset == 0:
+			w.extra[i] = rateLossGap{start: gap.start + 1, count: gap.count - 1, at: gap.at}
+		case offset == gap.count-1:
+			w.extra[i].count--
+		default:
+			rightCount := gap.count - offset - 1
+			w.extra[i].count = offset
+			w.appendGap(rateLossGap{
+				start: sequence + 1,
+				count: rightCount,
+				at:    gap.at,
+			})
+		}
+		return
+	}
+}
+
+func (w *rateLossWindow) takeBurst(now time.Duration, grace time.Duration) uint32 {
+	var burst uint32
+	kept := 0
+	for i := 0; i < w.gapLen; i++ {
+		gap := w.gaps[i]
+		if now-gap.at < grace {
+			w.gaps[kept] = gap
+			kept++
+			continue
+		}
+		burst = max(burst, gap.count)
+	}
+	w.gapLen = kept
+	keptExtra := 0
+	for i := 0; i < len(w.extra); i++ {
+		gap := w.extra[i]
+		if now-gap.at < grace {
+			if w.gapLen < maxRateLossGaps {
+				w.gaps[w.gapLen] = gap
+				w.gapLen++
+			} else {
+				w.extra[keptExtra] = gap
+				keptExtra++
+			}
+			continue
+		}
+		burst = max(burst, gap.count)
+	}
+	w.extra = w.extra[:keptExtra]
+	if len(w.extra) == 0 && cap(w.extra) > maxRateLossGaps {
+		w.extra = nil
+	}
+	return burst
+}
+
 func newRateFeedback(now time.Time) rateFeedback {
-	return rateFeedback{epoch: now, highest: make(map[uint32]uint16)}
+	return rateFeedback{epoch: now, sequences: make(map[uint32]*rateLossWindow)}
 }
 
 func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, arrival time.Time) {
-	if highest, seen := f.highest[ssrc]; !seen {
-		if len(f.highest) >= maxTrackedVideoSSRC {
-			clear(f.highest)
+	elapsed := arrival.Sub(f.epoch)
+	slot := &f.seqCache[ssrc&3]
+	window := slot.window
+	if window != nil && slot.ssrc == ssrc {
+		window.record(sequence, elapsed)
+	} else if window = f.sequences[ssrc]; window != nil {
+		slot.ssrc = ssrc
+		slot.window = window
+		window.record(sequence, elapsed)
+	} else {
+		if len(f.sequences) >= maxTrackedVideoSSRC {
+			clear(f.sequences)
+			clear(f.seqCache[:])
 		}
-		f.highest[ssrc] = sequence
-	} else if step := sequence - highest; step != 0 && step <= 0x7ffe {
-		f.burstLoss = max(f.burstLoss, uint32(step)-1)
-		f.highest[ssrc] = sequence
+		window = &rateLossWindow{highest: sequence}
+		f.sequences[ssrc] = window
+		slot.ssrc = ssrc
+		slot.window = window
 	}
+	f.received++
 	if !f.haveSample || f.sampleTimestamp-timestamp > 0x7ffffffe {
 		f.haveSample = true
 		f.sampleTimestamp = timestamp
 		f.sampleArrival = arrival
 		f.sampleReceived = f.received
-		milliseconds := uint32(uint64(arrival.Sub(f.epoch).Milliseconds()))
-		f.delay.sample(timestamp, videoClockRate, milliseconds)
+		f.delay.sample(timestamp, videoClockRate, elapsed.Seconds()*1000.0)
 	}
-	f.received++
 }
 
 func (f *rateFeedback) restart() {
@@ -255,7 +401,16 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	clock := int64(now.Sub(f.epoch).Seconds() * 1024)
 	binary.BigEndian.PutUint16(report[24:], uint16(clock))
 	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
-	binary.BigEndian.PutUint16(report[28:], uint16(min(f.burstLoss, 15)<<12|f.sampleReceived&0xfff))
-	f.burstLoss = 0
+	grace := rateLossReorderGrace
+	if f.delay.value > 0 {
+		maxExtra := (maxRateLossReorderGrace - rateLossReorderGrace).Seconds()
+		extra := time.Duration(min(f.delay.value, maxExtra) * float64(time.Second))
+		grace = min(rateLossReorderGrace+extra, maxRateLossReorderGrace)
+	}
+	var burstLoss uint32
+	for _, window := range f.sequences {
+		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch), grace))
+	}
+	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))
 	return out, true
 }

@@ -5,13 +5,54 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"slices"
 	"time"
 
 	"github.com/sagernet/sing/common"
 )
 
+type ProbeResult struct {
+	Methods        []Method
+	Fingerprint    string
+	ViaProxyTunnel bool
+}
+
+var fakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+
+func isFakeIPv4Addr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.Is4() && fakeIPv4Prefix.Contains(ip)
+}
+
+func isProxyTunnelConn(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	return isFakeIPv4Addr(conn.LocalAddr()) || isFakeIPv4Addr(conn.RemoteAddr())
+}
+
 func Probe(ctx context.Context, options Options) ([]Method, string, error) {
+	result, err := ProbeWithResult(ctx, options)
+	if err != nil {
+		return nil, "", err
+	}
+	return result.Methods, result.Fingerprint, nil
+}
+
+func ProbeWithResult(ctx context.Context, options Options) (ProbeResult, error) {
 	rsaAESIn := func(securityTypes []SecurityType) SecurityType {
 		return common.Find(rsaAESTypes, func(securityType SecurityType) bool {
 			return slices.Contains(securityTypes, securityType)
@@ -20,6 +61,7 @@ func Probe(ctx context.Context, options Options) ([]Method, string, error) {
 	var subtypes []SecurityType
 	var rsaAESSubtype uint8
 	var serverFingerprint string
+	var viaProxyTunnel bool
 	extend := func(h *handshake, direct bool) error {
 		var variant SecurityType
 		if !direct && slices.Contains(h.info.SecurityTypes, SecurityVeNCrypt) {
@@ -62,6 +104,9 @@ func Probe(ctx context.Context, options Options) ([]Method, string, error) {
 	}
 	steps := func(direct bool) func(h *handshake) error {
 		return func(h *handshake) error {
+			if isProxyTunnelConn(h.conn) {
+				viaProxyTunnel = true
+			}
 			err := h.negotiateVersion()
 			if err != nil {
 				return err
@@ -83,18 +128,22 @@ func Probe(ctx context.Context, options Options) ([]Method, string, error) {
 	}
 	info, err := exchange(ctx, options, steps(false))
 	if err != nil {
-		return nil, "", err
+		return ProbeResult{}, err
 	}
 	if slices.Contains(info.SecurityTypes, SecurityVeNCrypt) && rsaAESIn(info.SecurityTypes) != 0 && rsaAESIn(subtypes) == 0 {
 		_, err = exchange(ctx, options, steps(true))
 		if err != nil {
-			return nil, "", err
+			return ProbeResult{}, err
 		}
 	}
 	offered := common.Filter(info.SecurityTypes, func(securityType SecurityType) bool {
 		return securityType != SecurityVeNCrypt
 	})
-	return methodsOf(rsaAESSubtype, append(offered, subtypes...)...), serverFingerprint, nil
+	return ProbeResult{
+		Methods:        methodsOf(rsaAESSubtype, append(offered, subtypes...)...),
+		Fingerprint:    serverFingerprint,
+		ViaProxyTunnel: viaProxyTunnel,
+	}, nil
 }
 
 func CheckLogin(ctx context.Context, options Options) (ServerInfo, error) {
@@ -110,7 +159,7 @@ func CheckLogin(ctx context.Context, options Options) (ServerInfo, error) {
 		return h.initialize()
 	})
 	if info.Dialect == DialectApple {
-		loginCheckClosed.Store(time.Now().UnixNano())
+		recordLoginCheckClose(options.Address, time.Now())
 	}
 	return info, err
 }

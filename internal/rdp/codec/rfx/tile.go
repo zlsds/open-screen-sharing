@@ -97,21 +97,27 @@ var clampTable = func() (table [2048]uint8) {
 
 func writeTile(dst *bgra.Image, s *scratch, origin image.Point, r image.Rectangle) {
 	width := r.Dx()
+	if width <= 0 {
+		return
+	}
 	sx := r.Min.X - origin.X
 	for row := r.Min.Y; row < r.Max.Y; row++ {
 		i := (row-origin.Y)*tileSize + sx
-		yRow := s.component[0][i:][:width]
-		cbRow := s.component[1][i:][:width]
-		crRow := s.component[2][i:][:width]
+		yRow := s.component[0][i : i+width : i+width]
+		cbRow := s.component[1][i : i+width : i+width]
+		crRow := s.component[2][i : i+width : i+width]
 		out := dst.Pix[dst.Offset(r.Min.X, row):][:width*4]
-		for x := range yRow {
-			y := int32(uint32(int32(yRow[x])+4096) << 16)
+		_ = cbRow[width-1]
+		_ = crRow[width-1]
+		_ = out[width*4-1]
+		for x, yv := range yRow {
+			y := int32(uint32(int32(yv)+4096) << 16)
 			cb := int32(cbRow[x])
 			cr := int32(crRow[x])
 			red := clampTable[((cr*91916+y)>>21+1024)&2047]
 			green := clampTable[((y-cb*22527-cr*46819)>>21+1024)&2047]
 			blue := clampTable[((cb*115992+y)>>21+1024)&2047]
-			binary.LittleEndian.PutUint32(out[x*4:], uint32(blue)|uint32(green)<<8|uint32(red)<<16|0xFF000000)
+			binary.LittleEndian.PutUint32(out[x*4:x*4+4], uint32(blue)|uint32(green)<<8|uint32(red)<<16|0xFF000000)
 		}
 	}
 }

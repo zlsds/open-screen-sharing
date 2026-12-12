@@ -1,4 +1,5 @@
 #if os(iOS)
+import Atomics
 import GameController
 import ObjectiveC
 import Perception
@@ -6,24 +7,44 @@ import SwiftUI
 import UIKit
 
 enum PointerLock {
-    private static let requests = NSHashTable<UIWindowScene>.weakObjects()
-    private static let receivers = NSHashTable<ScreenInput>.weakObjects()
+    private struct WeakScene {
+        weak var value: UIWindowScene?
+    }
+
+    private struct WeakReceiver {
+        weak var value: ScreenInput?
+    }
+
+    private struct WeakMouse {
+        weak var value: GCMouse?
+    }
+
+    private static var requests: [WeakScene] = []
+    private static var receivers: [WeakReceiver] = []
+    private static var attachedMice: [WeakMouse] = []
+    private static var lockedScenes: [WeakScene] = []
     private static var isInstalled = false
+    nonisolated private static let hasMoveListener = ManagedAtomic<Bool>(false)
 
     static func request(_ locked: Bool, in scene: UIWindowScene) {
         install()
-        guard locked != requests.contains(scene) else { return }
+        pruneRequests()
+        let existingIndex = requests.firstIndex { $0.value === scene }
+        guard locked != (existingIndex != nil) else { return }
         if locked {
-            requests.add(scene)
-        } else {
-            requests.remove(scene)
+            requests.append(WeakScene(value: scene))
+        } else if let existingIndex {
+            requests.remove(at: existingIndex)
         }
+        updateMoveListenerFlag()
         update(scene)
     }
 
     static func addReceiver(_ receiver: ScreenInput) {
         install()
-        receivers.add(receiver)
+        receivers.removeAll { $0.value == nil || $0.value === receiver }
+        receivers.append(WeakReceiver(value: receiver))
+        updateMoveListenerFlag()
     }
 
     static func isLocked(_ scene: UIWindowScene?) -> Bool {
@@ -43,7 +64,17 @@ enum PointerLock {
     private static let mice = ConnectedMice()
 
     private static func prefersLock(_ scene: UIWindowScene) -> Bool {
-        requests.contains(scene) && !GCMouse.mice().isEmpty
+        mice.isConnected && requests.contains { $0.value === scene }
+    }
+
+    private static func pruneRequests() {
+        requests.removeAll { $0.value == nil }
+    }
+
+    private static func updateMoveListenerFlag() {
+        let active = receivers.contains { $0.value != nil }
+            && (requests.contains { $0.value != nil } || lockedScenes.contains { $0.value != nil })
+        hasMoveListener.store(active, ordering: .relaxed)
     }
 
     private static func update(_ scene: UIWindowScene) {
@@ -52,6 +83,15 @@ enum PointerLock {
             while let current = controller {
                 current.setNeedsUpdateOfPrefersPointerLocked()
                 controller = current.presentedViewController
+            }
+        }
+    }
+
+    private static func updateRequestedScenes() {
+        pruneRequests()
+        for entry in requests {
+            if let scene = entry.value {
+                update(scene)
             }
         }
     }
@@ -70,6 +110,14 @@ enum PointerLock {
             method_setImplementation(method, imp_implementationWithBlock(getter))
         }
         updateMice()
+        refreshLockedScenes()
+        NotificationCenter.default.addObserver(
+            forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                refreshLockedScenes()
+            }
+        }
         for name in [Notification.Name.GCMouseDidConnect, .GCMouseDidDisconnect] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { updateMice() }
@@ -79,6 +127,7 @@ enum PointerLock {
 
     private static func updateMice() {
         let devices = GCMouse.mice()
+        attachedMice.removeAll { entry in !devices.contains { $0 === entry.value } }
         devices.forEach(attach)
         mice.isConnected = !devices.isEmpty
         mice.hasTrackpad = devices.contains { device in
@@ -86,25 +135,86 @@ enum PointerLock {
             let name = device.vendorName?.lowercased() ?? ""
             return name.contains("trackpad") || name.contains("touchpad") || name.contains("magic keyboard")
         }
-        requests.allObjects.forEach(update)
+        updateRequestedScenes()
+    }
+
+    private static func refreshLockedScenes() {
+        lockedScenes.removeAll(keepingCapacity: true)
+        for scene in UIApplication.shared.connectedScenes {
+            if let windowScene = scene as? UIWindowScene, windowScene.pointerLockState?.isLocked == true {
+                lockedScenes.append(WeakScene(value: windowScene))
+            }
+        }
+        updateMoveListenerFlag()
     }
 
     private static func attach(_ mouse: GCMouse) {
+        attachedMice.removeAll { $0.value == nil }
+        guard !attachedMice.contains(where: { $0.value === mouse }) else { return }
         guard let input = mouse.mouseInput else { return }
+        if mouse.handlerQueue !== DispatchQueue.main {
+            mouse.handlerQueue = .main
+        }
+        attachedMice.append(WeakMouse(value: mouse))
         input.mouseMovedHandler = { _, deltaX, deltaY in
+            guard (deltaX != 0 || deltaY != 0), hasMoveListener.load(ordering: .relaxed) else { return }
             MainActor.assumeIsolated {
-                receivers.allObjects.forEach { $0.lockedMouseMoved(by: CGPoint(x: CGFloat(deltaX), y: -CGFloat(deltaY))) }
+                dispatchMouseMove(deltaX: deltaX, deltaY: deltaY)
             }
         }
         let buttons: [(GCControllerButtonInput?, PointerButtons)] = [
             (input.leftButton, .primary), (input.rightButton, .secondary), (input.middleButton, .middle),
         ]
-        for case (let input?, let button) in buttons {
-            input.pressedChangedHandler = { _, _, pressed in
+        for case (let buttonInput?, let button) in buttons {
+            buttonInput.pressedChangedHandler = { _, _, pressed in
                 MainActor.assumeIsolated {
-                    receivers.allObjects.forEach { $0.lockedMouseButton(button, pressed: pressed) }
+                    dispatchMouseButton(button, pressed: pressed)
                 }
             }
+        }
+    }
+
+    private static func dispatchMouseMove(deltaX: Float, deltaY: Float) {
+        let count = receivers.count
+        guard count > 0 else { return }
+        let delta = CGPoint(x: CGFloat(deltaX), y: -CGFloat(deltaY))
+        if count == 1 {
+            if let receiver = receivers[0].value {
+                receiver.lockedMouseMoved(by: delta)
+            } else {
+                receivers.removeAll(keepingCapacity: true)
+                updateMoveListenerFlag()
+            }
+            return
+        }
+        var hasNil = false
+        for index in 0..<count {
+            if let receiver = receivers[index].value {
+                receiver.lockedMouseMoved(by: delta)
+            } else {
+                hasNil = true
+            }
+        }
+        if hasNil {
+            receivers.removeAll { $0.value == nil }
+            updateMoveListenerFlag()
+        }
+    }
+
+    private static func dispatchMouseButton(_ button: PointerButtons, pressed: Bool) {
+        let count = receivers.count
+        guard count > 0 else { return }
+        var hasNil = false
+        for index in 0..<count {
+            if let receiver = receivers[index].value {
+                receiver.lockedMouseButton(button, pressed: pressed)
+            } else {
+                hasNil = true
+            }
+        }
+        if hasNil {
+            receivers.removeAll { $0.value == nil }
+            updateMoveListenerFlag()
         }
     }
 }

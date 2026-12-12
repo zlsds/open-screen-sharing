@@ -130,6 +130,9 @@ func (d *Decompressor) Decompress(segmented []byte) ([]byte, error) {
 		}
 		size := int(uncompressedSize)
 		output := d.output[:0]
+		if alloc := min(size, max(len(data)*8, maxSegmentSize)); cap(output) < alloc {
+			output = make([]byte, 0, alloc)
+		}
 		for index := range segmentCount {
 			if len(data) < segmentHeaderSize {
 				return nil, E.New("zgfx: truncated header of segment ", index, ": ", len(data), " of 4 bytes")
@@ -174,9 +177,9 @@ func (d *Decompressor) decompressSegment(segment []byte) ([]byte, error) {
 		copy(d.window, d.window[d.pos-historySize:d.pos])
 		d.pos = historySize
 	}
-	window := d.window
 	start := d.pos
 	end := start + maxSegmentSize
+	window := d.window[:end]
 	if header&packetCompressed == 0 {
 		if len(data) > maxSegmentSize {
 			return nil, E.New("zgfx: uncompressed segment of ", len(data), " bytes exceeds 65536 bytes")

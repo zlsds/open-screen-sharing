@@ -64,15 +64,17 @@ nonisolated enum AddressKind: String, Codable, Hashable, Sendable {
         if bytes[0] == 100, (bytes[1] & 0xc0) == 64 {
             return .tailscale
         }
-        if bytes[0] == 10
-            || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16)
-            || (bytes[0] == 192 && bytes[1] == 168)
+        if isPrivateIPv4(bytes[0], bytes[1])
             || bytes[0] == 127
             || (bytes[0] == 169 && bytes[1] == 254)
         {
             return .privateNetwork
         }
         return .publicNetwork
+    }
+
+    fileprivate static func isPrivateIPv4(_ first: UInt8, _ second: UInt8) -> Bool {
+        first == 10 || (first == 172 && (second & 0xf0) == 16) || (first == 192 && second == 168)
     }
 }
 
@@ -89,6 +91,25 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
 
     var kind: AddressKind {
         AddressKind(host: host)
+    }
+
+    var privateIPv4Address: UInt32? {
+        var literal = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if literal.hasPrefix("["), literal.hasSuffix("]") {
+            literal = String(literal.dropFirst().dropLast())
+        }
+        let bytes: [UInt8]
+        if let ipv4 = IPv4Address(literal) {
+            bytes = Array(ipv4.rawValue)
+        } else if let ipv6 = IPv6Address(literal) {
+            let raw = Array(ipv6.rawValue)
+            guard raw.count == 16, raw[..<10].allSatisfy({ $0 == 0 }), raw[10] == 0xff, raw[11] == 0xff else { return nil }
+            bytes = Array(raw[12..<16])
+        } else {
+            return nil
+        }
+        guard bytes.count == 4, AddressKind.isPrivateIPv4(bytes[0], bytes[1]) else { return nil }
+        return bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
     }
 
     var description: String {

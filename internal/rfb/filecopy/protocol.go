@@ -20,6 +20,7 @@ const maximumClientMessageSize = 1 << 20
 
 const (
 	headerSize      = 14
+	dataHeaderSize  = headerSize + 4
 	protocolVersion = 1
 	chunkSize       = 64 << 10
 )
@@ -213,11 +214,22 @@ func parseNewItem(body []byte) (*wireItem, error) {
 	return item, nil
 }
 
+func writeDataHeader(frame []byte, session uint32, length int) {
+	bodySize := 4 + length
+	frame[0] = MessageType
+	frame[1] = 0
+	binary.BigEndian.PutUint32(frame[2:], uint32(headerSize-6+bodySize))
+	binary.BigEndian.PutUint16(frame[6:], protocolVersion)
+	binary.BigEndian.PutUint16(frame[8:], commandData)
+	binary.BigEndian.PutUint32(frame[10:], session)
+	binary.BigEndian.PutUint32(frame[14:], uint32(length))
+}
+
 func dataMessage(session uint32, data []byte) []byte {
-	bodySize := 4 + len(data)
-	message := appendHeader(make([]byte, 0, headerSize+bodySize), commandData, session, bodySize)
-	message = binary.BigEndian.AppendUint32(message, uint32(len(data)))
-	return append(message, data...)
+	message := make([]byte, dataHeaderSize+len(data))
+	writeDataHeader(message, session, len(data))
+	copy(message[dataHeaderSize:], data)
+	return message
 }
 
 func parseData(body []byte) ([]byte, error) {
@@ -317,18 +329,18 @@ func validateExtendedAttributes(block []byte) error {
 		return E.New("filecopy: extended attribute block length ", blockLength, " is not between 18 and ", len(block))
 	}
 	table := block[10:blockLength]
-	count := int(binary.BigEndian.Uint32(table[4:]))
-	if count > (len(table)-8)/8 {
+	count := uint64(binary.BigEndian.Uint32(table[4:]))
+	if count > uint64(len(table)-8)/8 {
 		return E.New("filecopy: ", count, " extended attributes do not fit in a table of ", len(table), " bytes")
 	}
-	data := table[8+8*count:]
-	for i := range count {
-		nameLength := int(binary.BigEndian.Uint32(table[8+8*i:]))
-		valueLength := int(binary.BigEndian.Uint32(table[12+8*i:]))
-		if nameLength < 1 || valueLength < 0 || nameLength > len(data) || valueLength > len(data)-nameLength {
+	data := table[8+8*int(count):]
+	for i := range int(count) {
+		nameLength := uint64(binary.BigEndian.Uint32(table[8+8*i:]))
+		valueLength := uint64(binary.BigEndian.Uint32(table[12+8*i:]))
+		if nameLength < 1 || nameLength > uint64(len(data)) || valueLength > uint64(len(data))-nameLength {
 			return E.New("filecopy: extended attribute ", i, " with a ", nameLength, "-byte name and a ", valueLength, "-byte value does not fit in ", len(data), " bytes")
 		}
-		data = data[nameLength+valueLength:]
+		data = data[int(nameLength+valueLength):]
 	}
 	return nil
 }

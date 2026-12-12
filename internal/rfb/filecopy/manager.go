@@ -48,23 +48,75 @@ func NewManager(conn Conn, capabilities Capabilities) *Manager {
 	return &Manager{conn: conn, capabilities: capabilities, transfers: make(map[uint32]*Transfer), senders: make(map[uint32]*Transfer)}
 }
 
+const (
+	defaultPacketBufferSize = 64 << 10
+	maxPooledPacketBuffer   = 512 << 10
+)
+
+type packetBuffer struct {
+	data []byte
+}
+
+var packetBufferPool = sync.Pool{
+	New: func() any {
+		return &packetBuffer{data: make([]byte, 0, defaultPacketBufferSize)}
+	},
+}
+
+func getPacketBuffer(size int) *packetBuffer {
+	if size <= 0 {
+		return nil
+	}
+	if size > maxPooledPacketBuffer {
+		return &packetBuffer{data: make([]byte, size)}
+	}
+	buf := packetBufferPool.Get().(*packetBuffer)
+	if cap(buf.data) < size {
+		buf.data = make([]byte, size)
+	} else {
+		buf.data = buf.data[:size]
+	}
+	return buf
+}
+
+func putPacketBuffer(buf *packetBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledPacketBuffer {
+		return
+	}
+	buf.data = buf.data[:0]
+	packetBufferPool.Put(buf)
+}
+
 func (m *Manager) ReadMessage(r io.Reader) error {
-	message := make([]byte, 6, 64)
-	message[0] = MessageType
-	_, err := io.ReadFull(r, message[1:6])
+	var header [headerSize]byte
+	header[0] = MessageType
+	_, err := io.ReadFull(r, header[1:6])
 	if err != nil {
 		return err
 	}
-	size := binary.BigEndian.Uint32(message[2:])
+	size := binary.BigEndian.Uint32(header[2:6])
 	if size < headerSize-6 || size > maximumServerMessageSize {
 		return E.New("filecopy: server message size ", size, " is not between ", headerSize-6, " and ", maximumServerMessageSize)
 	}
-	message = slices.Grow(message, int(size))[:6+int(size)]
-	_, err = io.ReadFull(r, message[6:])
+	_, err = io.ReadFull(r, header[6:headerSize])
 	if err != nil {
 		return err
 	}
-	command, session := binary.BigEndian.Uint16(message[8:]), binary.BigEndian.Uint32(message[10:])
+	bodySize := int(size) - (headerSize - 6)
+	var (
+		buf  *packetBuffer
+		body []byte
+	)
+	if bodySize > 0 {
+		buf = getPacketBuffer(bodySize)
+		body = buf.data
+		_, err = io.ReadFull(r, body)
+		if err != nil {
+			putPacketBuffer(buf)
+			return err
+		}
+	}
+	command, session := binary.BigEndian.Uint16(header[8:10]), binary.BigEndian.Uint32(header[10:14])
 	m.access.Lock()
 	transfer, sender := m.transfers[session], m.senders[session]
 	m.access.Unlock()
@@ -72,7 +124,9 @@ func (m *Manager) ReadMessage(r io.Reader) error {
 		m.removeSender(sender)
 	}
 	if transfer != nil {
-		transfer.handler.handle(command, message[headerSize:])
+		transfer.handler.handle(command, body, buf)
+	} else {
+		putPacketBuffer(buf)
 	}
 	return nil
 }

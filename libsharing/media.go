@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
@@ -23,6 +24,9 @@ const (
 )
 
 const (
+	// Local fork extensions
+	MediaErrorRestarting int32 = -1
+
 	MediaErrorNone int32 = 0
 
 	MediaErrorBusy int32 = 1
@@ -83,6 +87,11 @@ type HighPerformanceOptions struct {
 	MaximumBitrate int64
 
 	ImmediatePlayout bool
+
+	// Local fork extensions
+	AutoSingleBandOnProxyTunnel bool
+	SingleBandMaximumBitrate    int64
+	SingleBandSupportedCodecs   int32
 }
 
 func NewHighPerformanceOptions() *HighPerformanceOptions {
@@ -143,12 +152,12 @@ func (s *Session) StartHighPerformance(options *HighPerformanceOptions) error {
 	if s.options.Protocol != ProtocolRFB {
 		return E.New("High Performance is not supported over RDP")
 	}
-	offer, err := offerOptions(options)
+	pending, err := pendingHighPerformanceOptions(options)
 	if err != nil {
 		return err
 	}
 	connected, kept := s.pending(func(setup *sessionSetup) {
-		setup.highPerformance = &offer
+		setup.highPerformance = &pending
 	})
 	if kept {
 		return nil
@@ -157,6 +166,7 @@ func (s *Session) StartHighPerformance(options *HighPerformanceOptions) error {
 	if err != nil {
 		return err
 	}
+	offer := resolveOfferForProxyTunnel(pending, client.ViaProxyTunnel())
 	return s.startMediaStream(client, offer)
 }
 
@@ -172,26 +182,7 @@ const (
 )
 
 func (s *Session) startMediaStream(client *rfb.Client, offer media.OfferOptions) error {
-	events := &mediaEvents{session: s, client: client, offer: offer, occupied: make(chan struct{}), released: make(chan struct{})}
-	s.access.Lock()
-	s.highPerformance = events
-	events.query = s.newPeerMessageLocked()
-	s.access.Unlock()
-	err := sendPeerMessage(client, events.query, map[string]string{"action": peerQuery})
-	if err != nil {
-		client.Logger().Debug("ask other clients about High Performance", "error", err)
-	} else {
-		events.queryDeadline = time.Now().Add(peerQueryTimeout)
-	}
-	err = client.StartMediaStream(offer, events)
-	if err != nil {
-		s.access.Lock()
-		if s.highPerformance == events {
-			s.highPerformance = nil
-		}
-		s.access.Unlock()
-	}
-	return err
+	return s.startMediaStreamWithFallback(client, offer, nil)
 }
 
 func (s *Session) newPeerMessageLocked() uint32 {
@@ -322,6 +313,9 @@ func (s *Session) releaseHighPerformance(client *rfb.Client, takeOver uint32) {
 }
 
 func offerOptions(options *HighPerformanceOptions) (media.OfferOptions, error) {
+	if options == nil {
+		return media.OfferOptions{}, E.New("High Performance options are required")
+	}
 	offer := media.OfferOptions{
 		Audio:            options.Audio,
 		TilesPerFrame:    int(options.Bands),
@@ -349,18 +343,7 @@ func offerOptions(options *HighPerformanceOptions) (media.OfferOptions, error) {
 }
 
 func (s *Session) RestartHighPerformance(options *HighPerformanceOptions) error {
-	client, err := s.connected()
-	if err != nil {
-		return err
-	}
-	go func() {
-		_ = client.StopMediaStream()
-		err := s.StartHighPerformance(options)
-		if err != nil {
-			s.handler.OnMediaStopped(classifyMediaError(err))
-		}
-	}()
-	return nil
+	return s.restartHighPerformance(options)
 }
 
 func (s *Session) SetHDR(enabled bool) error {
@@ -415,10 +398,13 @@ type mediaEvents struct {
 	session       *Session
 	client        *rfb.Client
 	offer         media.OfferOptions
+	fallbackOffer *media.OfferOptions
+	startFallback func(media.OfferOptions) error
 	occupied      chan struct{}
 	released      chan struct{}
 	queryDeadline time.Time
 
+	active           atomic.Bool
 	running          bool
 	query            uint32
 	takeOver         uint32
@@ -427,7 +413,13 @@ type mediaEvents struct {
 
 func (e *mediaEvents) VideoFormat(format media.VideoFormat) {
 	e.session.access.Lock()
+	if e.session.highPerformance != e {
+		e.session.access.Unlock()
+		return
+	}
 	e.running, e.query = true, 0
+	e.fallbackOffer = nil
+	e.session.lastRunningOffer = cloneOffer(&e.offer)
 	e.session.access.Unlock()
 	codec := CodecHEVC
 	if format.Codec == media.CodecH264 {
@@ -444,6 +436,9 @@ func (e *mediaEvents) VideoFormat(format media.VideoFormat) {
 }
 
 func (e *mediaEvents) VideoAccessUnit(unit media.VideoAccessUnit) {
+	if !e.active.Load() {
+		return
+	}
 	var hold time.Duration
 	if !unit.CompletedAt.IsZero() {
 		hold = max(time.Since(unit.CompletedAt), 0)
@@ -470,36 +465,24 @@ func (e *mediaEvents) VideoAccessUnit(unit media.VideoAccessUnit) {
 }
 
 func (e *mediaEvents) AudioFormat(format media.AudioFormat) {
+	e.session.access.Lock()
+	active := e.session.highPerformance == e
+	e.session.access.Unlock()
+	if !active {
+		return
+	}
 	e.session.handler.OnAudioFormat(newAudioFormat(format))
 }
 
 func (e *mediaEvents) AudioPacket(packet media.AudioPacket) {
+	if !e.active.Load() {
+		return
+	}
 	e.session.handler.OnAudioPacket(AudioPacket{Data: packet.Data, Timestamp: packet.Timestamp, Lost: int32(packet.Lost)})
 }
 
 func (e *mediaEvents) StreamStopped(err error) {
-	s := e.session
-	code, message := classifyMediaError(err)
-	if code == MediaErrorBusy {
-		retry, ended := e.awaitRelease()
-		if ended {
-			return
-		}
-		if retry {
-			err = e.client.StartMediaStream(e.offer, e)
-			if err == nil {
-				return
-			}
-			code, message = classifyMediaError(err)
-		}
-	}
-	s.access.Lock()
-	e.running, e.query = false, 0
-	if s.highPerformance == e {
-		s.highPerformance = nil
-	}
-	s.access.Unlock()
-	s.handler.OnMediaStopped(code, message)
+	e.handleStreamStopped(err)
 }
 
 func (e *mediaEvents) awaitRelease() (retry bool, ended bool) {

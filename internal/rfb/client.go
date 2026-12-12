@@ -2,6 +2,8 @@ package rfb
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+	"github.com/nekohasekai/open-screen-sharing/internal/dirtyregion"
 	"github.com/nekohasekai/open-screen-sharing/internal/outbox"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/filecopy"
 	"github.com/sagernet/sing/common"
@@ -74,7 +77,8 @@ type Handler interface {
 
 type Update struct {
 	Dirty      Rectangle
-	Rectangles []Rectangle
+	DirtyRects []image.Rectangle
+	Largest    Rectangle
 }
 
 type Client struct {
@@ -85,12 +89,14 @@ type Client struct {
 	stream  *stream
 	outbox  *outbox.Outbox
 	writer  *outbox.Writer
-	info    ServerInfo
-	wrapKey [16]byte
-	ctx     context.Context
+	info      ServerInfo
+	wrapKey   [16]byte
+	wrapBlock cipher.Block
+	ctx       context.Context
 	cancel  context.CancelCauseFunc
 
 	decoders     decoders
+	dirty        dirtyregion.Region
 	cursors      map[uint32]*Cursor
 	pendingRekey bool
 	rekeyKeys    recordKeys
@@ -121,7 +127,9 @@ type Client struct {
 	scrollRemainderX float64
 	scrollRemainderY float64
 	layout           *DisplayLayout
-	clipboardEcho    uint32
+	clipboardEcho     uint32
+	clipboardGen      atomic.Uint64
+	localClipboardGen atomic.Uint64
 	virtualDisplay   *virtualDisplayRequest
 	heldDisplay      []heldDisplayChange
 	hdr              bool
@@ -129,6 +137,8 @@ type Client struct {
 	gestures         gestureState
 	touch            touchState
 	keyboard         keyboardState
+	clipboardSend    clipboardSendState
+	clipboardRecv    clipboardRecvState
 	keepsAwake       bool
 
 	lastUpdate     atomic.Int64
@@ -138,10 +148,11 @@ type Client struct {
 	heldInput      [][]byte
 	heldMotion     bool
 
-	closeOnce   sync.Once
-	closed      atomic.Bool
-	writerDone  chan struct{}
-	writerError error
+	closeOnce      sync.Once
+	appleCloseOnce sync.Once
+	closed         atomic.Bool
+	writerDone     chan struct{}
+	writerError    error
 }
 
 func Dial(ctx context.Context, options Options, handler Handler) (*Client, error) {
@@ -218,7 +229,7 @@ func (c *Client) setup(h *handshake) error {
 	c.info = h.info
 	c.stream = h.stream
 	c.writer = h.writer
-	copy(c.wrapKey[:], h.wrapKey)
+	c.setWrapKey(h.wrapKey)
 	_, err = c.resizeLocked(c.info.Width, c.info.Height)
 	if err != nil {
 		return err
@@ -255,6 +266,10 @@ func (c *Client) Info() ServerInfo {
 
 func (c *Client) Logger() *slog.Logger {
 	return c.logger
+}
+
+func (c *Client) ViaProxyTunnel() bool {
+	return isProxyTunnelConn(c.conn)
 }
 
 func (c *Client) startApple() error {
@@ -498,6 +513,7 @@ func (c *Client) CloseWith(last []byte) error {
 			_ = fileCopy.Quiesce(ctx)
 			cancel()
 		}
+		c.StopScrollMomentum()
 		if err := c.SetMediaStream(false); err != nil {
 			c.logger.Debug("stop media stream while closing", "error", err)
 		}
@@ -507,10 +523,16 @@ func (c *Client) CloseWith(last []byte) error {
 		c.mediaLifecycle.Lock()
 		c.closed.Store(true)
 		c.mediaLifecycle.Unlock()
+		clipboardSendDone := c.stopClipboardSender()
+		c.stopClipboardReceiver()
 		c.outbox.Close(net.ErrClosed)
 		<-c.writerDone
 		c.conn.Close()
+		c.recordAppleSessionClose()
 		c.cancel(nil)
+		if clipboardSendDone != nil {
+			<-clipboardSendDone
+		}
 	})
 	return c.writerError
 }
@@ -522,9 +544,22 @@ func (c *Client) Abort() error {
 
 func (c *Client) abort(err error) {
 	c.closed.Store(true)
+	c.abortScrollMomentum()
+	c.stopClipboardSender()
+	c.stopClipboardReceiver()
 	c.cancel(err)
 	c.outbox.Abort(err)
 	c.conn.Close()
+	c.recordAppleSessionClose()
+}
+
+func (c *Client) recordAppleSessionClose() {
+	if c.info.Dialect != DialectApple {
+		return
+	}
+	c.appleCloseOnce.Do(func() {
+		recordAppleSessionClose(c.options.Address, time.Now())
+	})
 }
 
 func (c *Client) send(message []byte) error {
@@ -674,9 +709,10 @@ func (c *Client) afterUpdate() error {
 
 func (c *Client) receiveRectangles(count int) (Update, error) {
 	var update Update
+	c.dirty.Reset()
 	for i := 0; i < count; i++ {
-		var header [12]byte
-		err := c.stream.readFull(header[:])
+		header := c.stream.scratch[:12]
+		err := c.stream.readFull(header)
 		if err != nil {
 			return update, err
 		}
@@ -690,17 +726,31 @@ func (c *Client) receiveRectangles(count int) (Update, error) {
 		if rectangle.Encoding == EncodingLastRect {
 			break
 		}
+		prevFramebuffer := c.framebuffer
 		err = c.receiveRectangle(rectangle)
 		if err != nil {
 			return update, E.Cause(err, "read ", rectangle.Encoding, " rectangle ", rectangle)
 		}
+		if c.framebuffer != prevFramebuffer {
+			// A DesktopSize / ExtendedDesktopSize / DisplayInfo rectangle replaced the
+			// framebuffer mid-update; drop pre-resize dirty coordinates so they cannot be
+			// applied against the new dimensions.
+			update = Update{}
+			c.dirty.Reset()
+		}
 		if rectangle.Encoding.carriesPixels() && !rectangle.Empty() {
 			bounds := image.Rect(rectangle.X, rectangle.Y, rectangle.X+rectangle.Width, rectangle.Y+rectangle.Height).Intersect(c.framebuffer.Bounds())
-			clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
-			update.Dirty = update.Dirty.Union(clipped)
-			update.Rectangles = append(update.Rectangles, clipped)
+			if !bounds.Empty() {
+				clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
+				update.Dirty = update.Dirty.Union(clipped)
+				c.dirty.Add(bounds)
+				if clipped.Width*clipped.Height > update.Largest.Width*update.Largest.Height {
+					update.Largest = clipped
+				}
+			}
 		}
 	}
+	update.DirtyRects = c.dirty.Finish()
 	return update, nil
 }
 
@@ -771,10 +821,10 @@ func (c *Client) receiveRekey() error {
 		return err
 	}
 	c.logger.Debug("rekey", "generation", generation, "pending", c.pendingRekey)
-	c.wrapKey = keys.key
 	if !c.pendingRekey {
 		return E.New("rfb: unexpected rekey to generation ", generation, " during the session")
 	}
+	c.setWrapKey(keys.key[:])
 	c.rekeyKeys = keys
 	err = c.stream.startRecords(keys)
 	if err != nil {
@@ -844,10 +894,30 @@ func (c *Client) SetMediaStream(enabled bool) error {
 	return c.rearm(width, height)
 }
 
+func (c *Client) resetObserveInputLocked() *scrollMomentum {
+	clear(c.touch.contacts[:])
+	c.gestures.active = 0
+	c.gestures.scrollRemainderX = 0
+	c.gestures.scrollRemainderY = 0
+	momentum := c.gestures.momentum
+	c.gestures.momentum = nil
+	if momentum != nil {
+		momentum.ended = true
+	}
+	return momentum
+}
+
 func (c *Client) SetMode(mode Mode) error {
 	c.access.Lock()
 	c.mode = mode
+	var momentum *scrollMomentum
+	if mode == ModeObserve {
+		momentum = c.resetObserveInputLocked()
+	}
 	c.access.Unlock()
+	if momentum != nil {
+		close(momentum.stop)
+	}
 	if c.info.Dialect != DialectApple {
 		return nil
 	}
@@ -876,6 +946,15 @@ func (c *Client) rearm(width, height int) error {
 	return nil
 }
 
+func (c *Client) setWrapKey(key []byte) {
+	copy(c.wrapKey[:], key)
+	if len(key) >= len(c.wrapKey) {
+		c.wrapBlock, _ = aes.NewCipher(c.wrapKey[:])
+	} else {
+		c.wrapBlock = nil
+	}
+}
+
 func (c *Client) updateRequests(width, height int) [][]byte {
 	c.access.Lock()
 	mediaStream := c.mediaStream
@@ -883,7 +962,10 @@ func (c *Client) updateRequests(width, height int) [][]byte {
 	if mediaStream {
 		messages := [][]byte{framebufferUpdateRequestMessage(false, 1, 1)}
 		if c.info.Accepts(0x09) {
-			messages = append(messages, autoFramebufferUpdateMessage(uint32(time.Second/time.Microsecond), 1, 1))
+			// Interval 0 delivers 0x450 cursor shape updates immediately without
+			// 1-1.8s AutoFrameBufferUpdate pacing while EncodingMediaStream + 1x1
+			// still suppress full-screen TCP pixels.
+			messages = append(messages, autoFramebufferUpdateMessage(0, 1, 1))
 		}
 		return messages
 	}

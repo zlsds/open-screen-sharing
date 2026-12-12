@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -24,13 +26,19 @@ type mediaSession struct {
 	ports           media.Ports
 	videoArrived    atomic.Bool
 	suppressStopped atomic.Bool
-	stopped         atomic.Bool
+	stopMu          sync.Mutex
+	stopped         bool
 }
 
 func (s *mediaSession) notifyStopped(err error) {
-	if !s.stopped.Swap(true) {
-		s.sink.StreamStopped(err)
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
+		return
 	}
+	s.stopped = true
+	s.sink.StreamStopped(err)
+	s.stopMu.Unlock()
 }
 
 type mediaSink struct {
@@ -157,7 +165,8 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 	}
 	session.stream = media.NewStream(media.StreamConfig{
 		Offer: offer, Remote: remote, Local: local,
-		Sink: &mediaSink{Sink: sink, client: c, session: session},
+		Sink:   &mediaSink{Sink: sink, client: c, session: session},
+		Logger: c.logger,
 		Restart: func() bool {
 			c.access.Lock()
 			defer c.access.Unlock()
@@ -165,7 +174,14 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 				return false
 			}
 			c.logger.Warn("media stream is silent after the answer, reconfiguring the virtual display")
-			return c.reconfigureVirtualDisplayLocked() == nil
+			return c.reconfigureVirtualDisplayForceLocked(true) == nil
+		},
+		RoundTrip: func() (time.Duration, bool) {
+			if _, ok := c.conn.(*net.TCPConn); !ok {
+				return 0, false
+			}
+			info, ok := c.ConnectionInfo()
+			return info.RoundTrip, ok
 		},
 	})
 	c.access.Lock()
@@ -216,6 +232,7 @@ func (c *Client) StopMediaStream() error {
 	}
 	c.mediaLifecycle.Unlock()
 	if session != nil {
+		session.suppressStopped.Store(true)
 		_ = session.stream.Close()
 		session.notifyStopped(nil)
 	}

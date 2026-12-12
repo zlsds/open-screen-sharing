@@ -75,10 +75,14 @@ type Session struct {
 	ending          bool
 	disconnecting   bool
 	finished        bool
-	takenOver       bool
-	highPerformance *mediaEvents
-	peerMessages    []uint32
-	setup           sessionSetup
+	takenOver           bool
+	highPerformance     *mediaEvents
+	lastRunningOffer    *media.OfferOptions
+	plannedMediaStop    bool
+	pendingMediaRestart *pendingHighPerformance
+	restartingMedia     bool
+	peerMessages        []uint32
+	setup               sessionSetup
 
 	done             chan struct{}
 	doneOnce         sync.Once
@@ -138,6 +142,7 @@ type remote interface {
 	SendTouches(touches []Touch) error
 
 	SetClipboard(clipboard Clipboard) error
+	SetClipboardSync(clipboard Clipboard) error
 	PasteClipboard(clipboard Clipboard) error
 	SetSharedClipboard(enabled bool) error
 	RequestClipboard() error
@@ -153,6 +158,7 @@ func (r rfbRemote) serverInfo() ServerInfo {
 	width, height := r.FramebufferSize()
 	info.Width, info.Height = int32(width), int32(height)
 	info.SupportsTouch = r.TouchAvailable()
+	info.ViaProxyTunnel = r.ViaProxyTunnel()
 	info.setSystemCommands(r.SystemCommands())
 	return info
 }
@@ -165,7 +171,12 @@ func (r rfbRemote) apply(setup sessionSetup) {
 			r.Logger().Warn("apply the virtual display requested before connecting", "error", err)
 		}
 	}
-	if setup.hdr != nil && info.SupportsVirtualDisplay {
+	var resolvedOffer *media.OfferOptions
+	if setup.highPerformance != nil && info.SupportsHighPerformance && r.MediaStream() == nil {
+		offer := resolveOfferForProxyTunnel(*setup.highPerformance, r.ViaProxyTunnel())
+		resolvedOffer = &offer
+	}
+	if setup.hdr != nil && info.SupportsVirtualDisplay && shouldApplySetupHDR(*setup.hdr, resolvedOffer) {
 		err := r.SetHDR(*setup.hdr)
 		if err != nil {
 			r.Logger().Warn("apply the HDR setting made before connecting", "error", err)
@@ -177,8 +188,8 @@ func (r rfbRemote) apply(setup sessionSetup) {
 			r.Logger().Warn("apply the quality chosen before connecting", "error", err)
 		}
 	}
-	if setup.highPerformance != nil && info.SupportsHighPerformance && r.MediaStream() == nil {
-		err := r.session.startMediaStream(r.Client, *setup.highPerformance)
+	if resolvedOffer != nil {
+		err := r.session.startMediaStream(r.Client, *resolvedOffer)
 		if err != nil {
 			r.session.handler.OnMediaStopped(classifyMediaError(err))
 		}
@@ -214,7 +225,15 @@ func (r rfbRemote) SendTouches(touches []Touch) error {
 }
 
 func (r rfbRemote) SetClipboard(clipboard Clipboard) error {
-	return r.Client.SetClipboard(clipboard.toRFB())
+	err := r.Client.SetClipboardSync(clipboard.toRFB())
+	if errors.Is(err, rfb.ErrClipboardSuperseded) {
+		return nil
+	}
+	return err
+}
+
+func (r rfbRemote) SetClipboardSync(clipboard Clipboard) error {
+	return r.Client.SetClipboardSync(clipboard.toRFB())
 }
 
 func (r rfbRemote) PasteClipboard(clipboard Clipboard) error {
@@ -375,7 +394,7 @@ type sessionSetup struct {
 	hdr             *bool
 	quality         *rfb.Quality
 	display         *virtualDisplay
-	highPerformance *media.OfferOptions
+	highPerformance *pendingHighPerformance
 	updateRate      *int32
 	visible         *bool
 	keepsAwake      *bool
@@ -433,6 +452,8 @@ func (s *Session) finish(err error) {
 	s.access.Lock()
 	s.finished = true
 	s.setup = sessionSetup{}
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	s.remote = nil
 	s.attached = nil
 	s.cancelPromptsLocked()
@@ -517,6 +538,8 @@ func (s *Session) Disconnect() {
 		return
 	}
 	s.disconnecting = true
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
 	s.cancelPromptsLocked()
 	s.access.Unlock()
@@ -533,6 +556,8 @@ const abortCloseTimeout = 5 * time.Second
 func (s *Session) Abort() {
 	s.access.Lock()
 	s.disconnecting = true
+	s.pendingMediaRestart = nil
+	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
 	s.cancelPromptsLocked()
 	s.access.Unlock()
@@ -697,6 +722,18 @@ func (s *Session) SetClipboard(clipboard Clipboard) error {
 		return err
 	}
 	return client.SetClipboard(clipboard)
+}
+
+// SetClipboardSync sends the clipboard and waits for the wire write to complete
+// before returning (without synthesizing a paste shortcut). Used before a
+// caller-issued Cmd+V so large (>64 KiB) RFB pasteboards cannot be overtaken
+// by the paste shortcut on the wire.
+func (s *Session) SetClipboardSync(clipboard Clipboard) error {
+	client, err := s.connectedRemote()
+	if err != nil {
+		return err
+	}
+	return client.SetClipboardSync(clipboard)
 }
 
 func (s *Session) SetSharedClipboard(enabled bool) error {
@@ -914,14 +951,18 @@ func (s *Session) resizeFramebuffer(width, height int) (*bgra.Image, error) {
 }
 
 func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
-	largest := common.MaxBy(update.Rectangles, func(rectangle rfb.Rectangle) int {
-		return rectangle.Width * rectangle.Height
-	})
-	if largest.Width*largest.Height > 0 {
+	largest := update.Largest
+	if !largest.Empty() {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty
-	e.session.handler.OnFramebufferUpdate(FramebufferUpdate{X: int32(dirty.X), Y: int32(dirty.Y), Width: int32(dirty.Width), Height: int32(dirty.Height)})
+	e.session.handler.OnFramebufferUpdate(FramebufferUpdate{
+		X:          int32(dirty.X),
+		Y:          int32(dirty.Y),
+		Width:      int32(dirty.Width),
+		Height:     int32(dirty.Height),
+		DirtyRects: packDirtyRects(nil, update.DirtyRects),
+	})
 }
 
 func (e *sessionEvents) CursorChanged(cursor *rfb.Cursor) {

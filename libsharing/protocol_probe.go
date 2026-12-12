@@ -54,18 +54,21 @@ func ProbeProtocol(ctx context.Context, host string, port int32, checksOwnScreen
 }
 
 func probeRDP(ctx context.Context, host string, port int32, checksOwnScreen, rfbFallback bool) ServerProbe {
+	ctx, cancel := withProbeTimeout(ctx)
+	defer cancel()
+	dialHost := resolveDialHost(ctx, host)
 	if checksOwnScreen {
-		err := checkOwnScreen(ctx, host, port)
+		err := checkOwnScreen(ctx, dialHost, port)
 		if err != nil {
 			return failedProbe(port, err)
 		}
 	}
-	dialHost := resolveDialHost(ctx, host)
 	conn, err := new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort(dialHost, strconv.Itoa(int(port))))
 	if err != nil {
 		return failedProbe(port, err)
 	}
 	defer conn.Close()
+	viaProxyTunnel := isProxyTunnelConn(conn)
 	fingerprint, err := rdp.Probe(ctx, conn)
 	if rfbFallback && errors.Is(err, rdp.ErrRFBServer) {
 		_ = conn.Close()
@@ -74,7 +77,7 @@ func probeRDP(ctx context.Context, host string, port int32, checksOwnScreen, rfb
 	if err != nil {
 		return failedProbe(port, err)
 	}
-	return ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true}
+	return ServerProbe{Protocol: ProtocolRDP, Port: port, Fingerprint: fingerprint, SupportsAccount: true, ViaProxyTunnel: viaProxyTunnel}
 }
 
 func failedProbe(port int32, err error) ServerProbe {

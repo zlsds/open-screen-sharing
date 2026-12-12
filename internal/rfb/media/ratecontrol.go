@@ -11,19 +11,22 @@ import "math"
 // -[VCRateControlOWRDEstimator calculateOWRDWithSendTime:receiveTime:roundTripTime:] 0x1c058efd8..0x1c058f004).
 type owrdEstimator struct {
 	send         owrdClock
-	receive      owrdClock
+	receive      owrdReceiveClock
 	firstSend    float64
 	firstReceive float64
 	short        float64
 	long         float64
+	hasLag       bool
 	value        float64
 	spurious     int
 }
 
 type owrdClock struct {
+	started    bool
 	base       uint32
 	last       uint32
 	wraps      uint64
+	hasSeen    bool
 	seen       uint32
 	step       float64
 	spike      bool
@@ -31,28 +34,52 @@ type owrdClock struct {
 	disorderAt uint32
 }
 
+type owrdReceiveClock struct {
+	started    bool
+	base       float64
+	last       float64
+	hasSeen    bool
+	seen       float64
+	step       float64
+	spike      bool
+	disorder   int
+	disorderAt float64
+}
+
 const (
-	owrdSpuriousLag   = 30
-	owrdResetAfter    = 30
-	owrdSpikeFactor   = 10
-	owrdSettledFactor = 1.2
+	owrdSpuriousLag    = 30
+	owrdResetAfter     = 30
+	owrdSpikeFactor    = 10
+	owrdSettledFactor  = 1.2
+	owrdReceiveMinStep = 5.0
 )
 
-func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilliseconds uint32) {
-	send := e.send.relative(e, timestamp, clockRate)
-	receive := e.receive.relative(e, arrivalMilliseconds, 1000)
-	if send < 0 || receive < 0 {
+func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilliseconds float64) {
+	if math.IsNaN(arrivalMilliseconds) || math.IsInf(arrivalMilliseconds, 0) {
 		return
 	}
-	if e.firstSend == 0 {
-		e.firstSend = send
+	if e.receive.started && arrivalMilliseconds-e.receive.base <= e.receive.last {
+		return
 	}
-	if e.firstReceive == 0 {
+	send := e.send.relative(e, timestamp, clockRate)
+	if send < 0 {
+		if !e.receive.started && e.send.started {
+			e.receive.relative(e, arrivalMilliseconds)
+		}
+		return
+	}
+	receive := e.receive.relative(e, arrivalMilliseconds)
+	if receive < 0 {
+		return
+	}
+	if !e.hasLag {
+		e.firstSend = send
 		e.firstReceive = receive
 	}
 	lag := (receive - e.firstReceive) - (send - e.firstSend)
-	if e.short == 0 || e.long == 0 {
+	if !e.hasLag {
 		e.short, e.long = lag, lag
+		e.hasLag = true
 	}
 	if lag-e.short > owrdSpuriousLag || e.long-lag > owrdSpuriousLag {
 		if e.send.spike || e.receive.spike {
@@ -83,21 +110,93 @@ func (e *owrdEstimator) sample(timestamp uint32, clockRate float64, arrivalMilli
 // EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
 // -[VCRateControlOWRDEstimator resetOWRDEstimation] 0x1c059055c..0x1c0590574).
 func (e *owrdEstimator) reset() {
-	for _, clock := range []*owrdClock{&e.send, &e.receive} {
-		clock.base, clock.last, clock.seen, clock.step = 0, 0, 0, 0
-	}
+	wraps := e.send.wraps
+	e.send = owrdClock{wraps: wraps}
+	e.receive = owrdReceiveClock{}
 	e.firstSend, e.firstReceive, e.short, e.long = 0, 0, 0, 0
+	e.hasLag = false
+	e.spurious = 0
+}
+
+func (c *owrdReceiveClock) relative(e *owrdEstimator, arrivalMilliseconds float64) float64 {
+	if !c.started {
+		*c = owrdReceiveClock{
+			started: true,
+			base:    arrivalMilliseconds,
+		}
+		return -1
+	}
+	relative := arrivalMilliseconds - c.base
+	if relative <= c.last {
+		return -1
+	}
+	if c.dropped(e, arrivalMilliseconds) || !c.started {
+		return -2
+	}
+	c.last = relative
+	return relative / 1000.0
+}
+
+func (c *owrdReceiveClock) dropped(e *owrdEstimator, arrivalMilliseconds float64) bool {
+	if !c.hasSeen {
+		c.hasSeen = true
+		c.seen = arrivalMilliseconds
+		return false
+	}
+	step := arrivalMilliseconds - c.seen
+	dropped := false
+	switch {
+	case c.step <= 0:
+	case step < 0:
+		dropped = true
+		c.outOfOrder(e, arrivalMilliseconds)
+	case step > max(c.step, owrdReceiveMinStep)*owrdSpikeFactor:
+		c.spike = true
+		c.disorder = 0
+		dropped = true
+		c.outOfOrder(e, arrivalMilliseconds)
+	default:
+		if c.spike && step < c.step*owrdSettledFactor {
+			e.reset()
+			return true
+		}
+		c.disorder = 0
+		c.seen = arrivalMilliseconds
+		c.spike = false
+	}
+	if !c.started {
+		return true
+	}
+	if c.step == 0 {
+		c.step = step
+	} else {
+		c.step = 0.9*c.step + 0.1*step
+	}
+	return dropped
+}
+
+func (c *owrdReceiveClock) outOfOrder(e *owrdEstimator, arrivalMilliseconds float64) {
+	if arrivalMilliseconds >= c.disorderAt {
+		c.disorder++
+	} else {
+		c.disorder = 0
+	}
+	c.disorderAt = arrivalMilliseconds
+	if c.disorder > owrdResetAfter {
+		e.reset()
+	}
 }
 
 func (c *owrdClock) relative(e *owrdEstimator, timestamp uint32, rate float64) float64 {
-	if c.base == 0 {
+	if !c.started {
+		c.started = true
 		c.base = timestamp
 	}
 	relative := timestamp - c.base
 	if relative == c.last {
 		return -1
 	}
-	if c.dropped(e, timestamp) {
+	if c.dropped(e, timestamp) || !c.started {
 		return -2
 	}
 	if relative-c.last <= 0x7ffffffe {
@@ -119,7 +218,8 @@ func (c *owrdClock) relative(e *owrdEstimator, timestamp uint32, rate float64) f
 }
 
 func (c *owrdClock) dropped(e *owrdEstimator, timestamp uint32) bool {
-	if c.seen == 0 {
+	if !c.hasSeen {
+		c.hasSeen = true
 		c.seen = timestamp
 		return false
 	}
@@ -138,10 +238,14 @@ func (c *owrdClock) dropped(e *owrdEstimator, timestamp uint32) bool {
 	default:
 		if c.spike && step < saturatingUint32(c.step*owrdSettledFactor) {
 			e.reset()
+			return true
 		}
 		c.disorder = 0
 		c.seen = timestamp
 		c.spike = false
+	}
+	if !c.started {
+		return true
 	}
 	if c.step == 0 {
 		c.step = float64(step)

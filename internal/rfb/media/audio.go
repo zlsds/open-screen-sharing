@@ -1,6 +1,9 @@
 package media
 
-import "time"
+import (
+	"math/bits"
+	"time"
+)
 
 const (
 	// AVConference VCPayloadUtils returns 48000 Hz and 480 samples per frame
@@ -49,21 +52,50 @@ func audioFormat() AudioFormat {
 	}
 }
 
+type heldAudioPacket struct {
+	packet  rtpPacket
+	arrival time.Time
+}
+
 type audioReceiver struct {
 	sink         Sink
+	owrdDelay    func() time.Duration
 	announced    bool
 	ssrc         uint32
 	haveSequence bool
 	next         uint16
-	held         map[uint16]rtpPacket
+	held         [audioRingSize]heldAudioPacket
+	occupied     uint64
+	heldCount    int
+	spare        [][]byte
 	heldSince    time.Time
 	timestamps   timestampExtender
+	losses       uint64
+	late         uint64
 }
 
 const (
-	audioReorderWait = 20 * time.Millisecond
-	maxHeldAudio     = 32
+	defaultAudioReorderWait = 45 * time.Millisecond
+	minAudioReorderWait     = 18 * time.Millisecond
+	maxAudioReorderWait     = 65 * time.Millisecond
+	audioRingSize           = 64
+	audioRingMask           = audioRingSize - 1
+	maxHeldAudio            = 32
 )
+
+func (r *audioReceiver) reorderWait() time.Duration {
+	if r.owrdDelay == nil {
+		return defaultAudioReorderWait
+	}
+	owrd := r.owrdDelay()
+	if owrd < 0 {
+		return defaultAudioReorderWait
+	}
+	if owrd == 0 {
+		return minAudioReorderWait
+	}
+	return min(max(minAudioReorderWait+owrd, minAudioReorderWait), maxAudioReorderWait)
+}
 
 func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 	if packet.payloadType != payloadTypeAudio || len(packet.payload) == 0 {
@@ -83,49 +115,106 @@ func (r *audioReceiver) push(packet rtpPacket, arrival time.Time) {
 		r.haveSequence = true
 		r.ssrc = packet.ssrc
 		r.next = packet.sequence
-		if r.held == nil {
-			r.held = make(map[uint16]rtpPacket)
-		}
 	}
 	switch {
 	case packet.sequence == r.next:
-		packet.payload = append([]byte(nil), packet.payload...)
 		r.deliver(packet, 0)
 		r.drain(arrival)
 	case sequenceNewer(packet.sequence, r.next):
-		if _, held := r.held[packet.sequence]; held {
-			return
-		}
-		if len(r.held) == 0 {
-			r.heldSince = arrival
-		}
-		packet.payload = append([]byte(nil), packet.payload...)
-		r.held[packet.sequence] = packet
-		if len(r.held) > maxHeldAudio {
+		for r.occupied != 0 && uint16(packet.sequence-r.next) >= audioRingSize {
 			r.skip(arrival, false)
 		}
+		if packet.sequence == r.next {
+			r.deliver(packet, 0)
+			r.drain(arrival)
+			return
+		}
+		if !sequenceNewer(packet.sequence, r.next) {
+			r.late++
+			return
+		}
+		if uint16(packet.sequence-r.next) >= audioRingSize {
+			r.deliver(packet, int(packet.sequence-r.next))
+			return
+		}
+		idx := int(packet.sequence & audioRingMask)
+		bit := uint64(1) << idx
+		if r.occupied&bit != 0 {
+			return
+		}
+		if r.occupied == 0 {
+			r.heldSince = arrival
+		}
+		packet.payload = r.keep(packet.payload)
+		r.held[idx] = heldAudioPacket{packet: packet, arrival: arrival}
+		r.occupied |= bit
+		r.heldCount++
+		if r.heldCount > maxHeldAudio {
+			r.skip(arrival, false)
+		}
+	default:
+		r.late++
 	}
 }
 
+func (r *audioReceiver) keep(payload []byte) []byte {
+	var buf []byte
+	if last := len(r.spare) - 1; last >= 0 {
+		buf = r.spare[last]
+		r.spare[last] = nil
+		r.spare = r.spare[:last]
+	}
+	return append(buf[:0], payload...)
+}
+
+func (r *audioReceiver) recycle(payload []byte) {
+	if len(r.spare) < maxHeldAudio && cap(payload) <= 4096 {
+		r.spare = append(r.spare, payload[:0])
+	}
+}
+
+func (r *audioReceiver) nextDeadline() time.Time {
+	if r.occupied == 0 {
+		return time.Time{}
+	}
+	return r.heldSince.Add(r.reorderWait())
+}
+
 func (r *audioReceiver) tick(now time.Time) {
-	if len(r.held) > 0 && now.Sub(r.heldSince) >= audioReorderWait {
+	if r.occupied != 0 && now.Sub(r.heldSince) >= r.reorderWait() {
 		r.skip(now, false)
 	}
 }
 
-func (r *audioReceiver) skip(now time.Time, all bool) {
-	for len(r.held) > 0 {
-		var lowest uint16
-		first := true
-		for sequence := range r.held {
-			if first || sequenceNewer(lowest, sequence) {
-				lowest = sequence
-				first = false
-			}
+func (r *audioReceiver) lowestHeldIndex() int {
+	start := uint(r.next & audioRingMask)
+	rot := bits.RotateLeft64(r.occupied, -int(start))
+	return int((start + uint(bits.TrailingZeros64(rot))) & audioRingMask)
+}
+
+func (r *audioReceiver) earliestHeldArrival(fallback time.Time) time.Time {
+	earliest := fallback
+	first := true
+	for mask := r.occupied; mask != 0; mask &= mask - 1 {
+		idx := bits.TrailingZeros64(mask)
+		arrival := r.held[idx].arrival
+		if first || arrival.Before(earliest) {
+			earliest = arrival
+			first = false
 		}
-		held := r.held[lowest]
-		delete(r.held, lowest)
-		r.deliver(held, int(lowest-r.next))
+	}
+	return earliest
+}
+
+func (r *audioReceiver) skip(now time.Time, all bool) {
+	for r.occupied != 0 {
+		idx := r.lowestHeldIndex()
+		held := r.held[idx]
+		r.held[idx] = heldAudioPacket{}
+		r.occupied &^= uint64(1) << idx
+		r.heldCount--
+		r.deliver(held.packet, int(held.packet.sequence-r.next))
+		r.recycle(held.packet.payload)
 		r.drain(now)
 		if !all {
 			return
@@ -134,19 +223,27 @@ func (r *audioReceiver) skip(now time.Time, all bool) {
 }
 
 func (r *audioReceiver) drain(now time.Time) {
-	for len(r.held) > 0 {
-		held, found := r.held[r.next]
-		if !found {
-			r.heldSince = now
+	for r.occupied != 0 {
+		idx := int(r.next & audioRingMask)
+		bit := uint64(1) << idx
+		if r.occupied&bit == 0 {
+			r.heldSince = r.earliestHeldArrival(now)
 			return
 		}
-		delete(r.held, r.next)
-		r.deliver(held, 0)
+		held := r.held[idx]
+		r.held[idx] = heldAudioPacket{}
+		r.occupied &^= bit
+		r.heldCount--
+		r.deliver(held.packet, 0)
+		r.recycle(held.packet.payload)
 	}
 }
 
 func (r *audioReceiver) deliver(packet rtpPacket, lost int) {
 	r.next = packet.sequence + 1
+	if lost > 0 {
+		r.losses += uint64(lost)
+	}
 	r.sink.AudioPacket(AudioPacket{
 		Data:      packet.payload,
 		Timestamp: r.timestamps.extend(packet.timestamp),

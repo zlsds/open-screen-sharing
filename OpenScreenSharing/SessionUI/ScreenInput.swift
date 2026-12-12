@@ -15,6 +15,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private static let wheelPointsPerZoomDoubling: CGFloat = 100
     // Height of the I-beam of macOS 27.0.1 26A434, SkyLight CursorAsset IBeam and IBeamS.
     private static let iBeamPoints: CGFloat = 18
+    private static let scrollCoalesceInterval: CFTimeInterval = 0.0155
+    private static let scrollDeferredTargetInterval: CFTimeInterval = 0.016
+    private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
 
     private unowned let view: RemoteScreenUIView
     private unowned let controller: SessionController
@@ -33,8 +36,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
     private var holdTask: Task<Void, Never>?
     private var nativeTouches: [UITouch: Int64] = [:]
-    private var nativeTap: (start: CGPoint, time: TimeInterval)?
     private var nextNativeTouchID: Int64 = 0
+    private var nativeTap: (touch: UITouch, start: CGPoint, time: TimeInterval, travel: CGFloat)?
+    private var nativePan: (touch: UITouch, lastLocation: CGPoint, lastTime: TimeInterval, speed: CGFloat, isPanning: Bool)?
 
     private var pointerTouches: Set<UITouch> = []
     private var lockedButtons: PointerButtons = []
@@ -94,7 +98,60 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         windowTouches.touchBegan = { [weak self] touch in self?.windowTouchBegan(touch) }
     }
 
+    deinit {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                holdTask?.cancel()
+                twoFingerScroll.cancelFlush()
+                hardwareScroll.cancelFlush()
+                wheelScroll.cancelFlush()
+            }
+        }
+    }
+
+    func cancelActiveInput() {
+        holdTask?.cancel()
+        holdTask = nil
+        endScroll(&twoFingerScroll, velocity: .zero, cancelled: true)
+        endScroll(&hardwareScroll, velocity: .zero, cancelled: true)
+        wheelScroll.cancelFlush()
+        wheelScroll = ScrollStream()
+        if macPinchStarted {
+            macPinchStarted = false
+            controller.magnify(by: 0, phase: .cancelled)
+        }
+        if macRotationStarted {
+            macRotationStarted = false
+            controller.rotate(degrees: 0, phase: .cancelled)
+        }
+        if !nativeTouches.isEmpty {
+            let active = Set(nativeTouches.keys)
+            liftNativeTouches(active, phase: .cancelled)
+        }
+        nativeTap = nil
+        nativePan = nil
+        handleTouch = nil
+        zoomTouches.removeAll()
+        zoomTap = nil
+        fingers.removeAll()
+        if let activeFinger = finger {
+            end(activeFinger, liftedAt: nil)
+        }
+        let heldLocked = lockedButtons
+        lockedButtons = []
+        let hadPointerTouches = !pointerTouches.isEmpty
+        pointerTouches.removeAll()
+        if hadPointerTouches {
+            controller.setPressedButtons([])
+        } else if !heldLocked.isEmpty {
+            controller.release(heldLocked)
+        }
+    }
+
     func windowDidChange() {
+        if view.window == nil {
+            cancelActiveInput()
+        }
         for recognizer in [systemPointerHover, windowTouches] {
             recognizer.view?.removeGestureRecognizer(recognizer)
             view.window?.addGestureRecognizer(recognizer)
@@ -173,6 +230,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?, onTrackpad: Bool = false) {
         guard !drag.isDragging else { return }
+        flushAllPendingScrolls()
         controller.stopScrollMomentum()
         view.takeKeyFocus()
         if onTrackpad {
@@ -194,6 +252,14 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                     guard view.imageRect.insetBy(dx: -Self.touchMargin, dy: -Self.touchMargin).contains(touch.location(in: view)) else { break }
                     nextNativeTouchID += 1
                     nativeTouches[touch] = nextNativeTouchID
+                    if nativeTouches.count == 1 {
+                        let location = touch.location(in: view)
+                        nativeTap = (touch, location, touch.timestamp, 0)
+                        nativePan = (touch, location, touch.timestamp, 0, false)
+                    } else {
+                        nativeTap = nil
+                        nativePan = nil
+                    }
                     began.append(nativeTouch(touch, phase: .began))
                 } else {
                     fingerBegan(touch)
@@ -206,8 +272,40 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
     func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        zoomTouchesMoved(touches)
-        controller.sendTouches(touches.filter { nativeTouches[$0] != nil }.map { nativeTouch($0, phase: .moved) })
+        if !zoomTouches.isEmpty {
+            zoomTouchesMoved(touches)
+        }
+        if !nativeTouches.isEmpty {
+            var movedNative: [RemoteTouch] = []
+            for touch in touches where nativeTouches[touch] != nil {
+                let location = touch.location(in: view)
+                if let tap = nativeTap, tap.touch === touch {
+                    nativeTap?.travel = max(tap.travel, hypot(location.x - tap.start.x, location.y - tap.start.y))
+                } else {
+                    nativeTap = nil
+                }
+                if var pan = nativePan, pan.touch === touch, nativeTouches.count == 1 {
+                    let dt = touch.timestamp - pan.lastTime
+                    if dt > 0.001 {
+                        let instantSpeed = hypot(location.x - pan.lastLocation.x, location.y - pan.lastLocation.y) / dt
+                        pan.speed = pan.speed > 0 ? pan.speed * 0.5 + instantSpeed * 0.5 : instantSpeed
+                    }
+                    pan.lastLocation = location
+                    pan.lastTime = touch.timestamp
+                    if !pan.isPanning, let tap = nativeTap, tap.touch === touch, tap.travel > Self.tapSlop {
+                        pan.isPanning = true
+                    }
+                    nativePan = pan
+                } else if nativeTouches.count > 1 {
+                    nativePan = nil
+                }
+                movedNative.append(nativeTouch(touch, phase: .moved))
+            }
+            if !movedNative.isEmpty {
+                let isNativeScrollPan = nativePan?.isPanning == true && nativeTouches.count == 1
+                controller.sendTouches(movedNative, isScrollPan: isNativeScrollPan)
+            }
+        }
         for touch in touches where zoomTouches[touch] == nil && nativeTouches[touch] == nil {
             switch touch.type {
             case .direct, .pencil: fingerMoved(touch)
@@ -218,9 +316,19 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
     func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let native = touches.filter { nativeTouches[$0] != nil }
-        liftNativeTouches(native, phase: .ended)
-        for touch in touches.subtracting(native) {
+        let remaining: Set<UITouch>
+        if !nativeTouches.isEmpty {
+            let native = touches.filter { nativeTouches[$0] != nil }
+            if !native.isEmpty {
+                liftNativeTouches(native, phase: .ended)
+                remaining = touches.subtracting(native)
+            } else {
+                remaining = touches
+            }
+        } else {
+            remaining = touches
+        }
+        for touch in remaining {
             if zoomTouches[touch] != nil {
                 zoomTouchEnded(touch, cancelled: false)
                 continue
@@ -240,9 +348,19 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
     func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let native = touches.filter { nativeTouches[$0] != nil }
-        liftNativeTouches(native, phase: .cancelled)
-        for touch in touches.subtracting(native) {
+        let remaining: Set<UITouch>
+        if !nativeTouches.isEmpty {
+            let native = touches.filter { nativeTouches[$0] != nil }
+            if !native.isEmpty {
+                liftNativeTouches(native, phase: .cancelled)
+                remaining = touches.subtracting(native)
+            } else {
+                remaining = touches
+            }
+        } else {
+            remaining = touches
+        }
+        for touch in remaining {
             if touch === drag.takenTouch {
                 fingers.remove(touch)
                 pointerTouches.remove(touch)
@@ -268,26 +386,46 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
 
     private func nativeTouch(_ touch: UITouch, phase: TouchPhase) -> RemoteTouch {
-        let location = touch.location(in: view)
-        if phase == .began {
-            nativeTap = nativeTouches.count == 1 ? (location, touch.timestamp) : nil
-        } else if let tap = nativeTap,
-            touch.timestamp - tap.time > Self.tapDuration || hypot(location.x - tap.start.x, location.y - tap.start.y) > Self.tapSlop
-        {
-            nativeTap = nil
-        }
-        return RemoteTouch(id: nativeTouches[touch] ?? 0, phase: phase, location: view.imagePoint(for: location))
+        RemoteTouch(id: nativeTouches[touch] ?? 0, phase: phase, location: view.imagePoint(for: touch.location(in: view)))
     }
+
 
     private func liftNativeTouches(_ touches: Set<UITouch>, phase: TouchPhase) {
         guard !touches.isEmpty else { return }
-        let lifted = touches.map { nativeTouch($0, phase: phase) }
-        controller.sendTouches(lifted)
-        for touch in touches { nativeTouches[touch] = nil }
-        if phase == .ended, nativeTap != nil, controller.touchesNatively, let tap = lifted.first {
-            view.lastNativeTap = tap.location
+        var glideSpeed: Double?
+        if phase == .ended, let pan = nativePan, pan.isPanning, touches.contains(pan.touch), nativeTouches.count == 1 {
+            let dt = pan.touch.timestamp - pan.lastTime
+            let scale = view.displayScale
+            if scale > 0, dt < 0.08, pan.speed > 60 {
+                glideSpeed = Double(pan.speed / scale)
+            }
         }
-        nativeTap = nil
+        controller.sendTouches(touches.map { nativeTouch($0, phase: phase) }, scrollGlideSpeed: glideSpeed)
+        var completedTapLocation: CGPoint?
+        for touch in touches {
+            if phase == .ended, let tap = nativeTap, tap.touch === touch {
+                nativeTap = nil
+                if tap.travel <= Self.tapSlop && touch.timestamp - tap.time <= Self.tapDuration {
+                    completedTapLocation = touch.location(in: view)
+                }
+            } else if nativeTap?.touch === touch || phase == .cancelled {
+                nativeTap = nil
+            }
+            if nativePan?.touch === touch || phase == .cancelled {
+                nativePan = nil
+            }
+            nativeTouches[touch] = nil
+        }
+        if let completedTapLocation, nativeTouches.isEmpty {
+            guard controller.touchesNatively else { return }
+            let imagePoint = view.imagePoint(for: completedTapLocation)
+            view.lastNativeTap = imagePoint
+            guard !view.hasInputArea else { return }
+            controller.handleNativeTouchTap(
+                at: completedTapLocation,
+                imagePoint: imagePoint
+            )
+        }
     }
 
 
@@ -438,6 +576,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             guard let time, finger.isTap(endedAt: time), controller.isControlling else { break }
             controller.movePointer(to: finger.startPointer)
             controller.click(.primary)
+            if !view.hasInputArea {
+                controller.handleTrackpadPrimaryTap(at: view.viewPoint(for: finger.startPointer))
+            }
         case .pointing:
             break
         case .dragging:
@@ -471,17 +612,55 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
 
+    private nonisolated enum ScrollStreamKind: Sendable {
+        case twoFinger
+        case hardware
+    }
+
     private struct ScrollStream {
         var usesPhases = false
         var started = false
         var remainder = CGPoint.zero
+        var pendingDelta = CGPoint.zero
+        var lastFlushTime: CFTimeInterval = 0
+        var flushWork: DispatchWorkItem?
+
+        mutating func cancelFlush() {
+            flushWork?.cancel()
+            flushWork = nil
+        }
     }
 
-    private func scroll(_ stream: inout ScrollStream, by delta: CGPoint) {
+    private func scroll(_ stream: inout ScrollStream, kind: ScrollStreamKind?, by delta: CGPoint) {
         let scale = view.displayScale
+        guard scale > 0 else { return }
         if stream.usesPhases {
-            controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: stream.started ? .changed : .began)
-            stream.started = true
+            let now = CACurrentMediaTime()
+            if !stream.started {
+                stream.cancelFlush()
+                stream.pendingDelta = .zero
+                stream.lastFlushTime = now
+                stream.started = true
+                controller.scroll(byPixels: CGPoint(x: delta.x / scale, y: delta.y / scale), phase: .began)
+                return
+            }
+            stream.pendingDelta.x += delta.x
+            stream.pendingDelta.y += delta.y
+            let elapsed = now - stream.lastFlushTime
+            if elapsed >= Self.scrollCoalesceInterval {
+                let flushed = stream.pendingDelta
+                stream.pendingDelta = .zero
+                stream.lastFlushTime = now
+                stream.cancelFlush()
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            } else if stream.flushWork == nil, let kind {
+                let delay = max(Self.scrollDeferredTargetInterval - elapsed, Self.scrollMinimumDeferredInterval)
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredScroll(kind)
+                }
+                stream.flushWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
             return
         }
         stream.remainder.x += delta.x
@@ -494,18 +673,60 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         controller.scroll(byPixels: CGPoint(x: sendX / scale, y: sendY / scale))
     }
 
+    private func flushDeferredScroll(_ kind: ScrollStreamKind) {
+        switch kind {
+        case .twoFinger:
+            flushPendingScroll(&twoFingerScroll)
+        case .hardware:
+            flushPendingScroll(&hardwareScroll)
+        }
+    }
+
+    private func flushPendingScroll(_ stream: inout ScrollStream) {
+        stream.cancelFlush()
+        guard stream.started, stream.pendingDelta != .zero else { return }
+        let scale = view.displayScale
+        let flushed = stream.pendingDelta
+        stream.pendingDelta = .zero
+        guard scale > 0 else { return }
+        stream.lastFlushTime = CACurrentMediaTime()
+        controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+    }
+
+    private func flushAllPendingScrolls() {
+        flushPendingScroll(&hardwareScroll)
+        flushPendingScroll(&twoFingerScroll)
+    }
+
     private func endScroll(_ stream: inout ScrollStream, velocity: CGPoint, cancelled: Bool) {
-        guard stream.started else { return }
+        stream.cancelFlush()
+        guard stream.started else {
+            stream.pendingDelta = .zero
+            return
+        }
+        if !cancelled, stream.pendingDelta != .zero {
+            let scale = view.displayScale
+            let flushed = stream.pendingDelta
+            stream.pendingDelta = .zero
+            if scale > 0 {
+                controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
+            }
+        } else {
+            stream.pendingDelta = .zero
+        }
         stream.started = false
         controller.scroll(byPixels: .zero, phase: cancelled ? .cancelled : .ended)
         if !cancelled {
             let scale = view.displayScale
-            controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            if scale > 0 {
+                controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+            }
         }
     }
 
 
     @objc private func handleSecondaryTap(_ gesture: UITapGestureRecognizer) {
+        flushAllPendingScrolls()
         controller.click(.secondary)
     }
 
@@ -513,16 +734,23 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushPendingScroll(&hardwareScroll)
+            if twoFingerScroll.started {
+                endScroll(&twoFingerScroll, velocity: .zero, cancelled: true)
+            }
             twoFingerTranslation = .zero
             twoFingerPansView = !controller.isControlling
+            twoFingerScroll.cancelFlush()
             twoFingerScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
+            fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - twoFingerTranslation.x, y: translation.y - twoFingerTranslation.y)
+            guard delta != .zero else { return }
             twoFingerTranslation = translation
             if twoFingerPansView {
                 view.panViewport(by: delta)
             } else {
-                scroll(&twoFingerScroll, by: delta)
+                scroll(&twoFingerScroll, kind: .twoFinger, by: delta)
             }
         case .ended:
             endScroll(&twoFingerScroll, velocity: gesture.velocity(in: view), cancelled: false)
@@ -562,8 +790,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private func handleMacPinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             macPinchStarted = false
             previousPinchScale = 1
+            fallthrough
         case .changed:
             if !macPinchStarted {
                 macPinchStarted = true
@@ -583,6 +813,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     @objc private func handleRotation(_ gesture: UIRotationGestureRecognizer) {
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             macRotationStarted = false
             previousRotation = 0
         case .changed:
@@ -609,17 +840,23 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushPendingScroll(&twoFingerScroll)
+            if hardwareScroll.started {
+                endScroll(&hardwareScroll, velocity: .zero, cancelled: true)
+            }
             hardwareScrollTranslation = .zero
             hardwareScrollPansView = controller.isZoomModeOn
+            hardwareScroll.cancelFlush()
             hardwareScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
             fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - hardwareScrollTranslation.x, y: translation.y - hardwareScrollTranslation.y)
+            guard delta != .zero else { return }
             hardwareScrollTranslation = translation
             if hardwareScrollPansView {
                 view.panViewport(by: delta)
             } else {
-                scroll(&hardwareScroll, by: delta)
+                scroll(&hardwareScroll, kind: .hardware, by: delta)
             }
         case .ended:
             endScroll(&hardwareScroll, velocity: gesture.velocity(in: view), cancelled: false)
@@ -632,18 +869,21 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let translation = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            flushAllPendingScrolls()
             wheelTranslation = .zero
             wheelScroll = ScrollStream()
             wheelZoomsView = controller.isZoomModeOn
+            fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - wheelTranslation.x, y: translation.y - wheelTranslation.y)
+            guard delta != .zero else { return }
             wheelTranslation = translation
             if wheelZoomsView {
                 let location = gesture.location(in: view)
                 let factor = pow(2, delta.y / Self.wheelPointsPerZoomDoubling)
                 view.setZoom(view.zoom * factor, keeping: view.imagePoint(for: location), at: location)
             } else {
-                scroll(&wheelScroll, by: delta)
+                scroll(&wheelScroll, kind: nil, by: delta)
             }
         default:
             break
@@ -702,6 +942,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func lockedMouseMoved(by counts: CGPoint) {
         guard isPointerLocked, counts.x.isFinite, counts.y.isFinite else { return }
+        if hardwareScroll.flushWork != nil || twoFingerScroll.flushWork != nil {
+            flushAllPendingScrolls()
+        }
         let delta = CGPoint(x: counts.x / Self.mouseCountsPerPoint, y: counts.y / Self.mouseCountsPerPoint)
         let now = CACurrentMediaTime()
         let interval = min(max(now - lastLockedMoveTime, 0.001), 0.1)
@@ -712,6 +955,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     func lockedMouseButton(_ button: PointerButtons, pressed: Bool) {
         guard isPointerLocked else { return }
+        flushAllPendingScrolls()
         if pressed {
             controller.stopScrollMomentum()
             view.takeKeyFocus()
@@ -727,7 +971,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             scene === view.window?.windowScene
         else { return }
         lockedMouseSpeed = 0
-        controller.isPointerLocked = isPointerLocked
+        let locked = isPointerLocked
+        if controller.isPointerLocked != locked {
+            controller.isPointerLocked = locked
+        }
         let held = lockedButtons
         lockedButtons = []
         if !pointerTouches.isEmpty {
@@ -772,9 +1019,13 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             guard !isSuppressedHover(gesture) else { return }
             let location = gesture.location(in: nil)
             systemPointerLocation = location
-            controller.lastSystemPointerLocation = location
+            if controller.lastSystemPointerLocation != location {
+                controller.lastSystemPointerLocation = location
+            }
             let overPicture = view.imageRect.contains(gesture.location(in: view))
-            controller.isSystemPointerOverPicture = overPicture
+            if controller.isSystemPointerOverPicture != overPicture {
+                controller.isSystemPointerOverPicture = overPicture
+            }
             var fromPointer = true
             if #available(iOS 16.1, *) { fromPointer = gesture.zOffset == 0 }
             systemPointerOverPicture = overPicture && fromPointer
@@ -799,7 +1050,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             suppressedHoverLocation = nil
             if !isPointerLocked {
                 systemPointerLocation = touch.location(in: nil)
-                controller.lastSystemPointerLocation = systemPointerLocation
+                if controller.lastSystemPointerLocation != systemPointerLocation {
+                    controller.lastSystemPointerLocation = systemPointerLocation
+                }
             }
         }
     }
@@ -825,6 +1078,11 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         }
         return pointerCursor != nil && systemPointerOverPicture && !isPointerLocked && controller.isControlling
             && !controller.isZoomModeOn
+    }
+
+    var canSkipCursorPositionRedraw: Bool {
+        pointerCursor != nil && systemPointerOverPicture && !isPointerLocked && controller.isControlling
+            && !controller.isZoomModeOn && AppSettings.shared.cursorStyle == .system
     }
 
     func localPointer(for shape: CursorShape?, scale: CGFloat) -> CursorShape? {

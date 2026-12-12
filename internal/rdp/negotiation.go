@@ -10,6 +10,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -67,9 +69,23 @@ func negotiateTransport(ctx context.Context, opts Options, authenticating func()
 	if err != nil {
 		return nil, E.Cause(err, "rdp: parse server address")
 	}
-	conn, err := new(net.Dialer).DialContext(ctx, "tcp", opts.Address)
+	dialer := net.Dialer{
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     5 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
+		Control: func(network, address string, raw syscall.RawConn) error {
+			return raw.Control(configureTCPSocket)
+		},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", opts.Address)
 	if err != nil {
 		return nil, err
+	}
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {

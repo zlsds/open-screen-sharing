@@ -15,6 +15,7 @@ import (
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp/rdpeudp"
 
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -28,7 +29,6 @@ const (
 	multitransportSuccess = 0x00000000
 	multitransportAbort   = 0x80004004
 	multitransportTimeout = 10 * time.Second
-	tunnelCloseTimeout    = 5 * time.Second
 	multitransportCookie  = 16
 
 	tunnelCreateRequest   = 0x0
@@ -38,12 +38,22 @@ const (
 	tunnelSubheaderLength = 2
 )
 
+var tunnelCloseTimeout = 5 * time.Second
+
 type tunnel struct {
 	conn    *tls.Conn
 	udp     *rdpeudp.Conn
 	access  sync.Mutex
 	read    atomic.Uint64
 	written atomic.Uint64
+
+	header [tunnelHeaderLength]byte
+	buffer []byte
+}
+
+type tunnelPayload struct {
+	data   []byte
+	buffer []byte
 }
 
 func (t *tunnel) write(action byte, subheaders []byte, payload []byte) error {
@@ -59,8 +69,8 @@ func (t *tunnel) write(action byte, subheaders []byte, payload []byte) error {
 }
 
 func (t *tunnel) receive() (action byte, subheaders []byte, payload []byte, err error) {
-	var header [tunnelHeaderLength]byte
-	_, err = io.ReadFull(t.conn, header[:])
+	header := t.header[:]
+	_, err = io.ReadFull(t.conn, header)
 	if err != nil {
 		return
 	}
@@ -69,7 +79,14 @@ func (t *tunnel) receive() (action byte, subheaders []byte, payload []byte, err 
 		err = E.New("rdp: tunnel header declares ", headerLength, " bytes")
 		return
 	}
-	body := make([]byte, headerLength-tunnelHeaderLength+int(binary.LittleEndian.Uint16(header[1:])))
+	bodySize := headerLength - tunnelHeaderLength + int(binary.LittleEndian.Uint16(header[1:]))
+	if cap(t.buffer) < bodySize {
+		if t.buffer != nil {
+			_ = buf.Put(t.buffer)
+		}
+		t.buffer = buf.Get(bodySize)
+	}
+	body := t.buffer[:bodySize]
 	_, err = io.ReadFull(t.conn, body)
 	if err != nil {
 		return
@@ -122,6 +139,41 @@ func (c *Client) respondMultitransport(requestID uint32, result uint32) error {
 	return c.mcs.send(c.mcs.message, binary.LittleEndian.AppendUint32(b, result))
 }
 
+func (c *Client) installTunnel(t *tunnel) *tunnel {
+	c.processAccess.Lock()
+	c.dynamic.access.Lock()
+	c.dynamic.tunnel = func(data []byte) error { return t.write(tunnelData, nil, data) }
+	prev := c.tunnel.Swap(t)
+	c.dynamic.access.Unlock()
+	c.processAccess.Unlock()
+	return prev
+}
+
+func (c *Client) clearTunnel(t *tunnel) bool {
+	c.processAccess.Lock()
+	c.dynamic.access.Lock()
+	cleared := c.tunnel.CompareAndSwap(t, nil)
+	if cleared {
+		c.dynamic.tunnel = nil
+	}
+	c.dynamic.access.Unlock()
+	c.processAccess.Unlock()
+	return cleared
+}
+
+func (c *Client) processTunnelPayload(t *tunnel, payload tunnelPayload) (owned bool, err error) {
+	c.processAccess.Lock()
+	if c.tunnel.Load() != t {
+		c.processAccess.Unlock()
+		_ = buf.Put(payload.buffer)
+		return false, nil
+	}
+	err = c.dynamic.process(payload.data, true)
+	c.processAccess.Unlock()
+	_ = buf.Put(payload.buffer)
+	return true, err
+}
+
 func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 	t, err := c.dialTunnel(requestID, cookie)
 	if err != nil {
@@ -131,46 +183,69 @@ func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 		}
 		return
 	}
-	context.AfterFunc(c.ctx, func() { _ = t.conn.Close() })
-	c.dynamic.access.Lock()
-	c.dynamic.tunnel = func(data []byte) error { return t.write(tunnelData, nil, data) }
-	c.dynamic.access.Unlock()
-	c.tunnel.Store(t)
+	defer func() {
+		c.clearTunnel(t)
+		_ = t.conn.Close()
+	}()
+	stop := context.AfterFunc(c.ctx, func() { _ = t.conn.Close() })
+	defer stop()
+
+	if prev := c.installTunnel(t); prev != nil && prev != t {
+		_ = prev.conn.Close()
+	}
+
 	err = c.respondMultitransport(requestID, multitransportSuccess)
 	if err != nil {
 		return
 	}
 	c.logger.Debug("open the UDP tunnel", "rtt", t.udp.RoundTrip())
-	payloads := make(chan []byte, receiveQueue)
+	payloads := make(chan tunnelPayload, receiveQueue)
+	defer func() {
+		_ = t.conn.Close()
+		for payload := range payloads {
+			_ = buf.Put(payload.buffer)
+		}
+	}()
 	c.tunnels.Go(func() {
 		defer close(payloads)
-		c.failTunnel(c.readTunnel(t, payloads))
+		readErr := c.readTunnel(t, payloads)
+		c.failTunnel(t, readErr)
 	})
 	for payload := range payloads {
 		select {
 		case <-c.dynamic.switched:
 		case <-c.ctx.Done():
+			_ = buf.Put(payload.buffer)
 			return
 		}
-		c.processAccess.Lock()
-		err := c.dynamic.process(payload, true)
-		c.processAccess.Unlock()
+		owned, err := c.processTunnelPayload(t, payload)
+		if !owned {
+			return
+		}
 		if err != nil {
-			c.failTunnel(err)
+			c.failTunnel(t, err)
 			return
 		}
 	}
 }
 
-func (c *Client) failTunnel(err error) {
+func (c *Client) failTunnel(t *tunnel, err error) {
+	if c.tunnel.Load() != t {
+		return
+	}
 	if E.IsClosed(err) {
+		timer := time.NewTimer(tunnelCloseTimeout)
 		select {
 		case <-c.ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(tunnelCloseTimeout):
+		case <-timer.C:
 		}
 	}
 	if c.ctx.Err() != nil {
+		return
+	}
+	if !c.clearTunnel(t) {
 		return
 	}
 	err = E.Cause(err, "rdp: receive from the UDP tunnel")
@@ -221,7 +296,13 @@ func (c *Client) dialTunnel(requestID uint32, cookie []byte) (*tunnel, error) {
 	return t, nil
 }
 
-func (c *Client) readTunnel(t *tunnel, payloads chan<- []byte) error {
+func (c *Client) readTunnel(t *tunnel, payloads chan<- tunnelPayload) error {
+	defer func() {
+		if t.buffer != nil {
+			_ = buf.Put(t.buffer)
+			t.buffer = nil
+		}
+	}()
 	// rdpbase.dll of Windows 11 26200 sends and reads a whole auto-detect PDU as the subheader, so
 	// subHeaderLength and subHeaderType are its headerLength and headerTypeId.
 	detector := &autodetect{logger: c.logger, roundTrip: &c.roundTrip, respond: func(response []byte) error {
@@ -254,7 +335,9 @@ func (c *Client) readTunnel(t *tunnel, payloads chan<- []byte) error {
 			continue
 		}
 		select {
-		case payloads <- payload:
+		case payloads <- tunnelPayload{data: payload, buffer: t.buffer}:
+			// The channel consumer owns this buffer until process returns.
+			t.buffer = nil
 		case <-c.ctx.Done():
 			return c.ctx.Err()
 		}

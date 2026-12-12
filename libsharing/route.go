@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -85,64 +84,7 @@ type RouteProbe struct {
 
 //ffi:async
 func ResolveRoute(ctx context.Context, remoteProtocol int32, targets []string, trustedFingerprint string, checksOwnScreen bool) (RouteProbe, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	results := make(chan RouteProbe, len(targets))
-	var pending int
-	for index, target := range targets {
-		host, portString, err := net.SplitHostPort(target)
-		if err != nil {
-			continue
-		}
-		port, err := strconv.Atoi(portString)
-		if err != nil || port <= 0 || port > 65535 {
-			continue
-		}
-		pending++
-		go func() {
-			probe := probeTarget(ctx, remoteProtocol, host, int32(port), checksOwnScreen)
-			results <- RouteProbe{Index: int32(index), Probe: probe}
-		}()
-	}
-	if pending == 0 {
-		return RouteProbe{Probe: ServerProbe{Protocol: -1, ErrorCode: ErrorHostNotFound}}, ctx.Err()
-	}
-
-	var untrustedMatch *RouteProbe
-	var failures []RouteProbe
-	for range pending {
-		select {
-		case result := <-results:
-			if result.Probe.ErrorCode == ErrorNone {
-				if trustedFingerprint == "" || result.Probe.Fingerprint == "" || strings.EqualFold(result.Probe.Fingerprint, trustedFingerprint) {
-					return result, ctx.Err()
-				}
-				if untrustedMatch == nil {
-					result.Probe.ErrorCode = ErrorCertificateChanged
-					untrustedMatch = &result
-				}
-				continue
-			}
-			failures = append(failures, result)
-		case <-ctx.Done():
-			return RouteProbe{}, ctx.Err()
-		}
-	}
-	if untrustedMatch != nil {
-		return *untrustedMatch, ctx.Err()
-	}
-	common.SortBy(failures, func(item RouteProbe) int32 { return item.Index })
-	for _, code := range []int32{ErrorOwnScreen, ErrorCertificateChanged, ErrorUnsupportedServer} {
-		if index := slices.IndexFunc(failures, func(item RouteProbe) bool { return item.Probe.ErrorCode == code }); index >= 0 {
-			return failures[index], ctx.Err()
-		}
-	}
-	if index := slices.IndexFunc(failures, func(item RouteProbe) bool {
-		return item.Probe.ErrorCode != ErrorNetwork && item.Probe.ErrorCode != ErrorHostNotFound
-	}); index >= 0 {
-		return failures[index], ctx.Err()
-	}
-	return failures[0], ctx.Err()
+	return resolveRouteWithPriority(ctx, remoteProtocol, targets, trustedFingerprint, checksOwnScreen)
 }
 
 func probeTarget(ctx context.Context, protocol int32, host string, port int32, checksOwnScreen bool) ServerProbe {
@@ -170,14 +112,38 @@ func SuggestTailscaleAddresses(
 	existing := common.FilterNotDefault(existingHosts)
 	existingNormalized := common.Map(existing, normalizeHost)
 	existingIPs := make(map[netip.Addr]bool)
+	var existingTSHosts []string
 	for _, host := range existing {
 		if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
 			existingIPs[addr.Unmap()] = true
 		} else if isTailscaleDomain(host) {
-			if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {
-				existingIPs[addr.Unmap()] = true
-			}
+			existingTSHosts = append(existingTSHosts, normalizeHost(host))
 		}
+	}
+	if len(existingTSHosts) > 0 {
+		preCtx, preCancel := context.WithTimeout(ctx, quad100DNSTimeout)
+		var preMu sync.Mutex
+		var preGroup sync.WaitGroup
+		sem := make(chan struct{}, magicDNSMaxConcurrency)
+		for _, host := range existingTSHosts {
+			preGroup.Add(1)
+			go func(host string) {
+				defer preGroup.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-preCtx.Done():
+					return
+				}
+				if addr, ok := lookupQuad100A(preCtx, host); ok {
+					preMu.Lock()
+					existingIPs[addr.Unmap()] = true
+					preMu.Unlock()
+				}
+			}(host)
+		}
+		preGroup.Wait()
+		preCancel()
 	}
 
 	var (
@@ -426,10 +392,17 @@ func probeTailscaleViaMagicDNS(
 	}
 	resolvedChannel := make(chan resolvedCandidate, len(fqdns))
 	var dnsGroup sync.WaitGroup
+	dnsSem := make(chan struct{}, magicDNSMaxConcurrency)
 	for _, fqdn := range fqdns {
 		dnsGroup.Add(1)
 		go func(fqdn string) {
 			defer dnsGroup.Done()
+			select {
+			case dnsSem <- struct{}{}:
+				defer func() { <-dnsSem }()
+			case <-ctx.Done():
+				return
+			}
 			if addr, ok := lookupQuad100A(ctx, fqdn); ok {
 				resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: addr}
 			}
@@ -450,10 +423,17 @@ func probeTailscaleViaMagicDNS(
 	defer cancel()
 	matched := make(chan resolvedCandidate, len(candidates))
 	var probeGroup sync.WaitGroup
+	probeSem := make(chan struct{}, magicDNSMaxConcurrency)
 	for _, item := range candidates {
 		probeGroup.Add(1)
 		go func(item resolvedCandidate) {
 			defer probeGroup.Done()
+			select {
+			case probeSem <- struct{}{}:
+				defer func() { <-probeSem }()
+			case <-probeCtx.Done():
+				return
+			}
 			probe := probeTarget(probeCtx, protocol, item.addr.String(), defaultPort, false)
 			if probe.ErrorCode == ErrorNone && probe.Fingerprint != "" && strings.EqualFold(probe.Fingerprint, fingerprint) {
 				select {
@@ -563,69 +543,6 @@ func lookupQuad100PTR(ctx context.Context, arpa string) string {
 	return ""
 }
 
-func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
-	if !strings.HasSuffix(fqdn, ".") {
-		fqdn += "."
-	}
-	msg, ok := exchangeQuad100DNS(ctx, fqdn, dnsmessage.TypeA)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	for _, answer := range msg.Answers {
-		if a, isA := answer.Body.(*dnsmessage.AResource); isA {
-			addr := netip.AddrFrom4(a.A)
-			if tailscaleIPv4Prefix.Contains(addr) && addr != quad100Addr {
-				return addr, true
-			}
-		}
-	}
-	return netip.Addr{}, false
-}
-
-func exchangeQuad100DNS(ctx context.Context, qname string, qtype dnsmessage.Type) (dnsmessage.Message, bool) {
-	name, err := dnsmessage.NewName(qname)
-	if err != nil {
-		return dnsmessage.Message{}, false
-	}
-	id := uint16(rand.Uint32())
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
-	builder.EnableCompression()
-	if builder.StartQuestions() != nil || builder.Question(dnsmessage.Question{
-		Name:  name,
-		Type:  qtype,
-		Class: dnsmessage.ClassINET,
-	}) != nil {
-		return dnsmessage.Message{}, false
-	}
-	packet, err := builder.Finish()
-	if err != nil {
-		return dnsmessage.Message{}, false
-	}
-	dnsCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
-	defer cancel()
-	conn, err := new(net.Dialer).DialContext(dnsCtx, "udp", net.JoinHostPort(quad100Address, "53"))
-	if err != nil {
-		return dnsmessage.Message{}, false
-	}
-	defer conn.Close()
-	if deadline, ok := dnsCtx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-	if _, err := conn.Write(packet); err != nil {
-		return dnsmessage.Message{}, false
-	}
-	var reply [1500]byte
-	n, err := conn.Read(reply[:])
-	if err != nil {
-		return dnsmessage.Message{}, false
-	}
-	var parsed dnsmessage.Message
-	if parsed.Unpack(reply[:n]) != nil || parsed.ID != id || !parsed.Authoritative || parsed.RCode != dnsmessage.RCodeSuccess {
-		return dnsmessage.Message{}, false
-	}
-	return parsed, true
-}
-
 func sanitizeTailscaleHostname(value string) string {
 	const maxLabelLength = 63
 	var builder strings.Builder
@@ -658,19 +575,4 @@ func normalizeHost(host string) string {
 func isTailscaleDomain(host string) bool {
 	normalized := normalizeHost(host)
 	return strings.HasSuffix(normalized, ".ts.net") || strings.HasSuffix(normalized, ".tailscale.net")
-}
-
-func resolveDialHost(ctx context.Context, host string) string {
-	if !isTailscaleDomain(host) {
-		return host
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
-	defer cancel()
-	if addrs, err := net.DefaultResolver.LookupHost(lookupCtx, host); err == nil && len(addrs) > 0 {
-		return host
-	}
-	if addr, ok := lookupQuad100A(ctx, normalizeHost(host)); ok {
-		return addr.String()
-	}
-	return host
 }

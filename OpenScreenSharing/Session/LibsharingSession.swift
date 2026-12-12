@@ -11,8 +11,8 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     private let session: Session?
     private let handler: LibsharingHandler
     private var receivesAudio: Bool
+    private var networkConfiguration: NetworkConfiguration
     private var highPerformanceRunning = false
-    private var restartingHighPerformance = false
     private var supportsHighPerformance = false
     private weak var delegate: SessionEventSink?
 
@@ -21,6 +21,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         self.configuration = configuration
         self.delegate = delegate
         receivesAudio = configuration.receivesAudio
+        networkConfiguration = configuration.networkConfiguration
         let options = newSessionOptions()!
         options.protocol = configuration.remoteProtocol == .rdp ? ProtocolRDP : ProtocolRFB
         options.platform =
@@ -63,15 +64,13 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         handler.onConnected = { [weak self] supportsHighPerformance in
             self?.connected(supportsHighPerformance: supportsHighPerformance)
         }
-        handler.onMediaStopped = { [weak self] in
+        handler.onMediaStopped = { [weak self] errorCode in
             guard let self else { return }
-            lock.lock()
-            if restartingHighPerformance {
-                restartingHighPerformance = false
-            } else {
-                highPerformanceRunning = false
+            if errorCode != MediaErrorRestarting {
+                self.lock.lock()
+                self.highPerformanceRunning = false
+                self.lock.unlock()
             }
-            lock.unlock()
         }
     }
 
@@ -284,22 +283,38 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         let options = newHighPerformanceOptions()!
         let capabilities = DecoderCapabilities.current
         guard capabilities.supportsHEVC || capabilities.supportsH264 else { throw MessageError("this device has no hardware decoder for HEVC or H.264") }
-        options.supportedCodecs =
+        let allSupportedCodecs: Int32 =
             (capabilities.supportsHEVC ? DecoderCodecHEVC : 0)
             | (capabilities.supportsH264 ? DecoderCodecH264 : 0)
-        let network = configuration.networkConfiguration
+        options.supportedCodecs = allSupportedCodecs
+        lock.lock()
+        let network = networkConfiguration
+        let audio = receivesAudio
+        lock.unlock()
         options.pixelFormats = network.chroma.pixelFormats(available: capabilities.pixelFormats)
         if network.chroma == .yuv444 && capabilities.supportsFullChroma {
             options.supportedCodecs = DecoderCodecHEVC
+        } else if network.isLocalGaming && capabilities.supportsHEVC {
+            options.supportedCodecs = allSupportedCodecs
         }
-        lock.lock()
-        options.audio = receivesAudio
-        lock.unlock()
+        options.audio = audio
         options.videoMode = network.usesCoreDevice ? VideoModeCoreDevice : VideoModeRemoteDesktop
         options.bands = Int32(network.bands)
         options.maximumBitrate = network.maximumBitrate
         options.immediatePlayout = network.schedulesPresentation
+        options.autoSingleBandOnProxyTunnel = network.usesAutoProxyTunnelSingleBand(for: configuration.address)
+        options.singleBandMaximumBitrate = Int64(NetworkConfiguration.gamingMaximumBitrateMbps) * 1_000_000
+        options.singleBandSupportedCodecs = allSupportedCodecs
         return options
+    }
+
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) {
+        lock.lock()
+        self.networkConfiguration = networkConfiguration
+        let running = highPerformanceRunning
+        lock.unlock()
+        guard restart, running, let session, let options = try? highPerformanceOptions() else { return }
+        try? session.restartHighPerformance(options)
     }
 
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64 {
@@ -346,16 +361,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         let running = highPerformanceRunning
         lock.unlock()
         guard changed, running, let session, let options = try? highPerformanceOptions() else { return }
-        lock.lock()
-        restartingHighPerformance = true
-        lock.unlock()
-        do {
-            try session.restartHighPerformance(options)
-        } catch {
-            lock.lock()
-            restartingHighPerformance = false
-            lock.unlock()
-        }
+        try? session.restartHighPerformance(options)
     }
 
     func sendMicrophoneAudio(_ data: Data) {
@@ -377,7 +383,14 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
             receivedBytes: statistics.receivedBytes,
             encoding: statistics.encoding.isEmpty ? nil : statistics.encoding,
             packets: statistics.udp ? PacketStatistics(received: statistics.packets, expected: statistics.packetsExpected) : nil,
-            video: statistics.highPerformance ? VideoStreamStatistics(losses: statistics.videoLosses) : nil
+            video: statistics.highPerformance
+                ? VideoStreamStatistics(
+                    losses: statistics.videoLosses,
+                    keyframeRequests: statistics.keyframeRequests,
+                    videoLatePackets: statistics.videoLatePackets,
+                    oneWayDelayMilliseconds: statistics.oneWayDelayMilliseconds != 0 && statistics.oneWayDelayMilliseconds.isFinite
+                        ? statistics.oneWayDelayMilliseconds : nil
+                ) : nil
         )
     }
 
@@ -410,17 +423,26 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         try? session?.setSharedClipboard(enabled)
     }
 
-    func sendClipboard(_ content: ClipboardContent, pasting: Bool) throws {
-        guard let session else { throw MessageError("not connected") }
+    private static func makeClipboard(_ content: ClipboardContent) -> Clipboard {
         let items = content.map { item in
             ClipboardItem(flavors: item.map { ClipboardFlavor(type: $0.key, data: $0.value, promise: false) })
         }
-        let clipboard = Clipboard(items: items)
+        return Clipboard(items: items)
+    }
+
+    func sendClipboard(_ content: ClipboardContent, pasting: Bool) throws {
+        guard let session else { throw MessageError("not connected") }
+        let clipboard = Self.makeClipboard(content)
         if pasting {
             try session.pasteClipboard(clipboard)
         } else {
             try session.setClipboard(clipboard)
         }
+    }
+
+    func sendClipboardSync(_ content: ClipboardContent) throws {
+        guard let session else { throw MessageError("not connected") }
+        try session.setClipboardSync(Self.makeClipboard(content))
     }
 
     func requestClipboard() throws {
@@ -452,10 +474,10 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     private var info: SessionInfo
     private var capabilities: SessionCapabilities = []
     private var clipboardForwarded = true
-    private var clipboardForced = false
+    private var clipboardForcedUntil: TimeInterval = 0
     private var screenPointsPerPixel = 0.5
     var onConnected: (@Sendable (Bool) -> Void)?
-    var onMediaStopped: (@Sendable () -> Void)?
+    var onMediaStopped: (@Sendable (Int32) -> Void)?
     private let cursorLock = NSLock()
     private var cursorAssets: MacCursorAssets?
     private var lastCursor: (shape: CursorShape, fingerprint: UInt64?)?
@@ -478,8 +500,8 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     var forceNextClipboard: Bool {
-        get { locked { clipboardForced } }
-        set { locked { clipboardForced = newValue } }
+        get { locked { clipboardForcedUntil > ProcessInfo.processInfo.systemUptime } }
+        set { locked { clipboardForcedUntil = newValue ? ProcessInfo.processInfo.systemUptime + 5 : 0 } }
     }
 
     var pointsPerPixel: Double {
@@ -581,6 +603,8 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
             info.cursorPixelsPerPoint = max(serverInfo.cursorPixelsPerPoint, 1)
             info.framebufferWidth = Int(serverInfo.width)
             info.framebufferHeight = Int(serverInfo.height)
+            info.viaProxyTunnel = serverInfo.viaProxyTunnel
+            info.hasServerInfo = true
         }
         if serverInfo.observeOnly {
             delegate?.sessionModeChanged(.observe)
@@ -619,9 +643,37 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func onFramebufferUpdate(_ update: FramebufferUpdate) {
-        delegate?.sessionFramebufferUpdated(
+        guard let delegate else { return }
+        let arrival = CACurrentMediaTime() - Double(max(update.holdNanoseconds, 0)) / 1_000_000_000
+        let packed = update.dirtyRects
+        if packed.count >= 32, packed.count % 16 == 0 {
+            let count = packed.count / 16
+            var rects: [CGRect] = []
+            rects.reserveCapacity(count)
+            packed.withUnsafeBytes { raw in
+                for index in 0..<count {
+                    let offset = index * 16
+                    let x = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int32.self)))
+                    let y = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self)))
+                    let width = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: Int32.self)))
+                    let height = Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 12, as: Int32.self)))
+                    if width > 0, height > 0 {
+                        rects.append(CGRect(x: x, y: y, width: width, height: height))
+                    }
+                }
+            }
+            if rects.count > 1 {
+                delegate.sessionFramebufferUpdated(rects, arrival: arrival)
+                return
+            }
+            if let single = rects.first {
+                delegate.sessionFramebufferUpdated(single, arrival: arrival)
+                return
+            }
+        }
+        delegate.sessionFramebufferUpdated(
             CGRect(x: Int(update.x), y: Int(update.y), width: Int(update.width), height: Int(update.height)),
-            arrival: CACurrentMediaTime() - Double(max(update.holdNanoseconds, 0)) / 1_000_000_000)
+            arrival: arrival)
     }
 
     func onDisplays(_ displays: DisplayList) {
@@ -659,6 +711,7 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         result.sort { lhs, rhs in lhs.isMain && !rhs.isMain }
         let selection: DisplaySelection = displays.current == AllDisplays ? .all : .display(displays.current)
         delegate?.sessionDisplaysChanged(result, selection: selection)
+        delegate?.sessionScreenLockChanged(displays.screenLocked)
     }
 
     func setCursorAssets(_ assets: MacCursorAssets?) {
@@ -694,7 +747,8 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         }
         let hotspotX = Int(cursor.hotspotX)
         let hotspotY = Int(cursor.hotspotY)
-        let fingerprint = StandardCursor.fingerprint(width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY, pixels: pixels)
+        let identified = StandardCursor.identify(width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY, pixels: pixels)
+        let fingerprint = identified.fingerprint
         var inversion: CGImage?
         let mask = cursor.invert
         if mask.count == width * height, let provider = CGDataProvider(data: mask as CFData) {
@@ -706,7 +760,7 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         }
         let shape = CursorShape(
             image: image, hotspot: CGPoint(x: hotspotX, y: hotspotY),
-            kind: fingerprint.flatMap(StandardCursor.init(fingerprint:)), inversion: inversion)
+            kind: identified.kind, inversion: inversion)
         lastCursor = (shape, fingerprint)
         updateCursor()
     }
@@ -726,21 +780,38 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func onClipboard(_ clipboard: Clipboard) {
-        let forwarded = locked {
-            let forwarded = clipboardForwarded || clipboardForced
-            clipboardForced = false
-            return forwarded
+        let now = ProcessInfo.processInfo.systemUptime
+        let (forwarded, hadForced) = locked {
+            let forced = clipboardForcedUntil > now
+            if !forced && clipboardForcedUntil != 0 {
+                clipboardForcedUntil = 0
+            }
+            return (clipboardForwarded || forced, forced)
         }
         guard forwarded else { return }
         var content: ClipboardContent = []
+        var sawPromise = false
         for item in clipboard.items {
             var flavors: [String: Data] = [:]
-            for flavor in item.flavors where !flavor.promise {
+            for flavor in item.flavors {
+                if flavor.promise {
+                    sawPromise = true
+                    continue
+                }
                 flavors[flavor.type] = flavor.data
             }
             if !flavors.isEmpty {
                 content.append(flavors)
             }
+        }
+        if content.isEmpty {
+            if !sawPromise, hadForced {
+                locked { clipboardForcedUntil = 0 }
+            }
+            return
+        }
+        if hadForced {
+            locked { clipboardForcedUntil = 0 }
         }
         delegate?.sessionClipboardReceived(content)
     }
@@ -808,11 +879,20 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         updateInfo { $0.videoCodec = hdr ? "\(codec) \(chroma) HDR" : "\(codec) \(chroma)" }
     }
 
+    /// Currently `sing-ffi v0.1.0-beta.1` returns an independent copy via `Data(take())` in `Bindings.swift`
+    /// (`read18()`), so passing through incurs zero extra copy. If a future `sing-ffi` beta switches to borrowed
+    /// `bytesNoCopy` views into Go's NAL/audio buffer pools, change this single line to `Data(data)` to protect
+    /// VideoToolbox zero-copy `CMBlockBuffer` and `AudioPlayer` buffers from use-after-free.
+    @inline(__always)
+    private func detachFFIData(_ data: Data) -> Data {
+        data
+    }
+
     func onVideoAccessUnit(_ unit: Libsharing.VideoAccessUnit) {
         let now = CACurrentMediaTime()
         delegate?.sessionReceivedVideo(
             VideoAccessUnit(
-                data: unit.data,
+                data: detachFFIData(unit.data),
                 isSync: unit.sync,
                 presentationTime: CMTime(value: unit.timestamp, timescale: max(1, unit.clockRate)),
                 band: Int(unit.band),
@@ -831,7 +911,7 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func onAudioPacket(_ packet: AudioPacket) {
-        delegate?.sessionReceivedAudio(AudioAccessUnit(data: packet.data, timestamp: packet.timestamp, lost: Int(packet.lost)))
+        delegate?.sessionReceivedAudio(AudioAccessUnit(data: detachFFIData(packet.data), timestamp: packet.timestamp, lost: Int(packet.lost)))
     }
 
     func onMicrophoneOpened(_ format: Libsharing.AudioFormat) {
@@ -843,11 +923,11 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func onMediaStopped(_ errorCode: Int32, _ message: String) {
-        onMediaStopped?()
+        onMediaStopped?(errorCode)
         updateInfo { $0.videoCodec = nil }
         let kind: MediaFailure.Kind? =
             switch errorCode {
-            case MediaErrorNone: nil
+            case MediaErrorNone, MediaErrorRestarting: nil
             case MediaErrorBusy: .busy
             case MediaErrorNetwork: .network
             case MediaErrorRefused: .refused

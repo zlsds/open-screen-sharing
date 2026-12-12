@@ -67,16 +67,21 @@ func (c *Client) SendDrag(clipboard *Clipboard) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	archive := buildPasteboardArchive(clipboard)
-	compressed, err := compressPasteboard(archive)
+	size := pasteboardArchiveSize(clipboard)
+	if size > uint64(^uint32(0)) || size > uint64(int(^uint(0)>>1)) {
+		return 0, E.New("rfb: drag archive of ", size, " bytes is too large")
+	}
+	message, compressedSize, err := appendCompressedPasteboard(dragMessage(0, uint32(size), 0), clipboard, int(size), maximumDragSent)
 	if err != nil {
 		return 0, err
 	}
-	if len(compressed) > maximumDragSent {
-		return 0, E.New("rfb: drag of ", len(compressed), " compressed bytes is larger than the ", maximumDragSent, " bytes the Mac takes")
+	if compressedSize > maximumDragSent {
+		return 0, E.New("rfb: drag of ", compressedSize, " compressed bytes is larger than the ", maximumDragSent, " bytes the Mac takes")
 	}
 	id := newDragID()
-	return id, c.send(append(dragMessage(id, uint32(len(archive)), uint32(len(compressed))), compressed...))
+	binary.BigEndian.PutUint32(message[4:], id)
+	binary.BigEndian.PutUint32(message[12:], uint32(compressedSize))
+	return id, c.send(message)
 }
 
 func (c *Client) CancelDrag(id uint32) error {

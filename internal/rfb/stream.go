@@ -8,9 +8,10 @@ import (
 )
 
 type stream struct {
-	raw     *bufio.Reader
-	source  io.Reader
-	scratch [8]byte
+	raw           *bufio.Reader
+	source        io.Reader
+	scratch       [12]byte
+	discardBuffer []byte
 }
 
 func newStream(conn net.Conn) *stream {
@@ -63,10 +64,22 @@ func (s *stream) u32() (uint32, error) {
 }
 
 func (s *stream) discard(length int) error {
-	var buffer [4096]byte
+	if length <= 0 {
+		return nil
+	}
+	if reader, ok := s.source.(*bufio.Reader); ok {
+		n, err := reader.Discard(length)
+		if n > 0 && err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	if s.discardBuffer == nil {
+		s.discardBuffer = make([]byte, 4096)
+	}
 	for length > 0 {
-		chunk := min(length, len(buffer))
-		err := s.readFull(buffer[:chunk])
+		chunk := min(length, len(s.discardBuffer))
+		err := s.readFull(s.discardBuffer[:chunk])
 		if err != nil {
 			return err
 		}

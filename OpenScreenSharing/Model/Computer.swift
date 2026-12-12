@@ -8,6 +8,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
     var quality: NetworkQuality
     var internetHighDefinition: Bool
     var internetBandwidthMbps: Int
+    var streamBandMode: StreamBandMode?
 
     var endpoint: ComputerEndpoint {
         ComputerEndpoint(
@@ -16,7 +17,8 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
             networkConfiguration: NetworkConfiguration(
                 quality: quality,
                 internetHighDefinition: internetHighDefinition,
-                internetBandwidthMbps: internetBandwidthMbps
+                internetBandwidthMbps: internetBandwidthMbps,
+                streamBandMode: streamBandMode
             )
         )
     }
@@ -28,10 +30,11 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         quality = endpoint.networkConfiguration.quality
         internetHighDefinition = endpoint.networkConfiguration.internetHighDefinition
         internetBandwidthMbps = endpoint.networkConfiguration.internetBandwidthMbps
+        streamBandMode = endpoint.networkConfiguration.streamBandMode
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps
+        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps, streamBandMode
     }
 
     init(from decoder: any Decoder) throws {
@@ -42,6 +45,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         quality = try container.decode(NetworkQuality.self, forKey: .quality)
         internetHighDefinition = try container.decode(Bool.self, forKey: .internetHighDefinition)
         internetBandwidthMbps = try container.decode(Int.self, forKey: .internetBandwidthMbps)
+        streamBandMode = try container.decodeIfPresent(StreamBandMode.self, forKey: .streamBandMode)
     }
 }
 
@@ -90,6 +94,85 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
     var windowHeight: Double = 0
     var locksPointer = false
     var usesNativeTouch = true
+    var primaryStreamBandMode: StreamBandMode? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case host
+        case port
+        case username
+        case password
+        case authenticates
+        case model
+        case enclosureColor
+        case lastConnected
+        case thumbnail
+        case createdAt
+        case usesHighPerformance
+        case networkQuality
+        case internetHighDefinition
+        case internetBandwidthMbps
+        case additionalEndpoints
+        case remoteProtocol
+        case trustedFingerprint
+        case keepsAlive
+        case disablesUDP
+        case reversesScrolling
+        case quality
+        case observes
+        case sharesClipboard
+        case resolutionScale
+        case displayID
+        case usesHDR
+        case receivesAudio
+        case sendsAudio
+        case keyboardSources
+        case windowWidth
+        case windowHeight
+        case locksPointer
+        case usesNativeTouch
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        username = try container.decode(String.self, forKey: .username)
+        password = try container.decode(String.self, forKey: .password)
+        authenticates = try container.decode(Bool.self, forKey: .authenticates)
+        model = try container.decode(String.self, forKey: .model)
+        enclosureColor = try container.decode(String.self, forKey: .enclosureColor)
+        lastConnected = try container.decodeIfPresent(Date.self, forKey: .lastConnected)
+        thumbnail = try container.decodeIfPresent(Data.self, forKey: .thumbnail)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        usesHighPerformance = try container.decode(Bool.self, forKey: .usesHighPerformance)
+        networkQuality = try container.decode(NetworkQuality.self, forKey: .networkQuality)
+        internetHighDefinition = try container.decode(Bool.self, forKey: .internetHighDefinition)
+        internetBandwidthMbps = try container.decode(Int.self, forKey: .internetBandwidthMbps)
+        additionalEndpoints = try container.decode([StoredEndpoint].self, forKey: .additionalEndpoints)
+        remoteProtocol = try container.decode(RemoteProtocol.self, forKey: .remoteProtocol)
+        trustedFingerprint = try container.decode(String.self, forKey: .trustedFingerprint)
+        keepsAlive = try container.decode(Bool.self, forKey: .keepsAlive)
+        disablesUDP = try container.decode(Bool.self, forKey: .disablesUDP)
+        reversesScrolling = try container.decode(Bool.self, forKey: .reversesScrolling)
+        quality = try container.decode(SessionQuality.self, forKey: .quality)
+        observes = try container.decode(Bool.self, forKey: .observes)
+        sharesClipboard = try container.decode(Bool.self, forKey: .sharesClipboard)
+        resolutionScale = try container.decode(Double.self, forKey: .resolutionScale)
+        displayID = try container.decode(Int64.self, forKey: .displayID)
+        usesHDR = try container.decode(Bool.self, forKey: .usesHDR)
+        receivesAudio = try container.decode(Bool.self, forKey: .receivesAudio)
+        sendsAudio = try container.decode(Bool.self, forKey: .sendsAudio)
+        keyboardSources = try container.decode([String].self, forKey: .keyboardSources)
+        windowWidth = try container.decode(Double.self, forKey: .windowWidth)
+        windowHeight = try container.decode(Double.self, forKey: .windowHeight)
+        locksPointer = try container.decode(Bool.self, forKey: .locksPointer)
+        usesNativeTouch = try container.decode(Bool.self, forKey: .usesNativeTouch)
+        primaryStreamBandMode = StreamBandPreferences.mode(for: id)
+    }
 
     init(name: String, address: ComputerAddress, remoteProtocol: RemoteProtocol = .vnc, username: String = "") {
         self.name = name
@@ -104,13 +187,15 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
             NetworkConfiguration(
                 quality: networkQuality,
                 internetHighDefinition: internetHighDefinition,
-                internetBandwidthMbps: internetBandwidthMbps
+                internetBandwidthMbps: internetBandwidthMbps,
+                streamBandMode: primaryStreamBandMode
             )
         }
         set {
             networkQuality = newValue.quality
             internetHighDefinition = newValue.internetHighDefinition
             internetBandwidthMbps = newValue.internetBandwidthMbps
+            primaryStreamBandMode = newValue.streamBandMode
         }
     }
 
