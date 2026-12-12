@@ -2,73 +2,103 @@
 import Perception
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct KeyboardAccessoryBar: View {
+    // On iPhone Duo, UITextEffectsWindow can keep its portrait bounds after the session rotates.
+    // iPad's floating keyboard carries its own accessory with it.
+    static var showsInSession: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+    static let height: CGFloat = 56
+
     let controller: SessionController
+    var divided = false
+    var compact = false
+    var showsCandidates = false
+    var embedded = false
+
+    private var barHeight: CGFloat { compact ? 30 : Self.height }
+    private var keyHeight: CGFloat { compact ? 28 : ToolbarLayout.itemSize }
 
     var body: some View {
         WithPerceptionTracking {
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainerCompat(spacing: 10) {
-                    HStack(spacing: 10) {
-                        group {
-                            key("Escape", text: "esc", key: .escape)
+            let gap: CGFloat = divided ? ToolbarLayout.capsuleGroupSpacing : 10
+            HStack(spacing: 0) {
+                if #available(iOS 16, *), embedded, !showsCandidates, controller.canPasteImages {
+                    PhotoPasteButton(controller: controller)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainerCompat(spacing: gap) {
+                        HStack(spacing: gap) {
+                            group {
+                                key("Escape", text: "esc", key: .escape)
+                                if !controller.usesHardwareKeyboard {
+                                    key("Tab", systemImage: "arrow.right.to.line") { controller.typeKey(.tab) }
+                                }
+                                ForEach(controller.info.platform == .pc ? ModifierKey.pcOrder : ModifierKey.allCases, id: \.self) { modifier in
+                                    ModifierKeyButton(controller: controller, modifier: modifier, height: keyHeight)
+                                }
+                            }
                             if !controller.usesHardwareKeyboard {
-                                key("Tab", systemImage: "arrow.right.to.line") { controller.typeKey(.tab) }
+                                group {
+                                    RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "arrowtriangle.left.fill", key: .left, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Up Arrow", systemImage: "arrowtriangle.up.fill", key: .up, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Down Arrow", systemImage: "arrowtriangle.down.fill", key: .down, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Right Arrow", systemImage: "arrowtriangle.right.fill", key: .right, height: keyHeight)
+                                }
                             }
-                            ForEach(controller.info.platform == .pc ? ModifierKey.pcOrder : ModifierKey.allCases, id: \.self) { modifier in
-                                ModifierKeyButton(controller: controller, modifier: modifier)
-                            }
-                        }
-                        if !controller.usesHardwareKeyboard {
                             group {
-                                RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "arrowtriangle.left.fill", key: .left)
-                                RepeatingKeyButton(controller: controller, title: "Up Arrow", systemImage: "arrowtriangle.up.fill", key: .up)
-                                RepeatingKeyButton(controller: controller, title: "Down Arrow", systemImage: "arrowtriangle.down.fill", key: .down)
-                                RepeatingKeyButton(controller: controller, title: "Right Arrow", systemImage: "arrowtriangle.right.fill", key: .right)
+                                menu("Function Keys", systemImage: "fn") { FunctionKeyItems(controller: controller) }
+                                menu("Quick Input", systemImage: "text.insert") { QuickInputItems(controller: controller) }
+                                if controller.isControlling {
+                                    key("Paste", systemImage: "doc.on.clipboard") {
+                                        controller.pasteFromDevice()
+                                    }
+                                }
                             }
-                        }
-                        group {
-                            menu("Function Keys", systemImage: "fn") { FunctionKeyItems(controller: controller) }
-                            menu("Quick Input", systemImage: "text.insert") { QuickInputItems(controller: controller) }
-                            if controller.isControlling {
-                                key("Paste", systemImage: "doc.on.clipboard") {
-                                    controller.pasteFromDevice()
+                            if !divided, Self.showsInSession {
+                                group {
+                                    key("Hide Keyboard", systemImage: "keyboard.chevron.compact.down") {
+                                        controller.setKeyboardVisible(false)
+                                    }
                                 }
                             }
                         }
-                        if UIDevice.current.userInterfaceIdiom == .phone {
-                            group {
-                                key("Hide Keyboard", systemImage: "keyboard.chevron.compact.down") {
-                                    controller.setKeyboardVisible(false)
-                                }
-                            }
-                        }
+                        .padding(.horizontal, ToolbarLayout.accessoryMargin - (divided ? ToolbarLayout.capsuleGroupPadding : 0))
+                        .padding(.vertical, (barHeight - keyHeight) / 2)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                }
+                .opacity(showsCandidates ? 0 : 1)
+                .allowsHitTesting(!showsCandidates)
+                .accessibilityHidden(showsCandidates)
+                if divided {
+                    let visible = controller.isKeyboardVisible
+                    key(visible ? "Hide Keyboard" : "Show Keyboard", systemImage: visible ? "keyboard.chevron.compact.down" : "keyboard") {
+                        controller.toggleKeyboard()
+                    }
+                    .glassEffectCompat(in: Capsule())
+                    .padding(.trailing, ToolbarLayout.accessoryMargin)
                 }
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.plain)
             .font(.body.weight(.medium))
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-            .frame(height: 64)
+            .frame(height: barHeight)
         }
     }
 
     private func group(@ViewBuilder content: () -> some View) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: ToolbarLayout.accessoryItemSpacing) {
             content()
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, divided ? ToolbarLayout.capsuleGroupPadding : 6)
         .glassEffectCompat(in: Capsule())
     }
 
     private func key(_ title: String.LocalizationValue, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(String(localized: title), systemImage: systemImage)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: ToolbarLayout.itemSize, height: keyHeight)
                 .contentShape(Rectangle())
         }
         .contentShape(.hoverEffect, Circle())
@@ -82,7 +112,7 @@ struct KeyboardAccessoryBar: View {
         } label: {
             Text(verbatim: text)
                 .font(.subheadline.weight(.semibold))
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: ToolbarLayout.itemSize, height: keyHeight)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(Text(String(localized: title)))
@@ -96,12 +126,66 @@ struct KeyboardAccessoryBar: View {
             items()
         } label: {
             Label(String(localized: title), systemImage: systemImage)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: ToolbarLayout.itemSize, height: keyHeight)
                 .contentShape(Rectangle())
         }
         .contentShape(.hoverEffect, Circle())
         .hoverEffect()
         .accessibilityShowsLargeContentViewer()
+    }
+}
+
+@available(iOS 16, *)
+private struct PhotoPasteButton: View {
+    let controller: SessionController
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var hasImage = false
+    @State private var pastedChangeCount: Int?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if hasImage {
+                HStack(spacing: 4) {
+                    Image(systemName: "photo")
+                        .padding(.leading, 10)
+                    PasteButton(payloadType: Photo.self) { photos in
+                        guard !photos.isEmpty else { return }
+                        controller.pasteFromDevice(photos.map { [UTType.png.identifier: $0.png] })
+                        pastedChangeCount = ClipboardAccess.changeCount
+                        hasImage = false
+                    }
+                    .labelStyle(.titleOnly)
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                }
+                .padding(.trailing, 4)
+                .frame(height: ToolbarLayout.itemSize)
+                .glassEffectCompat(in: Capsule())
+                .padding(.leading, ToolbarLayout.accessoryMargin)
+            }
+        }
+        .onChangeCompat(of: scenePhase, initial: true) { phase in
+            if phase == .active { refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        let board = UIPasteboard.general
+        hasImage = board.changeCount != pastedChangeCount && board.hasImages
+    }
+
+    private nonisolated struct Photo: Transferable {
+        let png: Data
+
+        static var transferRepresentation: some TransferRepresentation {
+            DataRepresentation(importedContentType: .png) { Photo(png: $0) }
+            DataRepresentation(importedContentType: .image) { data in
+                guard let png = UIImage(data: data)?.pngData() else { throw CocoaError(.fileReadCorruptFile) }
+                return Photo(png: png)
+            }
+        }
     }
 }
 
@@ -111,6 +195,7 @@ struct ModifierKeyButton: View {
 
     let controller: SessionController
     let modifier: ModifierKey
+    let height: CGFloat
 
     @GestureState private var isTouching = false
     @State private var isHolding = false
@@ -137,19 +222,19 @@ struct ModifierKeyButton: View {
                 Label(String(localized: modifier.title), systemImage: modifier.systemImage)
             }
         }
-        .frame(width: 44, height: 44)
+        .frame(width: ToolbarLayout.itemSize, height: height)
         .foregroundStyle(isActive ? Color.white : Color.primary)
         .background {
             if isActive {
-                Circle().fill(Color.accentColor).frame(width: 38, height: 38)
+                Capsule().fill(Color.accentColor).padding(3)
             }
         }
         .overlay(alignment: .bottom) {
             if isLocked {
-                Capsule().fill(Color.white).frame(width: 12, height: 3).padding(.bottom, 9)
+                Capsule().fill(Color.white).frame(width: 12, height: 3).padding(.bottom, height < ToolbarLayout.itemSize ? 2 : 9)
             }
         }
-        .contentShape(Circle())
+        .contentShape(Capsule())
         .opacity(controller.isControlling ? 1 : 0.4)
     }
 
@@ -236,6 +321,7 @@ private struct RepeatingKeyButton: View {
     let title: String.LocalizationValue
     let systemImage: String
     let key: MacKey
+    let height: CGFloat
 
     @GestureState private var isTouching = false
     @State private var moved = false
@@ -245,10 +331,10 @@ private struct RepeatingKeyButton: View {
     var body: some View {
         WithPerceptionTracking {
             Label(String(localized: title), systemImage: systemImage)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: ToolbarLayout.itemSize, height: height)
                 .background {
                     if isTouching && !moved && controller.isControlling {
-                        Circle().fill(Color.primary.opacity(0.14)).frame(width: 38, height: 38)
+                        Circle().fill(Color.primary.opacity(0.14)).frame(width: min(38, height), height: min(38, height))
                     }
                 }
                 .contentShape(Rectangle())

@@ -1,7 +1,14 @@
-//go:build !darwin
+//go:build !windows
 
 package media
 
-func bindMediaSocketInterface(fd uintptr, ifaceIndex int, isIPv6 bool) error { return nil }
+import (
+	"net"
+	"syscall"
+)
 
-func configureMediaSocket(fd uintptr, audio bool) {}
+var errPortUnreachable = syscall.ECONNREFUSED
+
+func reportPortUnreachable(*net.UDPConn) error {
+	return nil
+}

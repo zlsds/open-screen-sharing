@@ -186,7 +186,7 @@ private struct ViewCommandItems: View {
                     .modifier(ActionShortcut(action: .hdr))
                     .disabled(!(session?.canUseHDR ?? false))
                 if let session, SessionCommand.streamMode.isOffered(by: session) {
-                    Menu("Stream Mode") {
+                    Menu(String(localized: "Stream Mode", table: "LocalOptimizations")) {
                         StreamModeOptions(controller: session)
                     }
                     .disabled(!SessionCommand.streamMode.isEnabled(in: session))

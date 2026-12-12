@@ -76,17 +76,19 @@ func TestResolveRoutePrefersHigherPriorityWithinGraceWindow(t *testing.T) {
 	lanHost, lanPort := startFakeRFBServer(t, 80*time.Millisecond, false)
 	tsHost, tsPort := startFakeRFBServer(t, 0, false)
 
-	targets := net.JoinHostPort(lanHost, strconv.Itoa(int(lanPort))) + "\n" +
-		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
-
-	request := NewProbeRequest()
-	defer request.Cancel()
+	targets := []string{
+		net.JoinHostPort(lanHost, strconv.Itoa(int(lanPort))),
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort))),
+	}
 
 	start := time.Now()
-	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	result, err := ResolveRoute(context.Background(), ProtocolRFB, targets, "", false)
 	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ResolveRoute returned err: %v", err)
+	}
 
-	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+	if result.Probe.ErrorCode != ErrorNone {
 		t.Fatalf("expected successful probe, got %+v", result.Probe)
 	}
 	if result.Index != 0 {
@@ -98,17 +100,19 @@ func TestResolveRouteFallsBackImmediatelyWhenHigherPriorityFails(t *testing.T) {
 	deadHost, deadPort := startClosedPort(t)
 	tsHost, tsPort := startFakeRFBServer(t, 0, false)
 
-	targets := net.JoinHostPort(deadHost, strconv.Itoa(int(deadPort))) + "\n" +
-		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
-
-	request := NewProbeRequest()
-	defer request.Cancel()
+	targets := []string{
+		net.JoinHostPort(deadHost, strconv.Itoa(int(deadPort))),
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort))),
+	}
 
 	start := time.Now()
-	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	result, err := ResolveRoute(context.Background(), ProtocolRFB, targets, "", false)
 	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ResolveRoute returned err: %v", err)
+	}
 
-	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+	if result.Probe.ErrorCode != ErrorNone {
 		t.Fatalf("expected fallback probe to succeed, got %+v", result.Probe)
 	}
 	if result.Index != 1 {
@@ -123,17 +127,19 @@ func TestResolveRouteFallsBackAfterGraceWindowOnHangingLAN(t *testing.T) {
 	hangHost, hangPort := startFakeRFBServer(t, 0, true)
 	tsHost, tsPort := startFakeRFBServer(t, 0, false)
 
-	targets := net.JoinHostPort(hangHost, strconv.Itoa(int(hangPort))) + "\n" +
-		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort)))
-
-	request := NewProbeRequest()
-	defer request.Cancel()
+	targets := []string{
+		net.JoinHostPort(hangHost, strconv.Itoa(int(hangPort))),
+		net.JoinHostPort(tsHost, strconv.Itoa(int(tsPort))),
+	}
 
 	start := time.Now()
-	result := request.ResolveRoute(ProtocolRFB, targets, "")
+	result, err := ResolveRoute(context.Background(), ProtocolRFB, targets, "", false)
 	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ResolveRoute returned err: %v", err)
+	}
 
-	if result.Probe == nil || result.Probe.ErrorCode != ErrorNone {
+	if result.Probe.ErrorCode != ErrorNone {
 		t.Fatalf("expected fallback probe to succeed after grace window, got %+v", result.Probe)
 	}
 	if result.Index != 1 {
@@ -153,37 +159,40 @@ func TestProbeTimeoutBoundsHangingServer(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		run  func(*ProbeRequest) *ServerProbe
+		run  func(context.Context) ServerProbe
 	}{
 		{
 			name: "ProbeServer",
-			run: func(req *ProbeRequest) *ServerProbe {
-				return req.ProbeServer(hangHost, hangPort)
+			run: func(ctx context.Context) ServerProbe {
+				p, _ := ProbeServer(ctx, hangHost, hangPort, false)
+				return p
 			},
 		},
 		{
 			name: "ProbeRDPServer",
-			run: func(req *ProbeRequest) *ServerProbe {
-				return req.ProbeRDPServer(hangHost, hangPort)
+			run: func(ctx context.Context) ServerProbe {
+				p, _ := ProbeRDPServer(ctx, hangHost, hangPort, false)
+				return p
 			},
 		},
 		{
 			name: "ResolveRoute",
-			run: func(req *ProbeRequest) *ServerProbe {
+			run: func(ctx context.Context) ServerProbe {
 				target := net.JoinHostPort(hangHost, strconv.Itoa(int(hangPort)))
-				return req.ResolveRoute(ProtocolRFB, target, "").Probe
+				r, _ := ResolveRoute(ctx, ProtocolRFB, []string{target}, "", false)
+				return r.Probe
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := NewProbeRequest()
-			defer req.Cancel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			start := time.Now()
-			probe := tc.run(req)
+			probe := tc.run(ctx)
 			elapsed := time.Since(start)
 
-			if probe == nil || probe.ErrorCode != ErrorNetwork {
+			if probe.ErrorCode != ErrorNetwork {
 				t.Fatalf("expected ErrorNetwork on timeout, got %+v", probe)
 			}
 			if elapsed > time.Second {
@@ -395,26 +404,27 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 	routePriorityGrace = 180 * time.Millisecond
 
 	t.Run("prefers slower non-tunnel candidate over faster higher-priority tunnel candidate", func(t *testing.T) {
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			switch host {
 			case "tunnel.host":
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			case "direct.host":
 				select {
 				case <-time.After(60 * time.Millisecond):
-					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+					return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
 				case <-ctx.Done():
 					return failedProbe(port, ctx.Err())
 				}
 			default:
-				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 			}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
-		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\ndirect.host:5900", "")
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"tunnel.host:5900", "direct.host:5900"}, "", false)
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone {
 			t.Fatalf("expected successful probe, got %+v", res.Probe)
 		}
 		if res.Index != 1 || res.Probe.ViaProxyTunnel {
@@ -423,19 +433,20 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 	})
 
 	t.Run("returns tunnel candidate immediately when other candidates fail", func(t *testing.T) {
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			if host == "tunnel.host" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
-			return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
 		start := time.Now()
-		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\ndead.host:5900", "")
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"tunnel.host:5900", "dead.host:5900"}, "", false)
 		elapsed := time.Since(start)
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
 			t.Fatalf("expected tunnel index 0 fallback, got index=%d probe=%+v", res.Index, res.Probe)
 		}
 		if elapsed >= routePriorityGrace {
@@ -444,20 +455,21 @@ func TestResolveRouteDeprioritizesProxyTunnelCandidates(t *testing.T) {
 	})
 
 	t.Run("falls back to tunnel candidate after grace window if non-tunnel hangs", func(t *testing.T) {
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			if host == "tunnel.host" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
 			<-ctx.Done()
 			return failedProbe(port, ctx.Err())
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
 		start := time.Now()
-		res := req.ResolveRoute(ProtocolRFB, "tunnel.host:5900\nhang.host:5900", "")
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"tunnel.host:5900", "hang.host:5900"}, "", false)
 		elapsed := time.Since(start)
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
 			t.Fatalf("expected tunnel index 0 after grace expiry, got index=%d probe=%+v", res.Index, res.Probe)
 		}
 		if elapsed < routePriorityGrace-30*time.Millisecond {
@@ -514,26 +526,27 @@ func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
 		routeLocalSubnets = func() []netip.Prefix {
 			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
 		}
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			switch host {
 			case "192.168.173.208":
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			case "100.114.210.36":
 				select {
 				case <-time.After(40 * time.Millisecond):
-					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+					return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 				case <-ctx.Done():
 					return failedProbe(port, ctx.Err())
 				}
 			default:
-				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 			}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
-		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "100.114.210.36:5900"}, "", false)
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone {
 			t.Fatalf("expected successful probe, got %+v", res.Probe)
 		}
 		if res.Index != 1 {
@@ -545,24 +558,25 @@ func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
 		routeLocalSubnets = func() []netip.Prefix {
 			return []netip.Prefix{netip.MustParsePrefix("192.168.173.17/24")}
 		}
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			switch host {
 			case "192.168.173.208":
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
 			case "100.114.210.36":
 				<-ctx.Done()
 				return failedProbe(port, ctx.Err())
 			default:
-				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 			}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
 		start := time.Now()
-		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "100.114.210.36:5900"}, "", false)
 		elapsed := time.Since(start)
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
 			t.Fatalf("expected direct on-subnet LAN index 0, got index=%d probe=%+v", res.Index, res.Probe)
 		}
 		if elapsed >= routePriorityGrace {
@@ -574,19 +588,20 @@ func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
 		routeLocalSubnets = func() []netip.Prefix {
 			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
 		}
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			if host == "192.168.173.208" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
-			return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
 		start := time.Now()
-		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "100.114.210.36:5900"}, "", false)
 		elapsed := time.Since(start)
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
 			t.Fatalf("expected fallback to index 0, got index=%d probe=%+v", res.Index, res.Probe)
 		}
 		if elapsed >= routePriorityGrace {
@@ -598,20 +613,21 @@ func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
 		routeLocalSubnets = func() []netip.Prefix {
 			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
 		}
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			if host == "192.168.173.208" {
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			}
 			<-ctx.Done()
 			return failedProbe(port, ctx.Err())
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
 		start := time.Now()
-		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n100.114.210.36:5900", "")
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "100.114.210.36:5900"}, "", false)
 		elapsed := time.Since(start)
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
 			t.Fatalf("expected fallback to index 0 after grace expiry, got index=%d probe=%+v", res.Index, res.Probe)
 		}
 		if elapsed < routePriorityGrace-30*time.Millisecond {
@@ -623,26 +639,27 @@ func TestResolveRouteDeprioritizesOffSubnetPrivateOverTunnel(t *testing.T) {
 		routeLocalSubnets = func() []netip.Prefix {
 			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
 		}
-		probeRFBRoute = func(r *ProbeRequest, ctx context.Context, host string, port int32) *ServerProbe {
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
 			switch host {
 			case "192.168.173.208":
-				return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 			case "fd7a:115c:a1e0::36":
 				select {
 				case <-time.After(40 * time.Millisecond):
-					return &ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+					return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
 				case <-ctx.Done():
 					return failedProbe(port, ctx.Err())
 				}
 			default:
-				return &ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
 			}
 		}
 
-		req := NewProbeRequest()
-		defer req.Cancel()
-		res := req.ResolveRoute(ProtocolRFB, "192.168.173.208:5900\n[fd7a:115c:a1e0::36]:5900", "")
-		if res.Probe == nil || res.Probe.ErrorCode != ErrorNone {
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "[fd7a:115c:a1e0::36]:5900"}, "", false)
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone {
 			t.Fatalf("expected successful probe, got %+v", res.Probe)
 		}
 		if res.Index != 1 {
@@ -898,12 +915,9 @@ func TestSuggestTailscaleAddressesPreResolvesInParallelAndBounded(t *testing.T) 
 		hosts = append(hosts, "host"+strconv.Itoa(i)+".tailnet.ts.net")
 	}
 
-	req := NewProbeRequest()
-	defer req.Cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
-	req.ctx = ctx
-	_ = req.SuggestTailscaleAddresses(ProtocolRFB, 5900, "test", strings.Join(hosts, "\n"), "", "", "", "")
+	_, _ = SuggestTailscaleAddresses(ctx, ProtocolRFB, 5900, "test", hosts, "", "", "", "")
 	peak := maxInFlight.Load()
 	if peak < 2 {
 		t.Fatalf("expected parallel pre-resolution of existing .ts.net hosts, max concurrent = %d", peak)

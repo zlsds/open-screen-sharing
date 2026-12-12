@@ -9,7 +9,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     case pointerLock, keyboard, quickInput, unlockWithBiometrics
     case missionControl, appWindows, showDesktop, launchpad
     case clipboard
-    case debugInfo
+    case debugInfo, diagnostics
 
     var id: Self { self }
 
@@ -33,6 +33,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
         case .clipboard: "Clipboard"
         case .debugInfo: "Debug Panel"
+        case .diagnostics: "Collect Diagnostics"
         }
     }
 
@@ -56,6 +57,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.systemImage
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
         case .debugInfo: if #available(iOS 17, *) { "gauge.with.dots.needle.67percent" } else { "gauge" }
+        case .diagnostics: "waveform.path.ecg"
         }
     }
 
@@ -65,7 +67,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .audio, .sendAudio: .sound
         case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard: .clipboard
-        case .debugInfo: .debug
+        case .debugInfo, .diagnostics: .debug
         }
     }
 
@@ -83,7 +85,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         switch self {
         case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
         case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
-            .debugInfo:
+            .debugInfo, .diagnostics:
             true
         #if os(iOS)
         case .keyboard, .nativeTouch: true
@@ -101,7 +103,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         let known = !capabilities.isEmpty
         func offers(_ capability: SessionCapabilities) -> Bool { !known || capabilities.contains(capability) }
         switch self {
-        case .zoomMode, .debugInfo: return true
+        case .zoomMode, .debugInfo, .diagnostics: return true
         case .scale: return !controller.pictureMatchesWindow
         case .quality: return !controller.usesHighPerformance && offers(.quality)
         case .audio: return controller.usesHighPerformance || capabilities.contains(.audio)
@@ -115,8 +117,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
             return controller.canSwitchStreamBandMode && offers(.highPerformance)
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
+        case .nativeTouch: return capabilities.contains(.touch) && !controller.automaticallyUsesNativeTouch
         case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
-        case .nativeTouch: return capabilities.contains(.touch)
         #if os(iOS)
         case .pointerLock: return offers(.control) && PointerLock.hasMouse
         #else
@@ -131,7 +133,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     func isEnabled(in controller: SessionController) -> Bool {
         let connected = controller.phase == .connected
         switch self {
-        case .zoomMode, .scale, .quality, .audio, .sendAudio, .debugInfo: return true
+        case .zoomMode, .scale, .quality, .audio, .sendAudio, .debugInfo, .diagnostics: return true
         case .displays, .clipboard: return connected
         case .resolution: return controller.isControlling
         case .hdr: return controller.canUseHDR
@@ -273,6 +275,8 @@ struct SessionCommandView: View {
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }
         case .debugInfo:
             toggle(isOn: Binding(get: { settings.showsDebugInfo }, set: { settings.showsDebugInfo = $0 }))
+        case .diagnostics:
+            toggle(isOn: Binding(get: { settings.collectDiagnostics }, set: { settings.collectDiagnostics = $0 }))
         }
     }
 
@@ -326,7 +330,7 @@ private struct BarItemSelection: ViewModifier {
             .background {
                 if isSelected {
                     switch style {
-                    case .glass: Circle().fill(Color.accentColor).padding(3)
+                    case .glass, .accessory: Circle().fill(Color.accentColor).padding(3)
                     case .flat: SessionBarStyle.flatItemShape.fill(Color.accentColor)
                     }
                 }

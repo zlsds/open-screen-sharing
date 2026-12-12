@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"syscall"
 
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
-	"golang.org/x/sys/unix"
 )
 
 // ScreensharingAgent writes the same UDP port into both endpoint sockaddrs
@@ -166,16 +166,16 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int, audio b
 		}
 	}
 
+	reuseAddr := control.ReuseAddr()
 	dialer := net.Dialer{
 		LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindAddr, remote.Port())),
 		Control: func(network string, address string, raw syscall.RawConn) error {
+			if err := reuseAddr(network, address, raw); err != nil {
+				return err
+			}
 			var optionErr error
 			err := raw.Control(func(fd uintptr) {
-				optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-				if optionErr == nil {
-					optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-				}
-				if optionErr == nil && boundIfIndex > 0 {
+				if boundIfIndex > 0 {
 					optionErr = bindMediaSocketInterface(fd, boundIfIndex, bindAddr.Is6())
 				}
 				if optionErr == nil {
@@ -190,6 +190,11 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int, audio b
 		return nil, err
 	}
 	udpConn := conn.(*net.UDPConn)
+	err = reportPortUnreachable(udpConn)
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, err
+	}
 	setReadBufferBestEffort(udpConn, receiveBuffer)
 	return udpConn, nil
 }

@@ -3,6 +3,10 @@ import GameController
 import SwiftUI
 import UIKit
 
+enum SoftwareKeyboard {
+    case standard, withCandidates
+}
+
 final class KeyInputProxy: UIView, UITextInput {
     private static let onScreenKeysHeight: CGFloat = 100
 
@@ -30,7 +34,7 @@ final class KeyInputProxy: UIView, UITextInput {
     private var pendingTypedText: DispatchWorkItem?
     private var pendingTrimWorkItem: DispatchWorkItem?
     private var accessoryHost: UIHostingController<KeyboardAccessoryBar>?
-    private var isOnScreenKeyboardUp = false
+    private(set) var portraitKeyboardSize = CGSize.zero
 
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
@@ -56,10 +60,10 @@ final class KeyInputProxy: UIView, UITextInput {
     init(systemInput: Bool = false) {
         isSystemInput = systemInput
         super.init(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        NotificationCenter.default.addObserver(self, selector: #selector(inputModeDidChange), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
         if systemInput {
             inputAssistantItem.leadingBarButtonGroups = []
             inputAssistantItem.trailingBarButtonGroups = []
-            NotificationCenter.default.addObserver(self, selector: #selector(inputModeDidChange), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
             return
         }
         isAccessibilityElement = true
@@ -88,8 +92,19 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     @objc private func inputModeDidChange() {
-        guard isFirstResponder, case .globe = systemInput, textInputMode?.primaryLanguage != "emoji" else { return }
-        screen?.endSystemInput()
+        guard isFirstResponder else { return }
+        if case .globe = systemInput, textInputMode?.primaryLanguage != "emoji" {
+            screen?.endSystemInput()
+        } else if !isSystemInput, controller?.softwareKeyboard != nil {
+            controller?.softwareKeyboard = keyboardLayout
+        }
+    }
+
+    private var keyboardLayout: SoftwareKeyboard {
+        // On Duo (24C65) the keyboard guide and frame notifications both end at the fold.
+        // Switching between English and Pinyin changes only the input mode, not that frame.
+        let language = textInputMode?.primaryLanguage?.split(separator: "-").first
+        return language == "en" ? .standard : .withCandidates
     }
 
     private func endSystemInputSoon() {
@@ -117,16 +132,22 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     @objc private func keyboardWillChangeFrame(_ notification: Notification) {
-        guard isFirstResponder, let screen = window?.windowScene?.screen,
+        guard isFirstResponder, let controller, let window, let screen = window.windowScene?.screen,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
         else { return }
         let barHeight = accessoryHost?.view.bounds.height ?? 0
         let isUp = frame.intersection(screen.bounds).height > barHeight + Self.onScreenKeysHeight
-        if isUp, !isOnScreenKeyboardUp {
-            controller?.setUsesHardwareKeyboard(false)
+        if isUp, controller.softwareKeyboard == nil {
+            controller.setUsesHardwareKeyboard(false)
             updateKeyboardType()
         }
-        isOnScreenKeyboardUp = isUp
+        controller.softwareKeyboard = isUp ? keyboardLayout : nil
+        let localFrame = window.convert(frame, from: screen.coordinateSpace)
+        let dockedHeight = isUp && localFrame.maxY >= window.bounds.maxY ? localFrame.intersection(window.bounds).height : 0
+        if dockedHeight > 0, controller.hasInputArea, controller.sessionGeometry.division == nil {
+            portraitKeyboardSize = CGSize(width: window.bounds.width, height: dockedHeight)
+        }
+        controller.softwareKeyboardHeight = dockedHeight
     }
 
     @objc private func hardwareKeyboardDidConnect() {
@@ -154,6 +175,18 @@ final class KeyInputProxy: UIView, UITextInput {
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
+    #if DEBUG
+    private lazy var emptyInputView = UIView(frame: .zero)
+
+    var embeddedKeyboardType: UIViewController.Type? {
+        !isSystemInput && DeviceModel.identifier == "iPhone19,4" && GCKeyboard.coalesced == nil ? DuoKeyboard.availableType : nil
+    }
+
+    override var inputView: UIView? {
+        screen?.hasInputArea == true && embeddedKeyboardType != nil ? emptyInputView : nil
+    }
+    #endif
+
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
@@ -170,7 +203,8 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     override var inputAccessoryView: UIView? {
-        guard !isSystemInput, window != nil, let controller else { return nil }
+        guard !isSystemInput, window != nil, !KeyboardAccessoryBar.showsInSession,
+            screen?.hasInputArea != true, let controller else { return nil }
         if let accessoryHost { return accessoryHost.view }
         let host = UIHostingController(rootView: KeyboardAccessoryBar(controller: controller))
         if #available(iOS 16, *) {
@@ -179,7 +213,7 @@ final class KeyInputProxy: UIView, UITextInput {
         host.view.backgroundColor = .clear
         host.view.autoresizingMask = [.flexibleHeight]
         host.view.translatesAutoresizingMaskIntoConstraints = true
-        host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 64)
+        host.view.frame = CGRect(x: 0, y: 0, width: 320, height: KeyboardAccessoryBar.height)
         accessoryHost = host
         return host.view
     }
@@ -189,7 +223,15 @@ final class KeyInputProxy: UIView, UITextInput {
     private static let trimmedDocumentUTF16Length = 256
 
     private var document = ""
-    private var markedRange: NSRange?
+    private var markedRange: NSRange? {
+        didSet {
+            #if DEBUG
+            if !isSystemInput, (oldValue == nil) != (markedRange == nil) {
+                controller?.isComposing = markedRange != nil
+            }
+            #endif
+        }
+    }
     private var selection = NSRange(location: 0, length: 0)
     private var typedText = ""
 
@@ -469,8 +511,8 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     private var caretRect: CGRect {
-        guard let screen, let controller else { return .zero }
-        let point = screen.convert(screen.viewPoint(for: controller.pointerPosition), to: self)
+        guard let screen, controller != nil else { return .zero }
+        let point = screen.convert(screen.viewPoint(for: screen.textInputPosition), to: self)
         let height = UIFont.preferredFont(forTextStyle: .body).lineHeight
         return CGRect(x: point.x, y: point.y - height / 2, width: 2, height: height)
     }
@@ -530,7 +572,6 @@ final class KeyInputProxy: UIView, UITextInput {
         cancelPendingTrim()
         let resigned = super.resignFirstResponder()
         if resigned {
-            isOnScreenKeyboardUp = false
             acceptsFocus = false
             dropTypedText()
             if isSystemInput {
@@ -538,6 +579,8 @@ final class KeyInputProxy: UIView, UITextInput {
                 systemInputEnd?.cancel()
                 systemInputEnd = nil
             } else {
+                controller?.softwareKeyboard = nil
+                controller?.softwareKeyboardHeight = 0
                 controller?.keyboardVisibilityDidChange(false)
             }
         }

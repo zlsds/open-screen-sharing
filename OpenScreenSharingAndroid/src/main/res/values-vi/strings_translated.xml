@@ -209,6 +209,7 @@
     <string name="model_command_key">Phím Command</string>
     <string name="model_ctrl_key">Phím Ctrl</string>
     <string name="model_alt_key">Phím Alt</string>
+    <string name="model_meta_key">Phím Meta</string>
     <string name="model_windows_key">Phím Windows</string>
     <string name="model_load_failed">Tải không thành công</string>
     <string name="model_save_failed">Lưu không thành công</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Bàn phím</string>
     <string name="settings_quick_input">Nhập nhanh</string>
     <string name="settings_control">Điều khiển</string>
+    <string name="settings_crash_report">Báo cáo sự cố</string>
+    <string name="settings_no_crash_reports">Không có báo cáo sự cố</string>
+    <string name="settings_report_files">Tệp</string>
+    <string name="settings_report_metadata">Siêu dữ liệu</string>
+    <string name="settings_go_crash_log">Nhật ký sự cố Go</string>
+    <string name="settings_jvm_crash_log">Nhật ký sự cố JVM</string>
+    <string name="settings_share">Chia sẻ</string>
+    <string name="settings_delete_all">Xóa tất cả</string>
+    <string name="settings_confirm_delete_all">Xóa tất cả?</string>
     <string name="settings_about">Giới thiệu</string>
     <string name="settings_source_code">Mã nguồn</string>
     <string name="settings_open_link_failed">Không thể mở liên kết</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">Không có bàn phím</string>
     <string name="settings_connect_keyboard">Kết nối bàn phím để thiết lập phím tắt.</string>
     <string name="settings_shortcuts">Phím tắt</string>
+    <string name="settings_automatic_mapping">Ánh xạ tự động</string>
     <string name="settings_add_mapping">Thêm ánh xạ</string>
     <string name="settings_edit_mapping">Sửa ánh xạ</string>
     <string name="settings_delete_mapping">Xóa ánh xạ</string>

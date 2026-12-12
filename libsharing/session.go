@@ -24,35 +24,30 @@ import (
 
 type SessionHandler interface {
 	OnStateChanged(state int32, errorCode int32, message string)
-	OnServerInfo(info *ServerInfo)
+	OnServerInfo(info ServerInfo)
 	OnServerCertificate(fingerprint string)
 
 	OnFramebufferResize(width int32, height int32)
 
-	OnFramebufferUpdate(update *FramebufferUpdate)
+	OnFramebufferUpdate(update FramebufferUpdate)
 	OnCursorImage(cursor *CursorImage)
 	OnCursorPosition(x int32, y int32)
-	OnDisplays(displays *DisplayList)
-	OnClipboard(clipboard *Clipboard)
+	OnDisplays(displays DisplayList)
+	OnClipboard(clipboard Clipboard)
 	OnClipboardProblem(kind int32, message string)
 	OnBell()
 	OnKeyboardSource(sourceID string, secureInput bool)
 
 	OnStatus(status int32)
 
-	OnPrompt(prompt *Prompt)
+	OnPrompt(prompt Prompt)
 
-	OnVideoFormat(format *VideoFormat)
-	// The handler must copy data if it needs to keep the bytes after returning.
-	OnVideoAccessUnit(
-		data []byte, timestamp int64, clockRate int32, flags int32,
-		band int32, bands int32, changedBands int32, frameID int64,
-		holdNanoseconds int64, composeNanoseconds int64,
-	)
-	OnAudioFormat(format *AudioFormat)
-	// The handler must copy data if it needs to keep the bytes after returning.
-	OnAudioAccessUnit(data []byte, timestamp int64, lost int32)
-	OnMicrophone(format *AudioFormat)
+	OnVideoFormat(format VideoFormat)
+	OnVideoAccessUnit(unit VideoAccessUnit)
+	OnAudioFormat(format AudioFormat)
+	OnAudioPacket(packet AudioPacket)
+	OnMicrophoneOpened(format AudioFormat)
+	OnMicrophoneClosed()
 
 	OnMediaStopped(errorCode int32, message string)
 
@@ -66,16 +61,9 @@ type SessionHandler interface {
 	OnDeviceInfo(model string, deviceColor string, enclosureColor string)
 }
 
-type sessionHandler struct{ SessionHandler }
-
-// RDP still delivers PCM as an AudioPacket inside Go.
-func (h sessionHandler) OnAudioPacket(packet *AudioPacket) {
-	h.OnAudioAccessUnit(packet.Data, packet.Timestamp, packet.Lost)
-}
-
 type Session struct {
 	options SessionOptions
-	handler sessionHandler
+	handler SessionHandler
 
 	access          sync.Mutex
 	remote          remote
@@ -87,7 +75,7 @@ type Session struct {
 	ending          bool
 	disconnecting   bool
 	finished        bool
-	takenOver       bool
+	takenOver           bool
 	highPerformance     *mediaEvents
 	lastRunningOffer    *media.OfferOptions
 	plannedMediaStop    bool
@@ -125,7 +113,7 @@ func NewSession(options *SessionOptions, handler SessionHandler) (*Session, erro
 	}
 	return &Session{
 		options:          *options,
-		handler:          sessionHandler{handler},
+		handler:          handler,
 		prompts:          make(map[int64]chan int32),
 		done:             make(chan struct{}),
 		displayRequested: make(chan struct{}),
@@ -136,7 +124,7 @@ type remote interface {
 	Run() error
 	Close() error
 	Abort() error
-	serverInfo() *ServerInfo
+	serverInfo() ServerInfo
 	statistics(statistics *Statistics)
 	apply(setup sessionSetup)
 	setVisible(visible bool) error
@@ -151,11 +139,11 @@ type remote interface {
 	SendKey(keysym uint32, down bool) error
 	SendKeyCode(keyCode uint16, keyboardType int32, keysym uint32, down bool) error
 	SendText(text string) error
-	SendTouches(touches []rdp.Touch) error
+	SendTouches(touches []Touch) error
 
-	SetClipboard(clipboard *Clipboard) error
-	SetClipboardSync(clipboard *Clipboard) error
-	PasteClipboard(clipboard *Clipboard) error
+	SetClipboard(clipboard Clipboard) error
+	SetClipboardSync(clipboard Clipboard) error
+	PasteClipboard(clipboard Clipboard) error
 	SetSharedClipboard(enabled bool) error
 	RequestClipboard() error
 }
@@ -165,7 +153,7 @@ type rfbRemote struct {
 	session *Session
 }
 
-func (r rfbRemote) serverInfo() *ServerInfo {
+func (r rfbRemote) serverInfo() ServerInfo {
 	info := newServerInfo(r.Info(), r.session.options.Platform)
 	width, height := r.FramebufferSize()
 	info.Width, info.Height = int32(width), int32(height)
@@ -173,13 +161,6 @@ func (r rfbRemote) serverInfo() *ServerInfo {
 	info.ViaProxyTunnel = r.ViaProxyTunnel()
 	info.setSystemCommands(r.SystemCommands())
 	return info
-}
-
-func shouldApplySetupHDR(hdr bool, resolvedOffer *media.OfferOptions) bool {
-	if !hdr || resolvedOffer == nil {
-		return true
-	}
-	return resolvedOffer.PixelFormats&media.PixelFormat444TenBitFullRange != 0
 }
 
 func (r rfbRemote) apply(setup sessionSetup) {
@@ -237,13 +218,13 @@ func (r rfbRemote) SendKeyCode(keyCode uint16, keyboardType int32, keysym uint32
 	return r.Client.SendKeyCode(keyCode, rfb.KeyboardType(keyboardType), keysym, down)
 }
 
-func (r rfbRemote) SendTouches(touches []rdp.Touch) error {
-	return r.Client.SendTouches(common.Map(touches, func(touch rdp.Touch) rfb.Touch {
-		return rfb.Touch{ID: touch.ID, Phase: rfb.TouchPhase(touch.Phase), X: touch.X, Y: touch.Y}
+func (r rfbRemote) SendTouches(touches []Touch) error {
+	return r.Client.SendTouches(common.Map(touches, func(touch Touch) rfb.Touch {
+		return rfb.Touch{ID: touch.ID, Phase: rfb.TouchPhase(touch.Phase), X: int(touch.X), Y: int(touch.Y)}
 	}))
 }
 
-func (r rfbRemote) SetClipboard(clipboard *Clipboard) error {
+func (r rfbRemote) SetClipboard(clipboard Clipboard) error {
 	err := r.Client.SetClipboardSync(clipboard.toRFB())
 	if errors.Is(err, rfb.ErrClipboardSuperseded) {
 		return nil
@@ -251,11 +232,11 @@ func (r rfbRemote) SetClipboard(clipboard *Clipboard) error {
 	return err
 }
 
-func (r rfbRemote) SetClipboardSync(clipboard *Clipboard) error {
+func (r rfbRemote) SetClipboardSync(clipboard Clipboard) error {
 	return r.Client.SetClipboardSync(clipboard.toRFB())
 }
 
-func (r rfbRemote) PasteClipboard(clipboard *Clipboard) error {
+func (r rfbRemote) PasteClipboard(clipboard Clipboard) error {
 	return r.Paste(clipboard.toRFB(), r.serverInfo().Platform == PlatformMac)
 }
 
@@ -696,20 +677,19 @@ const (
 	TouchPhaseCancelled = int32(rdp.TouchCancelled)
 )
 
-type TouchFrame struct {
-	touches []rdp.Touch
+type Touch struct {
+	ID    int64
+	Phase int32
+	X     int32
+	Y     int32
 }
 
-func (f *TouchFrame) Add(id int64, phase int32, x int32, y int32) {
-	f.touches = append(f.touches, rdp.Touch{ID: id, Phase: rdp.TouchPhase(phase), X: int(x), Y: int(y)})
-}
-
-func (s *Session) SendTouches(frame *TouchFrame) error {
+func (s *Session) SendTouches(touches []Touch) error {
 	client, err := s.connectedRemote()
 	if err != nil {
 		return err
 	}
-	return client.SendTouches(frame.touches)
+	return client.SendTouches(touches)
 }
 
 func (s *Session) SendText(text string) error {
@@ -728,7 +708,7 @@ func (s *Session) PasteText(text string) error {
 	return client.PasteText(text)
 }
 
-func (s *Session) PasteClipboard(clipboard *Clipboard) error {
+func (s *Session) PasteClipboard(clipboard Clipboard) error {
 	client, err := s.connectedRemote()
 	if err != nil {
 		return err
@@ -736,7 +716,7 @@ func (s *Session) PasteClipboard(clipboard *Clipboard) error {
 	return client.PasteClipboard(clipboard)
 }
 
-func (s *Session) SetClipboard(clipboard *Clipboard) error {
+func (s *Session) SetClipboard(clipboard Clipboard) error {
 	client, err := s.connectedRemote()
 	if err != nil {
 		return err
@@ -748,7 +728,7 @@ func (s *Session) SetClipboard(clipboard *Clipboard) error {
 // before returning (without synthesizing a paste shortcut). Used before a
 // caller-issued Cmd+V so large (>64 KiB) RFB pasteboards cannot be overtaken
 // by the paste shortcut on the wire.
-func (s *Session) SetClipboardSync(clipboard *Clipboard) error {
+func (s *Session) SetClipboardSync(clipboard Clipboard) error {
 	client, err := s.connectedRemote()
 	if err != nil {
 		return err
@@ -976,7 +956,7 @@ func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty
-	e.session.handler.OnFramebufferUpdate(&FramebufferUpdate{
+	e.session.handler.OnFramebufferUpdate(FramebufferUpdate{
 		X:          int32(dirty.X),
 		Y:          int32(dirty.Y),
 		Width:      int32(dirty.Width),
@@ -1049,7 +1029,12 @@ func (e *sessionEvents) RemoteDragChanged(drag *rfb.RemoteDrag) {
 		e.session.handler.OnRemoteDrag(nil)
 		return
 	}
-	e.session.handler.OnRemoteDrag(&RemoteDrag{Image: drag.Image, items: drag.Items})
+	e.session.handler.OnRemoteDrag(&RemoteDrag{
+		Image: drag.Image,
+		Items: common.Map(drag.Items, func(item rfb.RemoteDragItem) RemoteDragItem {
+			return RemoteDragItem(item)
+		}),
+	})
 }
 
 func (e *sessionEvents) DropDestinationReceived(id uint32, path string) {
@@ -1058,7 +1043,7 @@ func (e *sessionEvents) DropDestinationReceived(id uint32, path string) {
 
 func (e *sessionEvents) ChooseSession(request rfb.SessionRequest) (rfb.SessionChoice, error) {
 	s := e.session
-	prompt := &Prompt{ConsoleUser: request.ConsoleUser}
+	prompt := Prompt{ConsoleUser: request.ConsoleUser}
 	for _, choice := range request.Choices {
 		switch choice {
 		case rfb.SessionShareConsole:
@@ -1069,6 +1054,10 @@ func (e *sessionEvents) ChooseSession(request rfb.SessionRequest) (rfb.SessionCh
 	}
 	answer := make(chan int32, 1)
 	s.access.Lock()
+	if s.disconnecting {
+		s.access.Unlock()
+		return rfb.SessionCancel, rfb.ErrSessionCancelled
+	}
 	s.nextPrompt++
 	prompt.PromptID = s.nextPrompt
 	s.prompts[prompt.PromptID] = answer

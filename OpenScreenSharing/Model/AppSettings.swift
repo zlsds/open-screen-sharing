@@ -21,7 +21,6 @@ final class AppSettings {
         static let collectDiagnostics = "collectDiagnostics"
         static let liveDiagnosticsServer = "liveDiagnosticsServer"
         static let pictureFillsScreen = "pictureFillsScreen"
-        static let followsDeviceOrientation = "followsDeviceOrientation"
         static let usesTabBar = "usesTabBar"
         static let floatingToolbarAnchor = "floatingToolbarAnchor"
         static let computerLayout = "computerLayout"
@@ -59,10 +58,6 @@ final class AppSettings {
 
     var autoHideKeyboard: Bool {
         didSet { store.set(autoHideKeyboard, for: Key.autoHideKeyboard) }
-    }
-
-    var followsDeviceOrientation: Bool {
-        didSet { store.set(followsDeviceOrientation, for: Key.followsDeviceOrientation) }
     }
 
     var usesTabBar: Bool {
@@ -137,10 +132,9 @@ final class AppSettings {
         cursorStyle = store.value(CursorStyle.self, for: Key.cursorStyle) ?? .system
         pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
         #if os(iOS)
-        pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone)
+        pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && DeviceModel.identifier != "iPhone19,4")
         autoShowKeyboard = store.value(Bool.self, for: Key.autoShowKeyboard) ?? true
         autoHideKeyboard = store.value(Bool.self, for: Key.autoHideKeyboard) ?? true
-        followsDeviceOrientation = store.value(Bool.self, for: Key.followsDeviceOrientation) ?? false
         usesTabBar = store.value(Bool.self, for: Key.usesTabBar) ?? false
         #else
         hasCameraHousing = FullScreenCameraHousing.isAvailable

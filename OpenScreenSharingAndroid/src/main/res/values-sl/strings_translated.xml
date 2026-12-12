@@ -157,7 +157,7 @@
     <string name="model_control">Upravljanje</string>
     <string name="model_debug">Odpravljanje napak</string>
     <string name="model_new_connection">Nova povezava</string>
-    <string name="model_sync_clipboard">Sinhronizacija odložišča</string>
+    <string name="model_sync_clipboard">Sinhroniziraj odložišče</string>
     <string name="model_receive_clipboard">Prejmi odložišče</string>
     <string name="model_send_clipboard">Pošlji odložišče</string>
     <string name="model_zoom_mode">Način povečave</string>
@@ -209,6 +209,7 @@
     <string name="model_command_key">Tipka Command</string>
     <string name="model_ctrl_key">Tipka Ctrl</string>
     <string name="model_alt_key">Tipka Alt</string>
+    <string name="model_meta_key">Tipka Meta</string>
     <string name="model_windows_key">Tipka Windows</string>
     <string name="model_load_failed">Nalaganje ni uspelo</string>
     <string name="model_save_failed">Shranjevanje ni uspelo</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Tipkovnica</string>
     <string name="settings_quick_input">Hitri vnos</string>
     <string name="settings_control">Upravljanje</string>
+    <string name="settings_crash_report">Poročilo o zrušitvi</string>
+    <string name="settings_no_crash_reports">Ni poročil o zrušitvah</string>
+    <string name="settings_report_files">Datoteke</string>
+    <string name="settings_report_metadata">Metapodatki</string>
+    <string name="settings_go_crash_log">Dnevnik zrušitev Go</string>
+    <string name="settings_jvm_crash_log">Dnevnik zrušitev JVM</string>
+    <string name="settings_share">Deli</string>
+    <string name="settings_delete_all">Izbriši vse</string>
+    <string name="settings_confirm_delete_all">Želite izbrisati vse?</string>
     <string name="settings_about">Vizitka</string>
     <string name="settings_source_code">Izvorna koda</string>
     <string name="settings_open_link_failed">Povezave ni bilo mogoče odpreti</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">Ni tipkovnice</string>
     <string name="settings_connect_keyboard">Povežite tipkovnico, da nastavite bližnjice.</string>
     <string name="settings_shortcuts">Bližnjice</string>
+    <string name="settings_automatic_mapping">Samodejna preslikava</string>
     <string name="settings_add_mapping">Dodaj preslikavo</string>
     <string name="settings_edit_mapping">Uredi preslikavo</string>
     <string name="settings_delete_mapping">Izbriši preslikavo</string>

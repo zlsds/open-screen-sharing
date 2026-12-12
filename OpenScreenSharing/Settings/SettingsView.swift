@@ -87,16 +87,16 @@ struct SettingsView: View {
                         )
                     ) {
                         ForEach(StreamBandMode.allCases) { mode in
-                            Text(String(localized: mode.title)).tag(mode)
+                            Text(String(localized: mode.title, table: "LocalOptimizations")).tag(mode)
                         }
                     } label: {
-                        Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
+                        Label(String(localized: "Stream Mode", table: "LocalOptimizations"), systemImage: SessionCommand.streamMode.systemImage)
                     }
                     .pickerStyle(.menu)
                 } header: {
                     Text("Local Network")
                 } footer: {
-                    Text("Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session.")
+                    Text("Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session.", tableName: "LocalOptimizations")
                 }
 
                 #if os(iOS)
@@ -153,6 +153,7 @@ struct SettingsView: View {
                     }
                 }
 
+                CrashReportSection()
                 Section("About") {
                     Link(destination: Self.sourceCode) {
                         Label("Source Code", systemImage: "chevron.left.forwardslash.chevron.right")
@@ -206,7 +207,7 @@ struct SettingsView: View {
                 if !settings.biometricUnlock {
                     Text("Off")
                 } else if settings.biometricAutoUnlock {
-                    Text("Auto")
+                    Text("Auto", tableName: "LocalOptimizations")
                 } else {
                     Text("On")
                 }
@@ -414,15 +415,6 @@ private struct PictureSettingsView: View {
                     }
                 }
                 #if os(iOS)
-                if UIDevice.current.userInterfaceIdiom == .phone {
-                    Section {
-                        Toggle(isOn: Binding(get: { settings.followsDeviceOrientation }, set: { settings.followsDeviceOrientation = $0 })) {
-                            Label("Don’t Force Landscape", systemImage: "lock.rotation.open")
-                        }
-                    } footer: {
-                        Text("Lets the screen orientation follow the device instead of forcing landscape.")
-                    }
-                }
                 if SessionTabs.isOffered {
                     Section {
                         Toggle(isOn: Binding(get: { settings.usesTabBar }, set: { settings.usesTabBar = $0 })) {

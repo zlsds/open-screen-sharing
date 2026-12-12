@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+	"github.com/nekohasekai/open-screen-sharing/internal/dirtyregion"
 	"github.com/nekohasekai/open-screen-sharing/internal/outbox"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/filecopy"
 	"github.com/sagernet/sing/common"
@@ -95,7 +96,7 @@ type Client struct {
 	cancel  context.CancelCauseFunc
 
 	decoders     decoders
-	dirty        dirtyRegion
+	dirty        dirtyregion.Region
 	cursors      map[uint32]*Cursor
 	pendingRekey bool
 	rekeyKeys    recordKeys
@@ -708,7 +709,7 @@ func (c *Client) afterUpdate() error {
 
 func (c *Client) receiveRectangles(count int) (Update, error) {
 	var update Update
-	c.dirty.reset()
+	c.dirty.Reset()
 	for i := 0; i < count; i++ {
 		header := c.stream.scratch[:12]
 		err := c.stream.readFull(header)
@@ -735,21 +736,21 @@ func (c *Client) receiveRectangles(count int) (Update, error) {
 			// framebuffer mid-update; drop pre-resize dirty coordinates so they cannot be
 			// applied against the new dimensions.
 			update = Update{}
-			c.dirty.reset()
+			c.dirty.Reset()
 		}
 		if rectangle.Encoding.carriesPixels() && !rectangle.Empty() {
 			bounds := image.Rect(rectangle.X, rectangle.Y, rectangle.X+rectangle.Width, rectangle.Y+rectangle.Height).Intersect(c.framebuffer.Bounds())
 			if !bounds.Empty() {
 				clipped := Rectangle{X: bounds.Min.X, Y: bounds.Min.Y, Width: bounds.Dx(), Height: bounds.Dy(), Encoding: rectangle.Encoding}
 				update.Dirty = update.Dirty.Union(clipped)
-				c.dirty.add(bounds)
+				c.dirty.Add(bounds)
 				if clipped.Width*clipped.Height > update.Largest.Width*update.Largest.Height {
 					update.Largest = clipped
 				}
 			}
 		}
 	}
-	update.DirtyRects = c.dirty.finish()
+	update.DirtyRects = c.dirty.Finish()
 	return update, nil
 }
 

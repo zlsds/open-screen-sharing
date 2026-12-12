@@ -209,6 +209,7 @@
     <string name="model_command_key">Tecla Comando</string>
     <string name="model_ctrl_key">Tecla Ctrl</string>
     <string name="model_alt_key">Tecla Alt</string>
+    <string name="model_meta_key">Tecla Meta</string>
     <string name="model_windows_key">Tecla Windows</string>
     <string name="model_load_failed">Falha ao carregar</string>
     <string name="model_save_failed">Falha ao guardar</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Teclado</string>
     <string name="settings_quick_input">Introdução rápida</string>
     <string name="settings_control">Controlo</string>
+    <string name="settings_crash_report">Relatório de falhas</string>
+    <string name="settings_no_crash_reports">Sem relatórios de falhas</string>
+    <string name="settings_report_files">Ficheiros</string>
+    <string name="settings_report_metadata">Metadados</string>
+    <string name="settings_go_crash_log">Registo de falhas do Go</string>
+    <string name="settings_jvm_crash_log">Registo de falhas da JVM</string>
+    <string name="settings_share">Partilhar</string>
+    <string name="settings_delete_all">Apagar tudo</string>
+    <string name="settings_confirm_delete_all">Apagar tudo?</string>
     <string name="settings_about">Informações</string>
     <string name="settings_source_code">Código‑fonte</string>
     <string name="settings_open_link_failed">Não foi possível abrir a ligação</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">Nenhum teclado</string>
     <string name="settings_connect_keyboard">Ligue um teclado para configurar atalhos.</string>
     <string name="settings_shortcuts">Atalhos</string>
+    <string name="settings_automatic_mapping">Mapeamento automático</string>
     <string name="settings_add_mapping">Adicionar mapeamento</string>
     <string name="settings_edit_mapping">Editar mapeamento</string>
     <string name="settings_delete_mapping">Apagar mapeamento</string>

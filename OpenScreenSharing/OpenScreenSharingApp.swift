@@ -5,6 +5,7 @@ import SwiftUI
 @main
 enum OpenScreenSharingMain {
     static func main() {
+        CrashReporting.install()
         #if os(iOS)
         if #available(iOS 17, *) {
             MultiWindowApp.main()

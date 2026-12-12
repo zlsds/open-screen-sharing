@@ -325,7 +325,7 @@ struct ComputersView: View {
                 Menu {
                     ForEach(StreamBandMode.allCases) { mode in
                         Toggle(
-                            String(localized: mode.title),
+                            String(localized: mode.title, table: "LocalOptimizations"),
                             isOn: Binding(
                                 get: { computerStreamBandMode(computer) == mode },
                                 set: { _ in setStreamBandMode(mode, for: computer) }
@@ -333,7 +333,7 @@ struct ComputersView: View {
                         )
                     }
                 } label: {
-                    Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
+                    Label(String(localized: "Stream Mode", table: "LocalOptimizations"), systemImage: SessionCommand.streamMode.systemImage)
                 }
             }
         }

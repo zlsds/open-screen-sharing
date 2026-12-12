@@ -209,6 +209,7 @@
     <string name="model_command_key">Tecla Comando</string>
     <string name="model_ctrl_key">Tecla Ctrl</string>
     <string name="model_alt_key">Tecla Alt</string>
+    <string name="model_meta_key">Tecla Meta</string>
     <string name="model_windows_key">Tecla Windows</string>
     <string name="model_load_failed">Error al cargar</string>
     <string name="model_save_failed">Error al guardar</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Teclado</string>
     <string name="settings_quick_input">Entrada rápida</string>
     <string name="settings_control">Control</string>
+    <string name="settings_crash_report">Informe de fallos</string>
+    <string name="settings_no_crash_reports">No hay informes de fallos</string>
+    <string name="settings_report_files">Archivos</string>
+    <string name="settings_report_metadata">Metadatos</string>
+    <string name="settings_go_crash_log">Registro de fallos de Go</string>
+    <string name="settings_jvm_crash_log">Registro de fallos de la JVM</string>
+    <string name="settings_share">Compartir</string>
+    <string name="settings_delete_all">Eliminar todo</string>
+    <string name="settings_confirm_delete_all">¿Eliminar todo?</string>
     <string name="settings_about">Acerca de</string>
     <string name="settings_source_code">Código fuente</string>
     <string name="settings_open_link_failed">No se ha podido abrir el enlace</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">No hay teclado</string>
     <string name="settings_connect_keyboard">Conecta un teclado para configurar los atajos.</string>
     <string name="settings_shortcuts">Atajos</string>
+    <string name="settings_automatic_mapping">Asignación automática</string>
     <string name="settings_add_mapping">Añadir asignación</string>
     <string name="settings_edit_mapping">Editar asignación</string>
     <string name="settings_delete_mapping">Eliminar asignación</string>

@@ -24,41 +24,42 @@ type stubSessionHandler struct {
 	audioUnits     int
 }
 
-func (h *stubSessionHandler) OnStateChanged(int32, int32, string)    {}
-func (h *stubSessionHandler) OnServerInfo(*ServerInfo)               {}
-func (h *stubSessionHandler) OnServerCertificate(string)             {}
-func (h *stubSessionHandler) OnFramebufferResize(int32, int32)       {}
-func (h *stubSessionHandler) OnFramebufferUpdate(*FramebufferUpdate) {}
-func (h *stubSessionHandler) OnCursorImage(*CursorImage)             {}
-func (h *stubSessionHandler) OnCursorPosition(int32, int32)          {}
-func (h *stubSessionHandler) OnDisplays(*DisplayList)                {}
-func (h *stubSessionHandler) OnClipboard(*Clipboard)                 {}
-func (h *stubSessionHandler) OnClipboardProblem(int32, string)       {}
-func (h *stubSessionHandler) OnBell()                                {}
-func (h *stubSessionHandler) OnKeyboardSource(string, bool)          {}
-func (h *stubSessionHandler) OnStatus(int32)                         {}
-func (h *stubSessionHandler) OnPrompt(*Prompt)                       {}
-func (h *stubSessionHandler) OnVideoFormat(*VideoFormat) {
+func (h *stubSessionHandler) OnStateChanged(int32, int32, string)   {}
+func (h *stubSessionHandler) OnServerInfo(ServerInfo)               {}
+func (h *stubSessionHandler) OnServerCertificate(string)            {}
+func (h *stubSessionHandler) OnFramebufferResize(int32, int32)      {}
+func (h *stubSessionHandler) OnFramebufferUpdate(FramebufferUpdate) {}
+func (h *stubSessionHandler) OnCursorImage(*CursorImage)            {}
+func (h *stubSessionHandler) OnCursorPosition(int32, int32)         {}
+func (h *stubSessionHandler) OnDisplays(DisplayList)                {}
+func (h *stubSessionHandler) OnClipboard(Clipboard)                 {}
+func (h *stubSessionHandler) OnClipboardProblem(int32, string)      {}
+func (h *stubSessionHandler) OnBell()                               {}
+func (h *stubSessionHandler) OnKeyboardSource(string, bool)         {}
+func (h *stubSessionHandler) OnStatus(int32)                        {}
+func (h *stubSessionHandler) OnPrompt(Prompt)                       {}
+func (h *stubSessionHandler) OnVideoFormat(VideoFormat) {
 	h.mu.Lock()
 	h.videoFormats++
 	h.mu.Unlock()
 }
-func (h *stubSessionHandler) OnVideoAccessUnit([]byte, int64, int32, int32, int32, int32, int32, int64, int64, int64) {
+func (h *stubSessionHandler) OnVideoAccessUnit(VideoAccessUnit) {
 	h.mu.Lock()
 	h.videoUnits++
 	h.mu.Unlock()
 }
-func (h *stubSessionHandler) OnAudioFormat(*AudioFormat) {
+func (h *stubSessionHandler) OnAudioFormat(AudioFormat) {
 	h.mu.Lock()
 	h.audioFormats++
 	h.mu.Unlock()
 }
-func (h *stubSessionHandler) OnAudioAccessUnit([]byte, int64, int32) {
+func (h *stubSessionHandler) OnAudioPacket(AudioPacket) {
 	h.mu.Lock()
 	h.audioUnits++
 	h.mu.Unlock()
 }
-func (h *stubSessionHandler) OnMicrophone(*AudioFormat)                           {}
+func (h *stubSessionHandler) OnMicrophoneOpened(AudioFormat)                      {}
+func (h *stubSessionHandler) OnMicrophoneClosed()                                 {}
 func (h *stubSessionHandler) OnFileTransferProgress(int64, int64, int64)          {}
 func (h *stubSessionHandler) OnFileTransferFinished(int64, string, int32, string) {}
 func (h *stubSessionHandler) OnDropDestination(int64, string)                     {}

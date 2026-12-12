@@ -209,6 +209,7 @@
     <string name="model_command_key">Kekunci Command</string>
     <string name="model_ctrl_key">Kekunci Ctrl</string>
     <string name="model_alt_key">Kekunci Alt</string>
+    <string name="model_meta_key">Kekunci Meta</string>
     <string name="model_windows_key">Kekunci Windows</string>
     <string name="model_load_failed">Gagal Memuatkan</string>
     <string name="model_save_failed">Gagal Menyimpan</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Papan Kekunci</string>
     <string name="settings_quick_input">Input Pantas</string>
     <string name="settings_control">Kawalan</string>
+    <string name="settings_crash_report">Laporan Ranap</string>
+    <string name="settings_no_crash_reports">Tiada Laporan Ranap</string>
+    <string name="settings_report_files">Fail</string>
+    <string name="settings_report_metadata">Metadata</string>
+    <string name="settings_go_crash_log">Log Ranap Go</string>
+    <string name="settings_jvm_crash_log">Log Ranap JVM</string>
+    <string name="settings_share">Kongsi</string>
+    <string name="settings_delete_all">Padam Semua</string>
+    <string name="settings_confirm_delete_all">Padam Semua?</string>
     <string name="settings_about">Perihal</string>
     <string name="settings_source_code">Kod Sumber</string>
     <string name="settings_open_link_failed">Tidak Dapat Membuka Pautan</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">Tiada Papan Kekunci</string>
     <string name="settings_connect_keyboard">Sambungkan papan kekunci untuk menetapkan pintasan.</string>
     <string name="settings_shortcuts">Pintasan</string>
+    <string name="settings_automatic_mapping">Pemetaan Automatik</string>
     <string name="settings_add_mapping">Tambah Pemetaan</string>
     <string name="settings_edit_mapping">Edit Pemetaan</string>
     <string name="settings_delete_mapping">Padam Pemetaan</string>

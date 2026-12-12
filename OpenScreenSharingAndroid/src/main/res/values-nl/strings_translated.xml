@@ -90,7 +90,7 @@
     <string name="home_addresses_and_networks">Adressen en netwerken</string>
     <string name="home_addresses">Adressen</string>
     <string name="home_new_address">Nieuw adres</string>
-    <string name="home_edit_address">Bewerk adres</string>
+    <string name="home_edit_address">Wijzig adres</string>
     <string name="home_delete_address">Verwijder adres</string>
     <string name="home_suggested">Voorgesteld</string>
     <string name="home_looking_for_addresses">Zoeken naar adressen…</string>
@@ -209,6 +209,7 @@
     <string name="model_command_key">Command-toets</string>
     <string name="model_ctrl_key">Ctrl-toets</string>
     <string name="model_alt_key">Alt-toets</string>
+    <string name="model_meta_key">Meta-toets</string>
     <string name="model_windows_key">Windows-toets</string>
     <string name="model_load_failed">Laden mislukt</string>
     <string name="model_save_failed">Bewaren mislukt</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">Toetsenbord</string>
     <string name="settings_quick_input">Snelle invoer</string>
     <string name="settings_control">Control</string>
+    <string name="settings_crash_report">Crashrapport</string>
+    <string name="settings_no_crash_reports">Geen crashrapporten</string>
+    <string name="settings_report_files">Bestanden</string>
+    <string name="settings_report_metadata">Metadata</string>
+    <string name="settings_go_crash_log">Go-crashlog</string>
+    <string name="settings_jvm_crash_log">JVM-crashlog</string>
+    <string name="settings_share">Deel</string>
+    <string name="settings_delete_all">Verwijder alles</string>
+    <string name="settings_confirm_delete_all">Alles verwijderen?</string>
     <string name="settings_about">Info</string>
     <string name="settings_source_code">Broncode</string>
     <string name="settings_open_link_failed">Kon link niet openen</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">Geen toetsenbord</string>
     <string name="settings_connect_keyboard">Sluit een toetsenbord aan om toetscombinaties in te stellen.</string>
     <string name="settings_shortcuts">Toetscombinaties</string>
+    <string name="settings_automatic_mapping">Automatische toewijzing</string>
     <string name="settings_add_mapping">Voeg toewijzing toe</string>
     <string name="settings_edit_mapping">Wijzig toewijzing</string>
     <string name="settings_delete_mapping">Verwijder toewijzing</string>

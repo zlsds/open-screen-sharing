@@ -87,10 +87,10 @@ extension StreamBandMode {
 private func streamBandModeTitle(_ mode: StreamBandMode, controller: SessionController, short: Bool) -> String {
     if mode == .automatic, controller.phase == .connected, controller.streamBandMode == .automatic {
         return controller.effectiveStreamBands == 1
-            ? String(localized: "Auto (Single-Band)")
-            : String(localized: "Auto (4-Band)")
+            ? String(localized: "Auto (Single-Band)", table: "LocalOptimizations")
+            : String(localized: "Auto (4-Band)", table: "LocalOptimizations")
     }
-    return String(localized: short ? mode.shortTitle : mode.title)
+    return String(localized: short ? mode.shortTitle : mode.title, table: "LocalOptimizations")
 }
 
 struct StreamModePicker: View {
@@ -104,7 +104,7 @@ struct StreamModePicker: View {
                     Text(streamBandModeTitle(mode, controller: controller, short: inOwnMenu)).tag(mode)
                 }
             } label: {
-                Label("Stream Mode", systemImage: SessionCommand.streamMode.systemImage)
+                Label(String(localized: "Stream Mode", table: "LocalOptimizations"), systemImage: SessionCommand.streamMode.systemImage)
             }
         }
     }

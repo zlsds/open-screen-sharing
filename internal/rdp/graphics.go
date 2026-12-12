@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+	"github.com/nekohasekai/open-screen-sharing/internal/dirtyregion"
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp/codec/bulk"
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp/codec/interleaved"
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp/codec/nsc"
@@ -144,7 +145,7 @@ type graphics struct {
 	fragmenting  bool
 	inFrame      bool
 	dirty        image.Rectangle
-	dirtyRegion  dirtyRegion
+	dirtyRegion  dirtyregion.Region
 	received     time.Time
 	frameStart   time.Time
 }
@@ -215,7 +216,7 @@ func (g *graphics) resize(width, height int) error {
 	g.framebuffer = framebuffer
 	g.framebufferAccess.Unlock()
 	g.dirty = image.Rectangle{}
-	g.dirtyRegion.reset()
+	g.dirtyRegion.Reset()
 	g.inFrame = false
 	return nil
 }
@@ -259,22 +260,22 @@ func (g *graphics) endFrame() {
 	}
 	var dirtyRects []image.Rectangle
 	if !dirty.Empty() {
-		dirtyRects = g.dirtyRegion.finish()
+		dirtyRects = g.dirtyRegion.Finish()
 	}
 	g.dirty, g.inFrame = image.Rectangle{}, false
 	if !dirty.Empty() {
 		g.frames.Add(1)
 		g.events.FramebufferUpdated(Update{Rectangle: dirty, DirtyRects: dirtyRects, Hold: time.Since(start)})
 	}
-	g.dirtyRegion.reset()
+	g.dirtyRegion.Reset()
 }
 
 func (g *graphics) updated(rect image.Rectangle) {
 	if g.dirty.Empty() {
-		g.dirtyRegion.reset()
+		g.dirtyRegion.Reset()
 	}
 	g.dirty = g.dirty.Union(rect)
-	g.dirtyRegion.add(rect)
+	g.dirtyRegion.Add(rect)
 	if !g.inFrame {
 		g.endFrame()
 	}

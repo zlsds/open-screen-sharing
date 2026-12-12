@@ -252,12 +252,12 @@ struct ComputerEditor: View {
                         Toggle("Disable UDP", isOn: $disablesUDP)
                     }
                     if showsStreamMode {
-                        Picker("Stream Mode", selection: streamModeBinding) {
+                        Picker(String(localized: "Stream Mode", table: "LocalOptimizations"), selection: streamModeBinding) {
                             if uniformLocalStreamBandMode == nil {
                                 Text("Custom").tag(StreamBandMode?.none)
                             }
                             ForEach(StreamBandMode.allCases) { mode in
-                                Text(String(localized: mode.title)).tag(StreamBandMode?.some(mode))
+                                Text(String(localized: mode.title, table: "LocalOptimizations")).tag(StreamBandMode?.some(mode))
                             }
                         }
                         .pickerStyle(.menu)
@@ -267,7 +267,7 @@ struct ComputerEditor: View {
                     Text("Connection")
                 } footer: {
                     if showsStreamMode {
-                        Text("Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session.")
+                        Text("Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session.", tableName: "LocalOptimizations")
                     }
                 }
             }

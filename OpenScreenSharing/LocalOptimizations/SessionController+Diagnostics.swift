@@ -1,0 +1,129 @@
+import Atomics
+import Foundation
+
+extension SessionController {
+    func setDebugOverlayVisible(_ visible: Bool) {
+        guard local.isDebugOverlayVisible != visible else { return }
+        local.isDebugOverlayVisible = visible
+        updateDebugSampling()
+    }
+
+    func updateDebugSampling() {
+        let shouldRun = phase == .connected && !sceneInBackground && (local.isDebugOverlayVisible || AppSettings.shared.collectDiagnostics)
+        if shouldRun {
+            guard local.diagnosticsSamplingTask == nil else { return }
+            if !debugInfo.isRunning.load(ordering: .relaxed) {
+                debugInfo.start()
+            }
+            local.diagnosticsSamplingTask = Task { [weak self] in
+                while !Task.isCancelled, let self {
+                    await self.sampleDebugInfoAsync()
+                    try? await Task.sleep(seconds: 1)
+                }
+            }
+        } else {
+            stopDebugSampling()
+        }
+    }
+
+    func stopDebugSampling() {
+        local.diagnosticsSamplingTask?.cancel()
+        local.diagnosticsSamplingTask = nil
+        if debugInfo.isRunning.load(ordering: .relaxed) {
+            debugInfo.stop()
+        }
+    }
+
+    func sampleDebugInfo() {
+        Task { [weak self] in
+            await self?.sampleDebugInfoAsync()
+        }
+    }
+
+    private func sampleDebugInfoAsync() async {
+        let sampledSession = phase == .connected ? session : nil
+        let statistics: SessionStatistics?
+        if let sampledSession {
+            statistics = await Task.detached(priority: .utility) {
+                sampledSession.statistics()
+            }.value
+            guard !Task.isCancelled, phase == .connected,
+                let currentSession = session,
+                (currentSession as AnyObject) === (sampledSession as AnyObject)
+            else { return }
+        } else {
+            statistics = nil
+        }
+        if let rtt = statistics?.roundTripMilliseconds {
+            local.lastKnownRoundTripMilliseconds = rtt
+        }
+        applyDebugSample(statistics)
+    }
+
+    private func applyDebugSample(_ statistics: SessionStatistics?) {
+        let network = local.sessionNetworkConfiguration ?? networkConfiguration
+        let videoMode: String? = usesHighPerformance
+            ? (network.usesCoreDevice ? "coreDevice" : "remoteDesktop")
+            : nil
+        let audio = sink?.audioTelemetry
+        let context = DebugInfoMonitor.SampleContext(
+            videoCodec: isVideo ? info.videoCodec : nil,
+            pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
+            networkQuality: network.quality.rawValue,
+            videoMode: videoMode,
+            bands: isVideo ? network.bands : nil,
+            jitterHoldMs: isVideo ? pipeline.jitterHoldMilliseconds : nil,
+            drawableWaitMs: pipeline.drawableWaitMilliseconds,
+            droppedFrames: isVideo ? pipeline.droppedFrameCount : nil,
+            audioTargetMs: audio?.targetMilliseconds,
+            audioSlackMs: audio?.slackMilliseconds,
+            audioUnderruns: audio?.underrunCount,
+            audioSkips: audio?.skipCount,
+            audioConceals: audio?.concealCount,
+            audioLostPackets: audio?.lostPackets
+        )
+        debugInfo.sample(statistics, context: context)
+    }
+
+    func recordPhaseTransition(_ phase: SessionPhase) {
+        let name: String
+        var fields: [String: String] = [
+            "isVideo": isVideo ? "true" : "false",
+            "touchesNatively": touchesNatively ? "true" : "false",
+        ]
+        switch phase {
+        case .idle: name = "idle"
+        case .connecting: name = "connecting"
+        case .authenticating: name = "authenticating"
+        case .waitingForPermission: name = "waitingForPermission"
+        case .choosingSession: name = "choosingSession"
+        case .preparingCursors: name = "preparingCursors"
+        case .connected: name = "connected"
+        case .reconnecting(let attempt):
+            name = "reconnecting"
+            fields["attempt"] = "\(attempt)"
+        case .disconnected: name = "disconnected"
+        case .failed(let failure):
+            name = "failed"
+            fields["failureKind"] = "\(failure.kind)"
+        }
+        fields["phase"] = name
+        Diagnostics.record(category: "session", event: "phase", fields: fields)
+    }
+
+    static func clipboardDiagnosticFields(_ content: ClipboardContent) -> [String: String] {
+        var flavors: Set<String> = []
+        var bytes = 0
+        for item in content {
+            for (flavor, data) in item {
+                flavors.insert(flavor)
+                bytes += data.count
+            }
+        }
+        return [
+            "items": "\(content.count)",
+            "flavors": flavors.sorted().joined(separator: ","),
+            "bytes": "\(bytes)",
+        ]
+    }
+}

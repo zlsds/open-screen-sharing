@@ -467,7 +467,7 @@ private struct AddressEditorView: View {
                     .pickerStyle(.menu)
                     if endpoint.networkConfiguration.quality == .localNetwork {
                         Picker(
-                            "Stream Mode",
+                            String(localized: "Stream Mode", table: "LocalOptimizations"),
                             selection: Binding(
                                 get: { endpoint.networkConfiguration.resolvedStreamBandMode },
                                 set: {
@@ -477,7 +477,7 @@ private struct AddressEditorView: View {
                             )
                         ) {
                             ForEach(StreamBandMode.allCases) { mode in
-                                Text(String(localized: mode.title)).tag(mode)
+                                Text(String(localized: mode.title, table: "LocalOptimizations")).tag(mode)
                             }
                         }
                         .pickerStyle(.menu)
@@ -520,7 +520,7 @@ private struct AddressEditorView: View {
                     Text("Enter a valid server address.")
                         .foregroundStyle(.red)
                 } else if usesHighPerformance, endpoint.networkConfiguration.quality == .localNetwork {
-                    Text("Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels.")
+                    Text("Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels.", tableName: "LocalOptimizations")
                 }
             }
             if !isNew, let onDelete {
@@ -602,7 +602,7 @@ extension ComputerEndpoint {
         case .localNetwork:
             let local = String(localized: "Local Network")
             let base = kind == .tailscale ? "Tailscale · \(local)" : local
-            let mode = String(localized: networkConfiguration.resolvedStreamBandMode.shortTitle)
+            let mode = String(localized: networkConfiguration.resolvedStreamBandMode.shortTitle, table: "LocalOptimizations")
             return "\(base) · \(mode)"
         case .internet:
             if networkConfiguration.internetHighDefinition {

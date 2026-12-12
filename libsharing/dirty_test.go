@@ -47,26 +47,26 @@ func TestPackDirtyRects(t *testing.T) {
 type noopSessionHandler struct {
 	SessionHandler
 	dirtyLen   int
-	updates    []*FramebufferUpdate
+	updates    []FramebufferUpdate
 	audioUnits int
 	audioBytes int
 }
 
-func (h *noopSessionHandler) OnFramebufferUpdate(u *FramebufferUpdate) {
+func (h *noopSessionHandler) OnFramebufferUpdate(u FramebufferUpdate) {
 	h.dirtyLen = len(u.DirtyRects)
 	h.updates = append(h.updates, u)
 }
 
-func (h *noopSessionHandler) OnAudioFormat(*AudioFormat) {}
+func (h *noopSessionHandler) OnAudioFormat(AudioFormat) {}
 
-func (h *noopSessionHandler) OnAudioAccessUnit(data []byte, _ int64, _ int32) {
+func (h *noopSessionHandler) OnAudioPacket(packet AudioPacket) {
 	h.audioUnits++
-	h.audioBytes += len(data)
+	h.audioBytes += len(packet.Data)
 }
 
 func TestSessionEventsDirtySnapshotAndAudioZeroAlloc(t *testing.T) {
 	h := &noopSessionHandler{}
-	sess := &Session{handler: sessionHandler{h}}
+	sess := &Session{handler: h}
 	rects1 := []image.Rectangle{
 		image.Rect(16, 2100, 32, 2132),
 		image.Rect(3700, 0, 3820, 24),
@@ -78,7 +78,7 @@ func TestSessionEventsDirtySnapshotAndAudioZeroAlloc(t *testing.T) {
 	want1 := packDirtyRects(nil, rects1)
 	want2 := packDirtyRects(nil, rects2)
 
-	// RFB sessionEvents must deliver independent *FramebufferUpdate snapshots
+	// RFB sessionEvents must deliver independent FramebufferUpdate snapshots
 	// whose DirtyRects slices do not alias across consecutive callbacks.
 	rfbEv := &sessionEvents{session: sess}
 	rfbEv.FramebufferUpdated(rfb.Update{
@@ -93,9 +93,6 @@ func TestSessionEventsDirtySnapshotAndAudioZeroAlloc(t *testing.T) {
 		t.Fatalf("rfb updates len = %d, want 2", len(h.updates))
 	}
 	u1, u2 := h.updates[0], h.updates[1]
-	if u1 == u2 {
-		t.Fatal("rfb FramebufferUpdated reused the same *FramebufferUpdate across callbacks")
-	}
 	if u1.X != 16 || u1.Width != 3804 || u2.X != 100 || u2.Width != 480 {
 		t.Fatalf("rfb snapshots mutated: u1=%+v u2=%+v", u1, u2)
 	}
@@ -121,9 +118,6 @@ func TestSessionEventsDirtySnapshotAndAudioZeroAlloc(t *testing.T) {
 		t.Fatalf("rdp updates len = %d, want 2", len(h.updates))
 	}
 	r1, r2 := h.updates[0], h.updates[1]
-	if r1 == r2 {
-		t.Fatal("rdp FramebufferUpdated reused the same *FramebufferUpdate across callbacks")
-	}
 	if r1.X != 16 || r1.Width != 3804 || r2.X != 100 || r2.Width != 480 {
 		t.Fatalf("rdp snapshots mutated: r1=%+v r2=%+v", r1, r2)
 	}
@@ -159,7 +153,7 @@ func TestSessionEventsDirtySnapshotAndAudioZeroAlloc(t *testing.T) {
 
 func BenchmarkSessionEventsDirtySnapshot(b *testing.B) {
 	h := &noopSessionHandler{}
-	sess := &Session{handler: sessionHandler{h}}
+	sess := &Session{handler: h}
 	rfbEv := &sessionEvents{session: sess}
 	update := rfb.Update{
 		Dirty: rfb.Rectangle{X: 16, Y: 0, Width: 3804, Height: 2132},
@@ -178,7 +172,7 @@ func BenchmarkSessionEventsDirtySnapshot(b *testing.B) {
 
 func BenchmarkRDPSessionEventsAudioZeroAlloc(b *testing.B) {
 	h := &noopSessionHandler{}
-	sess := &Session{handler: sessionHandler{h}}
+	sess := &Session{handler: h}
 	rdpEv := &rdpSessionEvents{session: sess}
 	rdpEv.AudioFormatChanged(rdp.AudioFormat{SampleRate: 48000, Channels: 2, BitsPerSample: 16})
 	pcm := make([]byte, 1920)

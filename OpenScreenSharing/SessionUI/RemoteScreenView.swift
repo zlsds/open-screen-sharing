@@ -4,17 +4,15 @@ import UIKit
 
 struct RemoteScreenView: UIViewRepresentable {
     let controller: SessionController
+    let hasInputArea: Bool
     let matchesWindow: Bool
-    let followsDeviceOrientation: Bool
-    let preferredOrientation: UIInterfaceOrientationMask?
     let fillsScreen: Bool
     let mode: SessionMode
 
     init(controller: SessionController) {
         self.controller = controller
+        hasInputArea = controller.hasInputArea
         matchesWindow = controller.wantsVirtualDisplay
-        followsDeviceOrientation = AppSettings.shared.followsDeviceOrientation
-        preferredOrientation = controller.preferredOrientation
         fillsScreen = AppSettings.shared.pictureFillsScreen
         mode = controller.mode
     }
@@ -24,9 +22,8 @@ struct RemoteScreenView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: RemoteScreenUIView, context: Context) {
+        view.hasInputArea = hasInputArea
         view.windowTracker.setMatchesWindow(matchesWindow)
-        view.windowTracker.setFollowsDeviceOrientation(followsDeviceOrientation)
-        view.windowTracker.setPreferredOrientation(preferredOrientation)
         view.windowTracker.setFillsScreen(fillsScreen)
         view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
     }
@@ -39,19 +36,28 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     private unowned let controller: SessionController
     private var presenter: ScreenPresenter!
-    private let keyInput = KeyInputProxy()
+    let keyInput = KeyInputProxy()
     let pressIndicator = PressIndicatorView()
     private let loupe = PointerLoupeView()
     private let systemInput = KeyInputProxy(systemInput: true)
     private var systemInputReturnsToKeyboard = false
     private var dictationPress: UIPress?
-    private var input: ScreenInput!
+    private(set) var input: ScreenInput!
     private(set) var windowTracker: ScreenWindowTracker!
 
     private(set) var zoom: CGFloat = 1
     private var viewportCenter: CGPoint?
     private var keyboardLift: CGFloat = 0
     private var keyboardTop: CGFloat?
+    var lastNativeTap: CGPoint?
+    fileprivate(set) var hasInputArea = false {
+        didSet {
+            if oldValue != hasInputArea, keyInput.isFirstResponder {
+                keyInput.reloadInputViews()
+            }
+        }
+    }
+
     private var keyboardVisible = false
     private var keyboardVisibilityGeneration: UInt64 = 0
 
@@ -255,6 +261,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func imageSizeDidChange() {
+        lastNativeTap = nil
         if controller.scaleMode == .actualSize {
             applyScale(.actualSize)
         } else if controller.scaleMode == .fit {
@@ -277,10 +284,17 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var coveredKeyboardTop: CGFloat? {
-        guard keyInput.isFirstResponder else { return nil }
-        let top = keyboardLayoutGuide.layoutFrame.minY
+        guard keyInput.isFirstResponder, !hasInputArea else { return nil }
+        var top = keyboardLayoutGuide.layoutFrame.minY
+        if KeyboardAccessoryBar.showsInSession {
+            top = min(top, safeAreaLayoutGuide.layoutFrame.maxY) - KeyboardAccessoryBar.height
+        }
         let area = fitArea
         return top > area.minY && top < area.maxY ? top : nil
+    }
+
+    var textInputPosition: CGPoint {
+        lastNativeTap ?? controller.pointerPosition
     }
 
     private func liftAboveKeyboard() {
@@ -289,16 +303,15 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
             return
         }
         let margin: CGFloat = 48
-        let unlifted = imageRect.offsetBy(dx: 0, dy: keyboardLift)
-        let pointerY = unlifted.minY + controller.pointerPosition.y * displayScale
-        let highest = max(0, unlifted.maxY - keyboardTop)
-        var lift = keyboardLift
-        if pointerY - lift > keyboardTop - margin {
-            lift = pointerY - (keyboardTop - margin)
-        } else if pointerY - lift < fitArea.minY + margin {
-            lift = pointerY - (fitArea.minY + margin)
+        let rect = imageRect
+        let inputY = rect.minY + textInputPosition.y * displayScale
+        let highest = max(0, rect.maxY + keyboardLift - keyboardTop)
+        if inputY > keyboardTop - margin {
+            keyboardLift += inputY - (keyboardTop - margin)
+        } else if inputY < fitArea.minY + margin {
+            keyboardLift += inputY - (fitArea.minY + margin)
         }
-        keyboardLift = min(max(lift, 0), highest)
+        keyboardLift = min(max(keyboardLift, 0), highest)
     }
 
     private var fitScale: CGFloat {
@@ -533,7 +546,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private func beginSystemInput() -> Bool {
         guard window != nil, !systemInput.isFirstResponder else { return false }
         systemInputReturnsToKeyboard = keyInput.isFirstResponder
-        systemInput.frame = CGRect(origin: viewPoint(for: controller.pointerPosition), size: CGSize(width: 1, height: 1))
+        systemInput.frame = CGRect(origin: viewPoint(for: textInputPosition), size: CGSize(width: 1, height: 1))
         return systemInput.beginSystemInput()
     }
 
@@ -618,10 +631,9 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)) {
-            return controller.isControlling && UIPasteboard.general.numberOfItems > 0
-        }
-        return false
+        guard action == #selector(paste(_:)) else { return false }
+        let pasteboard = UIPasteboard.general
+        return (controller.canPasteText && pasteboard.hasStrings) || (controller.canPasteImages && pasteboard.hasImages)
     }
 
     override func paste(_ sender: Any?) {

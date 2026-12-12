@@ -1,0 +1,312 @@
+import Foundation
+
+extension SessionController {
+    static let reconnectLimit = 6
+
+    var isProxyTunnel: Bool { local.isProxyTunnel }
+    var streamBandMode: StreamBandMode { local.streamBandMode }
+    var activeVideoBands: Int? { local.activeVideoBands }
+    var activeEndpointID: UUID? { local.activeEndpointID }
+
+    static func normalizedAddressKey(_ address: ComputerAddress) -> String {
+        var host = address.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        return "\(formattedHost):\(address.port)"
+    }
+
+    func partitionEndpointsForSilentFallback(_ endpoints: [ComputerEndpoint]) -> (primary: [ComputerEndpoint], fallback: [ComputerEndpoint]) {
+        guard !local.silentEndpoints.isEmpty, endpoints.count > 1 else {
+            return (endpoints, [])
+        }
+        let healthy = endpoints.filter { !local.silentEndpoints.contains(Self.normalizedAddressKey($0.address)) }
+        let silent = endpoints.filter { local.silentEndpoints.contains(Self.normalizedAddressKey($0.address)) }
+        if !healthy.isEmpty && !silent.isEmpty {
+            return (healthy, silent)
+        }
+        return (endpoints, [])
+    }
+
+    func offerNetworkConfiguration(for effectiveNetwork: NetworkConfiguration) -> NetworkConfiguration {
+        if networkConfiguration.usesAutoProxyTunnelSingleBand(for: activeAddress),
+            effectiveNetwork.quality == .localNetwork
+        {
+            return networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: false)
+        }
+        return effectiveNetwork
+    }
+
+    func configureSessionNetwork(endpoint: ComputerEndpoint, viaProxyTunnel: Bool) -> NetworkConfiguration {
+        let nextAddressKey = Self.normalizedAddressKey(endpoint.address)
+        if local.steppedDownToCoreDevice, let silentKey = local.lastSilentEndpointKey, nextAddressKey != silentKey {
+            local.steppedDownToCoreDevice = false
+            local.lastSilentEndpointKey = nil
+        }
+        local.activeEndpointID = endpoint.id
+        activeAddress = endpoint.address
+        local.isProxyTunnel = viaProxyTunnel
+        networkConfiguration = endpoint.networkConfiguration
+        local.streamBandMode = endpoint.networkConfiguration.resolvedStreamBandMode
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: viaProxyTunnel)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+            Diagnostics.record(category: "session", event: "mode5_stepdown_active")
+        }
+        local.sessionNetworkConfiguration = effectiveNetwork
+        local.activeVideoBands = nil
+        return effectiveNetwork
+    }
+
+    var effectiveStreamBands: Int {
+        local.activeVideoBands ?? (local.sessionNetworkConfiguration ?? networkConfiguration).bands
+    }
+
+    var offersStreamBandMode: Bool {
+        usesHighPerformance && networkConfiguration.quality == .localNetwork
+            && !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+    }
+
+    var canSwitchStreamBandMode: Bool {
+        offersStreamBandMode && capabilities.contains(.highPerformance)
+    }
+
+    func setStreamBandMode(_ mode: StreamBandMode) {
+        guard networkConfiguration.quality == .localNetwork,
+            !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        else { return }
+        local.streamBandMode = mode
+        networkConfiguration.streamBandMode = mode
+        if let computerID {
+            save { try $0.setStreamBandMode(mode, for: computerID, endpointID: local.activeEndpointID) }
+        } else if let activeEndpointID = local.activeEndpointID {
+            StreamBandPreferences.setMode(mode, for: activeEndpointID)
+        }
+        let previous = local.sessionNetworkConfiguration
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: local.isProxyTunnel)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+        let currentBands = local.activeVideoBands ?? previous?.bands
+        let needsRestart =
+            currentBands != effectiveNetwork.bands
+            || previous?.chroma != effectiveNetwork.chroma
+            || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
+        local.sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            setHDREnabledState(newHDR)
+            session?.setHDR(newHDR)
+        }
+        if needsRestart && phase == .connected {
+            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "stream_band_mode_changed",
+                fields: [
+                    "mode": mode.rawValue,
+                    "bands": "\(effectiveNetwork.bands)",
+                    "proxyTunnel": local.isProxyTunnel ? "true" : "false",
+                ])
+        }
+    }
+
+    func handle(videoFormat: VideoFormat) {
+        local.activeVideoBands = videoFormat.bands
+        guard var effective = local.sessionNetworkConfiguration, effective.quality == .localNetwork else { return }
+        let runningSingleBand = videoFormat.bands <= 1
+        if effective.lowLatencyGamingMode != runningSingleBand {
+            effective.lowLatencyGamingMode = runningSingleBand
+            local.sessionNetworkConfiguration = effective
+            pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
+            var syncedOffer = effective
+            syncedOffer.streamBandMode = runningSingleBand ? .singleBand : .multiBand
+            session?.updateNetworkConfiguration(syncedOffer, restart: false)
+        }
+        let expectedHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if expectedHDR != hdrEnabled {
+            setHDREnabledState(expectedHDR)
+            session?.setHDR(expectedHDR)
+        }
+    }
+
+    func handle(info: SessionInfo) {
+        self.info = info
+        guard info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel else { return }
+        local.isProxyTunnel = info.viaProxyTunnel
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: local.isProxyTunnel)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        local.sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            setHDREnabledState(newHDR)
+            session?.setHDR(newHDR)
+        }
+    }
+
+    func handleVideoFailure(_ failure: MediaFailure) {
+        local.videoStabilityTask?.cancel()
+        local.videoStabilityTask = nil
+        if usesHighPerformance, failure.kind == .silent || failure.kind == .network, sceneInBackground {
+            restartsHighPerformanceOnReturn = true
+            return
+        }
+        guard usesHighPerformance else { return }
+        if hasConnected, !sceneInBackground, !isClosing,
+            failure.kind == .silent || failure.kind == .network,
+            reconnectAttempts < Self.reconnectLimit,
+            let credentials
+        {
+            var steppedDown = false
+            if failure.kind == .silent {
+                let addressKey = Self.normalizedAddressKey(activeAddress)
+                local.silentEndpoints.insert(addressKey)
+                local.lastSilentEndpointKey = addressKey
+                if local.sessionNetworkConfiguration?.quality == .internet,
+                    local.sessionNetworkConfiguration?.internetHighDefinition == true,
+                    !local.steppedDownToCoreDevice
+                {
+                    local.steppedDownToCoreDevice = true
+                    steppedDown = true
+                }
+            }
+            Diagnostics.record(category: "session", event: "media_roam_reconnect", fields: [
+                "failureKind": "\(failure.kind)",
+                "attempt": "\(reconnectAttempts + 1)",
+                "steppedDownToCoreDevice": steppedDown ? "true" : "false",
+                "networkQuality": local.sessionNetworkConfiguration?.quality.rawValue ?? "unknown",
+            ])
+            scheduleReconnect(with: credentials)
+            return
+        }
+        failHighPerformance(failure)
+    }
+
+    func scheduleVideoStabilityResetIfNeeded() {
+        guard isVideo, picture == .current, reconnectAttempts > 0 || !local.silentEndpoints.isEmpty, local.videoStabilityTask == nil else { return }
+        let targetSession = session
+        local.videoStabilityTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 6)
+            guard !Task.isCancelled, let self else { return }
+            self.local.videoStabilityTask = nil
+            guard self.phase == .connected,
+                self.isVideo,
+                self.picture == .current,
+                !self.sceneInBackground,
+                let current = self.session,
+                let targetSession,
+                (current as AnyObject) === (targetSession as AnyObject)
+            else { return }
+            self.reconnectAttempts = 0
+            self.local.silentEndpoints.removeAll()
+            self.local.lastSilentEndpointKey = nil
+        }
+    }
+
+    #if os(macOS)
+    func handleSystemDidWake() {
+        localScreensAsleep = false
+        updateRemoteWakefulness()
+        guard !isClosing else { return }
+        if phase == .connected {
+            Diagnostics.record(category: "session", event: "system_did_wake", fields: [
+                "isVideo": isVideo ? "true" : "false",
+            ])
+            if isVideo {
+                session?.requestKeyframe()
+            } else {
+                session?.requestRefresh()
+            }
+            sendChangedClipboard()
+        } else if hasConnected, credentials != nil, case .reconnecting = phase {
+            reconnectNow()
+        }
+    }
+    #endif
+
+    func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot, previous: NetworkPathSnapshot?) {
+        guard !isClosing else { return }
+        if !snapshot.isSatisfied {
+            if case .reconnecting = phase, local.reconnectBackoffActive || local.waitingForNetworkPath {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                local.reconnectBackoffActive = false
+                local.waitingForNetworkPath = true
+            }
+            return
+        }
+        guard local.waitingForNetworkPath || (local.reconnectBackoffActive && previous != nil) else { return }
+        guard !sceneInBackground, hasConnected, credentials != nil else { return }
+        resumeReconnectFromNetworkPath()
+    }
+
+    private func resumeReconnectFromNetworkPath() {
+        guard let credentials else { return }
+        reconnectsOnReturn = false
+        local.waitingForNetworkPath = false
+        local.reconnectBackoffActive = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        let attempt = max(reconnectAttempts, 1)
+        releaseAllKeys()
+        teardown()
+        setPhaseState(.reconnecting(attempt: attempt))
+        connect(with: credentials)
+    }
+
+    func reconnectNow() {
+        guard let credentials else { return }
+        reconnectsOnReturn = false
+        local.waitingForNetworkPath = false
+        local.reconnectBackoffActive = false
+        releaseAllKeys()
+        teardown()
+        reconnectAttempts = 0
+        local.steppedDownToCoreDevice = false
+        local.silentEndpoints.removeAll()
+        local.lastSilentEndpointKey = nil
+        setPhaseState(.reconnecting(attempt: 1))
+        connect(with: credentials)
+    }
+
+    func scheduleReconnect(with credentials: SessionCredentials) {
+        if !NetworkPathMonitor.shared.isSatisfied {
+            releaseAllKeys()
+            teardown()
+            local.reconnectBackoffActive = false
+            local.waitingForNetworkPath = true
+            setPhaseState(.reconnecting(attempt: max(reconnectAttempts, 1)))
+            return
+        }
+        local.waitingForNetworkPath = false
+        reconnectAttempts += 1
+        let attempt = reconnectAttempts
+        releaseAllKeys()
+        teardown()
+        setPhaseState(.reconnecting(attempt: attempt))
+        reconnectTask?.cancel()
+        local.reconnectBackoffActive = true
+        let baseDelay = TimeInterval(min(1 << (attempt - 1), 8))
+        let needsVNCCooldown = route.remoteProtocol != .rdp || usesHighPerformance
+        let delay = needsVNCCooldown ? max(1.5, baseDelay) : baseDelay
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(seconds: delay)
+            guard let self, !Task.isCancelled, case .reconnecting = self.phase else { return }
+            self.local.reconnectBackoffActive = false
+            if !NetworkPathMonitor.shared.isSatisfied {
+                self.local.waitingForNetworkPath = true
+                return
+            }
+            self.connect(with: credentials)
+            self.setPhaseState(.reconnecting(attempt: attempt))
+        }
+    }
+}

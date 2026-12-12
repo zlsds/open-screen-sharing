@@ -209,6 +209,7 @@
     <string name="model_command_key">ਕਮਾਂਡ ਕੀ</string>
     <string name="model_ctrl_key">Ctrl ਕੀ</string>
     <string name="model_alt_key">Alt ਕੀ</string>
+    <string name="model_meta_key">Meta ਕੀ</string>
     <string name="model_windows_key">Windows ਕੀ</string>
     <string name="model_load_failed">ਲੋਡ ਕਰਨਾ ਅਸਫਲ ਰਿਹਾ</string>
     <string name="model_save_failed">ਰੱਖਿਅਤ ਕਰਨਾ ਅਸਫਲ ਰਿਹਾ</string>
@@ -252,6 +253,15 @@
     <string name="settings_keyboard">ਕੀਬੋਰਡ</string>
     <string name="settings_quick_input">ਤੇਜ਼ ਇਨਪੁੱਟ</string>
     <string name="settings_control">ਕੰਟਰੋਲ</string>
+    <string name="settings_crash_report">ਕ੍ਰੈਸ਼ ਰਿਪੋਰਟ</string>
+    <string name="settings_no_crash_reports">ਕੋਈ ਕ੍ਰੈਸ਼ ਰਿਪੋਰਟ ਨਹੀਂ</string>
+    <string name="settings_report_files">ਫ਼ਾਈਲਾਂ</string>
+    <string name="settings_report_metadata">ਮੈਟਾਡਾਟਾ</string>
+    <string name="settings_go_crash_log">Go ਕ੍ਰੈਸ਼ ਲੌਗ</string>
+    <string name="settings_jvm_crash_log">JVM ਕ੍ਰੈਸ਼ ਲੌਗ</string>
+    <string name="settings_share">ਸਾਂਝਾ ਕਰੋ</string>
+    <string name="settings_delete_all">ਸਭ ਮਿਟਾਓ</string>
+    <string name="settings_confirm_delete_all">ਕੀ ਸਭ ਮਿਟਾਉਣਾ ਹੈ?</string>
     <string name="settings_about">ਇਸ ਬਾਰੇ</string>
     <string name="settings_source_code">ਸਰੋਤ ਕੋਡ</string>
     <string name="settings_open_link_failed">ਲਿੰਕ ਖੋਲ੍ਹਿਆ ਨਹੀਂ ਜਾ ਸਕਿਆ</string>
@@ -284,6 +294,7 @@
     <string name="settings_no_keyboard">ਕੋਈ ਕੀਬੋਰਡ ਨਹੀਂ</string>
     <string name="settings_connect_keyboard">ਸ਼ਾਰਟਕੱਟ ਸੈੱਟ ਕਰਨ ਲਈ ਕੀਬੋਰਡ ਕਨੈਕਟ ਕਰੋ।</string>
     <string name="settings_shortcuts">ਸ਼ਾਰਟਕੱਟ</string>
+    <string name="settings_automatic_mapping">ਸਵੈਚਲਿਤ ਮੈਪਿੰਗ</string>
     <string name="settings_add_mapping">ਮੈਪਿੰਗ ਜੋੜੋ</string>
     <string name="settings_edit_mapping">ਮੈਪਿੰਗ ਸੰਪਾਦਿਤ ਕਰੋ</string>
     <string name="settings_delete_mapping">ਮੈਪਿੰਗ ਮਿਟਾਓ</string>

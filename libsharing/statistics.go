@@ -18,14 +18,16 @@ type Statistics struct {
 	Packets         int64
 	PacketsExpected int64
 
-	VideoLosses             int64
+	VideoLosses int64
+
+	// Local fork extensions
 	KeyframeRequests        int64
 	VideoLatePackets        int64
 	OneWayDelayMilliseconds float64
 }
 
-func (s *Session) Statistics() *Statistics {
-	statistics := &Statistics{}
+func (s *Session) Statistics() Statistics {
+	var statistics Statistics
 	if encoding := s.pictureEncoding.Load(); encoding != 0 {
 		statistics.Encoding = encodingName(rfb.Encoding(encoding - 1))
 	}
@@ -33,7 +35,7 @@ func (s *Session) Statistics() *Statistics {
 	if err != nil {
 		return statistics
 	}
-	connected.statistics(statistics)
+	connected.statistics(&statistics)
 	return statistics
 }
 

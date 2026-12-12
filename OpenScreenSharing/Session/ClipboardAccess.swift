@@ -265,7 +265,10 @@ final class ClipboardAccess {
     func captureDirectSnapshot() -> DirectSnapshot {
         let pasteboard = UIPasteboard.general
         guard pasteboard.numberOfItems > 0 else { return DirectSnapshot(items: []) }
-        let rawItems = pasteboard.items
+        return Self.captureItems(pasteboard.items)
+    }
+
+    private nonisolated static func captureItems(_ rawItems: [[String: Any]]) -> DirectSnapshot {
         let items: [[String: RawClipboardValue]] = rawItems.map { item in
             let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
             var captured: [String: RawClipboardValue] = [:]
@@ -290,6 +293,7 @@ final class ClipboardAccess {
         snapshot.items.compactMap { item in
             let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
             var flavors: [String: Data] = [:]
+            var image: UIImage?
             for (type, value) in item {
                 guard !type.hasPrefix("dyn.") else { continue }
                 if type == UTType.tiff.identifier, hasCompressedImage { continue }
@@ -297,20 +301,16 @@ final class ClipboardAccess {
                 case .data(let data): flavors[type] = data
                 case .text(let text): flavors[type] = Data(text.utf8)
                 case .url(let url): flavors[type] = Data(url.absoluteString.utf8)
-                case .image(let image):
-                    if type == UTType.jpeg.identifier {
-                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
-                            flavors[UTType.jpeg.identifier] = jpeg
-                        }
-                    } else if flavors[UTType.png.identifier] == nil, let png = image.pngData() {
-                        if png.count <= maxFlavorBytes {
-                            flavors[UTType.png.identifier] = png
-                        } else if flavors[UTType.jpeg.identifier] == nil,
-                            let jpeg = image.jpegData(compressionQuality: 0.85), jpeg.count <= maxFlavorBytes
-                        {
-                            flavors[UTType.jpeg.identifier] = jpeg
-                        }
-                    }
+                case .image(let value): image = value
+                }
+            }
+            if flavors[UTType.png.identifier] == nil, let image, let png = image.pngData() {
+                if png.count <= maxFlavorBytes {
+                    flavors[UTType.png.identifier] = png
+                } else if flavors[UTType.jpeg.identifier] == nil,
+                    let jpeg = image.jpegData(compressionQuality: 0.85), jpeg.count <= maxFlavorBytes
+                {
+                    flavors[UTType.jpeg.identifier] = jpeg
                 }
             }
             if flavors[UTType.utf8PlainText.identifier] == nil {
@@ -486,42 +486,7 @@ final class ClipboardAccess {
     nonisolated static func readClipboard() -> (content: ClipboardContent, readable: Bool) {
         #if os(iOS)
         let items = UIPasteboard.general.items
-        let content: ClipboardContent = items.compactMap { item in
-            let hasCompressedImage = item[UTType.png.identifier] != nil || item[UTType.jpeg.identifier] != nil
-            var flavors: [String: Data] = [:]
-            for (type, value) in item {
-                guard !type.hasPrefix("dyn.") else { continue }
-                if type == UTType.tiff.identifier, hasCompressedImage { continue }
-                switch value {
-                case let data as Data: flavors[type] = data
-                case let text as String: flavors[type] = Data(text.utf8)
-                case let url as URL: flavors[type] = Data(url.absoluteString.utf8)
-                case let image as UIImage:
-                    if type == UTType.jpeg.identifier {
-                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
-                            flavors[UTType.jpeg.identifier] = jpeg
-                        }
-                    } else if flavors[UTType.png.identifier] == nil, let png = image.pngData() {
-                        if png.count <= maxFlavorBytes {
-                            flavors[UTType.png.identifier] = png
-                        } else if flavors[UTType.jpeg.identifier] == nil,
-                            let jpeg = image.jpegData(compressionQuality: 0.85), jpeg.count <= maxFlavorBytes
-                        {
-                            flavors[UTType.jpeg.identifier] = jpeg
-                        }
-                    }
-                default: break
-                }
-            }
-            if flavors[UTType.utf8PlainText.identifier] == nil {
-                if let text = item[UTType.plainText.identifier] as? String ?? item[UTType.text.identifier] as? String {
-                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
-                } else if let text = extractPlainText(from: flavors) {
-                    flavors[UTType.utf8PlainText.identifier] = Data(text.utf8)
-                }
-            }
-            return boundedFlavors(flavors)
-        }
+        let content = encodeSnapshot(captureItems(items))
         return (content, items.contains { !$0.isEmpty })
         #else
         let items = NSPasteboard.general.pasteboardItems ?? []

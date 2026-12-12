@@ -1,7 +1,6 @@
 package libsharing
 
 import (
-	"bytes"
 	"encoding/binary"
 	"image"
 
@@ -207,10 +206,11 @@ type ServerInfo struct {
 	SupportsShowDesktop    bool
 	SupportsLaunchpad      bool
 
+	// Local fork extensions
 	ViaProxyTunnel bool
 }
 
-func newServerInfo(info rfb.ServerInfo, platform int32) *ServerInfo {
+func newServerInfo(info rfb.ServerInfo, platform int32) ServerInfo {
 	apple := info.Dialect == rfb.DialectApple
 	dialect := DialectStandard
 	if apple {
@@ -218,7 +218,7 @@ func newServerInfo(info rfb.ServerInfo, platform int32) *ServerInfo {
 	} else if platform == PlatformUnknown {
 		platform = PlatformPC
 	}
-	return &ServerInfo{
+	return ServerInfo{
 		Width:                    int32(info.Width),
 		Height:                   int32(info.Height),
 		Dialect:                  dialect,
@@ -256,27 +256,21 @@ type DisplayList struct {
 	Current          int64
 	FramebufferWidth int32
 	DesktopWidth     int32
-	ScreenLocked     bool
 
-	displays []*Display
+	Displays []Display
+
+	// Local fork extensions
+	ScreenLocked bool
 }
 
-func (d *DisplayList) Len() int32 {
-	return int32(len(d.displays))
-}
-
-func (d *DisplayList) Get(index int32) *Display {
-	return d.displays[index]
-}
-
-func newDisplayList(layout *rfb.DisplayLayout) *DisplayList {
-	list := &DisplayList{
+func newDisplayList(layout *rfb.DisplayLayout) DisplayList {
+	list := DisplayList{
 		Current:          int64(layout.Current),
 		FramebufferWidth: int32(layout.FramebufferWidth),
 		DesktopWidth:     int32(layout.DesktopWidth),
 		ScreenLocked:     layout.ScreenLocked(),
-		displays: common.Map(layout.Displays, func(display rfb.Display) *Display {
-			return &Display{
+		Displays: common.Map(layout.Displays, func(display rfb.Display) Display {
+			return Display{
 				DisplayID:     int64(display.ID),
 				LogicalWidth:  int32(display.Logical.Width),
 				LogicalHeight: int32(display.Logical.Height),
@@ -297,6 +291,8 @@ type FramebufferUpdate struct {
 	Width           int32
 	Height          int32
 	HoldNanoseconds int64
+
+	// Local fork extensions
 	// DirtyRects packs little-endian int32 (x, y, width, height) quads when
 	// an update has multiple disjoint dirty rectangles. Nil for single-rect
 	// updates so the common case has zero extra FFI overhead.
@@ -333,28 +329,22 @@ type CursorImage struct {
 }
 
 type Clipboard struct {
-	items []*ClipboardItem
+	Items []ClipboardItem
 }
 
-func NewClipboard() *Clipboard {
-	return &Clipboard{}
+type ClipboardItem struct {
+	Flavors []ClipboardFlavor
 }
 
-func (c *Clipboard) Len() int32 {
-	return int32(len(c.items))
+type ClipboardFlavor struct {
+	Type    string
+	Data    []byte
+	Promise bool
 }
 
-func (c *Clipboard) Get(index int32) *ClipboardItem {
-	return c.items[index]
-}
-
-func (c *Clipboard) AddItem(item *ClipboardItem) {
-	c.items = append(c.items, item)
-}
-
-func (c *Clipboard) text() (string, bool) {
-	for _, item := range c.items {
-		for _, flavor := range item.flavors {
+func (c Clipboard) text() (string, bool) {
+	for _, item := range c.Items {
+		for _, flavor := range item.Flavors {
 			if flavor.Type == rfb.TypeUTF8PlainText && !flavor.Promise {
 				return string(flavor.Data), true
 			}
@@ -363,48 +353,17 @@ func (c *Clipboard) text() (string, bool) {
 	return "", false
 }
 
-type ClipboardItem struct {
-	flavors []*ClipboardFlavor
-}
-
-func NewClipboardItem() *ClipboardItem {
-	return &ClipboardItem{}
-}
-
-func (i *ClipboardItem) Len() int32 {
-	return int32(len(i.flavors))
-}
-
-func (i *ClipboardItem) Get(index int32) *ClipboardFlavor {
-	return i.flavors[index]
-}
-
-// gomobile borrows NSMutableData bytes for a method argument; for
-// immutable NSData it allocates a copy and frees it after the call
-// (sagernet/gomobile v0.1.13, bind/genobjc.go:695, bind/genobjc.go:798-824,
-// bind/genobjc.go:1042-1048, bind/objc/seq_darwin.m.support:184-207).
-func (i *ClipboardItem) AddFlavor(typeIdentifier string, data []byte) {
-	i.flavors = append(i.flavors, &ClipboardFlavor{Type: typeIdentifier, Data: bytes.Clone(data)})
-}
-
-type ClipboardFlavor struct {
-	Type string
-	Data []byte
-
-	Promise bool
-}
-
-func newClipboard(clipboard *rfb.Clipboard) *Clipboard {
-	return &Clipboard{items: common.Map(clipboard.Items, func(item rfb.ClipboardItem) *ClipboardItem {
-		return &ClipboardItem{flavors: common.Map(item.Flavors, func(flavor rfb.ClipboardFlavor) *ClipboardFlavor {
-			return &ClipboardFlavor{Type: flavor.Type, Data: flavor.Data, Promise: flavor.Promise}
+func newClipboard(clipboard *rfb.Clipboard) Clipboard {
+	return Clipboard{Items: common.Map(clipboard.Items, func(item rfb.ClipboardItem) ClipboardItem {
+		return ClipboardItem{Flavors: common.Map(item.Flavors, func(flavor rfb.ClipboardFlavor) ClipboardFlavor {
+			return ClipboardFlavor{Type: flavor.Type, Data: flavor.Data, Promise: flavor.Promise}
 		})}
 	})}
 }
 
-func (c *Clipboard) toRFB() *rfb.Clipboard {
-	return &rfb.Clipboard{Items: common.Map(c.items, func(item *ClipboardItem) rfb.ClipboardItem {
-		return rfb.ClipboardItem{Flavors: common.Map(item.flavors, func(flavor *ClipboardFlavor) rfb.ClipboardFlavor {
+func (c Clipboard) toRFB() *rfb.Clipboard {
+	return &rfb.Clipboard{Items: common.Map(c.Items, func(item ClipboardItem) rfb.ClipboardItem {
+		return rfb.ClipboardItem{Flavors: common.Map(item.Flavors, func(flavor ClipboardFlavor) rfb.ClipboardFlavor {
 			return rfb.ClipboardFlavor{Type: flavor.Type, Data: flavor.Data, Promise: flavor.Promise}
 		})}
 	})}

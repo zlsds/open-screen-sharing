@@ -342,8 +342,7 @@ func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSS
 	}
 	reader, created := udpbatch.New(conn, maxDatagram, batch)
 	if !created {
-		_ = conn.Close()
-		return nil, E.New("media: batched UDP reads are unsupported on this platform")
+		reader = newPacketReader(conn, maxDatagram)
 	}
 	return &leg{
 		conn:        conn,
@@ -355,6 +354,44 @@ func (s *Stream) openLeg(port uint16, sendKey []byte, receiveKey []byte, localSS
 		sources:     make(map[uint32]*receptionStats),
 		lastHeardAt: time.Now(),
 	}, nil
+}
+
+// sing's Windows syscall read waiters keep their readiness flag after a timed-out
+// zero-byte peek, so the next wait calls a blocking recv that ignores the read
+// deadline and holds the socket open against Close.
+type packetReader struct {
+	conn             *net.UDPConn
+	maxPacketSize    int
+	buf              []byte
+	packets          [1][]byte
+	droppedOversized atomic.Uint64
+}
+
+func newPacketReader(conn *net.UDPConn, maxPacketSize int) *packetReader {
+	return &packetReader{
+		conn:          conn,
+		maxPacketSize: maxPacketSize,
+		buf:           make([]byte, maxPacketSize+1),
+	}
+}
+
+func (r *packetReader) Read() ([][]byte, error) {
+	n, err := r.conn.Read(r.buf)
+	if err != nil {
+		return nil, err
+	}
+	if n > r.maxPacketSize {
+		r.droppedOversized.Add(1)
+		return nil, nil
+	}
+	r.packets[0] = r.buf[:n]
+	return r.packets[:], nil
+}
+
+func (r *packetReader) Release() {}
+
+func (r *packetReader) DroppedOversized() uint64 {
+	return r.droppedOversized.Load()
 }
 
 func (l *leg) source(ssrc uint32) *receptionStats {
@@ -385,6 +422,9 @@ func (s *Stream) send(target *leg, packet []byte) {
 }
 
 func isTransientUDPError(err error) bool {
+	if errors.Is(err, errPortUnreachable) {
+		return false
+	}
 	return errors.Is(err, syscall.ENOBUFS) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
@@ -395,7 +435,7 @@ func isTransientUDPError(err error) bool {
 }
 
 func (s *Stream) refused(target *leg, err error) bool {
-	if !errors.Is(err, syscall.ECONNREFUSED) {
+	if !errors.Is(err, errPortUnreachable) {
 		return false
 	}
 	s.access.Lock()

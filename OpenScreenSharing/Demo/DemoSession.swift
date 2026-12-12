@@ -212,6 +212,7 @@ nonisolated final class DemoRemoteSession: RemoteSession, @unchecked Sendable {
     func setUpdateRate(_ rate: Int) {}
     func setClipboardSharing(_ enabled: Bool) {}
     func sendClipboard(_ content: ClipboardContent, pasting: Bool) throws {}
+    func sendClipboardSync(_ content: ClipboardContent) throws {}
     func requestClipboard() throws {}
 }
 #endif
