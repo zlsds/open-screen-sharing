@@ -71,7 +71,7 @@ extension SessionController {
             pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
             networkQuality: network.quality.rawValue,
             videoMode: videoMode,
-            bands: isVideo ? network.bands : nil,
+            bands: isVideo ? effectiveStreamBands : nil,
             jitterHoldMs: isVideo ? pipeline.jitterHoldMilliseconds : nil,
             drawableWaitMs: pipeline.drawableWaitMilliseconds,
             droppedFrames: isVideo ? pipeline.droppedFrameCount : nil,

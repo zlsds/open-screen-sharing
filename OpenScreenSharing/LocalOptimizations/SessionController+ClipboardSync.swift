@@ -8,7 +8,6 @@ extension SessionController {
         local.clipboardTicket &+= 1
         local.lastConfirmedClipboardTicket = local.clipboardTicket
         local.syncedClipboardChangeCount = nil
-        lastRemoteClipboard = nil
         local.lastRemoteClipboardFingerprint = nil
         if resetAutoSyncSkip {
             local.skippedAutoSyncClipboardChangeCount = nil
@@ -42,7 +41,6 @@ extension SessionController {
         local.inFlightClipboardChangeCount = nil
         local.inFlightClipboardTicket = 0
         local.skippedAutoSyncClipboardChangeCount = nil
-        lastRemoteClipboard = content
         local.lastRemoteClipboardFingerprint = fingerprint
         local.clipboardWriteInFlightCount += 1
         let expectedLocalChangeCount = ClipboardAccess.changeCount
@@ -320,7 +318,7 @@ extension SessionController {
         if clipboardSharing,
             local.clipboardWriteInFlightCount == 0,
             changeCount == local.syncedClipboardChangeCount,
-            lastRemoteClipboard != nil
+            local.lastRemoteClipboardFingerprint != nil
         {
             flushPendingPointerMoveNow()
             textCursorMayHaveMoved()
@@ -365,7 +363,7 @@ extension SessionController {
         if clipboardSharing,
             local.clipboardWriteInFlightCount == 0,
             changeCount == local.syncedClipboardChangeCount,
-            lastRemoteClipboard != nil
+            local.lastRemoteClipboardFingerprint != nil
         {
             flushPendingPointerMoveNow()
             textCursorMayHaveMoved()
@@ -450,7 +448,6 @@ extension SessionController {
                         self.local.lastConfirmedClipboardTicket = ticket
                         self.local.syncedClipboardChangeCount = changeCount
                         self.local.skippedAutoSyncClipboardChangeCount = nil
-                        self.lastRemoteClipboard = content
                         self.local.lastRemoteClipboardFingerprint = resolvedFingerprint
                     }
                     var fields = Self.clipboardDiagnosticFields(content)
@@ -474,7 +471,6 @@ extension SessionController {
     }
 
     func getClipboardFromMac() {
-        lastRemoteClipboard = nil
         local.lastRemoteClipboardFingerprint = nil
         guard let session else {
             alert = AlertState(title: String(localized: "Clipboard Sync Failed"), message: String(localized: "Not connected."))

@@ -233,6 +233,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     func decode(_ unit: VideoAccessUnit) {
+        guard !suspendedFlag.load(ordering: .acquiring) else { return }
         queue.async { [weak self] in self?.submit(unit) }
     }
 

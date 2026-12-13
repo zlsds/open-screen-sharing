@@ -17,6 +17,8 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private static let iBeamPoints: CGFloat = 18
     private static let scrollCoalesceInterval: CFTimeInterval = 0.0155
     private static let scrollDeferredTargetInterval: CFTimeInterval = 0.016
+    private static let lanScrollCoalesceInterval: CFTimeInterval = 0.0075
+    private static let lanScrollDeferredTargetInterval: CFTimeInterval = 0.008
     private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
 
     private unowned let view: RemoteScreenUIView
@@ -392,15 +394,20 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     private func liftNativeTouches(_ touches: Set<UITouch>, phase: TouchPhase) {
         guard !touches.isEmpty else { return }
+        let isNativeScrollPan = nativePan.map { $0.isPanning && touches.contains($0.touch) && nativeTouches.count == 1 } ?? false
         var glideSpeed: Double?
-        if phase == .ended, let pan = nativePan, pan.isPanning, touches.contains(pan.touch), nativeTouches.count == 1 {
+        if phase == .ended, isNativeScrollPan, let pan = nativePan {
             let dt = pan.touch.timestamp - pan.lastTime
             let scale = view.displayScale
             if scale > 0, dt < 0.08, pan.speed > 60 {
                 glideSpeed = Double(pan.speed / scale)
             }
         }
-        controller.sendTouches(touches.map { nativeTouch($0, phase: phase) }, scrollGlideSpeed: glideSpeed)
+        controller.sendTouches(
+            touches.map { nativeTouch($0, phase: phase) },
+            isScrollPan: isNativeScrollPan,
+            scrollGlideSpeed: glideSpeed
+        )
         var completedTapLocation: CGPoint?
         for touch in touches {
             if phase == .ended, let tap = nativeTap, tap.touch === touch {
@@ -619,6 +626,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
     private struct ScrollStream {
         var usesPhases = false
+        var lowLatencyCoalescing = false
         var started = false
         var remainder = CGPoint.zero
         var pendingDelta = CGPoint.zero
@@ -646,15 +654,21 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             }
             stream.pendingDelta.x += delta.x
             stream.pendingDelta.y += delta.y
+            let coalesceInterval = stream.lowLatencyCoalescing
+                ? Self.lanScrollCoalesceInterval
+                : Self.scrollCoalesceInterval
+            let deferredTargetInterval = stream.lowLatencyCoalescing
+                ? Self.lanScrollDeferredTargetInterval
+                : Self.scrollDeferredTargetInterval
             let elapsed = now - stream.lastFlushTime
-            if elapsed >= Self.scrollCoalesceInterval {
+            if elapsed >= coalesceInterval {
                 let flushed = stream.pendingDelta
                 stream.pendingDelta = .zero
                 stream.lastFlushTime = now
                 stream.cancelFlush()
                 controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
             } else if stream.flushWork == nil, let kind {
-                let delay = max(Self.scrollDeferredTargetInterval - elapsed, Self.scrollMinimumDeferredInterval)
+                let delay = max(deferredTargetInterval - elapsed, Self.scrollMinimumDeferredInterval)
                 let work = DispatchWorkItem { [weak self] in
                     self?.flushDeferredScroll(kind)
                 }
@@ -741,7 +755,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             twoFingerTranslation = .zero
             twoFingerPansView = !controller.isControlling
             twoFingerScroll.cancelFlush()
-            twoFingerScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
+            twoFingerScroll = ScrollStream(
+                usesPhases: controller.sendsGesturesToMac,
+                lowLatencyCoalescing: controller.usesLowLatencyScrollCoalescing
+            )
             fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - twoFingerTranslation.x, y: translation.y - twoFingerTranslation.y)
@@ -847,7 +864,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             hardwareScrollTranslation = .zero
             hardwareScrollPansView = controller.isZoomModeOn
             hardwareScroll.cancelFlush()
-            hardwareScroll = ScrollStream(usesPhases: controller.sendsGesturesToMac)
+            hardwareScroll = ScrollStream(
+                usesPhases: controller.sendsGesturesToMac,
+                lowLatencyCoalescing: controller.usesLowLatencyScrollCoalescing
+            )
             fallthrough
         case .changed:
             let delta = CGPoint(x: translation.x - hardwareScrollTranslation.x, y: translation.y - hardwareScrollTranslation.y)

@@ -459,6 +459,9 @@ func resolveDialHost(ctx context.Context, host string) string {
 	if normalized == "" || normalized == "localhost" || strings.HasSuffix(normalized, ".local") {
 		return host
 	}
+	if strings.Contains(normalized, ".") && !isTailscaleDomain(normalized) {
+		return host
+	}
 	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
 	addrs, err := lookupHost(lookupCtx, host)
 	cancel()

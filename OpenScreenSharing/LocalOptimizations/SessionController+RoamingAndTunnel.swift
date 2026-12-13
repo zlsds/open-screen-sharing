@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 extension SessionController {
     static let reconnectLimit = 6
@@ -64,6 +65,31 @@ extension SessionController {
 
     var effectiveStreamBands: Int {
         local.activeVideoBands ?? (local.sessionNetworkConfiguration ?? networkConfiguration).bands
+    }
+
+    var usesLowLatencyScrollCoalescing: Bool {
+        let effective = local.sessionNetworkConfiguration ?? networkConfiguration
+        return effective.quality == .localNetwork
+            && !local.isProxyTunnel
+            && activeAddress.kind != .tailscale
+            && !Self.isAmbiguousSingleLabelHost(activeAddress.host)
+    }
+
+    private static func isAmbiguousSingleLabelHost(_ host: String) -> Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return true }
+        guard trimmed != "localhost" else { return false }
+        let unzoned = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        if IPv4Address(unzoned) != nil || IPv6Address(unzoned) != nil {
+            return false
+        }
+        return !trimmed.contains(".")
     }
 
     var offersStreamBandMode: Bool {
@@ -191,7 +217,9 @@ extension SessionController {
     }
 
     func scheduleVideoStabilityResetIfNeeded() {
-        guard isVideo, picture == .current, reconnectAttempts > 0 || !local.silentEndpoints.isEmpty, local.videoStabilityTask == nil else { return }
+        guard phase == .connected, isVideo, picture == .current, !sceneInBackground,
+            reconnectAttempts > 0 || !local.silentEndpoints.isEmpty, local.videoStabilityTask == nil
+        else { return }
         let targetSession = session
         local.videoStabilityTask = Task { [weak self] in
             try? await Task.sleep(seconds: 6)

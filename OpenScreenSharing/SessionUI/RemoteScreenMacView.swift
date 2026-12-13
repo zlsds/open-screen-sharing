@@ -211,10 +211,12 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
     private var keepsRememberedSize = false
 
     private static let scrollCoalesceInterval: CFTimeInterval = 0.010
+    private static let lanScrollCoalesceInterval: CFTimeInterval = 0.0075
     private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
 
     private var scrollStarted = false
     private var scrollUsesPhases = false
+    private var scrollLowLatencyCoalescing = false
     private var scrollPansView = false
     private var scrollRemainder = CGPoint.zero
     private var scrollPendingDelta = CGPoint.zero
@@ -1410,6 +1412,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             scrollPendingDelta = .zero
             scrollStarted = false
             scrollUsesPhases = controller.sendsGesturesToMac
+            scrollLowLatencyCoalescing = scrollUsesPhases && controller.usesLowLatencyScrollCoalescing
             scrollPansView = controller.isZoomModeOn
             scrollRemainder = .zero
             scrollSamples.removeAll()
@@ -1422,6 +1425,7 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             endScroll(velocity: .zero, cancelled: true)
         default:
             scrollUsesPhases = false
+            scrollLowLatencyCoalescing = false
             scrollPansView = false
             sendScroll(delta)
         }
@@ -1461,15 +1465,18 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
             }
             scrollPendingDelta.x += delta.x
             scrollPendingDelta.y += delta.y
+            let coalesceInterval = scrollLowLatencyCoalescing
+                ? Self.lanScrollCoalesceInterval
+                : Self.scrollCoalesceInterval
             let elapsed = now - scrollLastFlushTime
-            if elapsed >= Self.scrollCoalesceInterval {
+            if elapsed >= coalesceInterval {
                 let flushed = scrollPendingDelta
                 scrollPendingDelta = .zero
                 scrollLastFlushTime = now
                 cancelPendingScrollFlush()
                 controller.scroll(byPixels: CGPoint(x: flushed.x / scale, y: flushed.y / scale), phase: .changed)
             } else if scrollFlushWork == nil {
-                let delay = max(Self.scrollCoalesceInterval - elapsed, Self.scrollMinimumDeferredInterval)
+                let delay = max(coalesceInterval - elapsed, Self.scrollMinimumDeferredInterval)
                 let work = DispatchWorkItem { [weak self] in
                     self?.flushPendingScroll()
                 }

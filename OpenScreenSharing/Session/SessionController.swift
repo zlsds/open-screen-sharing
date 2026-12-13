@@ -227,7 +227,6 @@ final class SessionController: Identifiable {
         didSet { updateTransferTask() }
     }
     @PerceptionIgnored var remotePointerVisible = true
-    @PerceptionIgnored var lastRemoteClipboard: ClipboardContent?
     @PerceptionIgnored private var reportedClipboardNotRestored = false
     @PerceptionIgnored var readingClipboard = false
     @PerceptionIgnored private var decidedClipboardSharing = false
@@ -240,13 +239,29 @@ final class SessionController: Identifiable {
     #endif
     var toolbarHandleFrame: CGRect? {
         didSet {
+            if toolbarHandleFrame != oldValue {
+                updatePointerInLockResumeRegion()
+            }
             if toolbarHandleFrame == nil || activeSystemPointerLocation != nil {
                 refreshPointerNearToolbarHandle()
             }
         }
     }
-    var toolbarBarFrame: CGRect?
-    var lastSystemPointerLocation: CGPoint?
+    var toolbarBarFrame: CGRect? {
+        didSet {
+            if toolbarBarFrame != oldValue {
+                updatePointerInLockResumeRegion()
+            }
+        }
+    }
+    @PerceptionIgnored var lastSystemPointerLocation: CGPoint? {
+        didSet {
+            if lastSystemPointerLocation != oldValue {
+                updatePointerInLockResumeRegion()
+            }
+        }
+    }
+    private(set) var pointerInLockResumeRegion = false
     @PerceptionIgnored private var activeSystemPointerLocation: CGPoint?
     @PerceptionIgnored private var wokenToolbarHandleFrame: CGRect?
     private var pointerLockHasLocked = false
@@ -919,6 +934,8 @@ final class SessionController: Identifiable {
         sink?.setSceneInBackground(true)
         updateRemoteWakefulness()
         cancelBiometricAuth()
+        local.videoStabilityTask?.cancel()
+        local.videoStabilityTask = nil
         stopDebugSampling()
         #if os(iOS)
         local.pasteboardSyncTask?.cancel()
@@ -959,6 +976,9 @@ final class SessionController: Identifiable {
         if phase == .connected {
             if isVideo {
                 session?.requestKeyframe()
+                if picture == .current {
+                    scheduleVideoStabilityResetIfNeeded()
+                }
             } else {
                 session?.requestRefresh()
             }
@@ -1080,6 +1100,7 @@ final class SessionController: Identifiable {
             refreshUnlockPasswordState()
             startConnectLockScreenWindow()
             updateDebugSampling()
+            scheduleVideoStabilityResetIfNeeded()
             if hdrEnabled {
                 session?.setHDR(true)
             }
@@ -1092,6 +1113,7 @@ final class SessionController: Identifiable {
             startHighPerformanceIfDisplayReady()
             closeIfSuspending()
         case .failed(let failure):
+            stopDebugSampling()
             releaseAllKeys()
             if failure.kind == .authenticationFailed {
                 switch credentials {
@@ -1100,6 +1122,7 @@ final class SessionController: Identifiable {
                 }
             }
         case .disconnected:
+            stopDebugSampling()
             releaseAllKeys()
         default:
             break
@@ -2061,10 +2084,23 @@ final class SessionController: Identifiable {
         isZoomModeOn = on
     }
 
+    private func updatePointerInLockResumeRegion() {
+        let inRegion: Bool
+        if let location = lastSystemPointerLocation {
+            inRegion = [toolbarHandleFrame, toolbarBarFrame].contains {
+                $0?.insetBy(dx: -16, dy: -16).contains(location) == true
+            }
+        } else {
+            inRegion = false
+        }
+        if pointerInLockResumeRegion != inRegion {
+            pointerInLockResumeRegion = inRegion
+        }
+    }
+
     var pointerLockCanResume: Bool {
         guard pointerLockHasLocked, !isToolbarDocked else { return true }
-        guard let location = lastSystemPointerLocation else { return false }
-        return [toolbarHandleFrame, toolbarBarFrame].contains { $0?.insetBy(dx: -16, dy: -16).contains(location) == true }
+        return pointerInLockResumeRegion
     }
 
     private func reportSendFailure(_ name: String, error: (any Error)?) {
@@ -2098,7 +2134,11 @@ final class SessionController: Identifiable {
             return
         }
         guard !holdsPointer else { return }
-        pipeline.noteUserInput()
+        if !pointerButtons.isEmpty {
+            pipeline.noteInteractiveInput()
+        } else {
+            pipeline.notePointerHover()
+        }
         sendPointerMove(at: pointerPosition, buttons: pointerButtons)
     }
 
@@ -2126,13 +2166,13 @@ final class SessionController: Identifiable {
     func sendTouches(_ touches: [RemoteTouch], isScrollPan: Bool = false, scrollGlideSpeed: Double? = nil) {
         guard !touches.isEmpty else { return }
         let isGamingMode = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
-        if !isGamingMode && isScrollPan {
-            pipeline.noteScrollActivity(gliding: false)
-        } else if !isGamingMode, let speed = scrollGlideSpeed, speed > 50 {
+        if !isGamingMode, let speed = scrollGlideSpeed, speed > 50 {
             let glideDuration = (log(max(speed, 10.0) / 10.0) / -log(0.994)) / 1000.0 + 0.15
             pipeline.noteScrollActivity(gliding: true, glideDuration: glideDuration)
+        } else if !isGamingMode && isScrollPan {
+            pipeline.noteScrollActivity(gliding: false)
         } else {
-            pipeline.noteUserInput()
+            pipeline.noteInteractiveInput()
         }
         let now = CACurrentMediaTime()
         var hasBegan = false
@@ -2195,13 +2235,16 @@ final class SessionController: Identifiable {
     }
 
     func setButtons(_ buttons: PointerButtons) {
+        let changed = buttons != pointerButtons
         if !buttons.contains(.primary) { remoteDragOffer = nil }
         pointerButtons = buttons
         guard isControlling else {
             updateAssistCursor()
             return
         }
-        pipeline.noteUserInput()
+        if changed {
+            pipeline.noteInteractiveInput()
+        }
         sendPointer(at: pointerPosition, buttons: buttons)
     }
 

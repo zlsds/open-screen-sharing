@@ -122,10 +122,7 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var windowStart: CFTimeInterval = 0
     @PerceptionIgnored private var previous: SessionStatistics?
 
-    var presentationRun: Int? {
-        guard isRunning.load(ordering: .relaxed) else { return nil }
-        return timingState.withLock { $0.run }
-    }
+    @PerceptionIgnored private(set) var presentationRun: Int?
 
     init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
         self.sessionID = sessionID
@@ -164,7 +161,7 @@ final class DebugInfoMonitor {
         remoteMilliseconds = nil
         deviceMilliseconds = nil
         previous = nil
-        timingState.withLock { state in
+        let run = timingState.withLock { state -> Int in
             state.run &+= 1
             state.startedAt = now
             state.lastPicture = nil
@@ -190,11 +187,14 @@ final class DebugInfoMonitor {
             state.cadenceHead = 0
             state.cadenceCount = 0
             state.cadenceHits = 0
+            return state.run
         }
+        presentationRun = run
         isRunning.store(true, ordering: .releasing)
     }
 
     func stop() {
+        presentationRun = nil
         isRunning.store(false, ordering: .releasing)
         timingState.withLock { state in
             state.run &+= 1

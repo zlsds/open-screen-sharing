@@ -193,7 +193,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
     private let droppedFrames = ManagedAtomic<Int>(0)
     private let lastUserInputBits = ManagedAtomic<UInt64>(0)
-    private let lastKeyboardInputBits = ManagedAtomic<UInt64>(0)
+    private let lastInteractiveInputBits = ManagedAtomic<UInt64>(0)
     private let lastScrollActivityBits = ManagedAtomic<UInt64>(0)
     private let scrollGlideUntilBits = ManagedAtomic<UInt64>(0)
 
@@ -202,11 +202,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         scrollGlideUntilBits.store(0, ordering: .relaxed)
     }
 
-    func noteKeyboardInput() {
+    func notePointerHover() {
+        // Pure hover movement does not cancel scroll glide protection or collapse currentScrollBlend().
+    }
+
+    func noteInteractiveInput() {
         let now = CACurrentMediaTime().bitPattern
-        lastKeyboardInputBits.store(now, ordering: .relaxed)
+        lastInteractiveInputBits.store(now, ordering: .relaxed)
         lastUserInputBits.store(now, ordering: .relaxed)
         scrollGlideUntilBits.store(0, ordering: .relaxed)
+    }
+
+    func noteKeyboardInput() {
+        noteInteractiveInput()
     }
 
     func noteScrollActivity(gliding: Bool = false, glideDuration: TimeInterval = 0) {
@@ -612,10 +620,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let base = baselineOffset ?? offset
         let learnedLatency = presentationLatency ?? offset
         let learnedHold = max(learnedLatency - base, 0)
-        let lastKeyboardInput = Double(bitPattern: lastKeyboardInputBits.load(ordering: .relaxed))
-        let recentKeyboardInput = lastKeyboardInput > 0 && now >= lastKeyboardInput && (now - lastKeyboardInput) < Self.interactiveInputWindow
+        let lastInteractiveInput = Double(bitPattern: lastInteractiveInputBits.load(ordering: .relaxed))
+        let recentInteractiveInput =
+            lastInteractiveInput > 0 && now >= lastInteractiveInput && (now - lastInteractiveInput) < Self.interactiveInputWindow
         let smoothPursuit = currentScrollBlend(at: now) > 0.5
-        let interactiveCapActive = recentKeyboardInput && !smoothPursuit
+        let interactiveCapActive = recentInteractiveInput && !smoothPursuit
         let interactiveTarget = min(learnedHold, max(presentationProfile.interactiveMaxJitterHold, learnedHold * 0.60))
         let targetHold = interactiveCapActive ? interactiveTarget : learnedHold
         let appliedHold: TimeInterval
@@ -808,7 +817,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         jitterSamplesSinceQuantile = 0
         cachedJitterQuantile = 0
         jitterHoldMicroseconds.store(0, ordering: .relaxed)
-        lastKeyboardInputBits.store(0, ordering: .relaxed)
+        lastUserInputBits.store(0, ordering: .relaxed)
+        lastInteractiveInputBits.store(0, ordering: .relaxed)
         lastScrollActivityBits.store(0, ordering: .relaxed)
         scrollGlideUntilBits.store(0, ordering: .relaxed)
     }

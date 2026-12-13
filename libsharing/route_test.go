@@ -388,9 +388,13 @@ func TestResolveDialHostSingleLabelAndSkips(t *testing.T) {
 	if got := resolveDialHost(context.Background(), "offline-mac"); got != "offline-mac" {
 		t.Fatalf("resolveDialHost(offline-mac) = %q, want offline-mac", got)
 	}
-	// Multi-label non-Tailscale returning FakeIP falls back safely to hostname.
+	// Multi-label non-Tailscale domains MUST skip the pointless 1.5s pre-lookup completely.
+	beforeMultiCalls := lookupCalls.Load()
 	if got := resolveDialHost(context.Background(), "vnc.example.com"); got != "vnc.example.com" {
 		t.Fatalf("resolveDialHost(vnc.example.com) = %q, want vnc.example.com", got)
+	}
+	if calls := lookupCalls.Load() - beforeMultiCalls; calls != 0 {
+		t.Fatalf("expected 0 lookupHost calls for multi-label non-Tailscale host, got %d", calls)
 	}
 }
 
