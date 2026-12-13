@@ -42,6 +42,9 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var videoLatePackets: Int64? = nil
     var owrdMs: Double? = nil
     var jitterHoldMs: Double? = nil
+    var baselineDriftMs: Double? = nil
+    var jitterQuantileMs: Double? = nil
+    var scheduledQueueDepth: Int? = nil
     var drawableWaitMs: Double? = nil
     var droppedFrames: Int? = nil
     var judderCount: Int? = nil
@@ -526,6 +529,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             videoLatePackets: metrics.videoLatePackets,
             owrdMs: Self.finite(metrics.owrdMs),
             jitterHoldMs: Self.finite(metrics.jitterHoldMs),
+            baselineDriftMs: Self.finite(metrics.baselineDriftMs),
+            jitterQuantileMs: Self.finite(metrics.jitterQuantileMs),
+            scheduledQueueDepth: metrics.scheduledQueueDepth,
             drawableWaitMs: Self.finite(metrics.drawableWaitMs),
             droppedFrames: metrics.droppedFrames,
             judderCount: metrics.judderCount,

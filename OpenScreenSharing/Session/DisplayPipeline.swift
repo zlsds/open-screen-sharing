@@ -93,7 +93,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             interactiveMaxJitterHold: 0.018,
             maxLateSkip: 0.065,
             maxScheduled: 8,
-            jitterQuantile: 0.98,
+            jitterQuantile: 0.95,
             decaySlewRate: 0.04,
             jitterWindow: 2.5,
             idleResetInterval: 4.0
@@ -178,6 +178,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var presentationLatency: TimeInterval?
     private var appliedInteractiveHold: TimeInterval?
     private var baselineOffset: TimeInterval?
+    private var initialBaselineOffset: TimeInterval?
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
@@ -238,6 +239,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     var jitterHoldMilliseconds: Double {
         Double(jitterHoldMicroseconds.load(ordering: .relaxed)) / 1000.0
+    }
+
+    var presentationSample: (baselineDriftMs: Double, jitterMs: Double, depth: Int)? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        guard let baselineOffset, let initialBaselineOffset else { return nil }
+        return ((baselineOffset - initialBaselineOffset) * 1000, cachedJitterQuantile * 1000, scheduled.count)
     }
 
     var drawableWaitMilliseconds: Double {
@@ -609,6 +617,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             presentationLatency = offset + Self.presentationAllowance
             appliedInteractiveHold = nil
             baselineOffset = offset
+            initialBaselineOffset = offset
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
@@ -809,6 +818,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         presentationLatency = nil
         appliedInteractiveHold = nil
         baselineOffset = nil
+        initialBaselineOffset = nil
         lastPresentationUpdate = 0
         latencySamples.removeAll(keepingCapacity: true)
         latencyWindowSince = 0

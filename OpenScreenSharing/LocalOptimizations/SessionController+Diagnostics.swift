@@ -66,6 +66,7 @@ extension SessionController {
             ? (network.usesCoreDevice ? "coreDevice" : "remoteDesktop")
             : nil
         let audio = sink?.audioTelemetry
+        let presentation = isVideo ? pipeline.presentationSample : nil
         let context = DebugInfoMonitor.SampleContext(
             videoCodec: isVideo ? info.videoCodec : nil,
             pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
@@ -73,6 +74,9 @@ extension SessionController {
             videoMode: videoMode,
             bands: isVideo ? effectiveStreamBands : nil,
             jitterHoldMs: isVideo ? pipeline.jitterHoldMilliseconds : nil,
+            baselineDriftMs: presentation?.baselineDriftMs,
+            jitterQuantileMs: presentation?.jitterMs,
+            scheduledQueueDepth: presentation?.depth,
             drawableWaitMs: pipeline.drawableWaitMilliseconds,
             droppedFrames: isVideo ? pipeline.droppedFrameCount : nil,
             audioTargetMs: audio?.targetMilliseconds,

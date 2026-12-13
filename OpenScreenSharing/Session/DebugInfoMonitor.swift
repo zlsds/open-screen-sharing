@@ -26,6 +26,9 @@ final class DebugInfoMonitor {
         var videoMode: String?
         var bands: Int?
         var jitterHoldMs: Double?
+        var baselineDriftMs: Double?
+        var jitterQuantileMs: Double?
+        var scheduledQueueDepth: Int?
         var drawableWaitMs: Double?
         var droppedFrames: Int?
         var audioTargetMs: Double? = nil
@@ -515,6 +518,9 @@ final class DebugInfoMonitor {
                 videoLatePackets: statistics.video?.videoLatePackets,
                 owrdMs: statistics.video?.oneWayDelayMilliseconds,
                 jitterHoldMs: context?.jitterHoldMs,
+                baselineDriftMs: context?.baselineDriftMs,
+                jitterQuantileMs: context?.jitterQuantileMs,
+                scheduledQueueDepth: context?.scheduledQueueDepth,
                 drawableWaitMs: context?.drawableWaitMs,
                 droppedFrames: context?.droppedFrames,
                 judderCount: hasCadenceSamples ? figures.judderCount : nil,

@@ -99,25 +99,27 @@ extension SessionController {
             let now = CACurrentMediaTime()
             if wasSecureInput {
                 local.secureInputExitedAt = now
-                // Immediately invalidate any in-flight biometric auth so an auth cannot carry
-                // across a secureInput exit into a different input target.
                 local.autoBiometricUnlockTask?.cancel()
                 local.autoBiometricUnlockTask = nil
-                if local.isUnlockingWithBiometrics, !local.biometricAuthAllowsUnverified {
-                    cancelBiometricAuth()
-                    setBiometricStatus(String(localized: "Lock screen closed before unlock completed."))
-                }
-                if local.biometricUnlockStatusMessage == nil {
-                    clearBiometricStatus()
-                }
                 Diagnostics.record(category: "biometric", event: "secure_input_exited")
-                // Debounce banner dismissal reset and connectedRecently clearing across brief loginwindow flickers.
+                // loginwindow briefly drops secure input while Face ID is running.
+                let exitingAuthGen = (local.isUnlockingWithBiometrics && !local.biometricAuthAllowsUnverified)
+                    ? local.biometricAuthGeneration
+                    : nil
                 local.secureInputExitDebounceTask?.cancel()
                 local.secureInputExitDebounceTask = Task { [weak self] in
                     try? await Task.sleep(seconds: 0.15)
                     guard !Task.isCancelled, let self else { return }
                     self.local.secureInputExitDebounceTask = nil
                     guard !self.secureInput else { return }
+                    if let exitingAuthGen,
+                        self.local.biometricAuthGeneration == exitingAuthGen,
+                        self.local.isUnlockingWithBiometrics,
+                        !self.local.biometricAuthAllowsUnverified
+                    {
+                        self.cancelBiometricAuth()
+                        self.setBiometricStatus(String(localized: "Lock screen closed before unlock completed."))
+                    }
                     if self.local.connectedRecently && !self.local.isRemoteScreenLocked {
                         self.local.connectedRecently = false
                         self.local.connectBannerWindowTask?.cancel()
@@ -152,8 +154,9 @@ extension SessionController {
             if !wasLocked {
                 local.isUnlockBannerDismissed = false
             }
-            maybeScheduleAutoBiometricUnlock()
+            maybeScheduleAutoBiometricUnlock(wakeIfLocked: !wasLocked)
         } else if wasLocked {
+            local.hasAutoAttemptedBiometricUnlock = false
             local.isUnlockBannerDismissed = false
             if local.isUnlockingWithBiometrics, !local.biometricAuthAllowsUnverified {
                 cancelBiometricAuth()
@@ -204,10 +207,10 @@ extension SessionController {
             self.local.connectedRecently = false
             self.local.connectBannerWindowTask = nil
         }
-        maybeScheduleAutoBiometricUnlock()
+        maybeScheduleAutoBiometricUnlock(wakeIfLocked: true)
     }
 
-    func maybeScheduleAutoBiometricUnlock() {
+    func maybeScheduleAutoBiometricUnlock(wakeIfLocked: Bool = false) {
         guard phase == .connected,
             isControlling,
             info.platform == .mac,
@@ -215,7 +218,6 @@ extension SessionController {
             AppSettings.shared.biometricAutoUnlock,
             BiometricUnlock.canAuthenticate,
             isLikelyLockScreen,
-            secureInput,
             hasUnlockPassword,
             !local.isUnlockBannerDismissed,
             !local.hasAutoAttemptedBiometricUnlock,
@@ -226,6 +228,10 @@ extension SessionController {
             credentialPrompt == nil
         else { return }
 
+        guard secureInput else {
+            if wakeIfLocked && isRemoteScreenLocked { tap(.shift, modifiers: []) }
+            return // The secure input callback schedules authentication after wake.
+        }
         guard local.autoBiometricUnlockTask == nil else { return }
         let source = local.connectedRecently ? "auto_connect" : "auto_relock"
         Diagnostics.record(category: "biometric", event: "auto_unlock_scheduled", fields: [
@@ -299,7 +305,7 @@ extension SessionController {
             return
         }
 
-        // secureInput == false: send a harmless Shift wake tap and wait up to 1.2s.
+        // A manual unlock can request wake even when the lock state is unknown.
         local.biometricAuthGeneration &+= 1
         let authGen = local.biometricAuthGeneration
         local.biometricAuthAllowsUnverified = false
