@@ -5,7 +5,16 @@ import os
 nonisolated final class LibsharingLog: LogHandler {
     static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenScreenSharing", category: "libsharing")
 
-    static let installed: Void = setLogHandler(LibsharingLog(), -4)
+    static let defaultLevel: Int32 = {
+        if ProcessInfo.processInfo.environment["OSS_VERBOSE_LOGS"] == "1"
+            || UserDefaults.standard.bool(forKey: "verboseLibsharingLogs")
+        {
+            return -4
+        }
+        return 0
+    }()
+
+    static let installed: Void = setLogHandler(LibsharingLog(), defaultLevel)
 
     func log(_ level: Int32, _ message: String) {
         Diagnostics.recordLog(level: level, message: message)

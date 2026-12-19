@@ -184,3 +184,21 @@ func BenchmarkRDPSessionEventsAudioZeroAlloc(b *testing.B) {
 		rdpEv.AudioPacketReceived(pcm, ts)
 	}
 }
+
+func BenchmarkPackDirtyRects(b *testing.B) {
+	rects := []image.Rectangle{image.Rect(0, 0, 100, 100), image.Rect(200, 300, 400, 500), image.Rect(800, 900, 1200, 1300)}
+	b.Run("BaselineNilBuffer", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = packDirtyRects(nil, rects)
+		}
+	})
+	b.Run("ReusedBuffer", func(b *testing.B) {
+		var buf []byte
+		b.ReportAllocs()
+		for b.Loop() {
+			buf = packDirtyRects(buf, rects)
+		}
+		_ = buf
+	})
+}

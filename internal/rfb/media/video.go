@@ -35,7 +35,7 @@ const (
 	// packets rather than stalled, so recover faster (55ms) to cut loss freezes.
 	minReorderWait                   = 110 * time.Millisecond
 	maxReorderWait                   = 220 * time.Millisecond
-	newerSingleBandReorderWait       = 55 * time.Millisecond
+	newerSingleBandReorderWait       = 95 * time.Millisecond
 	maxAdaptiveSingleBandReorderWait = 150 * time.Millisecond
 	clockResetThreshold              = 500 * time.Millisecond
 	displayAllowance                 = time.Second / 60
@@ -43,10 +43,10 @@ const (
 	playoutSlewDivisor               = 10
 	playoutQuantile                  = 0.9
 	playoutAllowance                 = 4 * time.Millisecond
-	maxPooledUnitBuffers      = 16
-	maxPooledUnitBytes        = 4 << 20
-	largePooledUnitBytes      = 512 << 10
-	maxLargePooledUnitBuffers = 2
+	maxPooledUnitBuffers             = 16
+	maxPooledUnitBytes               = 4 << 20
+	largePooledUnitBytes             = 512 << 10
+	maxLargePooledUnitBuffers        = 2
 )
 
 type depacketizerSlot struct {

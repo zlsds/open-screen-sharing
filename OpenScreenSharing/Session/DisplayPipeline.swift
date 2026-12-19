@@ -93,7 +93,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             interactiveMaxJitterHold: 0.018,
             maxLateSkip: 0.065,
             maxScheduled: 8,
-            jitterQuantile: 0.95,
+            jitterQuantile: 0.98,
             decaySlewRate: 0.04,
             jitterWindow: 2.5,
             idleResetInterval: 4.0
@@ -104,8 +104,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             maxFrameHold: 0.045,
             interactiveMaxJitterHold: 0.014,
             maxLateSkip: 0.040,
-            maxScheduled: 6,
-            jitterQuantile: 0.95,
+            maxScheduled: 8,
+            jitterQuantile: 0.98,
             decaySlewRate: 0.08,
             jitterWindow: 2.0,
             idleResetInterval: 2.5
@@ -139,7 +139,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let maxDecayStep: TimeInterval = 0.004
     private static let minWarmupSamples = 6
     private static let maxPresentationSkew: TimeInterval = 0.5
-    private static let jitterRingCapacity = 120
+    private static let jitterRingCapacity = 240
     private static let jitterQuantileStride = 4
 
     private let lock = NSLock()
@@ -320,6 +320,16 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func bumpPresentationEpochLocked() {
         presentationEpoch &+= 1
         atomicPresentationEpoch.store(presentationEpoch, ordering: .releasing)
+    }
+
+    func noteVideoFormatChanged(generation: UInt64? = nil) {
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            return
+        }
+        bumpPresentationEpochLocked()
+        lock.unlock()
     }
 
     func holdPicture() {
@@ -590,7 +600,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 jitterRingTail = 0
                 jitterRingCount = 0
                 jitterSamplesSinceQuantile = 0
-                cachedJitterQuantile = 0
+                cachedJitterQuantile *= 0.5
             }
 
             let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
@@ -957,7 +967,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             var spares = 0
             for index in copies.indices.reversed() where isKnownUniquelyReferenced(&copies[index].framebuffer) {
                 spares += 1
-                if spares > 1 {
+                if spares > 2 {
                     copies.remove(at: index)
                 }
             }

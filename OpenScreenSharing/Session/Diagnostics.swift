@@ -2,6 +2,11 @@ import Atomics
 import Dispatch
 import Foundation
 import os
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 nonisolated struct DiagnosticEvent: Codable, Identifiable, Sendable, Equatable {
     let id: UInt64
@@ -78,6 +83,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static let maxFieldLength = 512
     private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
     private static let maxQueuedPersistenceLines = 2048
+    private static let persistenceFlushThresholdBytes = 16 * 1024
+    private static let persistenceFlushInterval: DispatchTimeInterval = .milliseconds(500)
     private static let sensitiveKeyFragments = [
         "password",
         "secret",
@@ -180,8 +187,39 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private var ioFileHandle: FileHandle?
     private var ioFileSize: UInt64 = 0
     private var ioDirectoryCreated = false
+    private var ioBuffer = Data()
+    private var ioFlushWorkItem: DispatchWorkItem?
+    private var ioLifecycleObservers: [any NSObjectProtocol] = []
 
-    private init() {}
+    private init() {
+        let center = NotificationCenter.default
+        #if os(iOS)
+        let names: [Notification.Name] = [
+            UIApplication.didEnterBackgroundNotification,
+            UIApplication.willTerminateNotification,
+        ]
+        #elseif os(macOS)
+        let names: [Notification.Name] = [
+            NSApplication.willTerminateNotification,
+        ]
+        #else
+        let names: [Notification.Name] = []
+        #endif
+        ioLifecycleObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.flushPersistenceSync()
+            }
+        }
+    }
+
+    deinit {
+        for observer in ioLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        ioLifecycleObservers.removeAll()
+        ioFlushWorkItem?.cancel()
+        ioFlushWorkItem = nil
+    }
 
     var isEnabled: Bool {
         get { enabledFlag.load(ordering: .relaxed) }
@@ -210,6 +248,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     func snapshot() -> DiagnosticSnapshot {
+        flushPersistenceSync()
         let now = Date()
         let collectEnabled = isEnabled
         let liveServerRunning = isLiveServerRunning
@@ -404,7 +443,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     func logFileURL() -> URL {
-        Self.currentLogURL
+        flushPersistenceSync()
+        return Self.currentLogURL
+    }
+
+    func flushPersistenceSync() {
+        ioQueue.sync { [self] in
+            self.flushBufferOnIOQueue()
+        }
     }
 
     func clear() {
@@ -414,7 +460,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.logs.removeAll()
         }
         ioQueue.async { [self] in
-            self.closeIOFileHandle()
+            self.ioFlushWorkItem?.cancel()
+            self.ioFlushWorkItem = nil
+            self.ioBuffer.removeAll(keepingCapacity: true)
+            self.closeIOFileHandle(flush: false)
             let fileManager = FileManager.default
             try? fileManager.removeItem(at: Self.currentLogURL)
             try? fileManager.removeItem(at: Self.backupLogURL)
@@ -488,10 +537,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             level: entry.level,
             message: entry.message
         )
-        enqueuePersistence(line, clearGeneration: clearGeneration)
+        enqueuePersistence(line, clearGeneration: clearGeneration, flushImmediately: level >= 8)
     }
 
-    private func enqueuePersistence<T: Encodable & Sendable>(_ line: T, clearGeneration: UInt64) {
+    private func enqueuePersistence<T: Encodable & Sendable>(
+        _ line: T,
+        clearGeneration: UInt64,
+        flushImmediately: Bool = false
+    ) {
         let queued = queuedPersistenceLines.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
         if queued > Self.maxQueuedPersistenceLines {
             queuedPersistenceLines.wrappingDecrement(ordering: .releasing)
@@ -500,7 +553,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         ioQueue.async { [self] in
             defer { self.queuedPersistenceLines.wrappingDecrement(ordering: .releasing) }
             guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
-            self.appendJSONLineOnIOQueue(line)
+            self.appendJSONLineOnIOQueue(line, flushImmediately: flushImmediately)
         }
     }
 
@@ -555,7 +608,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
     }
 
-    private func closeIOFileHandle() {
+    private func closeIOFileHandle(flush: Bool = true) {
+        if flush {
+            flushBufferOnIOQueue()
+        }
         if let handle = ioFileHandle {
             try? handle.close()
             ioFileHandle = nil
@@ -563,19 +619,40 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         ioFileSize = 0
     }
 
-    private func appendJSONLineOnIOQueue<T: Encodable>(_ value: T) {
+    private func appendJSONLineOnIOQueue<T: Encodable>(_ value: T, flushImmediately: Bool) {
         let encoder: JSONEncoder
         if let existing = ioEncoder {
             encoder = existing
         } else {
             let created = JSONEncoder()
             created.dateEncodingStrategy = .iso8601
-            created.outputFormatting = [.sortedKeys]
             ioEncoder = created
             encoder = created
         }
-        guard var data = try? encoder.encode(value) else { return }
-        data.append(0x0A)
+        guard let data = try? encoder.encode(value) else { return }
+        if ioBuffer.isEmpty {
+            ioBuffer.reserveCapacity(Self.persistenceFlushThresholdBytes)
+        }
+        ioBuffer.append(data)
+        ioBuffer.append(0x0A)
+
+        if flushImmediately || ioBuffer.count >= Self.persistenceFlushThresholdBytes {
+            flushBufferOnIOQueue()
+        } else if ioFlushWorkItem == nil {
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.ioFlushWorkItem = nil
+                self.flushBufferOnIOQueue()
+            }
+            ioFlushWorkItem = workItem
+            ioQueue.asyncAfter(deadline: .now() + Self.persistenceFlushInterval, execute: workItem)
+        }
+    }
+
+    private func flushBufferOnIOQueue() {
+        ioFlushWorkItem?.cancel()
+        ioFlushWorkItem = nil
+        guard !ioBuffer.isEmpty else { return }
 
         let fileManager = FileManager.default
         if !ioDirectoryCreated {
@@ -591,6 +668,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             }
             guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
                 ioDirectoryCreated = false
+                ioBuffer.removeAll(keepingCapacity: false)
                 return
             }
             do {
@@ -598,18 +676,20 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 ioFileHandle = handle
             } catch {
                 try? handle.close()
+                ioBuffer.removeAll(keepingCapacity: false)
                 return
             }
         }
 
-        let lineBytes = UInt64(data.count)
-        if ioFileSize + lineBytes > Self.maxFileBytes {
-            closeIOFileHandle()
+        let batchBytes = UInt64(ioBuffer.count)
+        if ioFileSize + batchBytes > Self.maxFileBytes {
+            closeIOFileHandle(flush: false)
             try? fileManager.removeItem(at: Self.backupLogURL)
             try? fileManager.moveItem(at: Self.currentLogURL, to: Self.backupLogURL)
             fileManager.createFile(atPath: Self.currentLogURL.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
                 ioDirectoryCreated = false
+                ioBuffer.removeAll(keepingCapacity: false)
                 return
             }
             ioFileHandle = handle
@@ -617,12 +697,13 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
 
         do {
-            try ioFileHandle?.write(contentsOf: data)
-            ioFileSize += lineBytes
+            try ioFileHandle?.write(contentsOf: ioBuffer)
+            ioFileSize += batchBytes
         } catch {
-            closeIOFileHandle()
+            closeIOFileHandle(flush: false)
             ioDirectoryCreated = false
         }
+        ioBuffer.removeAll(keepingCapacity: ioBuffer.count <= Self.persistenceFlushThresholdBytes * 2)
     }
 
     private static func sanitizeFields(_ fields: [String: String]) -> [String: String] {

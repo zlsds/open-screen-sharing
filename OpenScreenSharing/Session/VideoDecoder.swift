@@ -20,6 +20,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var suspended = false
     private let suspendedFlag = ManagedAtomic<Bool>(false)
     private var generation: UInt64 = 0
+    private var invalidationEpoch: UInt64 = 0
     private let formatGeneration = ManagedAtomic<UInt64>(0)
     private var appliedFormatGeneration: UInt64 = 0
     private var discardedForFormatChange = false
@@ -37,6 +38,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var reportedUnsupportedOnTransient = false
     private let completions = LockedState(initialState: [Completion]())
     private var completionBatch: [Completion] = []
+    private let inputQueue = LockedState(initialState: InputQueueState())
+    private var inputBatch: [QueuedUnit] = []
     private let output: @Sendable (DecodedVideoFrame) -> Void
     private let failure: @Sendable () -> Void
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
@@ -136,6 +139,16 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         var pixelBuffer: CVPixelBuffer?
     }
 
+    private struct QueuedUnit: @unchecked Sendable {
+        var unit: VideoAccessUnit
+        var formatGeneration: UInt64
+    }
+
+    private struct InputQueueState {
+        var units: [QueuedUnit] = []
+        var drainScheduled = false
+    }
+
     init(
         output: @escaping @Sendable (DecodedVideoFrame) -> Void,
         failure: @escaping @Sendable () -> Void,
@@ -147,27 +160,37 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     deinit {
+        clearQueuedUnits()
         destroySession()
     }
 
     func reset() {
         let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        clearQueuedUnits(strictlyBefore: targetFormatGeneration)
         queue.async { [weak self] in
             guard let self else { return }
             self.appliedFormatGeneration = targetFormatGeneration
             self.discardedForFormatChange = false
-            self.invalidateSession()
+            self.invalidateSession(strictlyBefore: targetFormatGeneration)
             self.lastSyncRequest = 0
             self.formatDescription = nil
             self.parameterSets = []
             self.codec = nil
+            if self.takeDrainOwnershipIfNeeded() {
+                self.drainPendingUnits()
+            }
         }
     }
 
     func setFormat(_ format: VideoFormat) {
         let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        clearQueuedUnits(strictlyBefore: targetFormatGeneration)
         queue.async { [weak self] in
-            self?.applyFormat(format, formatGeneration: targetFormatGeneration)
+            guard let self else { return }
+            self.applyFormat(format, formatGeneration: targetFormatGeneration)
+            if self.takeDrainOwnershipIfNeeded() {
+                self.drainPendingUnits()
+            }
         }
     }
 
@@ -176,7 +199,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         discardedForFormatChange = false
         appliedFormatGeneration = targetFormatGeneration
         guard targetFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
-            invalidateSession()
+            invalidateSession(strictlyBefore: targetFormatGeneration)
             return
         }
         let changed =
@@ -194,7 +217,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             reportedUnsupported = false
             reportedUnsupportedOnTransient = false
         }
-        invalidateSession()
+        invalidateSession(strictlyBefore: targetFormatGeneration)
         lastSyncRequest = 0
         formatDescription = nil
         parameterSets = format.parameterSets
@@ -214,12 +237,15 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     func setSuspended(_ suspended: Bool) {
         let previous = suspendedFlag.exchange(suspended, ordering: .acquiringAndReleasing)
+        if suspended {
+            clearQueuedUnits()
+        }
         guard suspended != previous else { return }
         queue.async { [weak self] in
             guard let self else { return }
             self.suspended = suspended
             if suspended {
-                self.invalidateSession()
+                self.invalidateSession(clearAllQueuedUnits: true)
                 self.lastSyncRequest = 0
             } else {
                 self.transientResets = 0
@@ -228,13 +254,127 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                     self.reportedUnsupported = false
                     self.reportedUnsupportedOnTransient = false
                 }
+                if self.takeDrainOwnershipIfNeeded() {
+                    self.drainPendingUnits()
+                }
             }
         }
     }
 
     func decode(_ unit: VideoAccessUnit) {
         guard !suspendedFlag.load(ordering: .acquiring) else { return }
-        queue.async { [weak self] in self?.submit(unit) }
+        let unitFormatGeneration = formatGeneration.load(ordering: .acquiring)
+        let shouldSchedule = inputQueue.withLock { state -> Bool in
+            guard !suspendedFlag.load(ordering: .acquiring) else { return false }
+            guard unitFormatGeneration == formatGeneration.load(ordering: .acquiring) else { return false }
+            state.units.append(QueuedUnit(unit: unit, formatGeneration: unitFormatGeneration))
+            guard !state.drainScheduled else { return false }
+            state.drainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            queue.async { [weak self] in
+                self?.drainPendingUnits()
+            }
+        }
+    }
+
+    private func takeDrainOwnershipIfNeeded() -> Bool {
+        inputQueue.withLock { state in
+            guard !state.units.isEmpty, !state.drainScheduled else { return false }
+            state.drainScheduled = true
+            return true
+        }
+    }
+
+    private func clearQueuedUnits(upToFormatGeneration maxGeneration: UInt64? = nil, strictlyBefore: UInt64? = nil) {
+        inputQueue.withLock { state in
+            if let maxGeneration {
+                state.units.removeAll { $0.formatGeneration <= maxGeneration }
+            } else if let strictlyBefore {
+                state.units.removeAll { $0.formatGeneration < strictlyBefore }
+            } else {
+                state.units.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    private func drainPendingUnits() {
+        while true {
+            if isSuspendedNow {
+                inputQueue.withLock { state in
+                    state.units.removeAll(keepingCapacity: true)
+                    state.drainScheduled = false
+                }
+                return
+            }
+            let activeFormatGeneration = appliedFormatGeneration
+            let shouldContinue = inputQueue.withLock { state -> Bool in
+                guard !state.units.isEmpty else {
+                    state.drainScheduled = false
+                    return false
+                }
+                if state.units.first!.formatGeneration == activeFormatGeneration,
+                    state.units.last!.formatGeneration == activeFormatGeneration
+                {
+                    swap(&state.units, &inputBatch)
+                    return true
+                }
+                var firstReady = 0
+                while firstReady < state.units.count, state.units[firstReady].formatGeneration < activeFormatGeneration {
+                    firstReady += 1
+                }
+                var endReady = firstReady
+                while endReady < state.units.count, state.units[endReady].formatGeneration == activeFormatGeneration {
+                    endReady += 1
+                }
+                if firstReady == endReady {
+                    if firstReady > 0 {
+                        state.units.removeFirst(firstReady)
+                    }
+                    state.drainScheduled = false
+                    return false
+                }
+                inputBatch.removeAll(keepingCapacity: true)
+                inputBatch.append(contentsOf: state.units[firstReady..<endReady])
+                state.units.removeFirst(endReady)
+                return true
+            }
+            guard shouldContinue else { return }
+            let batchInvalidationEpoch = invalidationEpoch
+            var invalidatedDuringBatch = false
+            for queued in inputBatch {
+                if isSuspendedNow {
+                    inputBatch.removeAll(keepingCapacity: true)
+                    inputQueue.withLock { state in
+                        state.units.removeAll(keepingCapacity: true)
+                        state.drainScheduled = false
+                    }
+                    return
+                }
+                guard queued.formatGeneration == appliedFormatGeneration else { continue }
+                guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
+                    discardedForFormatChange = true
+                    break
+                }
+                submit(queued.unit)
+                if invalidationEpoch != batchInvalidationEpoch {
+                    invalidatedDuringBatch = true
+                    break
+                }
+            }
+            inputBatch.removeAll(keepingCapacity: true)
+            if invalidatedDuringBatch {
+                let moreReady = inputQueue.withLock { state -> Bool in
+                    if state.units.isEmpty || state.units.first!.formatGeneration > appliedFormatGeneration {
+                        state.drainScheduled = false
+                        return false
+                    }
+                    return true
+                }
+                if !moreReady { return }
+            }
+        }
     }
 
     private var isSuspendedNow: Bool {
@@ -540,8 +680,16 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         }
     }
 
-    private func invalidateSession() {
+    private func invalidateSession(clearAllQueuedUnits: Bool = false, strictlyBefore: UInt64? = nil) {
+        invalidationEpoch &+= 1
         resetPipelineState()
+        if clearAllQueuedUnits {
+            clearQueuedUnits()
+        } else if let strictlyBefore {
+            clearQueuedUnits(strictlyBefore: strictlyBefore)
+        } else {
+            clearQueuedUnits(upToFormatGeneration: appliedFormatGeneration)
+        }
         destroySession()
     }
 

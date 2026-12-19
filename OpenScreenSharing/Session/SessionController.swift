@@ -2134,7 +2134,8 @@ final class SessionController: Identifiable {
             return
         }
         guard !holdsPointer else { return }
-        if !pointerButtons.isEmpty {
+        let gamingInput = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
+        if !pointerButtons.isEmpty && gamingInput {
             pipeline.noteInteractiveInput()
         } else {
             pipeline.notePointerHover()
@@ -2171,7 +2172,7 @@ final class SessionController: Identifiable {
             pipeline.noteScrollActivity(gliding: true, glideDuration: glideDuration)
         } else if !isGamingMode && isScrollPan {
             pipeline.noteScrollActivity(gliding: false)
-        } else {
+        } else if isGamingMode {
             pipeline.noteInteractiveInput()
         }
         let now = CACurrentMediaTime()
@@ -2242,7 +2243,8 @@ final class SessionController: Identifiable {
             updateAssistCursor()
             return
         }
-        if changed {
+        let gamingInput = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
+        if changed && gamingInput {
             pipeline.noteInteractiveInput()
         }
         sendPointer(at: pointerPosition, buttons: buttons)
@@ -3362,6 +3364,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionVideoFormatChanged(_ format: VideoFormat) {
         guard !isDetached else { return }
+        pipeline.noteVideoFormatChanged(generation: sessionGeneration)
         decoder.setFormat(format)
         sessionVideoStarted()
         onMain { $0.handle(videoFormat: format) }

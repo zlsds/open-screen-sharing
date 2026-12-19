@@ -181,17 +181,14 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         var resolved = self
         if resolved.quality == .localNetwork {
             let mode = resolved.resolvedStreamBandMode
-            let useSingleBand: Bool
-            switch mode {
-            case .singleBand:
-                useSingleBand = true
-            case .multiBand:
-                useSingleBand = false
-            case .automatic:
-                useSingleBand = viaProxyTunnel || address.kind == .tailscale
-            }
+            // Transport band selection is independent from the explicit gaming presentation mode.
+            // Proxy tunnels and Tailscale still use one band, while retaining the normal jitter profile.
             resolved.streamBandMode = mode
-            resolved.lowLatencyGamingMode = useSingleBand
+            if resolved.lowLatencyGamingMode {
+                resolved.streamBandMode = .singleBand
+            } else if mode == .automatic && (viaProxyTunnel || address.kind == .tailscale) {
+                resolved.streamBandMode = .singleBand
+            }
         }
         return resolved
     }
@@ -204,7 +201,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     var usesCoreDevice: Bool { quality == .internet && !internetHighDefinition }
 
-    var bands: Int { quality == .localNetwork && !lowLatencyGamingMode ? 4 : 1 }
+    var bands: Int { quality == .localNetwork && resolvedStreamBandMode != .singleBand ? 4 : 1 }
 
     var schedulesPresentation: Bool { true }
 

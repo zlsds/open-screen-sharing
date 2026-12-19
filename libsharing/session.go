@@ -65,16 +65,16 @@ type Session struct {
 	options SessionOptions
 	handler SessionHandler
 
-	access          sync.Mutex
-	remote          remote
-	cancel          context.CancelFunc
-	resizing        bool
-	attached        *bgra.Image
-	prompts         map[int64]chan int32
-	nextPrompt      int64
-	ending          bool
-	disconnecting   bool
-	finished        bool
+	access              sync.Mutex
+	remote              remote
+	cancel              context.CancelFunc
+	resizing            bool
+	attached            *bgra.Image
+	prompts             map[int64]chan int32
+	nextPrompt          int64
+	ending              bool
+	disconnecting       bool
+	finished            bool
 	takenOver           bool
 	highPerformance     *mediaEvents
 	lastRunningOffer    *media.OfferOptions
@@ -911,7 +911,8 @@ func (s *Session) AnswerPrompt(promptID int64, answer int32) error {
 }
 
 type sessionEvents struct {
-	session *Session
+	session      *Session
+	dirtyRectBuf []byte
 }
 
 func (e *sessionEvents) StateChanged(state rfb.State) {
@@ -956,12 +957,21 @@ func (e *sessionEvents) FramebufferUpdated(update rfb.Update) {
 		e.session.pictureEncoding.Store(int64(largest.Encoding) + 1)
 	}
 	dirty := update.Dirty
+	dirtyRects := packDirtyRects(e.dirtyRectBuf, update.DirtyRects)
+	e.dirtyRectBuf = dirtyRects
+	// Callers may retain the callback value, so hand them an independent snapshot.
+	if dirtyRects != nil {
+		dirtyRects = slices.Clone(dirtyRects)
+	}
+	if cap(e.dirtyRectBuf) > 64<<10 {
+		e.dirtyRectBuf = nil
+	}
 	e.session.handler.OnFramebufferUpdate(FramebufferUpdate{
 		X:          int32(dirty.X),
 		Y:          int32(dirty.Y),
 		Width:      int32(dirty.Width),
 		Height:     int32(dirty.Height),
-		DirtyRects: packDirtyRects(nil, update.DirtyRects),
+		DirtyRects: dirtyRects,
 	})
 }
 

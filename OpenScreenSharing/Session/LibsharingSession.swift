@@ -120,7 +120,10 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     }
 
     func sendTouches(_ touches: [RemoteTouch]) {
-        let frame = touches.map { touch in
+        guard let session, !touches.isEmpty else { return }
+        var frame: [Touch] = []
+        frame.reserveCapacity(touches.count)
+        for touch in touches {
             let phase =
                 switch touch.phase {
                 case .began: TouchPhaseBegan
@@ -128,9 +131,9 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
                 case .ended: TouchPhaseEnded
                 case .cancelled: TouchPhaseCancelled
                 }
-            return Touch(id: touch.id, phase: phase, x: Int32(touch.location.x.rounded(.down)), y: Int32(touch.location.y.rounded(.down)))
+            frame.append(Touch(id: touch.id, phase: phase, x: Int32(touch.location.x.rounded(.down)), y: Int32(touch.location.y.rounded(.down))))
         }
-        try? session?.sendTouches(frame)
+        try? session.sendTouches(frame)
     }
 
     func sendKey(_ key: MacKey, keyboardType: MacKeyboardType, down: Bool) {

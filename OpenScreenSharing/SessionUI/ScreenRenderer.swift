@@ -343,7 +343,7 @@ final class ScreenRenderer {
         }
     }
 
-    private static let textureCacheFlushInterval = 60
+    private static let textureCacheFlushInterval = 300
     private static let maxCachedCursorTextures = 16
     private static let fullTexture = SIMD4<Float>(0, 0, 1, 1)
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -380,7 +380,7 @@ final class ScreenRenderer {
     private var screenTexture: ImageTexture?
     private var stripTextures: [ImageTexture] = []
     private var pointerUniforms: (material: CursorMaterial, lightBody: Bool, bytes: [SIMD4<Float>])?
-    private var cursorTextures: [(image: CGImage, texture: MTLTexture)] = []
+    private var cursorTextures: [(image: CGImage, texture: MTLTexture, mipmapsGenerated: Bool)] = []
 
     init(layer: CAMetalLayer) throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw MessageError("MTLCreateSystemDefaultDevice returned no device") }
@@ -529,6 +529,13 @@ final class ScreenRenderer {
             screenTexture = nil
             stripTextures.removeAll(keepingCapacity: false)
             colorSpaceBuffer = nil
+            didConfigureColorSpace = false
+            lastColorConfigEpoch = -1
+            lastColorConfigFormat = 0
+            lastColorConfigWidth = 0
+            lastColorConfigHeight = 0
+            cachedColorAttachments = nil
+            cachedAttachedColorSpaceName = nil
             cursorTextures.removeAll(keepingCapacity: false)
         }
         if let textureCache {
@@ -613,14 +620,11 @@ final class ScreenRenderer {
                 || fmt != lastColorConfigFormat
                 || w != lastColorConfigWidth
                 || h != lastColorConfigHeight
-            if metadataChanged || primaryBuffer !== colorSpaceBuffer {
+            if metadataChanged {
                 let attachments = Self.readColorAttachments(primaryBuffer)
                 primaryAttachments = attachments
-                let matchesCached = !metadataChanged && matchesCachedColorConfig(primaryBuffer, attachments: attachments)
-                if !matchesCached {
-                    shouldConfigureLayer = true
-                    colorAttachmentsChanged = metadataChanged || cachedColorAttachments != attachments
-                }
+                shouldConfigureLayer = true
+                colorAttachmentsChanged = cachedColorAttachments != attachments
             }
         } else if !didConfigureColorSpace || colorSpaceBuffer != nil {
             shouldConfigureLayer = true
@@ -644,16 +648,20 @@ final class ScreenRenderer {
         }
         let pipelines = isHDR ? hdrPipelines : standardPipelines
         var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: CursorMaterial?)?
+        var pendingMipmapTexture: MTLTexture?
         if let cursor = frame.cursor, let cursorRect = frame.cursorRect, !frame.cursorShownBySystem || frame.loupe != nil {
             let mipmapped = cursor.scale > 1
-            guard let texture = texture(for: cursor.image, mipmapped: mipmapped) else { return false }
+            guard let entry = texture(for: cursor.image, mipmapped: mipmapped) else { return false }
+            if entry.needsMipmaps {
+                pendingMipmapTexture = entry.texture
+            }
             var inversion: MTLTexture?
             if let image = cursor.inversion {
-                guard let texture = self.texture(for: image, mipmapped: false) else { return false }
-                inversion = texture
+                guard let entry = self.texture(for: image, mipmapped: false) else { return false }
+                inversion = entry.texture
             }
             drawnCursor = (
-                texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), cursor.material
+                entry.texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), cursor.material
             )
         }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
@@ -662,6 +670,11 @@ final class ScreenRenderer {
         let drawableWaitMs = (CACurrentMediaTime() - drawableStart) * 1000
         onDrawableWait?(drawableWaitMs)
         guard let drawable else { return false }
+        if let pendingMipmapTexture {
+            guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+            blit.generateMipmaps(for: pendingMipmapTexture)
+            blit.endEncoding()
+        }
         let attachment = renderPass.colorAttachments[0]!
         let stripsCoverCanvas =
             !stripTextures.isEmpty
@@ -904,6 +917,9 @@ final class ScreenRenderer {
             }
         }
         #endif
+        if let pendingMipmapTexture, let index = cursorTextures.firstIndex(where: { $0.texture === pendingMipmapTexture }) {
+            cursorTextures[index].mipmapsGenerated = true
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return true
@@ -1304,14 +1320,14 @@ final class ScreenRenderer {
         )
     }
 
-    private func texture(for image: CGImage, mipmapped: Bool) -> MTLTexture? {
+    private func texture(for image: CGImage, mipmapped: Bool) -> (texture: MTLTexture, needsMipmaps: Bool)? {
         if let index = cursorTextures.firstIndex(where: { $0.image === image && (!mipmapped || $0.texture.mipmapLevelCount > 1) }) {
             let entry = cursorTextures[index]
             if index != cursorTextures.count - 1 {
                 cursorTextures.remove(at: index)
                 cursorTextures.append(entry)
             }
-            return entry.texture
+            return (entry.texture, mipmapped && !entry.mipmapsGenerated)
         }
         let width = image.width
         let height = image.height
@@ -1334,19 +1350,13 @@ final class ScreenRenderer {
         descriptor.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytesPerRow)
-        if mipmapped {
-            guard let commandBuffer = commandQueue.makeCommandBuffer(), let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
-            blit.generateMipmaps(for: texture)
-            blit.endEncoding()
-            commandBuffer.commit()
-        }
         if let existingIndex = cursorTextures.firstIndex(where: { $0.image === image }) {
             cursorTextures.remove(at: existingIndex)
         } else if cursorTextures.count >= Self.maxCachedCursorTextures {
             cursorTextures.removeFirst()
         }
-        cursorTextures.append((image, texture))
-        return texture
+        cursorTextures.append((image, texture, false))
+        return (texture, mipmapped)
     }
 }
 
@@ -1479,7 +1489,7 @@ final class ScreenPresenter {
         guard rate > 0, rate != refreshRate else { return }
         refreshRate = rate
         let maximum = Float(rate)
-        let minimum: Float = maximum >= 120 ? maximum : min(60, maximum)
+        let minimum: Float = min(60, maximum)
         displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: maximum, preferred: maximum)
         controller.screenRefreshRateDidChange(rate)
     }

@@ -56,8 +56,10 @@ func (m *Image) Fill(r image.Rectangle, pixel uint32) {
 		return
 	}
 	row := m.Pix[m.Offset(r.Min.X, r.Min.Y):][:r.Dx()*4]
-	for i := 0; i < len(row); i += 4 {
-		binary.LittleEndian.PutUint32(row[i:], pixel)
+	binary.LittleEndian.PutUint32(row, pixel)
+	for filled := 4; filled < len(row); {
+		copy(row[filled:], row[:filled])
+		filled *= 2
 	}
 	for y := r.Min.Y + 1; y < r.Max.Y; y++ {
 		copy(m.Pix[m.Offset(r.Min.X, y):][:len(row)], row)

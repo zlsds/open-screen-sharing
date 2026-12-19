@@ -140,8 +140,8 @@ func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
 		}{
 			{0, newerSingleBandReorderWait},
 			{-10 * time.Millisecond, newerSingleBandReorderWait},
-			{40 * time.Millisecond, 115 * time.Millisecond},
-			{60 * time.Millisecond, 145 * time.Millisecond},
+			{40 * time.Millisecond, 150 * time.Millisecond},
+			{60 * time.Millisecond, 150 * time.Millisecond},
 			{100 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
 			{500 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
 		}
@@ -177,8 +177,8 @@ func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
 			t.Fatalf("initial wait = %v, want %v", got, newerSingleBandReorderWait)
 		}
 		s.owrd.Store(int64(40 * time.Millisecond))
-		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != 115*time.Millisecond {
-			t.Fatalf("wait with 40ms OWRD = %v, want 115ms", got)
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != 150*time.Millisecond {
+			t.Fatalf("wait with 40ms OWRD = %v, want 150ms", got)
 		}
 	})
 }
@@ -1440,7 +1440,7 @@ type asyncVideoSink struct {
 	stopped chan error
 }
 
-func (s asyncVideoSink) VideoFormat(VideoFormat)          {}
+func (s asyncVideoSink) VideoFormat(VideoFormat)           {}
 func (s asyncVideoSink) VideoAccessUnit(u VideoAccessUnit) { s.units <- u }
 func (s asyncVideoSink) StreamStopped(err error)           { s.stopped <- err }
 
