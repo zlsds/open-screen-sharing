@@ -563,7 +563,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
-                output(DecodedVideoFrame(pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing))
+                output(DecodedVideoFrame(
+                    pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing,
+                    formatGeneration: appliedFormatGeneration))
                 continue
             }
             let strips = base.compactMap { $0 }
@@ -579,7 +581,9 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
-                output(DecodedVideoFrame(pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing))
+                output(DecodedVideoFrame(
+                    pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing,
+                    formatGeneration: appliedFormatGeneration))
             } else if let since = incompleteBaseSince {
                 let now = CACurrentMediaTime()
                 if now - since >= Self.partialRefreshTimeout {

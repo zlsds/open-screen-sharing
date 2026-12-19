@@ -441,6 +441,7 @@ nonisolated struct DecodedVideoFrame: @unchecked Sendable {
     var strips: [CVPixelBuffer]
     var canvasHeight: Int
     var timing: FrameTiming
+    var formatGeneration: UInt64 = 0
 }
 
 nonisolated struct AudioFormat: Equatable, Sendable {

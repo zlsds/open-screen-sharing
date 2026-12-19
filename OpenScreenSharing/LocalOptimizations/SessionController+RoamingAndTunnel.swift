@@ -146,13 +146,14 @@ extension SessionController {
         local.activeVideoBands = videoFormat.bands
         guard var effective = local.sessionNetworkConfiguration, effective.quality == .localNetwork else { return }
         let runningSingleBand = videoFormat.bands <= 1
-        if effective.lowLatencyGamingMode != runningSingleBand {
-            effective.lowLatencyGamingMode = runningSingleBand
+        let syncedBandMode: StreamBandMode = runningSingleBand ? .singleBand : .multiBand
+        let keepGaming = effective.lowLatencyGamingMode && runningSingleBand
+        if effective.streamBandMode != syncedBandMode || effective.lowLatencyGamingMode != keepGaming {
+            effective.streamBandMode = syncedBandMode
+            effective.lowLatencyGamingMode = keepGaming
             local.sessionNetworkConfiguration = effective
             pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
-            var syncedOffer = effective
-            syncedOffer.streamBandMode = runningSingleBand ? .singleBand : .multiBand
-            session?.updateNetworkConfiguration(syncedOffer, restart: false)
+            session?.updateNetworkConfiguration(effective, restart: false)
         }
         let expectedHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if expectedHDR != hdrEnabled {

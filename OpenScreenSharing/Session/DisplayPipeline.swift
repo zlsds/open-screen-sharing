@@ -164,6 +164,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var cursorVisible = true
     private var pictureGeneration = 0
     private var presentationEpoch = 0
+    private var lastPromotedFormatGeneration: UInt64?
     private let atomicPresentationEpoch = ManagedAtomic<Int>(0)
     private var sessionGeneration: UInt64 = 0
     private var dirty = false
@@ -322,19 +323,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         atomicPresentationEpoch.store(presentationEpoch, ordering: .releasing)
     }
 
-    func noteVideoFormatChanged(generation: UInt64? = nil) {
-        lock.lock()
-        if let generation, generation != sessionGeneration {
-            lock.unlock()
-            return
-        }
-        bumpPresentationEpochLocked()
-        lock.unlock()
-    }
-
     func holdPicture() {
         update {
             bumpPresentationEpochLocked()
+            lastPromotedFormatGeneration = nil
             resetPresentation()
             hold(.reconnection)
             framebufferUpdated = false
@@ -354,6 +346,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         copies.removeAll()
         bumpPresentationEpochLocked()
+        lastPromotedFormatGeneration = nil
         resetPresentation()
         hold(.resize)
         self.framebuffer = framebuffer
@@ -382,6 +375,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         copies.removeAll()
         bumpPresentationEpochLocked()
+        lastPromotedFormatGeneration = nil
         resetPresentation()
         lastPixelFormatFourCC.store(0, ordering: .relaxed)
         droppedFrames.store(0, ordering: .relaxed)
@@ -404,6 +398,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             return
         }
         bumpPresentationEpochLocked()
+        lastPromotedFormatGeneration = nil
         resetPresentation()
         lastPixelFormatFourCC.store(0, ordering: .relaxed)
         droppedFrames.store(0, ordering: .relaxed)
@@ -876,8 +871,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let firstReady = scheduled[0].ready
         let restReady: [@Sendable (_ picture: Int) -> Void] = count > 1 ? scheduled[1..<count].map(\.ready) : []
         let firstPicture = pictureGeneration &+ 1
-        let epoch = presentationEpoch
         let frame = scheduled[count - 1].frame
+        if let previousGeneration = lastPromotedFormatGeneration, previousGeneration != frame.formatGeneration {
+            bumpPresentationEpochLocked()
+        }
+        lastPromotedFormatGeneration = frame.formatGeneration
+        let epoch = presentationEpoch
         scheduled.removeFirst(count)
         pictureGeneration &+= count
         videoFrame = frame.pixelBuffer

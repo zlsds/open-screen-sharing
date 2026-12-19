@@ -3364,7 +3364,6 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionVideoFormatChanged(_ format: VideoFormat) {
         guard !isDetached else { return }
-        pipeline.noteVideoFormatChanged(generation: sessionGeneration)
         decoder.setFormat(format)
         sessionVideoStarted()
         onMain { $0.handle(videoFormat: format) }

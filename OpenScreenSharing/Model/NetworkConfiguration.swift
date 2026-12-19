@@ -181,13 +181,21 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         var resolved = self
         if resolved.quality == .localNetwork {
             let mode = resolved.resolvedStreamBandMode
-            // Transport band selection is independent from the explicit gaming presentation mode.
-            // Proxy tunnels and Tailscale still use one band, while retaining the normal jitter profile.
+            // Explicit single-band mode enables low-latency gaming presentation & 4:2:0/35 Mbps.
+            // Automatic proxy/Tailscale single-band keeps the normal LAN jitter profile while still
+            // negotiating single-band 4:2:0/35 Mbps transport options via `isSingleBandLocal`.
             resolved.streamBandMode = mode
-            if resolved.lowLatencyGamingMode {
-                resolved.streamBandMode = .singleBand
-            } else if mode == .automatic && (viaProxyTunnel || address.kind == .tailscale) {
-                resolved.streamBandMode = .singleBand
+            switch mode {
+            case .singleBand:
+                resolved.lowLatencyGamingMode = true
+            case .multiBand:
+                resolved.lowLatencyGamingMode = false
+            case .automatic:
+                if resolved.lowLatencyGamingMode {
+                    resolved.streamBandMode = .singleBand
+                } else if viaProxyTunnel || address.kind == .tailscale {
+                    resolved.streamBandMode = .singleBand
+                }
             }
         }
         return resolved
@@ -198,6 +206,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     var isLocalGaming: Bool { quality == .localNetwork && lowLatencyGamingMode }
+
+    var isSingleBandLocal: Bool { quality == .localNetwork && resolvedStreamBandMode == .singleBand }
 
     var usesCoreDevice: Bool { quality == .internet && !internetHighDefinition }
 
@@ -210,15 +220,16 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     var maximumBitrate: Int64 {
-        if isLocalGaming {
+        if isSingleBandLocal || isLocalGaming {
             return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
         }
         return quality == .internet && internetHighDefinition ? Int64(bandwidthMbps) * 1_000_000 : 0
     }
 
     /// Mode 5 negotiated 4:2:0 (observed on iPad17,1, iPadOS 27.2 24B5099f).
-    /// Low-Latency Gaming Mode also selects 4:2:0 on Mode 7 (single-band, 35 Mbps cap) to cut packet rate and HOL stalls.
-    var chroma: ChromaSampling { (usesCoreDevice || isLocalGaming) ? .yuv420 : .yuv444 }
+    /// Single-band local streams (both explicit gaming mode and automatic proxy/Tailscale single-band)
+    /// also select 4:2:0 on Mode 7 (35 Mbps cap) to cut packet rate and HOL stalls.
+    var chroma: ChromaSampling { (usesCoreDevice || isSingleBandLocal || isLocalGaming) ? .yuv420 : .yuv444 }
 }
 
 private nonisolated struct IPv4Subnet {
