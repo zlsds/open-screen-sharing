@@ -8,13 +8,15 @@ struct RemoteScreenView: UIViewRepresentable {
     let matchesWindow: Bool
     let fillsScreen: Bool
     let mode: SessionMode
+    let virtualDisplayHeight: CGFloat?
 
-    init(controller: SessionController) {
+    init(controller: SessionController, virtualDisplayHeight: CGFloat? = nil) {
         self.controller = controller
         hasInputArea = controller.hasInputArea
         matchesWindow = controller.wantsVirtualDisplay
         fillsScreen = AppSettings.shared.pictureFillsScreen
         mode = controller.mode
+        self.virtualDisplayHeight = virtualDisplayHeight
     }
 
     func makeUIView(context: Context) -> RemoteScreenUIView {
@@ -25,6 +27,7 @@ struct RemoteScreenView: UIViewRepresentable {
         view.hasInputArea = hasInputArea
         view.windowTracker.setMatchesWindow(matchesWindow)
         view.windowTracker.setFillsScreen(fillsScreen)
+        view.windowTracker.setVirtualDisplayHeight(virtualDisplayHeight)
         view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
     }
 }

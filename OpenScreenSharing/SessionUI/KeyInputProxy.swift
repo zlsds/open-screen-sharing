@@ -34,7 +34,6 @@ final class KeyInputProxy: UIView, UITextInput {
     private var pendingTypedText: DispatchWorkItem?
     private var pendingTrimWorkItem: DispatchWorkItem?
     private var accessoryHost: UIHostingController<KeyboardAccessoryBar>?
-    private(set) var portraitKeyboardSize = CGSize.zero
 
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
@@ -144,9 +143,6 @@ final class KeyInputProxy: UIView, UITextInput {
         controller.softwareKeyboard = isUp ? keyboardLayout : nil
         let localFrame = window.convert(frame, from: screen.coordinateSpace)
         let dockedHeight = isUp && localFrame.maxY >= window.bounds.maxY ? localFrame.intersection(window.bounds).height : 0
-        if dockedHeight > 0, controller.hasInputArea, controller.sessionGeometry.division == nil {
-            portraitKeyboardSize = CGSize(width: window.bounds.width, height: dockedHeight)
-        }
         controller.softwareKeyboardHeight = dockedHeight
     }
 

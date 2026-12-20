@@ -159,7 +159,7 @@ struct SessionView: View {
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
-                screen
+                screen(virtualDisplayHeight: split?.virtualDisplayHeight)
                     .ignoresSafeArea(split == nil ? .all : [])
                     .overlay(alignment: .topTrailing) {
                         if settings.showsDebugInfo, controller.phase.isActive {
@@ -216,30 +216,34 @@ struct SessionView: View {
             }
     }
 
-    private var inputLayout: (screenHeight: CGFloat, inputInset: CGFloat)? {
+    private var inputLayout: (screenHeight: CGFloat, virtualDisplayHeight: CGFloat?, inputInset: CGFloat)? {
         guard controller.hasInputArea else { return nil }
         let geometry = controller.sessionGeometry
         let rowInset = (KeyboardAccessoryBar.height - ToolbarLayout.itemSize) / 2
         if let fold = geometry.horizontalFold {
             if !showsInputToolbar, controller.softwareKeyboard == .withCandidates {
-                return (fold.midY, 0)
+                return (fold.midY, nil, 0)
             }
-            return (fold.maxY - rowInset, rowInset)
+            return (fold.maxY - rowInset, nil, rowInset)
         }
         let rows: CGFloat = showsInputToolbar ? 2 : 1
-        let screenHeight = geometry.size.height - inputHeight(for: geometry.size.width) - rows * KeyboardAccessoryBar.height - rowInset
-        return (max(0, screenHeight), rowInset)
+        let barHeight = rows * KeyboardAccessoryBar.height + rowInset
+        let screenHeight = geometry.size.height - inputHeight(for: geometry.size.width) - barHeight
+        let virtualDisplayHeight = geometry.size.height - baselineInputHeight(for: geometry.size.width) - barHeight
+        return (max(0, screenHeight), max(0, virtualDisplayHeight), rowInset)
     }
 
     private func inputHeight(for width: CGFloat) -> CGFloat {
         if controller.softwareKeyboardHeight > 0 { return controller.softwareKeyboardHeight }
-        let input = controller.screen?.keyInput
+        return baselineInputHeight(for: width)
+    }
+
+    private func baselineInputHeight(for width: CGFloat) -> CGFloat {
         #if DEBUG
-        if let input, input.embeddedKeyboardType != nil {
+        if let input = controller.screen?.keyInput, input.embeddedKeyboardType != nil {
             return DuoKeyboard.keyAreaHeight(for: width) + (input.window?.safeAreaInsets.bottom ?? 0)
         }
         #endif
-        if let size = input?.portraitKeyboardSize, size.width == width { return size.height }
         // Before the first keyboard frame, use the 11-inch iPad's 340 pt docked keyboard at 834 pt wide.
         return UIDevice.current.userInterfaceIdiom == .pad ? (width * 340 / 834).rounded() : 291
     }
@@ -793,9 +797,19 @@ struct SessionView: View {
     }
     #endif
 
+    #if os(iOS)
+    private func screen(virtualDisplayHeight: CGFloat?) -> some View {
+        screenContent(RemoteScreenView(controller: controller, virtualDisplayHeight: virtualDisplayHeight))
+    }
+    #else
     private var screen: some View {
+        screenContent(RemoteScreenView(controller: controller))
+    }
+    #endif
+
+    private func screenContent(_ remoteScreen: RemoteScreenView) -> some View {
         ZStack {
-            RemoteScreenView(controller: controller)
+            remoteScreen
             if controller.dropTarget == .desktop {
                 RoundedRectangle(cornerRadius: 24)
                     .strokeBorder(Color.accentColor, lineWidth: 4)

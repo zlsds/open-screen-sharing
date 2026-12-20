@@ -14,7 +14,9 @@ final class ScreenWindowTracker {
         var safeAreaInsets: UIEdgeInsets
         var orientation: UIInterfaceOrientation
         var obstructionsVersion: UInt64
-        var value: CGRect?
+        var virtualDisplayHeight: CGFloat?
+        var screenArea: CGRect?
+        var virtualDisplayArea: CGRect?
     }
 
     private struct DisplayShapeCache {
@@ -43,6 +45,7 @@ final class ScreenWindowTracker {
     private var reportedArea: CGSize?
     private var reportedScale: CGFloat?
     private var matchesWindow = false
+    private var virtualDisplayHeight: CGFloat?
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
     private var obstructionsVersion: UInt64 = 0
@@ -60,7 +63,15 @@ final class ScreenWindowTracker {
     }
 
     var screenArea: CGRect? {
-        guard let window = view.window else { return nil }
+        cachedAreas().screenArea
+    }
+
+    var virtualDisplayArea: CGRect? {
+        cachedAreas().virtualDisplayArea
+    }
+
+    private func cachedAreas() -> (screenArea: CGRect?, virtualDisplayArea: CGRect?) {
+        guard let window = view.window else { return (nil, nil) }
         let windowBounds = window.bounds
         let viewBounds = view.bounds
         let viewInWindow = view.convert(viewBounds, to: window)
@@ -76,9 +87,10 @@ final class ScreenWindowTracker {
             cache.fillsScreen == fillsScreen,
             cache.isPhone == isPhone,
             cache.obstructionsVersion == obstructionsVersion,
+            cache.virtualDisplayHeight == virtualDisplayHeight,
             !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
         {
-            return cache.value
+            return (cache.screenArea, cache.virtualDisplayArea)
         }
 
         var area = windowBounds
@@ -117,8 +129,24 @@ final class ScreenWindowTracker {
             }
             area = area.inset(by: obstructions.clearingCorners(insets))
         }
-        let visible = view.convert(area, from: window).intersection(viewBounds)
-        let result = visible.isNull || visible.isEmpty ? nil : visible
+        let areaInView = view.convert(area, from: window)
+        let visible = areaInView.intersection(viewBounds)
+        let screenResult = visible.isNull || visible.isEmpty ? nil : visible
+
+        let virtualDisplayResult: CGRect?
+        if let virtualDisplayHeight, virtualDisplayHeight > 0, !viewBounds.isEmpty {
+            let targetBounds = CGRect(
+                x: viewBounds.minX,
+                y: viewBounds.minY,
+                width: viewBounds.width,
+                height: virtualDisplayHeight
+            )
+            let virtualVisible = areaInView.intersection(targetBounds)
+            virtualDisplayResult = virtualVisible.isNull || virtualVisible.isEmpty ? nil : virtualVisible
+        } else {
+            virtualDisplayResult = screenResult
+        }
+
         screenAreaCache = ScreenAreaCache(
             window: window,
             windowBounds: windowBounds,
@@ -129,9 +157,11 @@ final class ScreenWindowTracker {
             safeAreaInsets: safeAreaInsets,
             orientation: orientation,
             obstructionsVersion: obstructionsVersion,
-            value: result
+            virtualDisplayHeight: virtualDisplayHeight,
+            screenArea: screenResult,
+            virtualDisplayArea: virtualDisplayResult
         )
-        return result
+        return (screenResult, virtualDisplayResult)
     }
 
     func windowDidChange() {
@@ -215,7 +245,7 @@ final class ScreenWindowTracker {
             reportTask = nil
             return
         }
-        guard let area = screenArea?.size else { return }
+        guard let area = virtualDisplayArea?.size else { return }
         let scale = view.traitCollection.displayScale
         guard area != reportedArea || scale != reportedScale else {
             reportTask?.cancel()
@@ -262,6 +292,12 @@ final class ScreenWindowTracker {
         geometryDidChange()
     }
 
+    func setVirtualDisplayHeight(_ height: CGFloat?) {
+        guard height != virtualDisplayHeight else { return }
+        virtualDisplayHeight = height
+        geometryDidChange()
+    }
+
     func detach() {
         screenAreaCache = nil
         displayShapeCache = nil
@@ -280,7 +316,7 @@ final class ScreenWindowTracker {
     }
 
     private func reportArea() {
-        guard let scene, !scene.isInteractivelyResizingCompat, let area = screenArea?.size else { return }
+        guard let scene, !scene.isInteractivelyResizingCompat, let area = virtualDisplayArea?.size else { return }
         let scale = view.traitCollection.displayScale
         guard area != reportedArea || scale != reportedScale else { return }
         reportedArea = area
