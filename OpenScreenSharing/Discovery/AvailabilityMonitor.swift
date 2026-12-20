@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import Perception
@@ -95,6 +96,7 @@ final class AvailabilityMonitor {
     private static let remoteRefreshInterval: TimeInterval = 5
     private static let maxRemoteRefreshInterval: TimeInterval = 45
     private static let nearbySteadyInterval: TimeInterval = 30
+    private static let nearbyRefreshRecheckInterval: TimeInterval = 2.3
 
     init(nearby: NearbyBrowser) {
         self.nearby = nearby
@@ -158,6 +160,13 @@ final class AvailabilityMonitor {
         availability.removeAll()
     }
 
+    func refreshNow() {
+        guard activeClients > 0 else { return }
+        for address in servers.keys {
+            probe(address)
+        }
+    }
+
     private func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
         guard activeClients > 0, snapshot.isSatisfied else { return }
         for address in servers.keys {
@@ -201,7 +210,10 @@ final class AvailabilityMonitor {
                     currentInterval = baseInterval
                     lastResult = outcome.result
                     hasSample = true
-                    sleepInterval = Self.nearbySteadyInterval
+                    let remoteProtocol = servers[address] ?? .vnc
+                    sleepInterval = nearby.isRefreshing(remoteProtocol)
+                        ? Self.nearbyRefreshRecheckInterval
+                        : Self.nearbySteadyInterval
                 } else {
                     let maxInterval: TimeInterval =
                         if isPrivate {
@@ -834,5 +846,306 @@ nonisolated enum PingProbe {
             sum = (sum & 0xffff) + (sum >> 16)
         }
         return ~UInt16(sum)
+    }
+}
+
+nonisolated enum WakeOnLAN {
+    enum Failure: LocalizedError, Sendable {
+        case invalidMACAddress
+        case socketError(Int32)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidMACAddress:
+                return String(localized: "Invalid MAC address.")
+            case let .socketError(code):
+                var buffer = [CChar](repeating: 0, count: 128)
+                let message = Darwin.strerror_r(code, &buffer, buffer.count) == 0
+                    ? String(cString: buffer)
+                    : POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription
+                return String(localized: "Unable to send Wake-on-LAN packet: \(message).")
+            }
+        }
+    }
+
+    static func parseMAC(_ raw: String) -> [UInt8]? {
+        let stripped = raw.filter { !$0.isWhitespace && $0 != ":" && $0 != "-" && $0 != "." }
+        guard stripped.count == 12, stripped.allSatisfy(\.isHexDigit) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(6)
+        var index = stripped.startIndex
+        for _ in 0 ..< 6 {
+            let next = stripped.index(index, offsetBy: 2)
+            guard let byte = UInt8(stripped[index ..< next], radix: 16) else { return nil }
+            bytes.append(byte)
+            index = next
+        }
+        guard bytes.contains(where: { $0 != 0 }),
+              bytes.contains(where: { $0 != 0xFF }),
+              (bytes[0] & 0x01) == 0
+        else { return nil }
+        return bytes
+    }
+
+    static func normalizedMAC(_ raw: String) -> String? {
+        guard let bytes = parseMAC(raw) else { return nil }
+        return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    static func magicPacket(for mac: [UInt8]) -> [UInt8] {
+        var packet = [UInt8](repeating: 0xFF, count: 6)
+        packet.reserveCapacity(102)
+        for _ in 0 ..< 16 {
+            packet.append(contentsOf: mac)
+        }
+        return packet
+    }
+
+    private static func isPrivateIPv4(_ ip: UInt32) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        if a == 10 { return true }
+        if a == 172 && (16 ... 31).contains(b) { return true }
+        if a == 192 && b == 168 { return true }
+        return false
+    }
+
+    private static func interfaceBroadcastAddresses() -> [String] {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        defer { Darwin.freeifaddrs(first) }
+        var results: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            let hasBroadcast = (flags & IFF_BROADCAST) != 0
+            if isUp, !isLoopback, hasBroadcast,
+               let dst = current.pointee.ifa_dstaddr,
+               Int32(dst.pointee.sa_family) == AF_INET
+            {
+                var addr = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    results.append(String(cString: buffer))
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return results
+    }
+
+    static func send(macAddress: String, broadcastHosts: [String] = []) async throws {
+        guard let mac = parseMAC(macAddress) else {
+            throw Failure.invalidMACAddress
+        }
+        let packet = magicPacket(for: mac)
+        let hosts = broadcastHosts
+        try await Task.detached(priority: .userInitiated) {
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else {
+                throw Failure.socketError(errno)
+            }
+            defer { Darwin.close(fd) }
+
+            var broadcast: Int32 = 1
+            guard Darwin.setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BROADCAST,
+                &broadcast,
+                socklen_t(MemoryLayout<Int32>.size)
+            ) == 0 else {
+                throw Failure.socketError(errno)
+            }
+
+            var targets: [(host: String, port: UInt16)] = []
+            var seen: Set<String> = []
+            func appendTarget(_ host: String, port: UInt16) {
+                let key = "\(host):\(port)"
+                if seen.insert(key).inserted {
+                    targets.append((host, port))
+                }
+            }
+
+            appendTarget("255.255.255.255", port: 9)
+            appendTarget("255.255.255.255", port: 7)
+
+            for broadcastIP in interfaceBroadcastAddresses() {
+                appendTarget(broadcastIP, port: 9)
+                appendTarget(broadcastIP, port: 7)
+            }
+
+            for host in hosts {
+                var address = in_addr()
+                guard Darwin.inet_pton(AF_INET, host, &address) == 1 else { continue }
+                let ip = UInt32(bigEndian: address.s_addr)
+                guard isPrivateIPv4(ip) else { continue }
+                let a = (ip >> 24) & 0xFF
+                let b = (ip >> 16) & 0xFF
+                let c = (ip >> 8) & 0xFF
+                let directedBroadcast = "\(a).\(b).\(c).255"
+                appendTarget(directedBroadcast, port: 9)
+            }
+
+            var sentAny = false
+            var lastErrno: Int32 = EHOSTUNREACH
+
+            for target in targets {
+                var destination = sockaddr_in()
+                destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                destination.sin_family = sa_family_t(AF_INET)
+                destination.sin_port = target.port.bigEndian
+                guard Darwin.inet_pton(AF_INET, target.host, &destination.sin_addr) == 1 else { continue }
+
+                let sent = packet.withUnsafeBytes { buffer in
+                    withUnsafePointer(to: &destination) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                            Darwin.sendto(
+                                fd,
+                                buffer.baseAddress,
+                                buffer.count,
+                                0,
+                                sockaddrPointer,
+                                socklen_t(MemoryLayout<sockaddr_in>.size)
+                            )
+                        }
+                    }
+                }
+                if sent >= 0 {
+                    sentAny = true
+                } else {
+                    lastErrno = errno
+                }
+            }
+
+            if !sentAny {
+                throw Failure.socketError(lastErrno)
+            }
+        }.value
+    }
+}
+
+nonisolated enum EndpointLatencyProbe {
+    enum Result: Equatable, Sendable {
+        case latencyMs(Int)
+        case unreachable
+    }
+
+    private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.latency-probe", qos: .userInitiated)
+
+    private final class ProbeState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Result, Never>?
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var cancelled = false
+        private let connection: NWConnection
+        private let startNanos: UInt64
+
+        init(connection: NWConnection, startNanos: UInt64) {
+            self.connection = connection
+            self.startNanos = startNanos
+        }
+
+        func start(
+            continuation: CheckedContinuation<Result, Never>,
+            timeout: TimeInterval,
+            queue: DispatchQueue
+        ) {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                continuation.resume(returning: .unreachable)
+                return
+            }
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.finish(with: .unreachable)
+            }
+            self.continuation = continuation
+            self.timeoutWorkItem = workItem
+            connection.stateUpdateHandler = { [weak self] connectionState in
+                guard let self else { return }
+                switch connectionState {
+                case .ready:
+                    self.finishWithElapsed()
+                case .waiting, .failed, .cancelled:
+                    self.finish(with: .unreachable)
+                default:
+                    break
+                }
+            }
+            queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+            connection.start(queue: queue)
+            lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            guard let continuation else {
+                lock.unlock()
+                return
+            }
+            self.continuation = nil
+            let workItem = timeoutWorkItem
+            timeoutWorkItem = nil
+            lock.unlock()
+
+            workItem?.cancel()
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            continuation.resume(returning: .unreachable)
+        }
+
+        func finish(with result: Result) {
+            lock.lock()
+            guard let continuation else {
+                lock.unlock()
+                return
+            }
+            self.continuation = nil
+            let workItem = timeoutWorkItem
+            timeoutWorkItem = nil
+            lock.unlock()
+
+            workItem?.cancel()
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            continuation.resume(returning: result)
+        }
+
+        func finishWithElapsed() {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsedNanos = now >= startNanos ? now - startNanos : 0
+            let rounded = elapsedNanos.addingReportingOverflow(500_000)
+            let msUInt64 = (rounded.overflow ? UInt64.max : rounded.partialValue) / 1_000_000
+            let milliseconds = max(1, Int(min(msUInt64, UInt64(Int.max))))
+            finish(with: .latencyMs(milliseconds))
+        }
+    }
+
+    static func measure(host: String, port: Int, timeout: TimeInterval = 3) async -> Result {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              let portValue = UInt16(exactly: port),
+              portValue > 0,
+              let nwPort = NWEndpoint.Port(rawValue: portValue)
+        else {
+            return .unreachable
+        }
+        let effectiveTimeout = timeout.isFinite ? max(0.1, timeout) : 3
+        let connection = NWConnection(host: NWEndpoint.Host(trimmedHost), port: nwPort, using: .tcp)
+        let state = ProbeState(connection: connection, startNanos: DispatchTime.now().uptimeNanoseconds)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                state.start(continuation: continuation, timeout: effectiveTimeout, queue: Self.queue)
+            }
+        } onCancel: {
+            state.cancel()
+        }
     }
 }

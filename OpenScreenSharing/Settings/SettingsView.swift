@@ -442,6 +442,7 @@ private struct PictureSettingsView: View {
 }
 
 private struct AppSettingsView: View {
+    private let store = ComputerStore.shared
     @State private var language = AppLanguage.selected
     @State private var cacheSize: Int64?
     @State private var alert: AlertState?
@@ -451,7 +452,8 @@ private struct AppSettingsView: View {
     #endif
 
     var body: some View {
-        Form {
+        WithPerceptionTracking {
+            Form {
             Section {
                 Picker(selection: $language) {
                     Text(verbatim: AppLanguage.systemDefaultName(in: language)).tag(String?.none)
@@ -499,17 +501,34 @@ private struct AppSettingsView: View {
                     }
                     .formRowButtonStyleCompat()
                 }
+                LabeledContentCompat {
+                    Text(verbatim: "\(store.cachedThumbnailCount)")
+                        .monospacedDigit()
+                } label: {
+                    Label("Cached Thumbnails", systemImage: "photo.on.rectangle")
+                }
+                if store.cachedThumbnailCount > 0 {
+                    Button(role: .destructive) {
+                        confirmClearThumbnails()
+                    } label: {
+                        Label {
+                            Text("Clear Cached Thumbnails")
+                        } icon: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .formRowButtonStyleCompat()
+                }
             }
             #if os(iOS)
-            WithPerceptionTracking {
-                Section("Tips") {
-                    Button {
-                        setReplayedTutorials(SessionTutorial.allCases.filter(settings.seenTutorials.contains))
-                    } label: {
-                        Label("Show Tips", systemImage: "lightbulb")
-                    }
-                    .disabled(settings.seenTutorials.isEmpty)
+            Section("Tips") {
+                Button {
+                    setReplayedTutorials(SessionTutorial.allCases.filter(settings.seenTutorials.contains))
+                } label: {
+                    Label("Show Tips", systemImage: "lightbulb")
                 }
+                .disabled(settings.seenTutorials.isEmpty)
             }
             #endif
             #if os(macOS)
@@ -535,6 +554,26 @@ private struct AppSettingsView: View {
         .task {
             cacheSize = await Task.detached(priority: .utility) { AppDirectory.cacheSize() }.value
         }
+        }
+    }
+
+    private func confirmClearThumbnails() {
+        alert = AlertState(
+            title: String(localized: "Clear Cached Thumbnails?"),
+            message: String(localized: "Removes saved screen preview thumbnails for all connections. New previews will be captured next time you connect."),
+            actions: [
+                AlertState.Action(label: String(localized: "Cancel"), role: .cancel) {},
+                AlertState.Action(label: String(localized: "Clear"), role: .destructive) {
+                    do {
+                        try store.clearAllThumbnails()
+                    } catch {
+                        Task { @MainActor in
+                            alert = AlertState(String(localized: "Clearing Thumbnails Failed"), error: error)
+                        }
+                    }
+                },
+            ]
+        )
     }
 
     #if os(iOS)

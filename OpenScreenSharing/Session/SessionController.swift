@@ -124,7 +124,7 @@ final class SessionController: Identifiable {
             case .connecting, .authenticating, .waitingForPermission, .choosingSession, .preparingCursors:
                 break
             }
-            SessionActivity.shared.set(self, active: phase.isActive, open: Self.isOpenPhase(phase))
+            SessionActivity.shared.set(self, active: phase.isActive, open: Self.isOpenPhase(phase), computerID: computerID)
             if phase != oldValue {
                 recordPhaseTransition(phase)
             }
@@ -645,6 +645,7 @@ final class SessionController: Identifiable {
                 ))
             passwordUpdate = .keep
         }
+        SessionActivity.shared.set(self, active: phase.isActive, open: Self.isOpenPhase(phase), computerID: computerID)
         saveKeyboardSources()
         refreshUnlockPasswordState()
     }
@@ -3319,12 +3320,14 @@ final class SessionActivity {
     static let shared = SessionActivity()
     @PerceptionIgnored private var active = Set<ObjectIdentifier>()
     @PerceptionIgnored private var open = Set<ObjectIdentifier>()
+    @PerceptionIgnored private var computerIDs: [ObjectIdentifier: UUID] = [:]
     private(set) var hasActiveSessions = false
+    private(set) var activeComputerIDs: Set<UUID> = []
     #if os(macOS)
     @PerceptionIgnored private var activity: (any NSObjectProtocol)?
     #endif
 
-    func set(_ controller: AnyObject, active isActive: Bool, open isOpen: Bool) {
+    func set(_ controller: AnyObject, active isActive: Bool, open isOpen: Bool, computerID: UUID? = nil) {
         let id = ObjectIdentifier(controller)
         if isActive {
             active.insert(id)
@@ -3336,12 +3339,20 @@ final class SessionActivity {
         } else {
             open.remove(id)
         }
+        if isOpen || isActive {
+            if let computerID {
+                computerIDs[id] = computerID
+            }
+        } else {
+            computerIDs.removeValue(forKey: id)
+        }
         updateState()
     }
 
     func remove(_ id: ObjectIdentifier) {
         active.remove(id)
         open.remove(id)
+        computerIDs.removeValue(forKey: id)
         updateState()
     }
 
@@ -3349,6 +3360,10 @@ final class SessionActivity {
         let hasOpen = !open.isEmpty || !active.isEmpty
         if hasOpen != hasActiveSessions {
             hasActiveSessions = hasOpen
+        }
+        let liveIDs = Set(active.compactMap { computerIDs[$0] })
+        if liveIDs != activeComputerIDs {
+            activeComputerIDs = liveIDs
         }
         #if os(iOS)
         UIApplication.shared.isIdleTimerDisabled = !active.isEmpty

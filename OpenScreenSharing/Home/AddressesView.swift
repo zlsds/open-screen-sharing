@@ -33,6 +33,9 @@ struct AddressesView: View {
     )
     @State private var suggested: [ComputerAddress] = []
     @State private var isSearching = false
+    @State private var latencies: [UUID: EndpointLatencyProbe.Result] = [:]
+    @State private var isTestingLatency = false
+    @State private var latencyTask: Task<Void, Never>?
 
     private var availableSuggestions: [ComputerAddress] {
         suggested.filter { candidate in
@@ -71,9 +74,22 @@ struct AddressesView: View {
                         endpoints.move(fromOffsets: source, toOffset: destination)
                     }
                 } header: {
-                    HStack {
+                    HStack(spacing: 12) {
                         Text("Addresses")
                         Spacer()
+                        Button {
+                            testLatencies()
+                        } label: {
+                            if isTestingLatency {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("Test Latency")
+                            }
+                        }
+                        .font(.subheadline)
+                        .textCase(nil)
+                        .disabled(endpoints.isEmpty || isTestingLatency)
                         Button("Add") {
                             newEndpoint = ComputerEndpoint(
                                 address: ComputerAddress(host: "", port: remoteProtocol.defaultPort),
@@ -198,6 +214,39 @@ struct AddressesView: View {
             .task {
                 await discoverSuggestions()
             }
+            .onDisappear {
+                latencyTask?.cancel()
+                latencyTask = nil
+                isTestingLatency = false
+            }
+        }
+    }
+
+    private func testLatencies() {
+        latencyTask?.cancel()
+        isTestingLatency = true
+        latencies.removeAll()
+        let targets = endpoints.map { (id: $0.id, host: $0.address.host, port: $0.address.port) }
+        latencyTask = Task {
+            await withTaskGroup(of: (UUID, EndpointLatencyProbe.Result).self) { group in
+                for target in targets {
+                    group.addTask {
+                        let result = await EndpointLatencyProbe.measure(
+                            host: target.host,
+                            port: target.port
+                        )
+                        return (target.id, result)
+                    }
+                }
+                for await (id, result) in group {
+                    if Task.isCancelled { break }
+                    latencies[id] = result
+                }
+            }
+            if !Task.isCancelled {
+                isTestingLatency = false
+                latencyTask = nil
+            }
         }
     }
 
@@ -211,7 +260,8 @@ struct AddressesView: View {
                 EndpointRow(
                     endpoint: endpoint,
                     remoteProtocol: remoteProtocol,
-                    usesHighPerformance: usesHighPerformance
+                    usesHighPerformance: usesHighPerformance,
+                    latency: latencies[endpoint.id]
                 )
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -234,7 +284,8 @@ struct AddressesView: View {
             EndpointRow(
                 endpoint: endpoint,
                 remoteProtocol: remoteProtocol,
-                usesHighPerformance: usesHighPerformance
+                usesHighPerformance: usesHighPerformance,
+                latency: latencies[endpoint.id]
             )
         }
         #endif
@@ -251,6 +302,9 @@ struct AddressesView: View {
             get: { endpoints.first { $0.id == endpoint.id } ?? endpoint },
             set: { updated in
                 if let index = endpoints.firstIndex(where: { $0.id == endpoint.id }) {
+                    if endpoints[index].address != updated.address {
+                        latencies.removeValue(forKey: endpoint.id)
+                    }
                     endpoints[index] = updated
                 }
             }
@@ -322,6 +376,7 @@ private struct EndpointRow: View {
     let endpoint: ComputerEndpoint
     let remoteProtocol: RemoteProtocol
     let usesHighPerformance: Bool
+    var latency: EndpointLatencyProbe.Result? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -339,9 +394,37 @@ private struct EndpointRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            if let latency {
+                latencyPill(for: latency)
+            }
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func latencyPill(for result: EndpointLatencyProbe.Result) -> some View {
+        let (label, color): (String, Color) = {
+            switch result {
+            case let .latencyMs(ms):
+                if ms < 40 {
+                    return ("\(ms) ms", .green)
+                } else if ms < 120 {
+                    return ("\(ms) ms", .orange)
+                } else {
+                    return ("\(ms) ms", .red)
+                }
+            case .unreachable:
+                return (String(localized: "Timeout"), .secondary)
+            }
+        }()
+        Text(verbatim: label)
+            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .fixedSize()
     }
 }
 

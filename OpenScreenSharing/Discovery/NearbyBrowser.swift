@@ -44,6 +44,8 @@ final class NearbyBrowser {
     @PerceptionIgnored private var restart: Task<Void, Never>?
     @PerceptionIgnored private var windowsRestart: Task<Void, Never>?
     @PerceptionIgnored private var search: Task<Void, Never>?
+    @PerceptionIgnored private var refreshReconcileTask: Task<Void, Never>?
+    @PerceptionIgnored private var pendingRefreshProtocols: Set<RemoteProtocol> = []
     @PerceptionIgnored private var isReady = false
     @PerceptionIgnored private var isWindowsReady = false
     @PerceptionIgnored private var isFixed = false
@@ -181,6 +183,7 @@ final class NearbyBrowser {
         if !currentResults.contains(.rdp) {
             currentResults.insert(.rdp)
         }
+        clearPendingRefresh(.rdp)
         if computers.contains(where: { $0.remoteProtocol == .rdp && !names.contains($0.name) }) {
             var updated = computers
             updated.removeAll { $0.remoteProtocol == .rdp && !names.contains($0.name) }
@@ -268,23 +271,93 @@ final class NearbyBrowser {
         hasSearched = false
     }
 
-    private func cancelBrowsing() {
-        currentResults.removeAll()
-        setComputers([])
-        browser?.cancel()
-        browser = nil
-        cancelWindowsBrowsing()
-        resolvers.values.forEach { $0.cancel() }
-        resolvers.removeAll()
-        models.removeAll()
-        serviceModels.removeAll()
+    func refreshNow() {
+        guard !isFixed, activeClients > 0 else { return }
+        restart?.cancel()
+        restart = nil
+        windowsRestart?.cancel()
+        windowsRestart = nil
+        search?.cancel()
+        search = nil
+        cancelBrowsing(clearComputers: false)
+        pendingRefreshProtocols = [.vnc, .rdp]
+        refreshReconcileTask = Task {
+            try? await Task.sleep(seconds: Self.searchPresentationDelay)
+            guard !Task.isCancelled, activeClients > 0 else { return }
+            refreshReconcileTask = nil
+            reconcilePendingRefresh()
+        }
+        browse()
+        search = Task {
+            try? await Task.sleep(seconds: Self.searchPresentationDelay)
+            guard !Task.isCancelled else { return }
+            hasSearched = true
+        }
     }
 
-    private func cancelWindowsBrowsing() {
+    private func cancelBrowsing(clearComputers: Bool = true) {
+        refreshReconcileTask?.cancel()
+        refreshReconcileTask = nil
+        pendingRefreshProtocols.removeAll()
+        if clearComputers {
+            currentResults.removeAll()
+            setComputers([])
+        }
+        browser?.cancel()
+        browser = nil
+        cancelWindowsBrowsing(clearResults: clearComputers)
+        resolvers.values.forEach { $0.cancel() }
+        resolvers.removeAll()
+        if clearComputers {
+            models.removeAll()
+            serviceModels.removeAll()
+        }
+    }
+
+    private func clearPendingRefresh(_ remoteProtocol: RemoteProtocol) {
+        pendingRefreshProtocols.remove(remoteProtocol)
+        if pendingRefreshProtocols.isEmpty {
+            refreshReconcileTask?.cancel()
+            refreshReconcileTask = nil
+        }
+    }
+
+    private func reconcilePendingRefresh() {
+        if pendingRefreshProtocols.remove(.vnc) != nil {
+            resolvers.values.forEach { $0.cancel() }
+            resolvers.removeAll()
+            models.removeAll()
+            if isReady {
+                // Keep .vnc in currentResults once the new browser reached .ready so lacksHost()
+                // flips stale local VNC entries to .unavailable instead of waiting for the 30s cache.
+                update(names: [], models: [:])
+            } else {
+                currentResults.remove(.vnc)
+                serviceModels.removeAll()
+                let updated = computers.filter { $0.remoteProtocol != .vnc }
+                setComputers(updated)
+            }
+        }
+        if pendingRefreshProtocols.remove(.rdp) != nil {
+            currentResults.remove(.rdp)
+            windowsResolvers.values.forEach { $0.cancel() }
+            windowsResolvers.removeAll()
+            windowsProbes.values.forEach { $0.cancel() }
+            windowsProbes.removeAll()
+            windowsAddresses.removeAll()
+            let updated = computers.filter { $0.remoteProtocol != .rdp }
+            setComputers(updated)
+        }
+    }
+
+    private func cancelWindowsBrowsing(clearResults: Bool = true) {
         windowsRestart?.cancel()
         windowsRestart = nil
         isWindowsReady = false
-        currentResults.remove(.rdp)
+        if clearResults {
+            currentResults.remove(.rdp)
+            clearPendingRefresh(.rdp)
+        }
         windowsBrowser?.cancel()
         windowsBrowser = nil
         windowsResolvers.values.forEach { $0.cancel() }
@@ -316,6 +389,10 @@ final class NearbyBrowser {
             cancelBrowsing()
             browse()
         }
+    }
+
+    func isRefreshing(_ remoteProtocol: RemoteProtocol) -> Bool {
+        pendingRefreshProtocols.contains(remoteProtocol)
     }
 
     func hasCurrentService(matching address: ComputerAddress, remoteProtocol: RemoteProtocol) -> Bool {
@@ -427,6 +504,7 @@ final class NearbyBrowser {
         if !currentResults.contains(.vnc) {
             currentResults.insert(.vnc)
         }
+        clearPendingRefresh(.vnc)
         if !names.isEmpty, !hasSearched {
             search?.cancel()
             search = nil

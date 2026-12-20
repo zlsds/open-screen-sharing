@@ -30,6 +30,11 @@ struct ComputerEditor: View {
     @State private var keepsAlive: Bool
     @State private var disablesUDP: Bool
     @State private var reversesScrolling: Bool
+    @State private var groupName: String
+    @State private var wakeMAC: String
+    @State private var isWaking = false
+    @State private var wakeFeedback: String?
+    @State private var wakeTask: Task<Void, Never>?
     @State private var problem: Problem?
     @State private var alert: AlertState?
     @FocusState private var focusedField: Field?
@@ -38,10 +43,13 @@ struct ComputerEditor: View {
         case name
         case username
         case password
+        case group
+        case wakeMAC
     }
 
     enum Problem {
         case emptyName
+        case invalidWakeMAC
     }
 
     init(computer: Computer, setup: Setup? = nil) {
@@ -56,6 +64,16 @@ struct ComputerEditor: View {
         _keepsAlive = State(initialValue: computer.keepsAlive)
         _disablesUDP = State(initialValue: computer.disablesUDP)
         _reversesScrolling = State(initialValue: computer.reversesScrolling)
+        _groupName = State(initialValue: AppSettings.shared.group(for: computer.id) ?? "")
+        _wakeMAC = State(initialValue: AppSettings.shared.wakeMAC(for: computer.id) ?? "")
+    }
+
+    private var trimmedWakeMAC: String {
+        wakeMAC.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isWakeMACValid: Bool {
+        trimmedWakeMAC.isEmpty || WakeOnLAN.parseMAC(trimmedWakeMAC) != nil
     }
 
     private var trimmedUsername: String {
@@ -211,7 +229,7 @@ struct ComputerEditor: View {
             } footer: {
                 switch problem {
                 case .emptyName: Text("Enter a name.").foregroundStyle(.red)
-                case nil: EmptyView()
+                case .invalidWakeMAC, nil: EmptyView()
                 }
             }
             if setup == nil {
@@ -278,8 +296,72 @@ struct ComputerEditor: View {
                     Text("Control")
                 }
             }
+            Section("Organization") {
+                LabeledContentCompat("Group") {
+                    TextField("Group", text: $groupName, prompt: Text("Optional"))
+                        .focused($focusedField, equals: .group)
+                        .multilineTextAlignment(.trailing)
+                        .submitLabel(setup == nil ? .next : .done)
+                        .onSubmit {
+                            if setup == nil {
+                                focusedField = .wakeMAC
+                            } else {
+                                save()
+                            }
+                        }
+                }
+            }
+            if setup == nil {
+                Section {
+                    LabeledContentCompat("MAC Address") {
+                        TextField("MAC Address", text: $wakeMAC, prompt: Text("AA:BB:CC:DD:EE:FF"))
+                            .focused($focusedField, equals: .wakeMAC)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.characters)
+                            #endif
+                            .multilineTextAlignment(.trailing)
+                            .submitLabel(.done)
+                            .onSubmit(save)
+                            .onChangeCompat(of: wakeMAC) { _ in
+                                if problem == .invalidWakeMAC {
+                                    problem = nil
+                                }
+                                wakeFeedback = nil
+                            }
+                    }
+                    Button {
+                        sendWakePacket()
+                    } label: {
+                        HStack {
+                            Text("Wake Now")
+                            if isWaking {
+                                Spacer()
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(WakeOnLAN.parseMAC(trimmedWakeMAC) == nil || isWaking)
+                } header: {
+                    Text("Wake-on-LAN")
+                } footer: {
+                    if problem == .invalidWakeMAC || (!trimmedWakeMAC.isEmpty && !isWakeMACValid) {
+                        Text("Enter a valid MAC address (for example, AA:BB:CC:DD:EE:FF).")
+                            .foregroundStyle(.red)
+                    } else if let wakeFeedback {
+                        Text(wakeFeedback)
+                    } else {
+                        Text("Sends a Wake-on-LAN magic packet over the local network.")
+                    }
+                }
+            }
         }
         .alert($alert)
+        .onDisappear {
+            wakeTask?.cancel()
+            wakeTask = nil
+        }
         .onChangeCompat(of: computer.endpoints) { _ in
             setupStreamBandMode = nil
         }
@@ -353,6 +435,11 @@ struct ComputerEditor: View {
             focusedField = .username
             return
         }
+        guard isWakeMACValid else {
+            problem = .invalidWakeMAC
+            focusedField = .wakeMAC
+            return
+        }
         let saved: Computer
         do {
             saved = try ComputerStore.shared.save(self.computer) { computer in
@@ -380,6 +467,13 @@ struct ComputerEditor: View {
             alert = AlertState(String(localized: "Save Failed"), error: error)
             return
         }
+        AppSettings.shared.setGroup(groupName, for: saved.id)
+        if setup == nil {
+            AppSettings.shared.setWakeMAC(
+                trimmedWakeMAC.isEmpty ? nil : WakeOnLAN.normalizedMAC(trimmedWakeMAC),
+                for: saved.id
+            )
+        }
         if let setup {
             var route = SessionRoute(computer: saved)
             route.credentials = setup.credentials
@@ -388,6 +482,31 @@ struct ComputerEditor: View {
             setup.close()
         } else {
             dismiss()
+        }
+    }
+
+    private func sendWakePacket() {
+        let mac = trimmedWakeMAC
+        let hosts = effectiveEndpoints.map(\.address.host)
+        guard !isWaking, WakeOnLAN.parseMAC(mac) != nil else { return }
+        isWaking = true
+        wakeFeedback = nil
+        wakeTask?.cancel()
+        wakeTask = Task {
+            defer {
+                isWaking = false
+                wakeTask = nil
+            }
+            do {
+                try await WakeOnLAN.send(macAddress: mac, broadcastHosts: hosts)
+                guard !Task.isCancelled else { return }
+                wakeFeedback = String(localized: "Magic packet sent.")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                alert = AlertState(String(localized: "Wake Failed"), error: error)
+            }
         }
     }
 }

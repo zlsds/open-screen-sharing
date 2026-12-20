@@ -5,9 +5,15 @@ struct ComputerCard: View {
     let name: String
     let detail: String?
     let device: DeviceAppearance
+    var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
     var protocolBadge: String? = nil
+    var linkBadge: String? = nil
+    var groupBadge: String? = nil
+    var isFavorite = false
+    var isLiveSession = false
+    var isResolving = false
     var isSelected = false
 
     static let aspectRatio: CGFloat = 16 / 10
@@ -46,7 +52,7 @@ struct ComputerCard: View {
                 .aspectRatio(Self.aspectRatio, contentMode: .fit)
                 .overlay(alignment: .top) {
                     if let thumbnail {
-                        ComputerThumbnail(data: thumbnail, dimmed: availability == .unavailable)
+                        ComputerThumbnail(data: thumbnail, device: device, dimmed: availability == .unavailable)
                     } else {
                         GeometryReader { proxy in
                             DeviceIcon(
@@ -57,16 +63,55 @@ struct ComputerCard: View {
                         }
                     }
                 }
-                .overlay(alignment: .topLeading) {
-                    if let protocolBadge {
-                        ProtocolBadge(text: protocolBadge)
-                            .padding(8)
+                .overlay(alignment: .top) {
+                    if thumbnail != nil {
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.32), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 44)
+                        .allowsHitTesting(false)
                     }
+                }
+                .overlay(alignment: .top) {
+                    if protocolBadge != nil || isLiveSession || isFavorite {
+                        HStack(alignment: .top, spacing: 6) {
+                            if let protocolBadge {
+                                ProtocolBadge(text: protocolBadge)
+                            }
+                            Spacer(minLength: 4)
+                            if isLiveSession || isFavorite {
+                                HStack(spacing: 4) {
+                                    if isLiveSession {
+                                        LiveBadge()
+                                    }
+                                    if isFavorite {
+                                        FavoriteBadge()
+                                    }
+                                }
+                                .layoutPriority(1)
+                            }
+                        }
+                        .padding(8)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: Self.cornerRadius)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
                 .availabilityDot(availability, size: dotSize, inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
-            ComputerLabel(name: name, detail: detail)
-                .font(.headline)
+            ComputerLabel(
+                name: name,
+                detail: detail,
+                secondaryDetail: secondaryDetail,
+                linkBadge: linkBadge,
+                groupBadge: groupBadge,
+                isResolving: isResolving
+            )
+            .font(.headline)
         }
         .contentShape(Rectangle())
         .background {
@@ -85,28 +130,53 @@ struct ComputerRow: View {
     let name: String
     let detail: String?
     let device: DeviceAppearance
+    var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
     var protocolBadge: String? = nil
+    var linkBadge: String? = nil
+    var groupBadge: String? = nil
+    var isFavorite = false
+    var isLiveSession = false
+    var isResolving = false
 
+    @ScaledMetric(relativeTo: .body) private var thumbWidth: CGFloat = 52
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 36
     @ScaledMetric(relativeTo: .body) private var dotSize: CGFloat = 8
+
+    private var thumbHeight: CGFloat {
+        (thumbWidth / ComputerCard.aspectRatio).rounded()
+    }
 
     var body: some View {
         HStack(spacing: 14) {
             Group {
                 if let thumbnail {
-                    ComputerThumbnail(data: thumbnail, dimmed: availability == .unavailable)
-                        .frame(width: iconSize, height: iconSize * 0.75)
+                    ComputerThumbnail(data: thumbnail, device: device, dimmed: availability == .unavailable)
+                        .frame(width: thumbWidth, height: thumbHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        }
                 } else {
                     DeviceIcon(device: device, size: CGSize(width: iconSize, height: iconSize), dimmed: availability == .unavailable)
+                        .frame(width: thumbWidth, height: thumbHeight)
                 }
             }
             .availabilityDot(availability, size: dotSize, inset: dotSize / 4)
-            .frame(width: iconSize, height: iconSize)
-            ComputerLabel(name: name, detail: detail, protocolBadge: protocolBadge)
-                .font(.body)
+            ComputerLabel(
+                name: name,
+                detail: detail,
+                secondaryDetail: secondaryDetail,
+                protocolBadge: protocolBadge,
+                linkBadge: linkBadge,
+                groupBadge: groupBadge,
+                isFavorite: isFavorite,
+                isLiveSession: isLiveSession,
+                isResolving: isResolving
+            )
+            .font(.body)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
@@ -117,35 +187,113 @@ struct ComputerRow: View {
 
 private struct ProtocolBadge: View {
     let text: String
+    var truncatable = false
 
     var body: some View {
         Text(verbatim: text)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(.secondary)
+            .lineLimit(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(.regularMaterial, in: Capsule())
+            .fixedSize(horizontal: !truncatable, vertical: true)
+    }
+}
+
+private struct LiveBadge: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(Color.green)
+                .frame(width: 6, height: 6)
+            Text("Live")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(.regularMaterial, in: Capsule())
+        .fixedSize()
+    }
+}
+
+private struct FavoriteBadge: View {
+    var body: some View {
+        Image(systemName: "star.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.yellow)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(.regularMaterial, in: Capsule())
             .fixedSize()
+            .accessibilityLabel(Text("Pinned"))
     }
 }
 
 private struct ComputerLabel: View {
     let name: String
     let detail: String?
+    var secondaryDetail: String? = nil
     var protocolBadge: String? = nil
+    var linkBadge: String? = nil
+    var groupBadge: String? = nil
+    var isFavorite = false
+    var isLiveSession = false
+    var isResolving = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
+                if isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                        .fixedSize()
+                        .layoutPriority(1)
+                        .accessibilityLabel(Text("Pinned"))
+                }
                 Text(name)
                     .lineLimit(1)
-                if let protocolBadge {
-                    ProtocolBadge(text: protocolBadge)
+                    .layoutPriority(1)
+                if isLiveSession {
+                    LiveBadge()
+                        .layoutPriority(1)
                 }
             }
-            if let detail {
+            if protocolBadge != nil || linkBadge != nil || groupBadge != nil {
+                HStack(spacing: 4) {
+                    if let protocolBadge {
+                        ProtocolBadge(text: protocolBadge)
+                    }
+                    if let linkBadge {
+                        ProtocolBadge(text: linkBadge)
+                    }
+                    if let groupBadge {
+                        ProtocolBadge(text: groupBadge, truncatable: true)
+                            .layoutPriority(-1)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            if isResolving {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Resolving…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else if let detail {
                 Text(detail)
                     .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let secondaryDetail, !isResolving {
+                Text(secondaryDetail)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -197,29 +345,84 @@ private extension View {
     }
 }
 
+@MainActor
+enum ThumbnailCache {
+    private static let maxMemoryBytes = 48 * 1024 * 1024
+    private static let maxEntries = 48
+    private static let cache: NSCache<NSData, CGImage> = {
+        let cache = NSCache<NSData, CGImage>()
+        cache.totalCostLimit = maxMemoryBytes
+        cache.countLimit = maxEntries
+        return cache
+    }()
+    private(set) static var generation: UInt64 = 0
+
+    static func image(for data: Data) -> CGImage? {
+        cache.object(forKey: data as NSData)
+    }
+
+    static func insert(_ image: CGImage, for data: Data, generation capturedGeneration: UInt64) {
+        guard capturedGeneration == generation else { return }
+        let cost = max(1, image.bytesPerRow * image.height)
+        cache.setObject(image, forKey: data as NSData, cost: cost)
+    }
+
+    static func clear() {
+        generation &+= 1
+        cache.removeAllObjects()
+    }
+}
+
 private struct ComputerThumbnail: View {
     let data: Data
+    let device: DeviceAppearance
     var dimmed = false
 
     @State private var decodedImage: CGImage?
+    @State private var decodeFailed = false
 
     var body: some View {
-        Group {
+        ZStack {
+            Color.clear
             if let decodedImage {
                 Image(decorative: decodedImage, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: decodedImage.height > decodedImage.width ? .fit : .fill)
                     .saturation(dimmed ? 0 : 1)
                     .opacity(dimmed ? 0.5 : 1)
+            } else if decodeFailed {
+                GeometryReader { proxy in
+                    DeviceIcon(
+                        device: device,
+                        size: CGSize(width: proxy.size.width * 0.7, height: proxy.size.height * 0.7),
+                        dimmed: dimmed
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
         .task(id: data) {
+            if let cached = ThumbnailCache.image(for: data) {
+                decodedImage = cached
+                decodeFailed = false
+                return
+            }
+            let generation = ThumbnailCache.generation
+            decodedImage = nil
+            decodeFailed = false
             let imageData = data
             let image = await Task.detached(priority: .userInitiated) {
                 Self.decode(imageData)
             }.value
             guard !Task.isCancelled else { return }
-            decodedImage = image
+            if let image {
+                ThumbnailCache.insert(image, for: data, generation: generation)
+                decodedImage = image
+                decodeFailed = false
+            } else {
+                decodedImage = nil
+                decodeFailed = true
+            }
         }
         .accessibilityHidden(true)
     }
@@ -237,19 +440,31 @@ extension Computer {
         }
     }
 
+    var linkBadge: String? {
+        guard let kind = endpoints.first?.address.kind else { return nil }
+        switch kind {
+        case .tailscale: return "Tailscale"
+        case .privateNetwork: return "LAN"
+        case .publicNetwork: return "Remote"
+        }
+    }
+
     var detailText: String {
         detailText(in: .current)
     }
 
-    func detailText(in locale: Locale) -> String {
-        guard let lastConnected else { return addressDescription }
+    func lastConnectedText(in locale: Locale) -> String? {
+        guard let lastConnected else { return nil }
         if #available(iOS 16, macOS 13, *) {
             let date = lastConnected.formatted(Date.RelativeFormatStyle(presentation: .named, locale: locale))
-            let lastConnectedText = String(localized: LocalizedStringResource("Last connected \(date)", locale: locale))
-            return "\(addressDescription) · \(lastConnectedText)"
+            return String(localized: LocalizedStringResource("Last connected \(date)", locale: locale))
         }
         let date = lastConnected.formatted(.relative(presentation: .named))
-        let lastConnectedText = String(localized: "Last connected \(date)")
+        return String(localized: "Last connected \(date)")
+    }
+
+    func detailText(in locale: Locale) -> String {
+        guard let lastConnectedText = lastConnectedText(in: locale) else { return addressDescription }
         return "\(addressDescription) · \(lastConnectedText)"
     }
 }

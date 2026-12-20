@@ -216,8 +216,19 @@ final class ComputerStore {
         try update(id) { $0.trustedFingerprint = fingerprint }
     }
 
+    var cachedThumbnailCount: Int {
+        computers.count(where: { $0.thumbnail != nil })
+    }
+
     func setThumbnail(_ thumbnail: Data, for id: UUID) throws {
         try update(id) { $0.thumbnail = thumbnail }
+    }
+
+    func clearAllThumbnails() throws {
+        try database.write { db in
+            try db.execute(sql: "UPDATE computers SET thumbnail = NULL WHERE thumbnail IS NOT NULL")
+        }
+        ThumbnailCache.clear()
     }
 
     private func update(_ id: UUID, _ modify: (inout Computer) -> Void) throws {

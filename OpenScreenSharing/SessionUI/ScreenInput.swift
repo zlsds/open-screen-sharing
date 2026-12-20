@@ -606,8 +606,10 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         }
     }
 
-    func movePointer(by delta: CGPoint, speed: CGFloat) {
-        let gain = 1.2 + min(speed / 1200, 1.8)
+    func movePointer(by delta: CGPoint, speed: CGFloat, attenuateForZoom: Bool = true) {
+        let zoomFactor = attenuateForZoom ? max(1, view.zoom) : 1
+        let baseGain: CGFloat = attenuateForZoom ? max(1.0, 1.2 / zoomFactor.squareRoot()) : 1.2
+        let gain = baseGain + min(speed / 1200, 1.8) / zoomFactor.squareRoot()
         let scale = view.displayScale
         guard scale > 0 else { return }
         controller.movePointer(
@@ -970,7 +972,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         let interval = min(max(now - lastLockedMoveTime, 0.001), 0.1)
         lastLockedMoveTime = now
         lockedMouseSpeed += (hypot(delta.x, delta.y) / interval - lockedMouseSpeed) * min(1, interval / 0.05)
-        movePointer(by: delta, speed: lockedMouseSpeed)
+        movePointer(by: delta, speed: lockedMouseSpeed, attenuateForZoom: false)
     }
 
     func lockedMouseButton(_ button: PointerButtons, pressed: Bool) {

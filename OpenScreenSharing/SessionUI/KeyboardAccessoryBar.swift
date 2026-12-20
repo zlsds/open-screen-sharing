@@ -38,6 +38,18 @@ struct KeyboardAccessoryBar: View {
                                     ModifierKeyButton(controller: controller, modifier: modifier, height: keyHeight)
                                 }
                             }
+                            if showsModifierChords {
+                                group {
+                                    chordKey("Shortcut C", label: "C", character: "c")
+                                    chordKey("Shortcut V", label: "V", character: "v")
+                                    chordKey("Shortcut Z", label: "Z", character: "z")
+                                    chordKey("Shortcut A", label: "A", character: "a")
+                                    if controller.info.platform != .pc {
+                                        chordKey("Shortcut Space", label: "Space", key: .space)
+                                        chordKey("Shortcut Tab", label: "Tab", key: .tab)
+                                    }
+                                }
+                            }
                             if !controller.usesHardwareKeyboard {
                                 group {
                                     RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "arrowtriangle.left.fill", key: .left, height: keyHeight)
@@ -85,6 +97,40 @@ struct KeyboardAccessoryBar: View {
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             .frame(height: barHeight)
         }
+    }
+
+    private var showsModifierChords: Bool {
+        guard controller.isControlling else { return false }
+        let primary: ModifierKey = controller.info.platform == .pc ? .control : .command
+        return controller.stickyModifiers.contains(primary)
+            || controller.pressedModifiers.contains(primary)
+            || controller.lockedModifiers.contains(primary)
+    }
+
+    @ViewBuilder
+    private func chordKey(_ title: String.LocalizationValue, label: String, character: Character) -> some View {
+        if let stroke = MacKey.usKeystroke(for: character) {
+            chordKey(title, label: label, key: stroke.key)
+        }
+    }
+
+    private func chordKey(_ title: String.LocalizationValue, label: String, key: MacKey) -> some View {
+        Button {
+            controller.typeKey(key)
+        } label: {
+            Text(verbatim: label)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 8)
+                .frame(minWidth: ToolbarLayout.itemSize - 6)
+                .frame(height: keyHeight)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(String(localized: title)))
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect()
+        .accessibilityShowsLargeContentViewer()
     }
 
     private func group(@ViewBuilder content: () -> some View) -> some View {
