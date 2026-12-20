@@ -1,6 +1,9 @@
 import Foundation
 import GRDB
 import Perception
+#if canImport(AppIntents)
+import AppIntents
+#endif
 
 struct StoredComputer {
     var username: String
@@ -49,8 +52,16 @@ final class ComputerStore {
             .sorted { (positions[$0.element.id] ?? .max, $0.offset) < (positions[$1.element.id] ?? .max, $1.offset) }
             .map(\.element)
     }
+    private struct ShortcutFingerprint: Equatable {
+        let id: UUID
+        let displayName: String
+        let username: String
+        let addressDescription: String
+    }
+
     private let database = AppDatabase.shared
     @PerceptionIgnored private var observation: AnyDatabaseCancellable?
+    @PerceptionIgnored private var lastShortcutFingerprints: [ShortcutFingerprint]?
 
     private init() {
         observation = ValueObservation
@@ -58,7 +69,26 @@ final class ComputerStore {
             .start(in: database, scheduling: .immediate) { error in
                 StorageNotice.shared.report(String(localized: "Load Failed"), error: error)
             } onChange: { [weak self] computers in
-                self?.computers = computers
+                guard let self else { return }
+                self.computers = computers
+                #if canImport(AppIntents)
+                if #available(iOS 17.0, macOS 14.0, *) {
+                    let fingerprints = computers.map {
+                        ShortcutFingerprint(
+                            id: $0.id,
+                            displayName: $0.displayName,
+                            username: $0.username,
+                            addressDescription: $0.addressDescription
+                        )
+                    }
+                    if fingerprints != self.lastShortcutFingerprints {
+                        self.lastShortcutFingerprints = fingerprints
+                        Task.detached(priority: .utility) {
+                            OpenScreenSharingShortcuts.updateAppShortcutParameters()
+                        }
+                    }
+                }
+                #endif
             }
     }
 

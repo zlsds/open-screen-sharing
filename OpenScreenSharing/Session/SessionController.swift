@@ -54,6 +54,7 @@ struct FileTransfer {
         case cancelled
     }
 
+    let uid = UUID()
     let id: Int64
     let direction: Direction
     var name: String
@@ -62,6 +63,8 @@ struct FileTransfer {
     var state: State = .running
     var scopedURLs: [URL] = []
     var temporaryURLs: [URL] = []
+    var localURL: URL?
+    var isCancelling = false
 
     var isActive: Bool { state == .running }
 }
@@ -225,7 +228,10 @@ final class SessionController: Identifiable {
     var isEditingQuickInputs = false
     let debugInfo = DebugInfoMonitor()
     @PerceptionIgnored private var transfers: [FileTransfer] = [] {
-        didSet { updateTransferTask() }
+        didSet {
+            syncFileTransfers()
+            updateTransferTask()
+        }
     }
     @PerceptionIgnored var remotePointerVisible = true
     @PerceptionIgnored private var reportedClipboardNotRestored = false
@@ -319,7 +325,7 @@ final class SessionController: Identifiable {
     #if os(iOS)
     @PerceptionIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @PerceptionIgnored private var transferTask: ContinuedTask?
-    @PerceptionIgnored private var transferTaskIDs: Set<Int64> = []
+    @PerceptionIgnored private var transferTaskIDs: Set<UUID> = []
     #endif
     @PerceptionIgnored var reconnectsOnReturn = false
     @PerceptionIgnored var restartsHighPerformanceOnReturn = false
@@ -414,9 +420,11 @@ final class SessionController: Identifiable {
 
     deinit {
         let activityID = ObjectIdentifier(self)
+        let screenshotToastID = local.screenshotToastID
         let observerID = local.pathObserverID
         Task { @MainActor in
             SessionActivity.shared.remove(activityID)
+            ScreenshotToastCenter.shared.remove(for: screenshotToastID)
             if let observerID {
                 NetworkPathMonitor.shared.removeObserver(observerID)
             }
@@ -762,6 +770,7 @@ final class SessionController: Identifiable {
         )
         let sessionGeneration = pipeline.advanceSessionGeneration()
         let sink = SessionEventSink(controller: self, pipeline: pipeline, sessionGeneration: sessionGeneration)
+        sink.setAudioJitterProfile(resolvedAudioJitterProfile)
         let session = Demo.current?.makeSession(self, sink) ?? LibsharingRemoteSession(configuration: configuration, delegate: sink)
         sink.session = session
         if sceneInBackground {
@@ -817,6 +826,10 @@ final class SessionController: Identifiable {
     }
 
     func close() {
+        ScreenshotToastCenter.shared.dismiss(for: self)
+        local.fileTransferAlert = nil
+        local.pathBandAdaptTask?.cancel()
+        local.pathBandAdaptTask = nil
         cancelPendingClipboardAndPasteState()
         releaseAllKeys()
         discardPendingPointerMove()
@@ -872,6 +885,8 @@ final class SessionController: Identifiable {
         reconnectTask = nil
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
+        local.pathBandAdaptTask?.cancel()
+        local.pathBandAdaptTask = nil
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
         if cursorAssets == nil {
@@ -909,6 +924,8 @@ final class SessionController: Identifiable {
         }
         local.sessionNetworkConfiguration = nil
         local.activeVideoBands = nil
+        local.offeredVideoBands = nil
+        local.serverNegotiatedSingleBand = false
         local.isProxyTunnel = false
         sink = nil
         virtualDisplayRequests.reset(sender: nil)
@@ -924,6 +941,7 @@ final class SessionController: Identifiable {
         dropTarget = nil
         remoteDragOffer = nil
         discardPendingDrops()
+        local.fileTransferAlert = nil
         abandonTransfers()
     }
 
@@ -941,6 +959,8 @@ final class SessionController: Identifiable {
         cancelBiometricAuth()
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
+        local.pathBandAdaptTask?.cancel()
+        local.pathBandAdaptTask = nil
         stopDebugSampling()
         #if os(iOS)
         local.pasteboardSyncTask?.cancel()
@@ -1274,6 +1294,8 @@ final class SessionController: Identifiable {
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
         local.activeVideoBands = nil
+        local.offeredVideoBands = nil
+        local.serverNegotiatedSingleBand = false
         highPerformanceStartPending = false
         restartsHighPerformanceOnReturn = false
         usesHighPerformance = false
@@ -1380,10 +1402,10 @@ final class SessionController: Identifiable {
         #endif
     }
 
-    private func uploadFile(_ url: URL, to remoteFolder: String, temporary: Bool) {
+    func uploadFile(_ url: URL, to remoteFolder: String, temporary: Bool) {
         guard let session else {
             if temporary { Self.removeTemporaryFile(at: url) }
-            alert = AlertState(title: String(localized: "File Transfer Failed"), message: String(localized: "Not connected."))
+            presentFileTransferAlert(AlertState(title: String(localized: "File Transfer Failed"), message: String(localized: "Not connected.")))
             return
         }
         let scoped = !temporary && url.startAccessingSecurityScopedResource()
@@ -1592,7 +1614,7 @@ final class SessionController: Identifiable {
     func downloadFile(_ remotePath: String, into folder: URL, progress: Progress, completion: @escaping (Result<URL, any Error>) -> Void) {
         let name = (remotePath as NSString).lastPathComponent
         guard let session else {
-            alert = AlertState(title: String(localized: "File Transfer Failed"), message: String(localized: "Not connected."))
+            presentFileTransferAlert(AlertState(title: String(localized: "File Transfer Failed"), message: String(localized: "Not connected.")))
             completion(.failure(CocoaError(.fileWriteUnknown)))
             return
         }
@@ -1600,7 +1622,7 @@ final class SessionController: Identifiable {
         do {
             id = try session.downloadFile(remotePath, localFolder: folder)
         } catch {
-            alert = AlertState(String(localized: "File Transfer Failed"), item: name, error: error)
+            presentFileTransferAlert(AlertState(String(localized: "File Transfer Failed"), item: name, error: error))
             completion(.failure(CocoaError(.fileWriteUnknown)))
             return
         }
@@ -1653,10 +1675,22 @@ final class SessionController: Identifiable {
         release(.primary)
     }
 
+    static func removeDownloadCacheFolder(at folder: URL) {
+        let downloadsRoot = AppDirectory.caches
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let folderPath = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        guard folderPath.hasPrefix(downloadsRoot + "/") else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     private func abandonTransfers() {
         let interruption = FileTransferError(.connection)
         var abandoned: [FileTransfer] = []
         for index in transfers.indices where transfers[index].isActive {
+            transfers[index].isCancelling = false
             transfers[index].state = .failed(interruption)
             transfers[index].scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
             transfers[index].scopedURLs = []
@@ -1665,15 +1699,16 @@ final class SessionController: Identifiable {
             abandoned.append(transfers[index])
         }
         for promised in promisedFiles.values {
+            Self.removeDownloadCacheFolder(at: promised.folder)
             promised.completion(.failure(interruption))
         }
         promisedFiles = [:]
         guard !isClosing, let transfer = abandoned.first else { return }
-        alert = AlertState(
+        presentFileTransferAlert(AlertState(
             title: String(localized: "File Transfer Failed"),
             message: abandoned.count == 1
                 ? String(localized: "The connection was interrupted before “\(transfer.name)” finished.")
-                : String(localized: "The connection was interrupted before these files finished:") + "\n" + abandoned.map(\.name).joined(separator: "\n"))
+                : String(localized: "The connection was interrupted before these files finished:") + "\n" + abandoned.map(\.name).joined(separator: "\n")))
     }
 
     private func updateTransferTask() {
@@ -1681,7 +1716,7 @@ final class SessionController: Identifiable {
         let running = transfers.filter(\.isActive)
         guard let current = running.first else {
             guard let transferTask else { return }
-            transferTask.finish(success: transfers.allSatisfy { !transferTaskIDs.contains($0.id) || $0.state == .finished })
+            transferTask.finish(success: transfers.allSatisfy { !transferTaskIDs.contains($0.uid) || $0.state == .finished })
             self.transferTask = nil
             transferTaskIDs = []
             closeIfSuspending()
@@ -1703,14 +1738,62 @@ final class SessionController: Identifiable {
             task.submit(title: activity, subtitle: title)
             transferTask = task
         }
-        transferTaskIDs.formUnion(running.map(\.id))
-        let batch = transfers.filter { transferTaskIDs.contains($0.id) }
+        transferTaskIDs.formUnion(running.map(\.uid))
+        let batch = transfers.filter { transferTaskIDs.contains($0.uid) }
         transferTask?.setProgress(completed: batch.reduce(0) { $0 + $1.transferred }, total: batch.reduce(0) { $0 + $1.total })
         #endif
     }
 
+    private func syncFileTransfers() {
+        local.fileTransfers = transfers.map {
+            FileTransferItem(
+                uid: $0.uid,
+                transferID: $0.id,
+                direction: $0.direction,
+                name: $0.name,
+                transferred: $0.transferred,
+                total: $0.total,
+                state: $0.state,
+                localURL: $0.localURL,
+                isCancelling: $0.isCancelling
+            )
+        }
+    }
+
+    func cancelFileTransfer(uid: UUID) {
+        guard let index = transfers.firstIndex(where: { $0.uid == uid }),
+              transfers[index].isActive,
+              !transfers[index].isCancelling
+        else { return }
+        let backendID = transfers[index].id
+        if let session {
+            transfers[index].isCancelling = true
+            session.cancelTransfer(backendID)
+        } else {
+            transfers[index].isCancelling = false
+            transfers[index].state = .cancelled
+            transfers[index].scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
+            transfers[index].scopedURLs = []
+            transfers[index].temporaryURLs.forEach { Self.removeTemporaryFile(at: $0) }
+            transfers[index].temporaryURLs = []
+            if let promised = promisedFiles.removeValue(forKey: backendID) {
+                Self.removeDownloadCacheFolder(at: promised.folder)
+                promised.completion(.failure(FileTransferError(.cancelled)))
+            }
+        }
+    }
+
+    func clearFinishedFileTransfers() {
+        for transfer in transfers where !transfer.isActive {
+            if let localURL = transfer.localURL {
+                Self.removeDownloadCacheFolder(at: localURL.deletingLastPathComponent())
+            }
+        }
+        transfers.removeAll { !$0.isActive }
+    }
+
     private func update(_ id: Int64, _ body: (inout FileTransfer) -> Void) {
-        guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = transfers.lastIndex(where: { $0.id == id && $0.isActive }) else { return }
         body(&transfers[index])
     }
 
@@ -1727,34 +1810,59 @@ final class SessionController: Identifiable {
 
     fileprivate func handleTransferFinished(id: Int64, name: String?, error: FileTransferError?) {
         let promised = promisedFiles.removeValue(forKey: id)
-        update(id) { transfer in
-            if let name, !name.isEmpty { transfer.name = name }
-            switch error {
+        let sanitizedName: String? = name.flatMap { raw in
+            let base = (raw as NSString).lastPathComponent
+            guard !base.isEmpty, base != ".", base != ".." else { return nil }
+            return base
+        }
+        let downloadedURL: URL?
+        if error == nil, let promised, let sanitizedName {
+            let candidate = promised.folder.appendingPathComponent(sanitizedName)
+            let folderPath = promised.folder.resolvingSymlinksInPath().standardizedFileURL.path
+            downloadedURL = candidate.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(folderPath + "/") ? candidate : nil
+        } else {
+            downloadedURL = nil
+        }
+        let missingDownloadError: FileTransferError? = if promised != nil, error == nil, downloadedURL == nil {
+            FileTransferError(.local, message: String(localized: "Missing downloaded file name."))
+        } else {
+            nil
+        }
+        let effectiveError = error ?? missingDownloadError
+        let updatedIndex = transfers.lastIndex(where: { $0.id == id && $0.isActive })
+        if let index = updatedIndex {
+            if let sanitizedName { transfers[index].name = sanitizedName }
+            transfers[index].isCancelling = false
+            switch effectiveError {
             case nil:
-                transfer.state = .finished
-                transfer.transferred = max(transfer.transferred, transfer.total)
+                transfers[index].state = .finished
+                transfers[index].transferred = max(transfers[index].transferred, transfers[index].total)
+                if let downloadedURL {
+                    transfers[index].localURL = downloadedURL
+                }
             case let error? where error.kind == .cancelled:
-                transfer.state = .cancelled
+                transfers[index].state = .cancelled
             case let error?:
-                transfer.state = .failed(error)
+                transfers[index].state = .failed(error)
             }
-            transfer.scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
-            transfer.scopedURLs = []
-            transfer.temporaryURLs.forEach { Self.removeTemporaryFile(at: $0) }
-            transfer.temporaryURLs = []
+            transfers[index].scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
+            transfers[index].scopedURLs = []
+            transfers[index].temporaryURLs.forEach { Self.removeTemporaryFile(at: $0) }
+            transfers[index].temporaryURLs = []
         }
         if let promised {
-            if let error {
-                promised.completion(.failure(error))
-            } else if let name, !name.isEmpty {
-                promised.completion(.success(promised.folder.appendingPathComponent(name)))
+            if let effectiveError {
+                Self.removeDownloadCacheFolder(at: promised.folder)
+                promised.completion(.failure(effectiveError))
+            } else if let downloadedURL {
+                promised.completion(.success(downloadedURL))
             } else {
+                Self.removeDownloadCacheFolder(at: promised.folder)
                 promised.completion(.failure(CocoaError(.fileNoSuchFile)))
             }
         }
-        guard let transfer = transfers.first(where: { $0.id == id }) else { return }
-        if case .failed(let error) = transfer.state {
-            alert = AlertState(String(localized: "File Transfer Failed"), item: transfer.name, error: error)
+        if let index = updatedIndex, case .failed(let failure) = transfers[index].state {
+            presentFileTransferAlert(AlertState(String(localized: "File Transfer Failed"), item: transfers[index].name, error: failure))
         }
     }
 
@@ -2141,7 +2249,7 @@ final class SessionController: Identifiable {
     }
 
     private func reportSendFailure(_ name: String, error: (any Error)?) {
-        alert = AlertState(String(localized: "File Transfer Failed"), item: name, error: error)
+        presentFileTransferAlert(AlertState(String(localized: "File Transfer Failed"), item: name, error: error))
     }
 
 
@@ -3433,6 +3541,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     private var detached = false
     private var decoder: VideoDecoder!
     private var audioPlayer: AudioPlayer?
+    private var audioJitterProfile: AudioPlayer.JitterProfile = .balanced
     private var isVideo = false
     private var sceneInBackground = false
     private var loggedUnknownCursors: Set<UInt64> = []
@@ -3473,6 +3582,13 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         lock.lock()
         sceneInBackground = background
         audioPlayer?.setInBackground(background)
+        lock.unlock()
+    }
+
+    func setAudioJitterProfile(_ profile: AudioPlayer.JitterProfile) {
+        lock.lock()
+        audioJitterProfile = profile
+        audioPlayer?.setJitterProfile(profile)
         lock.unlock()
     }
 
@@ -3604,11 +3720,18 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionAudioFormatChanged(_ format: AudioFormat) {
-        guard !isDetached else { return }
+        lock.lock()
+        guard !detached else {
+            lock.unlock()
+            return
+        }
+        let jitterProfile = audioJitterProfile
+        lock.unlock()
         let player: AudioPlayer?
         do {
             player = try AudioPlayer(
                 format: format,
+                jitterProfile: jitterProfile,
                 failed: { [weak self] error in self?.onMain { $0.audioFailed(error) } },
                 stopped: { [weak self] in self?.onMain { $0.closeIfSuspending() } }
             )
@@ -3625,6 +3748,9 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         let previous = audioPlayer
         audioPlayer = player
         player?.setInBackground(sceneInBackground)
+        if audioJitterProfile != jitterProfile {
+            player?.setJitterProfile(audioJitterProfile)
+        }
         lock.unlock()
         previous?.stop()
     }

@@ -8,6 +8,21 @@ import UIKit
 import AppKit
 #endif
 
+struct FileTransferItem: Identifiable, Equatable {
+    let uid: UUID
+    let transferID: Int64
+    let direction: FileTransfer.Direction
+    var name: String
+    var transferred: Int64
+    var total: Int64
+    var state: FileTransfer.State
+    var localURL: URL?
+    var isCancelling: Bool
+
+    var id: UUID { uid }
+    var isActive: Bool { state == .running }
+}
+
 @Perceptible
 final class LocalSessionState {
     // MARK: - Observable Stream & Tunnel State
@@ -16,6 +31,12 @@ final class LocalSessionState {
     var streamBandMode: StreamBandMode = .automatic
     var activeVideoBands: Int?
     var activeEndpointID: UUID?
+
+    // MARK: - Observable File Transfer State
+    var isShowingFileTransfers = false
+    var fileTransfers: [FileTransferItem] = []
+    var fileTransferAlert: AlertState?
+    @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 
     // MARK: - Observable Cursor & Biometric Unlock State
     var currentCursorKind: StandardCursor?
@@ -49,7 +70,10 @@ final class LocalSessionState {
     @PerceptionIgnored nonisolated(unsafe) var diagnosticsSettingsObserver: (any NSObjectProtocol)?
 
     // MARK: - Roaming, Reconnect & Cursor Assets Internals
+    @PerceptionIgnored var offeredVideoBands: Int?
+    @PerceptionIgnored var serverNegotiatedSingleBand = false
     @PerceptionIgnored var videoStabilityTask: Task<Void, Never>?
+    @PerceptionIgnored var pathBandAdaptTask: Task<Void, Never>?
     @PerceptionIgnored var cursorAssetsTask: Task<Void, Never>?
     @PerceptionIgnored var waitingForNetworkPath = false
     @PerceptionIgnored var reconnectBackoffActive = false

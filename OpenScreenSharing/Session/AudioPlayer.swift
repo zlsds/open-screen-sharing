@@ -5,6 +5,28 @@ import Foundation
 import QuartzCore
 
 nonisolated final class AudioPlayer: @unchecked Sendable {
+    nonisolated enum JitterProfile: Equatable, Sendable {
+        case lowLatency
+        case balanced
+        case resilient
+
+        var minimumTarget: Double {
+            switch self {
+            case .lowLatency: 0.016
+            case .balanced: 0.018
+            case .resilient: 0.028
+            }
+        }
+
+        var maximumTarget: Double {
+            switch self {
+            case .lowLatency: 0.25
+            case .balanced: 0.25
+            case .resilient: 0.32
+            }
+        }
+    }
+
     nonisolated struct Telemetry: Equatable, Sendable {
         var targetMilliseconds: Double
         var slackMilliseconds: Double
@@ -36,7 +58,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private let playingAtomic = ManagedAtomic<Bool>(false)
     private let stoppedAtomic = ManagedAtomic<Bool>(false)
     private let hasReceivedAudioAtomic = ManagedAtomic<Bool>(false)
-    private let targetMicrosecondsAtomic = ManagedAtomic<Int>(Int((AudioPlayer.minimumTarget * 1_000_000).rounded()))
+    private let minimumTargetMicrosecondsAtomic: ManagedAtomic<Int>
+    private let targetMicrosecondsAtomic: ManagedAtomic<Int>
     private let concealCountAtomic = ManagedAtomic<Int>(0)
     private let lostPacketsAtomic = ManagedAtomic<Int>(0)
     private var started = false
@@ -61,15 +84,14 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private var lagWindow = SlidingMinMax(window: AudioPlayer.lagWindow)
     private var earliestLag = 0.0
     private var unreviewed = 0
-    private var target = AudioPlayer.minimumTarget
+    private var jitterProfile: JitterProfile
+    private var target: Double
     private var lastSound = -CFTimeInterval.infinity
     private var quietTimer: DispatchSourceTimer?
     private var observers: [any NSObjectProtocol] = []
     private let failed: @Sendable (any Error) -> Void
     private let stopped: @Sendable () -> Void
 
-    private static let minimumTarget = 0.018
-    private static let maximumTarget = 0.25
     private static let lagWindow = 1000
     private static let reviewInterval = 25
     private static let targetDecay = 0.008
@@ -83,9 +105,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private static let audibleLevel: Float = 1 / 32768
     private static let int16ToFloatScale: Float = 1 / 32768
 
-    init(format: AudioFormat, failed: @escaping @Sendable (any Error) -> Void, stopped: @escaping @Sendable () -> Void) throws {
+    init(
+        format: AudioFormat,
+        jitterProfile: JitterProfile = .balanced,
+        failed: @escaping @Sendable (any Error) -> Void,
+        stopped: @escaping @Sendable () -> Void
+    ) throws {
         self.failed = failed
         self.stopped = stopped
+        self.jitterProfile = jitterProfile
+        self.target = jitterProfile.minimumTarget
+        let minMicros = Int((jitterProfile.minimumTarget * 1_000_000).rounded())
+        self.minimumTargetMicrosecondsAtomic = ManagedAtomic<Int>(minMicros)
+        self.targetMicrosecondsAtomic = ManagedAtomic<Int>(minMicros)
         let pcm = format.formatID == kAudioFormatLinearPCM
         var description = AudioStreamBasicDescription(
             mSampleRate: format.sampleRate, mFormatID: kAudioFormatMPEG4AAC_ELD, mFormatFlags: 0, mBytesPerPacket: 0,
@@ -124,7 +156,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         sampleRate = format.sampleRate
         fadeFrames = AudioOutput.fadeFrames(sampleRate: format.sampleRate)
         ring = AudioRing(channels: Int(format.channels), frames: Int(2 * format.sampleRate))
-        ring.target.store(Int(Self.minimumTarget * format.sampleRate), ordering: .relaxed)
+        ring.target.store(Int(jitterProfile.minimumTarget * format.sampleRate), ordering: .relaxed)
         output = AudioOutput(ring: ring, sampleRate: format.sampleRate)
         #if os(iOS)
         let center = NotificationCenter.default
@@ -164,9 +196,26 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         #endif
     }
 
+    func setJitterProfile(_ profile: JitterProfile) {
+        let minMicros = Int((profile.minimumTarget * 1_000_000).rounded())
+        minimumTargetMicrosecondsAtomic.store(minMicros, ordering: .relaxed)
+        queue.async { [self] in
+            guard jitterProfile != profile else { return }
+            jitterProfile = profile
+            if target < profile.minimumTarget {
+                target = profile.minimumTarget
+            } else if target > profile.maximumTarget {
+                target = max(profile.maximumTarget, target - 0.02)
+            }
+            ring.target.store(Int(target * sampleRate), ordering: .relaxed)
+            targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
+        }
+    }
+
     func reset() {
         hasReceivedAudioAtomic.store(false, ordering: .relaxed)
-        targetMicrosecondsAtomic.store(Int((Self.minimumTarget * 1_000_000).rounded()), ordering: .relaxed)
+        let minMicros = minimumTargetMicrosecondsAtomic.load(ordering: .relaxed)
+        targetMicrosecondsAtomic.store(minMicros, ordering: .relaxed)
         concealCountAtomic.store(0, ordering: .relaxed)
         lostPacketsAtomic.store(0, ordering: .relaxed)
         output.resetTelemetry()
@@ -564,12 +613,14 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         lastLag = lag
         lagWindow.push(lag)
         earliestLag = min(earliestLag, lag)
-        target = max(target, min(lag - earliestLag + Self.minimumTarget, Self.maximumTarget))
+        let minTarget = jitterProfile.minimumTarget
+        let maxTarget = jitterProfile.maximumTarget
+        target = max(target, min(lag - earliestLag + minTarget, maxTarget))
         unreviewed += 1
         if unreviewed >= Self.reviewInterval {
             unreviewed = 0
             earliestLag = lagWindow.minimum ?? lag
-            let wanted = min((lagWindow.maximum ?? lag) - earliestLag + Self.minimumTarget, Self.maximumTarget)
+            let wanted = min((lagWindow.maximum ?? lag) - earliestLag + minTarget, maxTarget)
             let decay = Self.targetDecay * Double(Self.reviewInterval * packetFrames) / sampleRate
             target = max(wanted, target - decay)
         }
@@ -586,7 +637,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         lagWindow.reset()
         earliestLag = 0
         unreviewed = 0
-        target = Self.minimumTarget
+        target = jitterProfile.minimumTarget
         ring.target.store(Int(target * sampleRate), ordering: .relaxed)
         targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
     }

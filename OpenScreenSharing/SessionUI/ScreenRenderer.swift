@@ -53,6 +53,7 @@ final class ScreenRenderer {
         constant bool kIs4Tap [[function_constant(0)]];
         constant bool kIsSubsampledChroma [[function_constant(1)]];
         constant uint kTransferMode [[function_constant(2)]];
+        constant bool kSharpen [[function_constant(3)]];
 
         struct QuadUniforms {
             float4 rect;
@@ -64,6 +65,11 @@ final class ScreenRenderer {
             float4 sampleStep;
         };
 
+        struct ScreenSharpenUniforms {
+            float4 uvBounds;
+            float4 texelStep;
+        };
+
         struct YCbCrUniforms {
             float4 col0;
             float4 col1;
@@ -72,6 +78,78 @@ final class ScreenRenderer {
             float4 chromaBounds;
             float4 sampleStep;
         };
+
+        static inline float3 applyRCAS(
+            float3 center,
+            texture2d<float> texture,
+            sampler textureSampler,
+            float2 uv,
+            constant ScreenSharpenUniforms &sharpen
+        ) {
+            if (sharpen.texelStep.w > 0.5f) {
+                return center;
+            }
+            float2 ox = float2(sharpen.texelStep.x, 0.0f);
+            float2 oy = float2(0.0f, sharpen.texelStep.y);
+            float2 lo = sharpen.uvBounds.xy;
+            float2 hi = sharpen.uvBounds.zw;
+            float3 north = texture.sample(textureSampler, clamp(uv - oy, lo, hi)).rgb;
+            float3 south = texture.sample(textureSampler, clamp(uv + oy, lo, hi)).rgb;
+            float3 west = texture.sample(textureSampler, clamp(uv - ox, lo, hi)).rgb;
+            float3 east = texture.sample(textureSampler, clamp(uv + ox, lo, hi)).rgb;
+            const float3 lumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+            float cL = dot(center, lumaWeights);
+            float nL = dot(north, lumaWeights);
+            float sL = dot(south, lumaWeights);
+            float wL = dot(west, lumaWeights);
+            float eL = dot(east, lumaWeights);
+            float minL = min(cL, min(min(nL, sL), min(wL, eL)));
+            float maxL = max(cL, max(max(nL, sL), max(wL, eL)));
+            float contrast = max(maxL - minL, 0.0f);
+            if (contrast <= 1e-4f) {
+                return center;
+            }
+            float3 minC = min(center, min(min(north, south), min(west, east)));
+            float3 maxC = max(center, max(max(north, south), max(west, east)));
+            float strength = clamp(sharpen.texelStep.z, 0.0f, 1.0f);
+            float noiseGate = smoothstep(0.01f, 0.08f, contrast);
+            float lobe = -0.18f * strength * noiseGate;
+            float denom = 1.0f + 4.0f * lobe;
+            float deltaL = (cL + lobe * (nL + sL + wL + eL)) / max(denom, 1e-4f) - cL;
+            return saturate(clamp(center + deltaL, minC, maxC));
+        }
+
+        static inline float applyRCASLuma(
+            float centerY,
+            texture2d<float> lumaTexture,
+            sampler lumaSampler,
+            float2 uv,
+            constant ScreenSharpenUniforms &sharpen,
+            float yOffset,
+            float yScale
+        ) {
+            float2 ox = float2(sharpen.texelStep.x, 0.0f);
+            float2 oy = float2(0.0f, sharpen.texelStep.y);
+            float2 lo = sharpen.uvBounds.xy;
+            float2 hi = sharpen.uvBounds.zw;
+            float cN = saturate((centerY - yOffset) * yScale);
+            float nN = saturate((lumaTexture.sample(lumaSampler, clamp(uv - oy, lo, hi)).r - yOffset) * yScale);
+            float sN = saturate((lumaTexture.sample(lumaSampler, clamp(uv + oy, lo, hi)).r - yOffset) * yScale);
+            float wN = saturate((lumaTexture.sample(lumaSampler, clamp(uv - ox, lo, hi)).r - yOffset) * yScale);
+            float eN = saturate((lumaTexture.sample(lumaSampler, clamp(uv + ox, lo, hi)).r - yOffset) * yScale);
+            float minY = min(cN, min(min(nN, sN), min(wN, eN)));
+            float maxY = max(cN, max(max(nN, sN), max(wN, eN)));
+            float contrast = max(maxY - minY, 0.0f);
+            if (contrast <= 1e-4f) {
+                return centerY;
+            }
+            float strength = clamp(sharpen.texelStep.z, 0.0f, 1.0f);
+            float noiseGate = smoothstep(0.01f, 0.08f, contrast);
+            float lobe = -0.18f * strength * noiseGate;
+            float denom = 1.0f + 4.0f * lobe;
+            float sharpenedNorm = clamp((cN + lobe * (nN + sN + wN + eN)) / max(denom, 1e-4f), minY, maxY);
+            return yOffset + saturate(sharpenedNorm) / max(yScale, 1e-4f);
+        }
 
         vertex QuadVertex quadVertex(uint vertexID [[vertex_id]], constant QuadUniforms &quad [[buffer(0)]]) {
             float2 corner = float2(vertexID & 1, vertexID >> 1);
@@ -107,8 +185,10 @@ final class ScreenRenderer {
             QuadVertex in [[stage_in]],
             texture2d<float> texture [[texture(0)]],
             sampler textureSampler [[sampler(0)]],
-            constant Screen4TapUniforms &params [[buffer(0), function_constant(kIs4Tap)]]
+            constant Screen4TapUniforms &params [[buffer(0), function_constant(kIs4Tap)]],
+            constant ScreenSharpenUniforms &sharpen [[buffer(1), function_constant(kSharpen)]]
         ) {
+            float3 rgb;
             if (kIs4Tap) {
                 float2 ox = float2(params.sampleStep.x, 0.0f);
                 float2 oy = float2(0.0f, params.sampleStep.y);
@@ -118,15 +198,19 @@ final class ScreenRenderer {
                 float2 uv1 = clamp(in.textureCoordinate + ox - oy, lo, hi);
                 float2 uv2 = clamp(in.textureCoordinate - ox + oy, lo, hi);
                 float2 uv3 = clamp(in.textureCoordinate + ox + oy, lo, hi);
-                float3 rgb = 0.25f * (
+                rgb = 0.25f * (
                     texture.sample(textureSampler, uv0).rgb +
                     texture.sample(textureSampler, uv1).rgb +
                     texture.sample(textureSampler, uv2).rgb +
                     texture.sample(textureSampler, uv3).rgb
                 );
-                return float4(rgb, 1.0f);
+            } else {
+                rgb = texture.sample(textureSampler, in.textureCoordinate).rgb;
             }
-            return float4(texture.sample(textureSampler, in.textureCoordinate).rgb, 1.0f);
+            if (kSharpen) {
+                rgb = applyRCAS(rgb, texture, textureSampler, in.textureCoordinate, sharpen);
+            }
+            return float4(rgb, 1.0f);
         }
 
         fragment float4 screenFragmentYCbCr(
@@ -135,7 +219,8 @@ final class ScreenRenderer {
             texture2d<float> chromaTexture [[texture(1)]],
             sampler lumaSampler [[sampler(0)]],
             sampler chromaSampler [[sampler(1)]],
-            constant YCbCrUniforms &params [[buffer(0)]]
+            constant YCbCrUniforms &params [[buffer(0)]],
+            constant ScreenSharpenUniforms &sharpen [[buffer(1), function_constant(kSharpen)]]
         ) {
             if (kIs4Tap) {
                 float2 ox = float2(params.sampleStep.x, 0.0f);
@@ -160,18 +245,35 @@ final class ScreenRenderer {
                 }
                 float2 chromaOffset = float2(params.col1.w, params.col2.w);
                 if (kTransferMode != 0u) {
-                    float3 p3_0 = linearSourceToDisplayP3(ycbcrToLinearSource(lumaTexture.sample(lumaSampler, luv0).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset, params));
-                    float3 p3_1 = linearSourceToDisplayP3(ycbcrToLinearSource(lumaTexture.sample(lumaSampler, luv1).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv1).rg - chromaOffset, params));
-                    float3 p3_2 = linearSourceToDisplayP3(ycbcrToLinearSource(lumaTexture.sample(lumaSampler, luv2).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv2).rg - chromaOffset, params));
-                    float3 p3_3 = linearSourceToDisplayP3(ycbcrToLinearSource(lumaTexture.sample(lumaSampler, luv3).r - params.col0.w, chromaTexture.sample(chromaSampler, cuv3).rg - chromaOffset, params));
+                    float l0 = lumaTexture.sample(lumaSampler, luv0).r;
+                    float l1 = lumaTexture.sample(lumaSampler, luv1).r;
+                    float l2 = lumaTexture.sample(lumaSampler, luv2).r;
+                    float l3 = lumaTexture.sample(lumaSampler, luv3).r;
+                    if (kSharpen) {
+                        float yAvg = 0.25f * (l0 + l1 + l2 + l3);
+                        float yDelta = applyRCASLuma(yAvg, lumaTexture, lumaSampler, in.textureCoordinate, sharpen, params.col0.w, params.col0.x) - yAvg;
+                        float yMax = min(1.0f, params.col0.w + 1.0f / max(params.col0.x, 1e-4f));
+                        l0 = clamp(l0 + yDelta, params.col0.w, yMax);
+                        l1 = clamp(l1 + yDelta, params.col0.w, yMax);
+                        l2 = clamp(l2 + yDelta, params.col0.w, yMax);
+                        l3 = clamp(l3 + yDelta, params.col0.w, yMax);
+                    }
+                    float3 p3_0 = linearSourceToDisplayP3(ycbcrToLinearSource(l0 - params.col0.w, chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset, params));
+                    float3 p3_1 = linearSourceToDisplayP3(ycbcrToLinearSource(l1 - params.col0.w, chromaTexture.sample(chromaSampler, cuv1).rg - chromaOffset, params));
+                    float3 p3_2 = linearSourceToDisplayP3(ycbcrToLinearSource(l2 - params.col0.w, chromaTexture.sample(chromaSampler, cuv2).rg - chromaOffset, params));
+                    float3 p3_3 = linearSourceToDisplayP3(ycbcrToLinearSource(l3 - params.col0.w, chromaTexture.sample(chromaSampler, cuv3).rg - chromaOffset, params));
                     return float4(linearToPQ(0.25f * (p3_0 + p3_1 + p3_2 + p3_3)), 1.0f);
                 }
-                float y = 0.25f * (
+                float yRaw = 0.25f * (
                     lumaTexture.sample(lumaSampler, luv0).r +
                     lumaTexture.sample(lumaSampler, luv1).r +
                     lumaTexture.sample(lumaSampler, luv2).r +
                     lumaTexture.sample(lumaSampler, luv3).r
-                ) - params.col0.w;
+                );
+                if (kSharpen) {
+                    yRaw = applyRCASLuma(yRaw, lumaTexture, lumaSampler, in.textureCoordinate, sharpen, params.col0.w, params.col0.x);
+                }
+                float y = yRaw - params.col0.w;
                 float2 cbcr = 0.25f * (
                     chromaTexture.sample(chromaSampler, cuv0).rg +
                     chromaTexture.sample(chromaSampler, cuv1).rg +
@@ -181,7 +283,11 @@ final class ScreenRenderer {
                 float3 rgb = saturate(params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y);
                 return float4(rgb, 1.0f);
             }
-            float y = lumaTexture.sample(lumaSampler, in.textureCoordinate).r - params.col0.w;
+            float yRaw = lumaTexture.sample(lumaSampler, in.textureCoordinate).r;
+            if (kSharpen) {
+                yRaw = applyRCASLuma(yRaw, lumaTexture, lumaSampler, in.textureCoordinate, sharpen, params.col0.w, params.col0.x);
+            }
+            float y = yRaw - params.col0.w;
             float2 cbcr = chromaTexture.sample(chromaSampler, in.textureCoordinate).rg - float2(params.col1.w, params.col2.w);
             if (kTransferMode != 0u) {
                 return float4(linearToPQ(linearSourceToDisplayP3(ycbcrToLinearSource(y, cbcr, params))), 1.0f);
@@ -269,7 +375,9 @@ final class ScreenRenderer {
 
     private struct Pipelines {
         var screen1Tap: MTLRenderPipelineState
+        var screen1TapSharpen: MTLRenderPipelineState
         var screen4Tap: MTLRenderPipelineState
+        var screen4TapSharpen: MTLRenderPipelineState
         var defaultScreenYCbCr: MTLRenderPipelineState
         var black: MTLRenderPipelineState
         var cursor: MTLRenderPipelineState
@@ -284,6 +392,7 @@ final class ScreenRenderer {
         var is4Tap: Bool
         var isSubsampledChroma: Bool
         var transferMode: UInt32
+        var isSharpened: Bool
     }
 
     private struct QuadUniforms {
@@ -294,6 +403,11 @@ final class ScreenRenderer {
     private struct Screen4TapUniforms: Equatable {
         var uvBounds: SIMD4<Float>
         var sampleStep: SIMD4<Float>
+    }
+
+    private struct ScreenSharpenUniforms: Equatable {
+        var uvBounds: SIMD4<Float>
+        var texelStep: SIMD4<Float>
     }
 
     private nonisolated struct YCbCrColorParams: Equatable, Sendable {
@@ -408,10 +522,12 @@ final class ScreenRenderer {
 
         let pointerLibrary = try? device.makeLibrary(source: Self.pointerShaderSource, options: nil)
 
-        func makeScreenFunction(is4Tap: Bool) throws -> MTLFunction {
+        func makeScreenFunction(is4Tap: Bool, isSharpened: Bool) throws -> MTLFunction {
             let constants = MTLFunctionConstantValues()
             var is4TapValue = is4Tap
+            var isSharpenedValue = isSharpened
             constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
             return try library.makeFunction(name: "screenFragment", constantValues: constants)
         }
 
@@ -420,14 +536,18 @@ final class ScreenRenderer {
             var is4TapValue = false
             var isSubsampledValue = false
             var transferModeValue: UInt32 = 0
+            var isSharpenedValue = false
             constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
             constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
             constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
             return try library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants)
         }
 
-        let screen1TapFunction = try makeScreenFunction(is4Tap: false)
-        let screen4TapFunction = try makeScreenFunction(is4Tap: true)
+        let screen1TapFunction = try makeScreenFunction(is4Tap: false, isSharpened: false)
+        let screen1TapSharpenFunction = try makeScreenFunction(is4Tap: false, isSharpened: true)
+        let screen4TapFunction = try makeScreenFunction(is4Tap: true, isSharpened: false)
+        let screen4TapSharpenFunction = try makeScreenFunction(is4Tap: true, isSharpened: true)
         let defaultYCbCrFunction = try makeDefaultYCbCrFunction()
 
         func makePipelines(pixelFormat: MTLPixelFormat, cursorFunction: String, pointerFunction: String, invertsCursor: Bool) throws -> Pipelines {
@@ -436,8 +556,12 @@ final class ScreenRenderer {
             descriptor.fragmentFunction = screen1TapFunction
             descriptor.colorAttachments[0].pixelFormat = pixelFormat
             let screen1Tap = try device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = screen1TapSharpenFunction
+            let screen1TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
             descriptor.fragmentFunction = screen4TapFunction
             let screen4Tap = try device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = screen4TapSharpenFunction
+            let screen4TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
             descriptor.fragmentFunction = defaultYCbCrFunction
             let defaultScreenYCbCr = try device.makeRenderPipelineState(descriptor: descriptor)
             descriptor.fragmentFunction = library.makeFunction(name: "blackFragment")
@@ -464,7 +588,9 @@ final class ScreenRenderer {
             }
             var pipelines = Pipelines(
                 screen1Tap: screen1Tap,
+                screen1TapSharpen: screen1TapSharpen,
                 screen4Tap: screen4Tap,
+                screen4TapSharpen: screen4TapSharpen,
                 defaultScreenYCbCr: defaultScreenYCbCr,
                 black: black,
                 cursor: cursor,
@@ -486,9 +612,9 @@ final class ScreenRenderer {
             pixelFormat: .bgra8Unorm, cursorFunction: "cursorFragment", pointerFunction: "pointerFragment", invertsCursor: true)
         hdrPipelines = try makePipelines(
             pixelFormat: .rgba16Float, cursorFunction: "cursorFragmentPQ", pointerFunction: "pointerFragmentPQ", invertsCursor: false)
-        ycbcrPipelines[YCbCrPipelineKey(isHDR: false, is4Tap: false, isSubsampledChroma: false, transferMode: 0)] =
+        ycbcrPipelines[YCbCrPipelineKey(isHDR: false, is4Tap: false, isSubsampledChroma: false, transferMode: 0, isSharpened: false)] =
             standardPipelines.defaultScreenYCbCr
-        ycbcrPipelines[YCbCrPipelineKey(isHDR: true, is4Tap: false, isSubsampledChroma: false, transferMode: 0)] =
+        ycbcrPipelines[YCbCrPipelineKey(isHDR: true, is4Tap: false, isSubsampledChroma: false, transferMode: 0, isSharpened: false)] =
             hdrPipelines.defaultScreenYCbCr
 
         let samplerDescriptor = MTLSamplerDescriptor()
@@ -525,6 +651,7 @@ final class ScreenRenderer {
         var pixelsPerCursorPixel: CGFloat
         var loupe: LoupeSpot?
         var presentationEpoch: Int = 0
+        var sharpenText: Bool = false
     }
 
     func flushCache(releaseBuffers: Bool) {
@@ -547,12 +674,13 @@ final class ScreenRenderer {
         }
     }
 
-    private func ycbcrPipeline(isHDR: Bool, is4Tap: Bool, isSubsampledChroma: Bool, transferMode: UInt32) -> MTLRenderPipelineState {
+    private func ycbcrPipeline(isHDR: Bool, is4Tap: Bool, isSubsampledChroma: Bool, transferMode: UInt32, isSharpened: Bool) -> MTLRenderPipelineState {
         let key = YCbCrPipelineKey(
             isHDR: isHDR,
             is4Tap: is4Tap,
             isSubsampledChroma: is4Tap ? isSubsampledChroma : false,
-            transferMode: transferMode
+            transferMode: transferMode,
+            isSharpened: isSharpened
         )
         if let cached = ycbcrPipelines[key] {
             return cached
@@ -561,9 +689,11 @@ final class ScreenRenderer {
         var is4TapValue = key.is4Tap
         var isSubsampledValue = key.isSubsampledChroma
         var transferModeValue = key.transferMode
+        var isSharpenedValue = key.isSharpened
         constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
         constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
         constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+        constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = quadVertexFunction
         descriptor.colorAttachments[0].pixelFormat = isHDR ? .rgba16Float : .bgra8Unorm
@@ -704,6 +834,7 @@ final class ScreenRenderer {
         var boundChromaSampler: ObjectIdentifier?
         var boundYCbCr: YCbCrUniforms?
         var boundScreen4Tap: Screen4TapUniforms?
+        var boundSharpen: ScreenSharpenUniforms?
         func setQuad(_ rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
             var quad = QuadUniforms(rect: ndc(rect, in: frame.viewSize), textureRect: textureRect)
             encoder.setVertexBytes(&quad, length: MemoryLayout<QuadUniforms>.size, index: 0)
@@ -717,23 +848,28 @@ final class ScreenRenderer {
             let footprintX = du * CGFloat(image.lumaTexture.width) / quadPixelWidth
             let footprintY = dv * CGFloat(image.lumaTexture.height) / quadPixelHeight
             let is4Tap = max(footprintX, footprintY) > 1.25
+            let isScaled = abs(frame.pixelsPerImagePixel - 1.0) > 0.02
+            let shouldSharpen = frame.sharpenText && isScaled && frame.pixelsPerImagePixel < 2
             let lumaSamplerID = ObjectIdentifier(sampler)
             if boundLumaSampler != lumaSamplerID {
                 encoder.setFragmentSamplerState(sampler, index: 0)
                 boundLumaSampler = lumaSamplerID
             }
             if let chromaTexture = image.chromaTexture, let ycbcrParams = image.ycbcr {
+                let shouldSharpenYCbCr = shouldSharpen && !isHDR
                 let pso = ycbcrPipeline(
                     isHDR: isHDR,
                     is4Tap: is4Tap,
                     isSubsampledChroma: image.isSubsampledChroma,
-                    transferMode: ycbcrParams.transferMode
+                    transferMode: ycbcrParams.transferMode,
+                    isSharpened: shouldSharpenYCbCr
                 )
                 let psoID = ObjectIdentifier(pso)
                 if boundPipeline != psoID {
                     encoder.setRenderPipelineState(pso)
                     boundPipeline = psoID
                     boundScreen4Tap = nil
+                    boundSharpen = nil
                 }
                 let chromaSampler = image.isSubsampledChroma ? linearSampler : sampler
                 let chromaSamplerID = ObjectIdentifier(chromaSampler)
@@ -767,15 +903,38 @@ final class ScreenRenderer {
                     encoder.setFragmentBytes(&uniforms, length: MemoryLayout<YCbCrUniforms>.size, index: 0)
                     boundYCbCr = uniforms
                 }
+                if shouldSharpenYCbCr {
+                    var sharpenUniforms = ScreenSharpenUniforms(
+                        uvBounds: Self.clampedUVBounds(
+                            textureRect: textureRect, width: image.lumaTexture.width, height: image.lumaTexture.height),
+                        texelStep: SIMD4<Float>(
+                            1.0 / Float(max(image.lumaTexture.width, 1)),
+                            1.0 / Float(max(image.lumaTexture.height, 1)),
+                            is4Tap ? 0.30 : 0.38,
+                            0.0
+                        )
+                    )
+                    if boundSharpen != sharpenUniforms {
+                        encoder.setFragmentBytes(&sharpenUniforms, length: MemoryLayout<ScreenSharpenUniforms>.size, index: 1)
+                        boundSharpen = sharpenUniforms
+                    }
+                }
                 encoder.setFragmentTexture(image.lumaTexture, index: 0)
                 encoder.setFragmentTexture(chromaTexture, index: 1)
             } else {
-                let pso = is4Tap ? pipelines.screen4Tap : pipelines.screen1Tap
+                let shouldSharpenRGB = shouldSharpen && !isHDR
+                let pso =
+                    if is4Tap {
+                        shouldSharpenRGB ? pipelines.screen4TapSharpen : pipelines.screen4Tap
+                    } else {
+                        shouldSharpenRGB ? pipelines.screen1TapSharpen : pipelines.screen1Tap
+                    }
                 let psoID = ObjectIdentifier(pso)
                 if boundPipeline != psoID {
                     encoder.setRenderPipelineState(pso)
                     boundPipeline = psoID
                     boundYCbCr = nil
+                    boundSharpen = nil
                 }
                 if is4Tap {
                     var screenParams = Screen4TapUniforms(
@@ -791,6 +950,22 @@ final class ScreenRenderer {
                     if boundScreen4Tap != screenParams {
                         encoder.setFragmentBytes(&screenParams, length: MemoryLayout<Screen4TapUniforms>.size, index: 0)
                         boundScreen4Tap = screenParams
+                    }
+                }
+                if shouldSharpenRGB {
+                    var sharpenUniforms = ScreenSharpenUniforms(
+                        uvBounds: Self.clampedUVBounds(
+                            textureRect: textureRect, width: image.lumaTexture.width, height: image.lumaTexture.height),
+                        texelStep: SIMD4<Float>(
+                            1.0 / Float(max(image.lumaTexture.width, 1)),
+                            1.0 / Float(max(image.lumaTexture.height, 1)),
+                            is4Tap ? 0.30 : 0.38,
+                            0.0
+                        )
+                    )
+                    if boundSharpen != sharpenUniforms {
+                        encoder.setFragmentBytes(&sharpenUniforms, length: MemoryLayout<ScreenSharpenUniforms>.size, index: 1)
+                        boundSharpen = sharpenUniforms
                     }
                 }
                 encoder.setFragmentTexture(image.lumaTexture, index: 0)
@@ -821,6 +996,7 @@ final class ScreenRenderer {
             boundLumaSampler = nil
             boundYCbCr = nil
             boundScreen4Tap = nil
+            boundSharpen = nil
             setQuad(drawnCursor.rect.offsetBy(dx: dx, dy: dy))
             encoder.setFragmentTexture(drawnCursor.texture, index: 0)
             encoder.setFragmentSamplerState(drawnCursor.sampler, index: 0)
@@ -868,6 +1044,7 @@ final class ScreenRenderer {
                     boundPipeline = nil
                     boundYCbCr = nil
                     boundScreen4Tap = nil
+                    boundSharpen = nil
                     encoder.setRenderPipelineState(pipelines.black)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                     drawContent(dx: loupe.frame.minX - loupe.source.minX, dy: loupe.frame.minY - loupe.source.minY, drawsCursor: true)
@@ -1433,6 +1610,7 @@ final class ScreenPresenter {
     private var lastSnapshot: DisplayPipeline.Snapshot?
     private var refreshRate = 0
     private var cursorOverDarkBackdrop: Bool?
+    private nonisolated(unsafe) var sharpenTextObserver: (any NSObjectProtocol)?
     #if os(iOS)
     private let backdropSampleQueue = DispatchQueue(label: "io.nekohasekai.screensharing.backdrop-luma", qos: .utility)
     private var backdropSampleInFlight = false
@@ -1470,6 +1648,9 @@ final class ScreenPresenter {
     }
 
     deinit {
+        if let sharpenTextObserver {
+            NotificationCenter.default.removeObserver(sharpenTextObserver)
+        }
         MainActor.assumeIsolated {
             displayLink?.invalidate()
             displayLinkRunning.store(false, ordering: .releasing)
@@ -1479,6 +1660,17 @@ final class ScreenPresenter {
     }
 
     func start(_ makeLink: (_ target: Any, _ selector: Selector) -> CADisplayLink) {
+        if let sharpenTextObserver {
+            NotificationCenter.default.removeObserver(sharpenTextObserver)
+            self.sharpenTextObserver = nil
+        }
+        sharpenTextObserver = NotificationCenter.default.addObserver(
+            forName: AppSettings.sharpenTextDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.setNeedsRender()
+            }
+        }
         let link = makeLink(DisplayLinkTarget(self), #selector(DisplayLinkTarget.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -1492,6 +1684,10 @@ final class ScreenPresenter {
     }
 
     func stop() {
+        if let sharpenTextObserver {
+            NotificationCenter.default.removeObserver(sharpenTextObserver)
+            self.sharpenTextObserver = nil
+        }
         displayLink?.invalidate()
         displayLink = nil
         displayLinkRunning.store(false, ordering: .releasing)
@@ -1966,7 +2162,8 @@ final class ScreenPresenter {
                 pixelsPerImagePixel: scale * layer.contentsScale,
                 pixelsPerCursorPixel: cursorScale * layer.contentsScale,
                 loupe: loupe,
-                presentationEpoch: epoch
+                presentationEpoch: epoch,
+                sharpenText: AppSettings.shared.sharpenText
             ),
             in: layer,
             presented: presentedHandler,

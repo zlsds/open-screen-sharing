@@ -6,6 +6,8 @@ import dnssd
 
 nonisolated struct NetworkPathSnapshot: Equatable, Sendable {
     var isSatisfied: Bool
+    var isExpensive: Bool = false
+    var isConstrained: Bool = false
     var interfaceSignature: [String]
 }
 
@@ -21,6 +23,14 @@ final class NetworkPathMonitor {
 
     var isSatisfied: Bool {
         currentPath?.isSatisfied ?? true
+    }
+
+    var isExpensive: Bool {
+        currentPath?.isExpensive ?? false
+    }
+
+    var isConstrained: Bool {
+        currentPath?.isConstrained ?? false
     }
 
     @discardableResult
@@ -66,6 +76,8 @@ final class NetworkPathMonitor {
         let signature = path.availableInterfaces.map { "\($0.index):\($0.name)" }
         return NetworkPathSnapshot(
             isSatisfied: path.status == .satisfied,
+            isExpensive: path.isExpensive,
+            isConstrained: path.isConstrained,
             interfaceSignature: signature
         )
     }

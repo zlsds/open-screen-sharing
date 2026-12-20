@@ -2,13 +2,13 @@ import Perception
 import SwiftUI
 
 enum SessionCommand: String, CaseIterable, Identifiable {
-    case zoomMode, scale, displays, quality, resolution, hdr, streamMode
+    case zoomMode, scale, displays, quality, resolution, hdr, sharpenText, streamMode
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
     case pointerLock, keyboard, quickInput, unlockWithBiometrics
     case missionControl, appWindows, showDesktop, launchpad
-    case clipboard
+    case clipboard, files, screenshot
     case debugInfo, diagnostics
 
     var id: Self { self }
@@ -21,6 +21,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "Quality"
         case .resolution: "Resolution"
         case .hdr: "High Dynamic Range"
+        case .sharpenText: "Text Sharpening"
         case .streamMode: "Stream Mode"
         case .audio: "Receive Audio"
         case .sendAudio: "Send Audio"
@@ -32,6 +33,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
         case .clipboard: "Clipboard"
+        case .files: "Files"
+        case .screenshot: "Screenshot"
         case .debugInfo: "Debug Panel"
         case .diagnostics: "Collect Diagnostics"
         }
@@ -45,6 +48,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quality: "sparkles.tv"
         case .resolution: "aspectratio"
         case .hdr: "sun.max"
+        case .sharpenText: "text.magnifyingglass"
         case .streamMode: "rectangle.split.1x2"
         case .audio: "speaker.wave.2"
         case .sendAudio: "mic"
@@ -56,6 +60,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.systemImage
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.systemImage
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
+        case .files: "folder.badge.plus"
+        case .screenshot: "camera.viewfinder"
         case .debugInfo: if #available(iOS 17, *) { "gauge.with.dots.needle.67percent" } else { "gauge" }
         case .diagnostics: "waveform.path.ecg"
         }
@@ -63,10 +69,10 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     var category: SessionCommandCategory {
         switch self {
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode: .view
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .screenshot: .view
         case .audio, .sendAudio: .sound
         case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
-        case .clipboard: .clipboard
+        case .clipboard, .files: .clipboard
         case .debugInfo, .diagnostics: .debug
         }
     }
@@ -84,7 +90,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     func applies(to platform: RemotePlatform) -> Bool {
         switch self {
         case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard,
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard, .files, .screenshot,
             .debugInfo, .diagnostics:
             true
         #if os(iOS)
@@ -103,7 +109,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         let known = !capabilities.isEmpty
         func offers(_ capability: SessionCapabilities) -> Bool { !known || capabilities.contains(capability) }
         switch self {
-        case .zoomMode, .debugInfo, .diagnostics: return true
+        case .zoomMode, .sharpenText, .debugInfo, .diagnostics: return true
         case .scale: return !controller.pictureMatchesWindow
         case .quality: return !controller.usesHighPerformance && offers(.quality)
         case .audio: return controller.usesHighPerformance || capabilities.contains(.audio)
@@ -127,13 +133,15 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .missionControl, .appWindows, .showDesktop, .launchpad:
             return !known || controller.canPerform(systemCommand!)
         case .clipboard: return offers(.clipboard)
+        case .files: return offers(.fileTransfer) || !controller.fileTransfers.isEmpty
+        case .screenshot: return true
         }
     }
 
     func isEnabled(in controller: SessionController) -> Bool {
         let connected = controller.phase == .connected
         switch self {
-        case .zoomMode, .scale, .quality, .audio, .sendAudio, .debugInfo, .diagnostics: return true
+        case .zoomMode, .scale, .quality, .sharpenText, .audio, .sendAudio, .debugInfo, .diagnostics: return true
         case .displays, .clipboard: return connected
         case .resolution: return controller.isControlling
         case .hdr: return controller.canUseHDR
@@ -144,6 +152,10 @@ enum SessionCommand: String, CaseIterable, Identifiable {
             return controller.isControlling
         case .unlockWithBiometrics:
             return controller.canUnlockWithBiometrics
+        case .files:
+            return controller.canTransferFiles || !controller.fileTransfers.isEmpty
+        case .screenshot:
+            return controller.canCaptureCleanScreenshot
         }
     }
 }
@@ -237,6 +249,8 @@ struct SessionCommandView: View {
             }
         case .hdr:
             toggle(isOn: Binding(get: { controller.hdrEnabled && controller.canUseHDR }, set: { controller.setHDR($0) }))
+        case .sharpenText:
+            toggle(isOn: Binding(get: { settings.sharpenText }, set: { settings.sharpenText = $0 }))
         case .streamMode:
             items(isOn: controller.effectiveStreamBands == 1) {
                 StreamModePicker(controller: controller, inOwnMenu: style.isBar).pickerStyle(.inline)
@@ -273,6 +287,23 @@ struct SessionCommandView: View {
             } label: { label }
         case .clipboard:
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }
+        case .files:
+            Button {
+                controller.isShowingFileTransfers = true
+            } label: {
+                if !style.isBar, controller.activeFileTransferCount > 0 {
+                    Label(String(localized: "Files (\(controller.activeFileTransferCount))"), systemImage: command.systemImage)
+                } else {
+                    label
+                }
+            }
+            .barItemSelected(style == .barItem && controller.activeFileTransferCount > 0)
+        case .screenshot:
+            Button {
+                controller.captureCleanScreenshot()
+            } label: {
+                label
+            }
         case .debugInfo:
             toggle(isOn: Binding(get: { settings.showsDebugInfo }, set: { settings.showsDebugInfo = $0 }))
         case .diagnostics:

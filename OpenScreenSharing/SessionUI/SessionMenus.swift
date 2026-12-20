@@ -312,7 +312,7 @@ struct SessionMoreMenuContent: View {
     let controller: SessionController
 
     #if os(iOS)
-    private static let quickControls: [SessionCommand] = [.debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
+    private static let quickControls: [SessionCommand] = [.files, .screenshot, .debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
     #endif
 
     var body: some View {

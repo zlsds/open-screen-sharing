@@ -21,6 +21,7 @@ final class AppSettings {
         static let collectDiagnostics = "collectDiagnostics"
         static let liveDiagnosticsServer = "liveDiagnosticsServer"
         static let pictureFillsScreen = "pictureFillsScreen"
+        static let sharpenText = "sharpenText"
         static let usesTabBar = "usesTabBar"
         static let floatingToolbarAnchor = "floatingToolbarAnchor"
         static let computerLayout = "computerLayout"
@@ -47,6 +48,15 @@ final class AppSettings {
                 RemoteScreenNSView.updateFillsScreen(pictureFillsScreen)
             }
             #endif
+        }
+    }
+
+    static let sharpenTextDidChangeNotification = Notification.Name("OpenScreenSharing.sharpenTextDidChange")
+
+    var sharpenText: Bool {
+        didSet {
+            store.set(sharpenText, for: Key.sharpenText)
+            NotificationCenter.default.post(name: Self.sharpenTextDidChangeNotification, object: nil)
         }
     }
 
@@ -193,6 +203,7 @@ final class AppSettings {
         showsDebugInfo = store.value(Bool.self, for: Key.showsDebugInfo) ?? false
         cursorStyle = store.value(CursorStyle.self, for: Key.cursorStyle) ?? .system
         pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
+        sharpenText = store.value(Bool.self, for: Key.sharpenText) ?? false
         #if os(iOS)
         pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && DeviceModel.identifier != "iPhone19,4")
         autoShowKeyboard = store.value(Bool.self, for: Key.autoShowKeyboard) ?? true

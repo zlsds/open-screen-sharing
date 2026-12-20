@@ -78,6 +78,7 @@ struct SessionView: View {
     #else
     @State private var showsPointerLockHint = false
     @State private var toolbarArea = CGSize.zero
+    @State private var screenWidth: CGFloat = 0
 
     private var locksPointer: Bool {
         controller.isPointerLockOn && pointerLockAvailable && !pointerLockPaused
@@ -97,7 +98,7 @@ struct SessionView: View {
             || controller.isKeyboardVisible
             || controller.picture == .none
             || controller.isShowingResolution
-            || controller.isCustomizingToolbar || controller.isEditingQuickInputs
+            || controller.isCustomizingToolbar || controller.isEditingQuickInputs || controller.isShowingFileTransfers
             || controller.isPromptingUnlockPassword || controller.isConfirmingUnverifiedBiometricUnlock
             || controller.credentialPrompt != nil || controller.alert != nil
     }
@@ -134,7 +135,7 @@ struct SessionView: View {
         let debugClearance: CGFloat
         if settings.showsDebugInfo, controller.phase.isActive, overlaySize.height > 0 {
             let debugPadding = controller.debugInfoInset ?? 8
-            let estimatedBannerHalfWidth: CGFloat = 170
+            let estimatedBannerHalfWidth: CGFloat = 190
             let bannerMaxX = containerWidth / 2 + estimatedBannerHalfWidth
             let debugMinX = containerWidth - debugPadding - overlaySize.width
             if containerWidth <= 0 || bannerMaxX > debugMinX {
@@ -170,20 +171,25 @@ struct SessionView: View {
                         }
                     }
                     .overlay(alignment: .top) {
-                        if controller.showsBiometricUnlockBanner {
-                            BiometricUnlockBanner(controller: controller)
-                                .padding(.top, biometricBannerTopInset)
-                                .padding(.horizontal, 16)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        } else if let status = controller.biometricUnlockStatusMessage {
-                            BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
-                                .padding(.top, biometricBannerTopInset)
-                                .padding(.horizontal, 16)
-                                .transition(.move(edge: .top).combined(with: .opacity))
+                        VStack(spacing: 8) {
+                            if controller.showsBiometricUnlockBanner {
+                                BiometricUnlockBanner(controller: controller)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            } else if let status = controller.biometricUnlockStatusMessage {
+                                BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+                            if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
+                                ScreenshotToastView(controller: controller)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
                         }
+                        .padding(.top, biometricBannerTopInset)
+                        .padding(.horizontal, 16)
                     }
                     .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
                     .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
+                    .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
                         if isSelectedTab == nil, !inputToolbar {
                             FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
@@ -549,6 +555,11 @@ struct SessionView: View {
                         CustomizeToolbarView(controller: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
                     }
                 }
+                .sheet(isPresented: $controller.isShowingFileTransfers) {
+                    WithPerceptionTracking {
+                        FileTransfersSheet(controller: controller)
+                    }
+                }
                 .sheet(isPresented: $controller.isEditingQuickInputs) {
                     NavigationStackCompat {
                         QuickInputView()
@@ -634,6 +645,16 @@ struct SessionView: View {
         }
     }
     #else
+    private func macTopBannerInset(dock: ToolbarDock?) -> CGFloat {
+        let base: CGFloat = 12
+        let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
+        let width = screenWidth > 0 ? screenWidth : toolbarArea.width
+        let debugClearance: CGFloat = (settings.showsDebugInfo && controller.phase.isActive && controller.debugOverlaySize.height > 0 && width > 0 && width < 760)
+            ? controller.debugOverlaySize.height + 16
+            : 0
+        return max(base, topDockBottom + base, debugClearance)
+    }
+
     var body: some View {
         let dock = controller.isFullScreen ? nil : self.dock
         let dockSlots = dock.map { ToolbarLayout.capsuleSlots(width: $0.length, itemWidth: toolbarItemWidth) }
@@ -646,6 +667,7 @@ struct SessionView: View {
                 obstructions: controller.screenObstructions
             ) : nil
         screen
+            .onGeometryChangeCompat(for: CGFloat.self) { $0.size.width } action: { screenWidth = $0 }
             .background(Color.black)
             .overlay(alignment: .topTrailing) {
                 if settings.showsDebugInfo, controller.phase.isActive {
@@ -683,11 +705,17 @@ struct SessionView: View {
                         BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
+                    if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
+                        ScreenshotToastView(controller: controller)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-                .padding(.top, 12)
+                .padding(.top, macTopBannerInset(dock: dock))
+                .padding(.horizontal, 16)
             }
             .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
             .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
             .frame(minWidth: minimumWindowSize.width, minHeight: minimumWindowSize.height)
             .navigationTitle(controller.title)
             .navigationSubtitle(controller.mode == .observe ? String(localized: "Observing") : "")
@@ -698,6 +726,11 @@ struct SessionView: View {
             }
             .sheet(isPresented: $controller.isCustomizingToolbar) {
                 CustomizeToolbarView(controller: controller, slots: placement?.slots ?? dockSlots)
+            }
+            .sheet(isPresented: $controller.isShowingFileTransfers) {
+                WithPerceptionTracking {
+                    FileTransfersSheet(controller: controller)
+                }
             }
             .preferredColorScheme(colorScheme)
             .onChange(of: locksPointer, initial: true) { _, locks in

@@ -33,11 +33,33 @@ extension SessionController {
         return (endpoints, [])
     }
 
+    private var isNetworkExpensiveOrConstrained: Bool {
+        NetworkPathMonitor.shared.isExpensive || NetworkPathMonitor.shared.isConstrained
+    }
+
+    var resolvedAudioJitterProfile: AudioPlayer.JitterProfile {
+        if activeAddress.kind == .tailscale || local.isProxyTunnel || isNetworkExpensiveOrConstrained {
+            return .resilient
+        }
+        if local.sessionNetworkConfiguration?.isLocalGaming == true
+            && !Self.isAmbiguousSingleLabelHost(activeAddress.host)
+        {
+            return .lowLatency
+        }
+        return .balanced
+    }
+
+    func updateAudioJitterProfile() {
+        sink?.setAudioJitterProfile(resolvedAudioJitterProfile)
+    }
+
     func offerNetworkConfiguration(for effectiveNetwork: NetworkConfiguration) -> NetworkConfiguration {
-        if networkConfiguration.usesAutoProxyTunnelSingleBand(for: activeAddress),
+        if !isNetworkExpensiveOrConstrained,
+            networkConfiguration.usesAutoProxyTunnelSingleBand(for: activeAddress),
             effectiveNetwork.quality == .localNetwork
         {
-            return networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: false)
+            return networkConfiguration.effectiveConfiguration(
+                for: activeAddress, viaProxyTunnel: false, isExpensiveOrConstrained: false)
         }
         return effectiveNetwork
     }
@@ -53,13 +75,17 @@ extension SessionController {
         local.isProxyTunnel = viaProxyTunnel
         networkConfiguration = endpoint.networkConfiguration
         local.streamBandMode = endpoint.networkConfiguration.resolvedStreamBandMode
-        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: viaProxyTunnel)
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress, viaProxyTunnel: viaProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
             Diagnostics.record(category: "session", event: "mode5_stepdown_active")
         }
         local.sessionNetworkConfiguration = effectiveNetwork
+        local.offeredVideoBands = offerNetworkConfiguration(for: effectiveNetwork).bands
+        local.serverNegotiatedSingleBand = false
         local.activeVideoBands = nil
+        updateAudioJitterProfile()
         return effectiveNetwork
     }
 
@@ -113,7 +139,8 @@ extension SessionController {
             StreamBandPreferences.setMode(mode, for: activeEndpointID)
         }
         let previous = local.sessionNetworkConfiguration
-        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: local.isProxyTunnel)
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
@@ -125,12 +152,15 @@ extension SessionController {
             || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
         local.sessionNetworkConfiguration = effectiveNetwork
         pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
             setHDREnabledState(newHDR)
             session?.setHDR(newHDR)
         }
         if needsRestart && phase == .connected {
+            local.offeredVideoBands = offerNetwork.bands
+            local.serverNegotiatedSingleBand = false
             session?.updateNetworkConfiguration(offerNetwork, restart: true)
             Diagnostics.record(
                 category: "session", event: "stream_band_mode_changed",
@@ -142,9 +172,74 @@ extension SessionController {
         }
     }
 
+    private func applyAutomaticStreamBandModeForNetworkPath() {
+        guard phase == .connected,
+            !sceneInBackground,
+            usesHighPerformance,
+            capabilities.contains(.highPerformance),
+            local.streamBandMode == .automatic,
+            local.activeVideoBands != nil,
+            networkConfiguration.quality == .localNetwork,
+            !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        else { return }
+        let previous = local.sessionNetworkConfiguration
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        let currentBands = local.activeVideoBands ?? previous?.bands
+        let isUpwardRestart = (currentBands ?? 0) == 1 && effectiveNetwork.bands > 1
+        if isUpwardRestart && (local.isProxyTunnel || local.serverNegotiatedSingleBand) {
+            updateAudioJitterProfile()
+            return
+        }
+        let offerChanged =
+            previous?.bands != effectiveNetwork.bands
+            || previous?.chroma != effectiveNetwork.chroma
+            || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
+        let needsRestart =
+            offerChanged
+            && (currentBands != effectiveNetwork.bands
+                || previous?.chroma != effectiveNetwork.chroma
+                || previous?.maximumBitrate != effectiveNetwork.maximumBitrate)
+        local.sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        updateAudioJitterProfile()
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            setHDREnabledState(newHDR)
+            session?.setHDR(newHDR)
+        }
+        if needsRestart {
+            let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+            local.offeredVideoBands = offerNetwork.bands
+            local.serverNegotiatedSingleBand = false
+            local.activeVideoBands = nil
+            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "stream_band_mode_path_adapted",
+                fields: [
+                    "bands": "\(effectiveNetwork.bands)",
+                    "expensive": NetworkPathMonitor.shared.isExpensive ? "true" : "false",
+                    "constrained": NetworkPathMonitor.shared.isConstrained ? "true" : "false",
+                ])
+        }
+    }
+
     func handle(videoFormat: VideoFormat) {
         local.activeVideoBands = videoFormat.bands
-        guard var effective = local.sessionNetworkConfiguration, effective.quality == .localNetwork else { return }
+        if videoFormat.bands <= 1 {
+            if (local.offeredVideoBands ?? 0) > 1 {
+                local.serverNegotiatedSingleBand = true
+            }
+        } else {
+            local.serverNegotiatedSingleBand = false
+        }
+        guard var effective = local.sessionNetworkConfiguration, effective.quality == .localNetwork else {
+            updateAudioJitterProfile()
+            return
+        }
         let runningSingleBand = videoFormat.bands <= 1
         let syncedBandMode: StreamBandMode = runningSingleBand ? .singleBand : .multiBand
         let keepGaming = effective.lowLatencyGamingMode && runningSingleBand
@@ -155,6 +250,7 @@ extension SessionController {
             pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
             session?.updateNetworkConfiguration(effective, restart: false)
         }
+        updateAudioJitterProfile()
         let expectedHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if expectedHDR != hdrEnabled {
             setHDREnabledState(expectedHDR)
@@ -166,12 +262,14 @@ extension SessionController {
         self.info = info
         guard info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel else { return }
         local.isProxyTunnel = info.viaProxyTunnel
-        var effectiveNetwork = networkConfiguration.effectiveConfiguration(for: activeAddress, viaProxyTunnel: local.isProxyTunnel)
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
         local.sessionNetworkConfiguration = effectiveNetwork
         pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
             setHDREnabledState(newHDR)
@@ -276,6 +374,8 @@ extension SessionController {
     func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot, previous: NetworkPathSnapshot?) {
         guard !isClosing else { return }
         if !snapshot.isSatisfied {
+            local.pathBandAdaptTask?.cancel()
+            local.pathBandAdaptTask = nil
             if case .reconnecting = phase, local.reconnectBackoffActive || local.waitingForNetworkPath {
                 reconnectTask?.cancel()
                 reconnectTask = nil
@@ -283,6 +383,30 @@ extension SessionController {
                 local.waitingForNetworkPath = true
             }
             return
+        }
+        updateAudioJitterProfile()
+        let snapshotExpensiveOrConstrained = snapshot.isExpensive || snapshot.isConstrained
+        let shouldAdaptBandMode: Bool
+        if let previous {
+            shouldAdaptBandMode = (previous.isExpensive || previous.isConstrained) != snapshotExpensiveOrConstrained
+        } else {
+            shouldAdaptBandMode = snapshotExpensiveOrConstrained
+                && local.streamBandMode == .automatic
+                && local.sessionNetworkConfiguration?.quality == .localNetwork
+                && local.sessionNetworkConfiguration?.isSingleBandLocal == false
+        }
+        if shouldAdaptBandMode {
+            local.pathBandAdaptTask?.cancel()
+            local.pathBandAdaptTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.local.pathBandAdaptTask = nil
+                self.applyAutomaticStreamBandModeForNetworkPath()
+            }
         }
         guard local.waitingForNetworkPath || (local.reconnectBackoffActive && previous != nil) else { return }
         guard !sceneInBackground, hasConnected, credentials != nil else { return }

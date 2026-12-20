@@ -144,8 +144,16 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         windowTracker.geometryDidChange()
         if controller.scaleMode == .actualSize {
             applyScale(.actualSize)
+        } else if controller.scaleMode == .fit,
+            imageSize.width * displayScale <= fitArea.width + 1,
+            imageSize.height * displayScale <= fitArea.height + 1
+        {
+            viewportCenter = nil
         }
         clampCenter()
+        if controller.scaleMode == .fit, imageSize.height * displayScale > fitArea.height + 1 {
+            keepPointerVisible()
+        }
         let top = coveredKeyboardTop
         if top != keyboardTop {
             keyboardTop = top
@@ -318,7 +326,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var fitScale: CGFloat {
-        let area = fitArea
+        let area = windowTracker.virtualDisplayArea ?? fitArea
         let scale = min(area.width / imageSize.width, area.height / imageSize.height)
         let devicePixels = scale * contentScaleFactor
         return devicePixels >= 1 && devicePixels < 1.01 ? 1 / contentScaleFactor : scale
@@ -340,7 +348,8 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         let scale = displayScale
         let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
         let area = fitArea
-        var origin = CGPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
+        let defaultY = size.height > area.height ? area.minY : area.midY - size.height / 2
+        var origin = CGPoint(x: area.midX - size.width / 2, y: defaultY)
         if let center = viewportCenter {
             origin = CGPoint(x: bounds.midX - center.x * scale, y: bounds.midY - center.y * scale)
         }
@@ -355,15 +364,21 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         let scale = displayScale
         guard scale > 0 else { return }
         let area = fitArea
+        let clampToArea = !windowTracker.fillsScreen && zoom <= 1.01
         func clamp(_ center: CGFloat, image: CGFloat, area: ClosedRange<CGFloat>, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
             let middle = (bounds.lowerBound + bounds.upperBound) / 2
             let origins: ClosedRange<CGFloat>
-            if size > bounds.upperBound - bounds.lowerBound {
+            if clampToArea {
+                if size > area.upperBound - area.lowerBound {
+                    origins = (area.upperBound - size)...area.lowerBound
+                } else {
+                    origins = area.lowerBound...(area.upperBound - size)
+                }
+            } else if size > bounds.upperBound - bounds.lowerBound {
                 origins = (bounds.upperBound - size)...bounds.lowerBound
             } else if size > area.upperBound - area.lowerBound {
-                let centered = (area.lowerBound + area.upperBound - size) / 2
-                origins = centered...centered
+                origins = (area.upperBound - size)...area.lowerBound
             } else {
                 origins = area.lowerBound...(area.upperBound - size)
             }
@@ -459,12 +474,19 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
                 if lift != keyboardLift { setNeedsRender() }
             }
         }
-        guard zoom > 1.01 else { return }
+        let visible = zoom > 1.01 ? bounds : fitArea
+        let overflowsX = imageSize.width * displayScale > visible.width + 1
+        let overflowsY = imageSize.height * displayScale > visible.height + 1
+        guard zoom > 1.01 || overflowsX || overflowsY else { return }
         let point = viewPoint(for: controller.pointerPosition)
-        let inset = bounds.insetBy(dx: min(80, bounds.width / 4), dy: min(80, bounds.height / 4))
+        let inset = visible.insetBy(dx: min(80, visible.width / 4), dy: min(80, visible.height / 4))
         var shift = CGPoint.zero
-        if point.x < inset.minX { shift.x = point.x - inset.minX } else if point.x > inset.maxX { shift.x = point.x - inset.maxX }
-        if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
+        if overflowsX {
+            if point.x < inset.minX { shift.x = point.x - inset.minX } else if point.x > inset.maxX { shift.x = point.x - inset.maxX }
+        }
+        if overflowsY {
+            if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
+        }
         guard shift != .zero else { return }
         let scale = displayScale
         guard scale > 0 else { return }

@@ -47,7 +47,7 @@ struct SettingsView: View {
     var body: some View {
         WithPerceptionTracking {
             Form {
-                Section("Display & Input") {
+                Section {
                     if offersPictureSettings {
                         NavigationLink {
                             PictureSettingsView()
@@ -74,6 +74,13 @@ struct SettingsView: View {
                             Label("Control & Cursor", systemImage: "slider.horizontal.3")
                         }
                     }
+                    Toggle(isOn: Binding(get: { settings.sharpenText }, set: { settings.sharpenText = $0 })) {
+                        Label("Text Sharpening", systemImage: "text.magnifyingglass")
+                    }
+                } header: {
+                    Text("Display & Input")
+                } footer: {
+                    Text("Subtly sharpens scaled video text on the GPU.")
                 }
 
                 Section {

@@ -174,7 +174,11 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         return !subnets.contains(where: { $0.contains(target) })
     }
 
-    func effectiveConfiguration(for address: ComputerAddress, viaProxyTunnel: Bool = false) -> Self {
+    func effectiveConfiguration(
+        for address: ComputerAddress,
+        viaProxyTunnel: Bool = false,
+        isExpensiveOrConstrained: Bool = false
+    ) -> Self {
         if isOffSubnetFallback(for: address) {
             return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
         }
@@ -182,8 +186,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         if resolved.quality == .localNetwork {
             let mode = resolved.resolvedStreamBandMode
             // Explicit single-band mode enables low-latency gaming presentation & 4:2:0/35 Mbps.
-            // Automatic proxy/Tailscale single-band keeps the normal LAN jitter profile while still
-            // negotiating single-band 4:2:0/35 Mbps transport options via `isSingleBandLocal`.
+            // Automatic proxy/Tailscale/expensive/constrained single-band keeps the normal LAN presentation
+            // profile while negotiating single-band 4:2:0/35 Mbps transport options via `isSingleBandLocal`.
             resolved.streamBandMode = mode
             switch mode {
             case .singleBand:
@@ -193,7 +197,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
             case .automatic:
                 if resolved.lowLatencyGamingMode {
                     resolved.streamBandMode = .singleBand
-                } else if viaProxyTunnel || address.kind == .tailscale {
+                } else if viaProxyTunnel || address.kind == .tailscale || isExpensiveOrConstrained {
                     resolved.streamBandMode = .singleBand
                 }
             }

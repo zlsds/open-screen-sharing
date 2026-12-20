@@ -55,7 +55,7 @@ final class AppLaunch {
         let fileManager = FileManager.default
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
-        for subdirectory in ["Drops", "Drags"] {
+        for subdirectory in ["Drops", "Drags", "Downloads"] {
             let directory = AppDirectory.caches.appendingPathComponent(subdirectory, isDirectory: true)
             guard let items = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else {
                 continue
@@ -146,7 +146,13 @@ struct MacApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: AppDelegate?
     var openSessionWindow: (@MainActor (SessionRoute) -> Void)?
+
+    override init() {
+        super.init()
+        Self.shared = self
+    }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()

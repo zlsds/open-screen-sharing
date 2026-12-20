@@ -82,7 +82,7 @@ struct HomeView: View {
                     }
                 }
             }
-            .fullScreenCover(item: $activeSession) { controller in
+            .fullScreenCover(item: $activeSession, onDismiss: openPendingRoute) { controller in
                 SessionView(controller: controller, hasOwnWindow: false) {
                     activeSession = nil
                 }
@@ -113,7 +113,7 @@ struct HomeView: View {
             #endif
             .modifier(StorageNoticeAlert())
             .alert($alert)
-            .sheet(item: $editing) { computer in
+            .sheet(item: $editing, onDismiss: openPendingRoute) { computer in
                 ComputerEditor(computer: computer)
             }
             .sheet(item: $setup, onDismiss: openPendingRoute) { request in
@@ -155,7 +155,14 @@ struct HomeView: View {
                 switch pending {
                 case .newConnection: newConnection()
                 case .settings: selection = .settings
-                case .connect(let route): connect(route)
+                case .connect(let route):
+                    if editing != nil || setup != nil {
+                        pendingRoute = route
+                        editing = nil
+                        setup = nil
+                    } else {
+                        connect(route)
+                    }
                 }
             }
         }
@@ -272,6 +279,18 @@ struct HomeView: View {
             tabs.open(route)
         } else if activeSession != nil, let openSessionWindow {
             openSessionWindow(route)
+        } else if let existing = activeSession {
+            if let targetID = route.computerID, existing.route.computerID == targetID {
+                switch existing.phase {
+                case .disconnected, .failed:
+                    break
+                case .idle, .connecting, .authenticating, .waitingForPermission, .choosingSession, .preparingCursors, .connected, .reconnecting:
+                    return
+                }
+            }
+            pendingRoute = route
+            existing.close()
+            activeSession = nil
         } else {
             activeSession = SessionController(route: route)
         }
