@@ -476,40 +476,26 @@ struct SessionView: View {
 
     private var trackpad: some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        return VStack(spacing: 0) {
-            ZStack {
-                SessionTrackpad(controller: controller)
-                VStack {
-                    Spacer()
-                    Capsule()
-                        .fill(.white.opacity(0.16))
-                        .frame(width: 36, height: 3)
-                        .padding(.bottom, 8)
-                }
-                .allowsHitTesting(false)
-                HStack {
-                    Spacer()
-                    Capsule()
-                        .fill(.white.opacity(0.12))
-                        .frame(width: 3, height: 48)
-                        .padding(.trailing, 8)
-                }
-                .allowsHitTesting(false)
+        return ZStack {
+            SessionTrackpad(controller: controller)
+            VStack {
+                Spacer()
+                Capsule()
+                    .fill(.white.opacity(0.16))
+                    .frame(width: 36, height: 3)
+                    .padding(.bottom, 8)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Rectangle()
-                .fill(.white.opacity(0.1))
-                .frame(height: 1)
-            HStack(spacing: 0) {
-                trackpadClickButton(title: "Left Click", button: .primary)
-                Rectangle()
-                    .fill(.white.opacity(0.1))
-                    .frame(width: 1)
-                trackpadClickButton(title: "Right Click", button: .secondary)
+            .allowsHitTesting(false)
+            HStack {
+                Spacer()
+                Capsule()
+                    .fill(.white.opacity(0.12))
+                    .frame(width: 3, height: 48)
+                    .padding(.trailing, 8)
             }
-            .frame(height: 44)
-            .disabled(!controller.isControlling)
+            .allowsHitTesting(false)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white.opacity(0.055))
         .clipShape(shape)
         .overlay {
@@ -519,21 +505,6 @@ struct SessionView: View {
         }
         .padding(.horizontal, 10)
         .padding(.bottom, max(10, bottomSafeArea))
-    }
-
-    private func trackpadClickButton(title: LocalizedStringKey, button: PointerButtons) -> some View {
-        Button {
-            Self.clickFeedback.impactOccurred()
-            controller.click(button)
-        } label: {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(controller.isControlling ? 0.72 : 0.3))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(TrackpadClickButtonStyle())
-        .accessibilityLabel(Text(title))
     }
 
     var body: some View {
