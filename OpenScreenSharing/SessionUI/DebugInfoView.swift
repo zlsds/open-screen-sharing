@@ -8,6 +8,8 @@ struct DebugInfoView: View {
     let controller: SessionController
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var isExpanded = false
+    private let settings = AppSettings.shared
 
     private static let columns = 27
     private static let dropWarning = 1.0
@@ -55,15 +57,148 @@ struct DebugInfoView: View {
             let device = figures?.deviceMilliseconds
             let latency = network.flatMap { network in remote.flatMap { remote in device.map { remote + network + $0 } } }
             let stutters = monitor.stutters
-            let dialect = controller.info.dialect
-            let isVideo = controller.isVideo
-            VStack(spacing: 0) {
-                pair {
+            let statusColor = healthColor(figures: figures, latency: latency, stutters: stutters)
+            ZStack(alignment: .topTrailing) {
+                if isExpanded {
+                    expandedCard(
+                        monitor: monitor,
+                        figures: figures,
+                        network: network,
+                        remote: remote,
+                        device: device,
+                        latency: latency,
+                        stutters: stutters
+                    )
+                } else {
+                    compactPill(figures: figures, latency: latency, statusColor: statusColor)
+                }
+            }
+            .environment(\.colorScheme, .dark)
+            .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { size in
+                let previous = controller.debugOverlaySize
+                if abs(previous.width - size.width) > 1 || abs(previous.height - size.height) > 1 {
+                    controller.debugOverlaySize = size
+                }
+            }
+            .onAppear {
+                controller.setDebugOverlayVisible(true)
+            }
+            .onDisappear {
+                controller.setDebugOverlayVisible(false)
+                controller.debugOverlaySize = .zero
+            }
+        }
+    }
+
+    private func compactPill(figures: DebugInfoMonitor.Figures?, latency: Double?, statusColor: Color) -> some View {
+        let fpsText = figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—"
+        let latencyText = latency.map { (0..<1).contains($0) ? "<1 ms" : String(format: "%.0f ms", $0) } ?? "—"
+        var summaryParts = [fpsText, latencyText]
+        if let bits = figures?.bitsPerSecond {
+            summaryParts.append(Self.compactBitrate(bits))
+        }
+        let summary = summaryParts.joined(separator: " · ")
+
+        return HStack(spacing: 4) {
+            Button {
+                withAnimation(.smoothCompat(duration: 0.2)) {
+                    isExpanded = true
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 7, height: 7)
+                    Text(verbatim: summary)
+                        .font(.system(size: fontSize, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: max(9, fontSize - 2), weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Expand Debug Panel"))
+            .accessibilityValue(Text(verbatim: summary))
+
+            Button {
+                settings.showsDebugInfo = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: max(10, fontSize - 1), weight: .bold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .accessibilityLabel(Text("Hide Debug Panel"))
+        }
+        .background(Color.black.opacity(0.82), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func expandedCard(
+        monitor: DebugInfoMonitor,
+        figures: DebugInfoMonitor.Figures?,
+        network: Double?,
+        remote: Double?,
+        device: Double?,
+        latency: Double?,
+        stutters: Int
+    ) -> some View {
+        let dialect = controller.info.dialect
+        let isVideo = controller.isVideo
+        let diagnosticsOn = settings.collectDiagnostics
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Text(verbatim: dialect == .rdp ? "RDP" : isVideo ? "Apple VNC" : "VNC")
                         .foregroundStyle(dialect != .apple ? Color.white : isVideo ? .green : .orange)
-                } trailing: {
                     Text(verbatim: (isVideo ? controller.info.videoCodec : figures?.encoding) ?? "—")
+                        .foregroundStyle(.white.opacity(0.75))
                 }
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    withAnimation(.smoothCompat(duration: 0.2)) {
+                        isExpanded = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: max(10, fontSize - 1), weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Collapse Debug Panel"))
+
+                Button {
+                    settings.showsDebugInfo = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: max(10, fontSize - 1), weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Hide Debug Panel"))
+            }
+            .padding(.bottom, 4)
+
+            VStack(spacing: 0) {
                 pair {
                     Text(verbatim: imageSize)
                 } trailing: {
@@ -97,23 +232,68 @@ struct DebugInfoView: View {
                     .padding(.top, 2)
                     .accessibilityHidden(true)
             }
-            .font(.system(size: fontSize, weight: .regular, design: .monospaced))
-            .monospacedDigit()
-            .lineLimit(1)
-            .foregroundStyle(.white)
-            .frame(width: width)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
-            .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .combine)
-            .onAppear {
-                controller.setDebugOverlayVisible(true)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 0.5)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+
+            Button {
+                settings.collectDiagnostics.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(diagnosticsOn ? Color.green : Color.white.opacity(0.35))
+                        .frame(width: 6, height: 6)
+                    Text(diagnosticsOn ? "Diagnostics: On" : "Diagnostics: Off")
+                        .font(.system(size: max(10, fontSize - 1), weight: .medium, design: .monospaced))
+                        .foregroundStyle(diagnosticsOn ? .white : .white.opacity(0.65))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .background(diagnosticsOn ? Color.green.opacity(0.16) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
             }
-            .onDisappear {
-                controller.setDebugOverlayVisible(false)
-            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(diagnosticsOn ? "Diagnostics On" : "Diagnostics Off"))
         }
+        .font(.system(size: fontSize, weight: .regular, design: .monospaced))
+        .monospacedDigit()
+        .lineLimit(1)
+        .foregroundStyle(.white)
+        .frame(width: width)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func healthColor(figures: DebugInfoMonitor.Figures?, latency: Double?, stutters: Int) -> Color {
+        let loss = figures?.lossy == true ? figures?.loss : nil
+        if (latency ?? 0) >= Self.latencySevere
+            || (loss ?? 0) >= Self.lossSevere
+            || Double(stutters) >= Self.stutterSevere
+        {
+            return .red
+        }
+        if (latency ?? 0) >= Self.latencyWarning
+            || (loss ?? 0) >= Self.lossWarning
+            || dropsFrames(figures)
+        {
+            return .orange
+        }
+        if figures == nil, latency == nil {
+            return .secondary
+        }
+        return .green
     }
 
     private var remoteName: String {
@@ -161,6 +341,10 @@ struct DebugInfoView: View {
 
     private static func bitrate(_ bitsPerSecond: Double) -> String {
         bitsPerSecond >= 1_000_000 ? String(format: "%.1fMbps", bitsPerSecond / 1_000_000) : String(format: "%.0fkbps", bitsPerSecond / 1000)
+    }
+
+    private static func compactBitrate(_ bitsPerSecond: Double) -> String {
+        bitsPerSecond >= 1_000_000 ? String(format: "%.1f Mbps", bitsPerSecond / 1_000_000) : String(format: "%.0f kbps", bitsPerSecond / 1000)
     }
 
     private static func milliseconds(_ value: Double) -> String {

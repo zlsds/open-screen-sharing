@@ -104,17 +104,11 @@ struct ComputersView: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { visibleSize = $0 }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if showsFilterBar {
-                    filterBar
-                        .background(.bar)
-                }
-            }
             .background(NavigationBarMarginReader(margin: $margin))
         #else
         VStack(spacing: 0) {
             if showsFilterBar {
-                filterBar
+                filterBar(horizontalPadding: margin)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -222,7 +216,7 @@ struct ComputersView: View {
         nearby.refreshNow()
     }
 
-    private var filterBar: some View {
+    private func filterBar(horizontalPadding: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 filterPill(.all, title: String(localized: "All"), count: store.orderedComputers.count + nearbyUnadded.count)
@@ -234,8 +228,8 @@ struct ComputersView: View {
                     filterPill(.nearby, title: String(localized: "Nearby"), count: nearbyUnadded.count)
                 }
             }
-            .padding(.horizontal, margin)
-            .padding(.vertical, 8)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 6)
         }
     }
 
@@ -281,59 +275,53 @@ struct ComputersView: View {
         let shown = filteredComputers
         let discovered = visibleNearby
         if store.orderedComputers.isEmpty, nearbyUnadded.isEmpty, filter == .all, trimmedSearch.isEmpty {
-            VStack(spacing: 16) {
-                ContentUnavailableViewCompat {
-                    Label("No Connections", systemImage: "desktopcomputer")
-                } description: {
-                    #if os(iOS)
-                    Text("Tap \(Image(systemName: "plus")) to add a connection.")
-                    #else
-                    Text("Click \(Image(systemName: "plus")) to add a connection.")
-                    #endif
-                }
-                Button(action: newConnection) {
-                    Label("Add Computer", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                if !nearby.hasSearched {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Scanning local network…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 4)
+            #if os(iOS)
+            ScrollView {
+                WithPerceptionTracking {
+                    initialEmptyContent
+                        .frame(maxWidth: .infinity, minHeight: max(240, visibleSize.height - 48))
                 }
             }
+            .refreshable {
+                refreshDiscovery()
+                try? await Task.sleep(seconds: 0.4)
+            }
+            #else
+            initialEmptyContent
+            #endif
         } else if shown.isEmpty, discovered.isEmpty {
-            if filter == .nearby, trimmedSearch.isEmpty, !nearby.hasSearched {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Scanning local network…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                VStack(spacing: 14) {
-                    ContentUnavailableViewCompat {
-                        Label(emptyTitle, systemImage: emptySystemImage)
-                    } description: {
-                        Text(emptyDescription)
-                    }
-                    if filter != .all {
-                        Button("Show All") {
-                            withAnimation(.smoothCompat(duration: 0.2)) {
-                                filter = .all
-                            }
+            #if os(iOS)
+            ScrollView {
+                WithPerceptionTracking {
+                    VStack(spacing: 0) {
+                        if showsFilterBar {
+                            filterBar(horizontalPadding: margin)
                         }
-                        .buttonStyle(.bordered)
+                        emptyFilteredContent
+                            .frame(maxWidth: .infinity, minHeight: max(200, visibleSize.height - 72))
                     }
                 }
             }
+            .refreshable {
+                refreshDiscovery()
+                try? await Task.sleep(seconds: 0.4)
+            }
+            #else
+            emptyFilteredContent
+            #endif
         } else if settings.computerLayout == .list {
             #if os(iOS)
             List {
+                if showsFilterBar {
+                    Section {
+                        WithPerceptionTracking {
+                            filterBar(horizontalPadding: 0)
+                        }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+                }
                 if !pinned.isEmpty {
                     Section("Pinned") {
                         ForEach(pinned) { computer in WithPerceptionTracking { row(computer) } }
@@ -352,6 +340,7 @@ struct ComputersView: View {
                 nearbyListSection(discovered)
             }
             .listStyle(.insetGrouped)
+            .listSectionSpacingCompat()
             .refreshable {
                 refreshDiscovery()
                 try? await Task.sleep(seconds: 0.4)
@@ -400,6 +389,62 @@ struct ComputersView: View {
         }
     }
 
+    private var initialEmptyContent: some View {
+        VStack(spacing: 16) {
+            ContentUnavailableViewCompat {
+                Label("No Connections", systemImage: "desktopcomputer")
+            } description: {
+                #if os(iOS)
+                Text("Tap \(Image(systemName: "plus")) to add a connection.")
+                #else
+                Text("Click \(Image(systemName: "plus")) to add a connection.")
+                #endif
+            }
+            Button(action: newConnection) {
+                Label("Add Computer", systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+            if !nearby.hasSearched {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning local network…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyFilteredContent: some View {
+        if filter == .nearby, trimmedSearch.isEmpty, !nearby.hasSearched {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Scanning local network…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            VStack(spacing: 14) {
+                ContentUnavailableViewCompat {
+                    Label(emptyTitle, systemImage: emptySystemImage)
+                } description: {
+                    Text(emptyDescription)
+                }
+                if filter != .all {
+                    Button("Show All") {
+                        withAnimation(.smoothCompat(duration: 0.2)) {
+                            filter = .all
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
     private var emptyTitle: String {
         if !trimmedSearch.isEmpty { return String(localized: "No Results") }
         switch filter {
@@ -442,7 +487,7 @@ struct ComputersView: View {
                     } label: {
                         ComputerRow(
                             name: computer.name,
-                            detail: computer.address?.description(defaultPort: computer.remoteProtocol.defaultPort),
+                            detail: computer.secondaryAddressDetail,
                             device: DeviceAppearance(model: computer.model ?? ""),
                             availability: .available,
                             protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
@@ -474,7 +519,7 @@ struct ComputersView: View {
                         } label: {
                             ComputerCard(
                                 name: computer.name,
-                                detail: computer.address?.description(defaultPort: computer.remoteProtocol.defaultPort),
+                                detail: computer.secondaryAddressDetail,
                                 device: DeviceAppearance(model: computer.model ?? ""),
                                 availability: .available,
                                 protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
@@ -499,31 +544,38 @@ struct ComputersView: View {
     ) -> some View {
         #if os(iOS)
         ScrollView {
-            VStack(alignment: .leading, spacing: Self.rowSpacing) {
-                if !pinned.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Pinned")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
-                            ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
-                        }
+            VStack(alignment: .leading, spacing: 0) {
+                if showsFilterBar {
+                    WithPerceptionTracking {
+                        filterBar(horizontalPadding: margin)
                     }
                 }
-                if !unpinned.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !pinned.isEmpty {
-                            Text("Connections")
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    if !pinned.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Pinned")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
+                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
+                            }
                         }
-                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing, content: unpinnedCards)
                     }
+                    if !unpinned.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !pinned.isEmpty {
+                                Text("Connections")
+                                    .font(.headline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing, content: unpinnedCards)
+                        }
+                    }
+                    nearbyGridSection(discovered)
                 }
-                nearbyGridSection(discovered)
+                .padding(.horizontal, margin)
+                .padding(.vertical, Self.gridPadding)
             }
-            .padding(.horizontal, margin)
-            .padding(.vertical, Self.gridPadding)
         }
         .refreshable {
             refreshDiscovery()
@@ -646,7 +698,7 @@ struct ComputersView: View {
         } label: {
             ComputerCard(
                 name: computer.displayName,
-                detail: computer.addressDescription,
+                detail: computer.secondaryAddressDetail,
                 device: computer.device,
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
@@ -672,7 +724,7 @@ struct ComputersView: View {
         } label: {
             ComputerRow(
                 name: computer.displayName,
-                detail: computer.addressDescription,
+                detail: computer.secondaryAddressDetail,
                 device: computer.device,
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
@@ -715,7 +767,7 @@ struct ComputersView: View {
     private func card(_ computer: Computer) -> some View {
         ComputerCard(
             name: computer.displayName,
-            detail: computer.addressDescription,
+            detail: computer.secondaryAddressDetail,
             device: computer.device,
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
@@ -743,7 +795,7 @@ struct ComputersView: View {
     private func row(_ computer: Computer) -> some View {
         ComputerRow(
             name: computer.displayName,
-            detail: computer.addressDescription,
+            detail: computer.secondaryAddressDetail,
             device: computer.device,
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
@@ -933,3 +985,16 @@ struct ComputersView: View {
         }
     }
 }
+
+#if os(iOS)
+private extension View {
+    @ViewBuilder
+    func listSectionSpacingCompat() -> some View {
+        if #available(iOS 17, *) {
+            listSectionSpacing(.compact)
+        } else {
+            self
+        }
+    }
+}
+#endif

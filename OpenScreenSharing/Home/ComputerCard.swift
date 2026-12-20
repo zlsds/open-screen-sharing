@@ -433,6 +433,12 @@ private struct ComputerThumbnail: View {
 }
 
 extension Computer {
+    var secondaryAddressDetail: String? {
+        let addr = addressDescription
+        guard normalizedAddressComparisonKey(displayName) != normalizedAddressComparisonKey(addr) else { return nil }
+        return addr
+    }
+
     var protocolBadge: String {
         switch remoteProtocol {
         case .rdp: "RDP"
@@ -466,5 +472,21 @@ extension Computer {
     func detailText(in locale: Locale) -> String {
         guard let lastConnectedText = lastConnectedText(in: locale) else { return addressDescription }
         return "\(addressDescription) · \(lastConnectedText)"
+    }
+}
+
+private nonisolated func normalizedAddressComparisonKey(_ value: String) -> String {
+    var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    while trimmed.hasSuffix(".") {
+        trimmed.removeLast()
+    }
+    return trimmed
+}
+
+extension NearbyComputer {
+    var secondaryAddressDetail: String? {
+        guard let addr = address?.description(defaultPort: remoteProtocol.defaultPort) else { return nil }
+        guard normalizedAddressComparisonKey(name) != normalizedAddressComparisonKey(addr) else { return nil }
+        return addr
     }
 }

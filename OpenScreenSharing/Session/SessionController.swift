@@ -179,6 +179,7 @@ final class SessionController: Identifiable {
     var isToolbarDocked = false
     var letterbox: Letterbox?
     var debugInfoInset: CGFloat?
+    var debugOverlaySize: CGSize = .zero
     var screenObstructions = ScreenObstructions()
     private(set) var isPointerLockOn = false
     private(set) var isNativeTouchOn = SessionMemory.defaultUsesNativeTouch
@@ -2937,6 +2938,51 @@ final class SessionController: Identifiable {
         guard isControlling else { return }
         textCursorMayHaveMoved()
         tapKey(key)
+    }
+
+    func typeKey(_ key: MacKey, modifiers: Set<ModifierKey>) {
+        guard isControlling else { return }
+        textCursorMayHaveMoved()
+        stickyModifiers = []
+        let touchModifiers = lockedModifiers.union(pressedModifiers)
+        var latched = touchModifiers
+        var down = Set<MacKey>()
+        let previousSentModifiers: Set<ModifierKey>
+        let releasedSentKeys: Set<MacKey>
+        if info.platform == .pc {
+            commandTapPending = false
+            previousSentModifiers = Set(sentModifiers.keys)
+            let keptSent = previousSentModifiers.intersection(modifiers)
+            releasedSentKeys = Set(sentModifiers.compactMap { keptSent.contains($0.key) ? nil : $0.value })
+            setSentModifiers(keptSent)
+            latched.formUnion(keptSent)
+        } else {
+            previousSentModifiers = []
+            releasedSentKeys = []
+            for pressed in pressedKeys.values {
+                if let modifier = ModifierKey(keysym: pressed.keysym) {
+                    latched.insert(modifier)
+                    down.insert(pressed)
+                }
+            }
+        }
+        for modifier in touchModifiers { down.insert(modifier.macKey) }
+        var released: [MacKey] = []
+        for modifierKey in down {
+            guard let modifier = ModifierKey(keysym: modifierKey.keysym), !modifiers.contains(modifier) else { continue }
+            latched.remove(modifier)
+            if releasedSentKeys.contains(modifierKey) { continue }
+            send(modifierKey, down: false)
+            released.append(modifierKey)
+        }
+        tap(key, modifiers: modifiers.subtracting(latched))
+        if info.platform == .pc, previousSentModifiers != Set(sentModifiers.keys) {
+            setSentModifiers(previousSentModifiers)
+        }
+        let restoredSentKeys = Set(sentModifiers.values)
+        for modifierKey in released where !restoredSentKeys.contains(modifierKey) {
+            send(modifierKey, down: true)
+        }
     }
 
     func perform(_ input: QuickInput) {

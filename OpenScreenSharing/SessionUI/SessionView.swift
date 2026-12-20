@@ -1,5 +1,8 @@
 import Perception
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 struct SessionView: View {
     #if os(macOS)
@@ -20,7 +23,19 @@ struct SessionView: View {
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var tabBarWidth: CGFloat = 0
+    @State private var bottomSafeArea: CGFloat = 0
     @State private var toolbarArea = CGSize.zero
+
+    private enum PortraitDeckMode: Hashable {
+        case controls
+        case trackpad
+    }
+
+    @State private var portraitDeckMode: PortraitDeckMode = .controls
+
+    private var showsPortraitDeck: Bool {
+        controller.softwareKeyboard == nil || (controller.sessionGeometry.horizontalFold == nil && controller.softwareKeyboardHeight == 0)
+    }
 
     private var isActive: Bool { isSelectedTab != false }
 
@@ -112,8 +127,29 @@ struct SessionView: View {
             .map(\.maxY)
             .max() ?? 0
         let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
-        let cornerInset = settings.showsDebugInfo ? (controller.debugInfoInset ?? 0) : 0
-        return max(base, occlusionBottom + 8, topDockBottom + base, cornerInset + base)
+        let overlaySize = controller.debugOverlaySize
+        let containerWidth = controller.sessionGeometry.size.width
+        let rawHeight = inputLayout?.screenHeight ?? controller.sessionGeometry.size.height
+        let containerHeight = rawHeight > 0 ? rawHeight : obstructions.areaHeight
+        let debugClearance: CGFloat
+        if settings.showsDebugInfo, controller.phase.isActive, overlaySize.height > 0 {
+            let debugPadding = controller.debugInfoInset ?? 8
+            let estimatedBannerHalfWidth: CGFloat = 170
+            let bannerMaxX = containerWidth / 2 + estimatedBannerHalfWidth
+            let debugMinX = containerWidth - debugPadding - overlaySize.width
+            if containerWidth <= 0 || bannerMaxX > debugMinX {
+                debugClearance = debugPadding + overlaySize.height + 8
+            } else {
+                debugClearance = 0
+            }
+        } else {
+            debugClearance = 0
+        }
+        let rawInset = max(base, occlusionBottom + 8, topDockBottom + base, debugClearance)
+        if containerHeight > 0 {
+            return min(rawInset, max(base, containerHeight - 120))
+        }
+        return rawInset
     }
 
     private var sessionSurface: some View {
@@ -131,7 +167,6 @@ struct SessionView: View {
                             DebugInfoView(controller: controller)
                                 .padding(EdgeInsets(top: inset ?? 8, leading: 8, bottom: 8, trailing: inset ?? 8))
                                 .ignoresSafeArea(edges: inset == nil ? [] : [.top, .trailing])
-                                .allowsHitTesting(false)
                         }
                     }
                     .overlay(alignment: .top) {
@@ -222,7 +257,12 @@ struct SessionView: View {
         }
         .padding(.top, topInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(uiColor: .secondarySystemBackground))
+        .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+        }
         .environment(\.colorScheme, .dark)
     }
 
@@ -250,20 +290,246 @@ struct SessionView: View {
             if controller.isControlling || controller.isKeyboardVisible {
                 KeyboardAccessoryBar(controller: controller, divided: true, compact: compact)
             }
-            if keyboard == nil || !folded && controller.softwareKeyboardHeight == 0 {
-                trackpad
+            if showsPortraitDeck {
+                portraitDeck
             }
         }
     }
 
-    private var trackpad: some View {
-        SessionTrackpad(controller: controller)
-            .background {
-                RoundedRectangle(cornerRadius: 32, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12))
+    private static let clickFeedback = UIImpactFeedbackGenerator(style: .light)
+
+    private var portraitDeck: some View {
+        VStack(spacing: 8) {
+            portraitDeckSwitcher
+                .padding(.horizontal, 10)
+            switch portraitDeckMode {
+            case .controls:
+                portraitControlGrid
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, max(10, bottomSafeArea))
+            case .trackpad:
+                trackpad
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 10)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var portraitDeckSwitcher: some View {
+        HStack(spacing: 2) {
+            portraitDeckSegment(title: "Controls", systemImage: "square.grid.2x2", mode: .controls)
+            portraitDeckSegment(title: "Trackpad", systemImage: "rectangle.and.hand.point.up.left", mode: .trackpad)
+        }
+        .padding(3)
+        .background(Color.white.opacity(0.08), in: Capsule())
+    }
+
+    private func portraitDeckSegment(title: LocalizedStringKey, systemImage: String, mode: PortraitDeckMode) -> some View {
+        let isSelected = portraitDeckMode == mode
+        return Button {
+            guard portraitDeckMode != mode else { return }
+            Self.clickFeedback.impactOccurred()
+            withAnimation(.smoothCompat(duration: 0.18)) {
+                portraitDeckMode = mode
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(.white.opacity(isSelected ? 1 : 0.62))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background {
+                if isSelected {
+                    Capsule().fill(Color.white.opacity(0.18))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var portraitControlGrid: some View {
+        let primaryModifier: ModifierKey = controller.info.platform == .pc ? .control : .command
+        let isControlling = controller.isControlling
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                deckTile(title: "Left", systemImage: "cursorarrow.click", accessibilityLabel: "Left Click", disabled: !isControlling) {
+                    controller.click(.primary)
+                }
+                deckTile(title: "Right", systemImage: "cursorarrow.click.2", accessibilityLabel: "Right Click", disabled: !isControlling) {
+                    controller.click(.secondary)
+                }
+                deckTile(title: "Return", systemImage: "return", disabled: !isControlling) {
+                    controller.typeKey(.returnKey)
+                }
+                deckTile(title: "Delete", systemImage: "delete.left", disabled: !isControlling) {
+                    controller.typeKey(.backspace)
+                }
+            }
+            HStack(spacing: 8) {
+                deckTile(title: "Copy", systemImage: "doc.on.doc", disabled: !isControlling) {
+                    sendDeckShortcut("c", modifier: primaryModifier)
+                }
+                deckTile(title: "Paste", systemImage: "doc.on.clipboard", disabled: !isControlling) {
+                    sendDeckShortcut("v", modifier: primaryModifier)
+                }
+                deckTile(title: "Undo", systemImage: "arrow.uturn.backward", disabled: !isControlling) {
+                    sendDeckShortcut("z", modifier: primaryModifier)
+                }
+                deckTile(title: "Select All", systemImage: "checkmark.square", disabled: !isControlling) {
+                    sendDeckShortcut("a", modifier: primaryModifier)
+                }
+            }
+            HStack(spacing: 8) {
+                if controller.info.platform == .mac {
+                    deckTile(title: "Spotlight", systemImage: "magnifyingglass", disabled: !isControlling) {
+                        controller.typeKey(.space, modifiers: [.command])
+                    }
+                    deckTile(title: "Mission", systemImage: "rectangle.3.group", disabled: !isControlling || !controller.canPerform(.missionControl)) {
+                        controller.perform(.missionControl)
+                    }
+                    deckTile(title: "Desktop", systemImage: "menubar.dock.rectangle", disabled: !isControlling || !controller.canPerform(.showDesktop)) {
+                        controller.perform(.showDesktop)
+                    }
+                    if BiometricUnlock.canAuthenticate {
+                        deckTile(
+                            title: "Unlock",
+                            systemImage: BiometricUnlock.biometryKind.systemImage,
+                            disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics
+                        ) {
+                            controller.unlockMacWithBiometrics(fromMenu: false)
+                        }
+                    } else {
+                        deckTile(title: "Switch", systemImage: "rectangle.on.rectangle", disabled: !isControlling) {
+                            controller.typeKey(.tab, modifiers: [.command])
+                        }
+                    }
+                } else {
+                    deckTile(title: "Start", systemImage: "magnifyingglass", disabled: !isControlling) {
+                        controller.typeKey(.command)
+                    }
+                    deckTile(title: "Switch", systemImage: "rectangle.on.rectangle", disabled: !isControlling) {
+                        controller.typeKey(.tab, modifiers: [.option])
+                    }
+                    deckTile(title: "Close Tab", systemImage: "xmark.square", disabled: !isControlling) {
+                        sendDeckShortcut("w", modifier: primaryModifier)
+                    }
+                    deckTile(title: "Desktop", systemImage: "menubar.dock.rectangle", disabled: !isControlling) {
+                        sendDeckShortcut("d", modifier: .command)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func sendDeckShortcut(_ character: Character, modifier: ModifierKey) {
+        guard let (key, shift) = MacKey.usKeystroke(for: character) else { return }
+        var modifiers: Set<ModifierKey> = [modifier]
+        if shift { modifiers.insert(.shift) }
+        controller.typeKey(key, modifiers: modifiers)
+    }
+
+    private func deckTile(
+        title: LocalizedStringKey,
+        systemImage: String,
+        accessibilityLabel: LocalizedStringKey? = nil,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            Self.clickFeedback.impactOccurred()
+            action()
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: .medium))
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(.white.opacity(disabled ? 0.3 : 0.9))
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
+            .background(Color.white.opacity(0.075), in: shape)
+            .overlay {
+                shape
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(TrackpadClickButtonStyle())
+        .disabled(disabled)
+        .accessibilityLabel(Text(accessibilityLabel ?? title))
+    }
+
+    private var trackpad: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        return VStack(spacing: 0) {
+            ZStack {
+                SessionTrackpad(controller: controller)
+                VStack {
+                    Spacer()
+                    Capsule()
+                        .fill(.white.opacity(0.16))
+                        .frame(width: 36, height: 3)
+                        .padding(.bottom, 8)
+                }
+                .allowsHitTesting(false)
+                HStack {
+                    Spacer()
+                    Capsule()
+                        .fill(.white.opacity(0.12))
+                        .frame(width: 3, height: 48)
+                        .padding(.trailing, 8)
+                }
+                .allowsHitTesting(false)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle()
+                .fill(.white.opacity(0.1))
+                .frame(height: 1)
+            HStack(spacing: 0) {
+                trackpadClickButton(title: "Left Click", button: .primary)
+                Rectangle()
+                    .fill(.white.opacity(0.1))
+                    .frame(width: 1)
+                trackpadClickButton(title: "Right Click", button: .secondary)
+            }
+            .frame(height: 44)
+            .disabled(!controller.isControlling)
+        }
+        .background(Color.white.opacity(0.055))
+        .clipShape(shape)
+        .overlay {
+            shape
+                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, max(10, bottomSafeArea))
+    }
+
+    private func trackpadClickButton(title: LocalizedStringKey, button: PointerButtons) -> some View {
+        Button {
+            Self.clickFeedback.impactOccurred()
+            controller.click(button)
+        } label: {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(controller.isControlling ? 0.72 : 0.3))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TrackpadClickButtonStyle())
+        .accessibilityLabel(Text(title))
     }
 
     var body: some View {
@@ -273,6 +539,11 @@ struct SessionView: View {
                     proxy.size.width - proxy.safeAreaInsets.leading - proxy.safeAreaInsets.trailing
                 } action: { width in
                     tabBarWidth = width
+                }
+                .onGeometryChangeCompat(for: CGFloat.self) { proxy in
+                    proxy.safeAreaInsets.bottom
+                } action: { inset in
+                    bottomSafeArea = inset
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if showsKeyboardBar {
@@ -405,7 +676,6 @@ struct SessionView: View {
                 if settings.showsDebugInfo, controller.phase.isActive {
                     DebugInfoView(controller: controller)
                         .padding(8)
-                        .allowsHitTesting(false)
                 }
             }
             .overlay {
@@ -705,6 +975,14 @@ private struct UnlockPasswordSheet: View {
 }
 
 #if os(iOS)
+private struct TrackpadClickButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Color.white.opacity(0.12) : Color.clear)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
 nonisolated struct SessionGeometry: Equatable {
     var size: CGSize = .zero
     var division: CGRect?

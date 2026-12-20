@@ -4,10 +4,17 @@ import SwiftUI
 
 @Perceptible
 final class ToolbarLayout {
+    #if os(iOS)
+    static let mac = ToolbarLayout(
+        platform: .mac, key: "SessionToolbar", defaultBar: [.zoomMode, .audio, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+    static let pc = ToolbarLayout(
+        platform: .pc, key: "SessionToolbar.PC", defaultBar: [.zoomMode, .audio, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+    #else
     static let mac = ToolbarLayout(
         platform: .mac, key: "SessionToolbar", defaultBar: [.displays, .audio, .pointerLock, .keyboard, .clipboard])
     static let pc = ToolbarLayout(
         platform: .pc, key: "SessionToolbar.PC", defaultBar: [.displays, .audio, .pointerLock, .keyboard, .clipboard])
+    #endif
 
     static func layout(for controller: SessionController) -> ToolbarLayout {
         switch controller.info.platform {
@@ -112,9 +119,9 @@ final class ToolbarLayout {
     }
 
     static let itemSize: CGFloat = 44
-    static let stashVisibleThickness: CGFloat = 20
-    static let stashCornerRadius: CGFloat = 10
-    static let stashHitThickness: CGFloat = 28
+    static let stashVisibleThickness: CGFloat = 24
+    static let stashCornerRadius: CGFloat = 12
+    static let stashHitThickness: CGFloat = 36
     static let capsuleGroupSpacing: CGFloat = 8
     static let capsuleGroupPadding: CGFloat = 4
     static let capsuleMargin: CGFloat = 16

@@ -169,7 +169,7 @@ struct FloatingToolbar: View {
                 }
                 guard !controller.isShowingResolution else { return }
                 do {
-                    try await Task.sleep(seconds: 8.0)
+                    try await Task.sleep(seconds: 10.0)
                 } catch { return }
                 withAnimation(.smoothCompat(duration: 0.25)) {
                     controller.isToolbarVisible = false
@@ -178,7 +178,7 @@ struct FloatingToolbar: View {
             }
             guard !controller.isToolbarStashed else { return }
             do {
-                try await Task.sleep(seconds: 2.2)
+                try await Task.sleep(seconds: 4.0)
             } catch { return }
             withAnimation(.smoothCompat(duration: 0.25)) {
                 controller.isToolbarStashed = true
@@ -220,7 +220,7 @@ struct FloatingToolbar: View {
                 from: placement.ballCenter,
                 in: size,
                 length: itemSize,
-                thickness: stashVisibleThickness,
+                thickness: stashHitThickness,
                 obstructions: obstructions
             )
             : nil
@@ -286,17 +286,24 @@ struct FloatingToolbar: View {
             } label: {
                 ZStack {
                     ZStack {
-                        AssistiveBallLabel(size: itemSize)
+                        AssistiveBallLabel(size: itemSize, isExpanded: controller.isToolbarVisible, edge: anchor.edge)
                             .opacity(stashedAsTab ? 0 : 1)
                             .scaleEffect(stashedAsTab ? 0.6 : 1)
                         Image(systemName: anchor.edge.stashChevronSymbol)
                             .font(.system(size: 15 * scale, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.85))
+                            .foregroundStyle(.primary.opacity(0.92))
                             .offset(chevronOffset)
                             .opacity(stashedAsTab ? 1 : 0)
                     }
                     .frame(width: glassSize.width, height: glassSize.height)
                     .glassEffectCompat(tint: glassTint, in: shape)
+                    .overlay {
+                        if stashedAsTab || !controller.isToolbarVisible {
+                            shape
+                                .strokeBorder(.primary.opacity(stashedAsTab ? 0.22 : 0.14), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .contentShape(.hoverEffect, shape)
                     .hoverEffect(.highlight)
                     .offset(glassOffset)
@@ -413,18 +420,28 @@ struct FloatingToolbar: View {
 #if os(iOS)
 private struct AssistiveBallLabel: View {
     let size: CGFloat
+    let isExpanded: Bool
+    let edge: FloatingToolbarEdge
+
+    private var collapseSymbol: String {
+        switch edge {
+        case .left: "chevron.left"
+        case .right: "chevron.right"
+        case .top: "chevron.up"
+        case .bottom: "chevron.down"
+        }
+    }
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(.primary.opacity(0.20))
-                .frame(width: size * (28.0 / 44.0), height: size * (28.0 / 44.0))
-            Circle()
-                .fill(.primary.opacity(0.38))
-                .frame(width: size * (21.0 / 44.0), height: size * (21.0 / 44.0))
-            Circle()
-                .fill(.primary.opacity(0.85))
-                .frame(width: size * (14.0 / 44.0), height: size * (14.0 / 44.0))
+            if isExpanded {
+                Circle()
+                    .fill(Color.accentColor)
+                    .padding(4)
+            }
+            Image(systemName: isExpanded ? collapseSymbol : "line.3.horizontal")
+                .font(.system(size: size * 0.38, weight: .semibold))
+                .foregroundStyle(isExpanded ? Color.white : Color.primary)
         }
     }
 }

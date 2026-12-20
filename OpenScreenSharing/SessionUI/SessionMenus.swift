@@ -311,23 +311,44 @@ extension SystemCommand {
 struct SessionMoreMenuContent: View {
     let controller: SessionController
 
+    #if os(iOS)
+    private static let quickControls: [SessionCommand] = [.debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
+    #endif
+
     var body: some View {
+        #if os(iOS)
+        WithPerceptionTracking {
+            let quick = Self.quickControls.filter { $0.isOffered(by: controller) }
+            if !quick.isEmpty {
+                Section {
+                    items(quick)
+                }
+            }
+        }
+        #endif
         ForEach(SessionCommandCategory.allCases) { category in
             WithPerceptionTracking {
+                #if os(iOS)
+                let commands = category.commands.filter { !Self.quickControls.contains($0) && $0.isOffered(by: controller) }
+                #else
                 let commands = category.commands.filter { $0.isOffered(by: controller) }
+                #endif
                 if !commands.isEmpty {
                     Menu {
                         if category == .control {
                             let local: [SessionCommand] = [.observe, .pointerLock, .nativeTouch, .keyboard]
                             let actions: [SessionCommand] = [.quickInput, .unlockWithBiometrics]
-                            Section {
-                                items(commands.filter { local.contains($0) })
+                            let localCommands = commands.filter { local.contains($0) }
+                            let actionCommands = commands.filter { actions.contains($0) }
+                            let otherCommands = commands.filter { !local.contains($0) && !actions.contains($0) }
+                            if !localCommands.isEmpty {
+                                Section { items(localCommands) }
                             }
-                            Section {
-                                items(commands.filter { actions.contains($0) })
+                            if !actionCommands.isEmpty {
+                                Section { items(actionCommands) }
                             }
-                            Section {
-                                items(commands.filter { !local.contains($0) && !actions.contains($0) })
+                            if !otherCommands.isEmpty {
+                                Section { items(otherCommands) }
                             }
                         } else {
                             items(commands)
