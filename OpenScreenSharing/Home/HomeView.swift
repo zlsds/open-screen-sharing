@@ -50,7 +50,6 @@ struct HomeView: View {
     @State private var tabs = SessionTabs()
     #endif
     private let homeRequest = HomeRequest.shared
-    private let sessionActivity = SessionActivity.shared
 
     var body: some View {
         WithPerceptionTracking {
@@ -89,7 +88,17 @@ struct HomeView: View {
                 }
                 .modifier(StorageNoticeAlert())
             }
-            .fullScreenCover(isPresented: .constant(!tabs.sessions.isEmpty)) {
+            .fullScreenCover(isPresented: Binding(
+                get: { !tabs.sessions.isEmpty },
+                set: { presented in
+                    if !presented {
+                        for session in Array(tabs.sessions) {
+                            session.close()
+                            tabs.remove(session)
+                        }
+                    }
+                }
+            )) {
                 if #available(iOS 17, *) {
                     SessionTabsView(tabs: tabs)
                         .modifier(StorageNoticeAlert())
@@ -127,7 +136,6 @@ struct HomeView: View {
                 watchConnections()
             }
             .onChangeCompat(of: activeSession == nil) { watchConnections() }
-            .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
             .onChangeCompat(of: selection) {
                 linkLookup?.task.cancel()
                 linkLookup = nil
@@ -216,7 +224,15 @@ struct HomeView: View {
             connect: { route in connect(route) },
             openInNewWindow: openInNewWindow,
             edit: { computer in editing = computer },
-            newConnection: newConnection
+            newConnection: newConnection,
+            connectNearby: { found in
+                if let address = found.address {
+                    let link = RemoteLink(address: address, remoteProtocol: found.remoteProtocol)
+                    open(link, at: address)
+                } else {
+                    newConnection()
+                }
+            }
         )
     }
 
@@ -227,10 +243,10 @@ struct HomeView: View {
 
     private func watchConnections() {
         #if os(iOS)
-        let showsSession = activeSession != nil || !tabs.sessions.isEmpty || sessionActivity.hasActiveSessions
+        let showsSession = activeSession != nil || !tabs.sessions.isEmpty
         let isWindowActive = true
         #else
-        let showsSession = activeSession != nil || sessionActivity.hasActiveSessions
+        let showsSession = activeSession != nil
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
         setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)
@@ -274,6 +290,7 @@ struct HomeView: View {
         linkLookup?.task.cancel()
         linkLookup = nil
         selection = .connections
+        editing = nil
         setup = SetupRequest()
     }
 
@@ -284,6 +301,7 @@ struct HomeView: View {
             link.address = address
             linkLookup = nil
             selection = .connections
+            editing = nil
             setup = SetupRequest(link: link)
             return
         }

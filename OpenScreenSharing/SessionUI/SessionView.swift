@@ -103,6 +103,19 @@ struct SessionView: View {
         !controller.hasInputArea && KeyboardAccessoryBar.showsInSession && controller.isKeyboardVisible
     }
 
+    private var biometricBannerTopInset: CGFloat {
+        let base: CGFloat = 12
+        let obstructions = controller.screenObstructions
+        let topLimit = obstructions.areaHeight > 0 ? obstructions.areaHeight * 0.25 : 80
+        let occlusionBottom = obstructions.occlusions
+            .filter { $0.minY <= max(80, topLimit) }
+            .map(\.maxY)
+            .max() ?? 0
+        let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
+        let cornerInset = settings.showsDebugInfo ? (controller.debugInfoInset ?? 0) : 0
+        return max(base, occlusionBottom + 8, topDockBottom + base, cornerInset + base)
+    }
+
     private var sessionSurface: some View {
         let split = inputLayout
         let inputToolbar = showsInputToolbar
@@ -124,12 +137,12 @@ struct SessionView: View {
                     .overlay(alignment: .top) {
                         if controller.showsBiometricUnlockBanner {
                             BiometricUnlockBanner(controller: controller)
-                                .padding(.top, 12)
+                                .padding(.top, biometricBannerTopInset)
                                 .padding(.horizontal, 16)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         } else if let status = controller.biometricUnlockStatusMessage {
                             BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
-                                .padding(.top, 12)
+                                .padding(.top, biometricBannerTopInset)
                                 .padding(.horizontal, 16)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }

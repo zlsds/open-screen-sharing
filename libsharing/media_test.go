@@ -923,3 +923,153 @@ func TestShouldApplySetupHDR(t *testing.T) {
 		t.Fatal("expected HDR=false to always apply")
 	}
 }
+
+func TestStopHighPerformanceInvalidatesInFlightRestartWorker(t *testing.T) {
+	t.Run("cancels queued restart before start runs", func(t *testing.T) {
+		handler := &stubSessionHandler{}
+		s := &Session{
+			options:         SessionOptions{Protocol: ProtocolRFB},
+			handler:         handler,
+			done:            make(chan struct{}),
+			restartingMedia: true,
+			pendingMediaRestart: &pendingHighPerformance{
+				offer: media.OfferOptions{Codecs: []media.Codec{media.CodecHEVC}, TilesPerFrame: 1},
+			},
+		}
+
+		stopEntered := make(chan struct{})
+		releaseStop := make(chan struct{})
+		var startCalls atomic.Int32
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			s.runMediaRestarts(
+				func() error {
+					close(stopEntered)
+					<-releaseStop
+					return nil
+				},
+				func(media.OfferOptions, *media.OfferOptions) error {
+					startCalls.Add(1)
+					return errors.New("should not run")
+				},
+				func() bool { return false },
+			)
+		}()
+
+		<-stopEntered
+		s.StopHighPerformance()
+		close(releaseStop)
+		<-workerDone
+
+		if got := startCalls.Load(); got != 0 {
+			t.Fatalf("start called %d times after StopHighPerformance, want 0", got)
+		}
+		s.access.Lock()
+		gen := s.mediaGeneration
+		restarting := s.restartingMedia
+		pending := s.pendingMediaRestart
+		s.access.Unlock()
+		if gen != 1 {
+			t.Fatalf("mediaGeneration = %d, want 1", gen)
+		}
+		if restarting || pending != nil {
+			t.Fatalf("expected worker state cleared: restarting=%v pending=%v", restarting, pending)
+		}
+		handler.mu.Lock()
+		stoppedLen := len(handler.mediaStopped)
+		handler.mu.Unlock()
+		if stoppedLen != 0 {
+			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
+		}
+	})
+
+	t.Run("stops newly started stream and skips rollback/OnMediaStopped when invalidated mid-start", func(t *testing.T) {
+		handler := &stubSessionHandler{}
+		prevOffer := media.OfferOptions{Codecs: []media.Codec{media.CodecH264}, TilesPerFrame: 1}
+		s := &Session{
+			options:          SessionOptions{Protocol: ProtocolRFB},
+			handler:          handler,
+			done:             make(chan struct{}),
+			lastRunningOffer: &prevOffer,
+			restartingMedia:  true,
+			pendingMediaRestart: &pendingHighPerformance{
+				offer: media.OfferOptions{Codecs: []media.Codec{media.CodecHEVC}, TilesPerFrame: 4},
+			},
+		}
+
+		var stopCalls atomic.Int32
+		var startCalls atomic.Int32
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			s.runMediaRestarts(
+				func() error {
+					stopCalls.Add(1)
+					return nil
+				},
+				func(media.OfferOptions, *media.OfferOptions) error {
+					startCalls.Add(1)
+					s.StopHighPerformance()
+					return nil
+				},
+				func() bool { return false },
+			)
+		}()
+		<-workerDone
+
+		if got := startCalls.Load(); got != 1 {
+			t.Fatalf("startCalls = %d, want 1", got)
+		}
+		if got := stopCalls.Load(); got != 2 {
+			t.Fatalf("stopCalls = %d, want 2 (pre-start stop + post-invalidation stop)", got)
+		}
+		handler.mu.Lock()
+		stoppedLen := len(handler.mediaStopped)
+		handler.mu.Unlock()
+		if stoppedLen != 0 {
+			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
+		}
+	})
+
+	t.Run("skips rollback and OnMediaStopped when start fails after StopHighPerformance", func(t *testing.T) {
+		handler := &stubSessionHandler{}
+		prevOffer := media.OfferOptions{Codecs: []media.Codec{media.CodecH264}, TilesPerFrame: 1}
+		s := &Session{
+			options:          SessionOptions{Protocol: ProtocolRFB},
+			handler:          handler,
+			done:             make(chan struct{}),
+			lastRunningOffer: &prevOffer,
+			restartingMedia:  true,
+			pendingMediaRestart: &pendingHighPerformance{
+				offer: media.OfferOptions{Codecs: []media.Codec{media.CodecHEVC}, TilesPerFrame: 4},
+			},
+		}
+
+		var startCalls atomic.Int32
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			s.runMediaRestarts(
+				func() error { return nil },
+				func(media.OfferOptions, *media.OfferOptions) error {
+					startCalls.Add(1)
+					s.StopHighPerformance()
+					return errors.New("start failed")
+				},
+				func() bool { return false },
+			)
+		}()
+		<-workerDone
+
+		if got := startCalls.Load(); got != 1 {
+			t.Fatalf("startCalls = %d, want 1 (must not attempt rollback)", got)
+		}
+		handler.mu.Lock()
+		stoppedLen := len(handler.mediaStopped)
+		handler.mu.Unlock()
+		if stoppedLen != 0 {
+			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
+		}
+	})
+}

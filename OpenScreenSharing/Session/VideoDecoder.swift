@@ -36,6 +36,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var transientResets = 0
     private var reportedUnsupported = false
     private var reportedUnsupportedOnTransient = false
+    private var stallDetector = DecodeStallDetector()
     private let completions = LockedState(initialState: [Completion]())
     private var completionBatch: [Completion] = []
     private let inputQueue = LockedState(initialState: InputQueueState())
@@ -50,6 +51,64 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private static let transientResetLimit = 20
     private static let partialRefreshTimeout: CFTimeInterval = 0.25
     private static let syncRetryInterval: CFTimeInterval = 0.35
+
+    private struct DecodeStallDetector {
+        static let stallThreshold: CFTimeInterval = 1.0
+        static let cooldownInterval: CFTimeInterval = 2.0
+
+        private(set) var submittedCount: UInt64 = 0
+        private(set) var deliveredCount: UInt64 = 0
+        private var lastCheckSubmitted: UInt64 = 0
+        private var lastCheckDelivered: UInt64 = 0
+        private var stallSince: CFTimeInterval?
+        private var lastRecoveryTime: CFTimeInterval = -.infinity
+
+        mutating func recordSubmit() {
+            submittedCount &+= 1
+        }
+
+        mutating func recordDelivery() {
+            deliveredCount &+= 1
+            stallSince = nil
+        }
+
+        mutating func reset() {
+            submittedCount = 0
+            deliveredCount = 0
+            lastCheckSubmitted = 0
+            lastCheckDelivered = 0
+            stallSince = nil
+        }
+
+        mutating func evaluate(now: CFTimeInterval) -> Bool {
+            let newInput = submittedCount != lastCheckSubmitted
+            let newOutput = deliveredCount != lastCheckDelivered
+            if newOutput {
+                lastCheckSubmitted = submittedCount
+                lastCheckDelivered = deliveredCount
+                stallSince = nil
+                return false
+            }
+            guard newInput else {
+                stallSince = nil
+                return false
+            }
+            if let since = stallSince {
+                guard now - since >= Self.stallThreshold,
+                    now - lastRecoveryTime >= Self.cooldownInterval
+                else {
+                    return false
+                }
+                lastRecoveryTime = now
+                lastCheckSubmitted = submittedCount
+                lastCheckDelivered = deliveredCount
+                stallSince = nil
+                return true
+            }
+            stallSince = now
+            return false
+        }
+    }
 
     private final class CallbackContext: @unchecked Sendable {
         private(set) weak var decoder: VideoDecoder?
@@ -392,6 +451,13 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         }
         drainCompletions()
         guard !isSuspendedNow else { return }
+        if !waitingForSync, !inFlight.isEmpty, stallDetector.evaluate(now: CACurrentMediaTime()) {
+            LibsharingLog.logger.error("VideoToolbox silent decode stall detected; rebuilding decoder")
+            recover(invalidate: true)
+            if !unit.isSync {
+                return
+            }
+        }
         if waitingForSync {
             guard unit.isSync else {
                 let now = CACurrentMediaTime()
@@ -504,6 +570,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         )
         if status != noErr {
             rejected(status)
+        } else {
+            stallDetector.recordSubmit()
         }
     }
 
@@ -532,6 +600,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 recover()
                 continue
             }
+            stallDetector.recordDelivery()
             pending[index].remaining -= 1
             if pending[index].latestTickets[submission.band] == completion.ticket {
                 pending[index].strips[submission.band] = pixelBuffer
@@ -563,6 +632,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
+                stallDetector.recordDelivery()
                 output(DecodedVideoFrame(
                     pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing,
                     formatGeneration: appliedFormatGeneration))
@@ -581,6 +651,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
+                stallDetector.recordDelivery()
                 output(DecodedVideoFrame(
                     pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing,
                     formatGeneration: appliedFormatGeneration))
@@ -659,6 +730,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         lastSubmissionEnded = true
         inFlight.removeAll(keepingCapacity: true)
         completions.withLock { $0.removeAll(keepingCapacity: true) }
+        stallDetector.reset()
         waitingForSync = true
     }
 

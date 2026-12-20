@@ -72,7 +72,7 @@ type Session struct {
 	attached            *bgra.Image
 	prompts             map[int64]chan int32
 	nextPrompt          int64
-	ending              bool
+	ending              atomic.Bool
 	disconnecting       bool
 	finished            bool
 	takenOver           bool
@@ -81,6 +81,7 @@ type Session struct {
 	plannedMediaStop    bool
 	pendingMediaRestart *pendingHighPerformance
 	restartingMedia     bool
+	mediaGeneration     uint64
 	peerMessages        []uint32
 	setup               sessionSetup
 
@@ -464,7 +465,7 @@ func (s *Session) finish(err error) {
 	switch {
 	case takenOver:
 		code, message = ErrorTakenOver, ""
-	case s.ending && (code == ErrorNetwork || code == ErrorProtocol):
+	case s.ending.Load() && (code == ErrorNetwork || code == ErrorProtocol):
 		code, message = ErrorSessionEnded, ""
 	}
 	s.handler.OnStateChanged(StateDisconnected, code, message)
@@ -1024,7 +1025,7 @@ func (e *sessionEvents) KeyboardSourceChanged(source rfb.KeyboardSource) {
 func (e *sessionEvents) StatusReceived(status rfb.Status) {
 	switch status {
 	case rfb.StatusSessionEnding:
-		e.session.ending = true
+		e.session.ending.Store(true)
 	case rfb.StatusControlAllowed, rfb.StatusObserveOnly, rfb.StatusPointerHidden, rfb.StatusPointerShown:
 		e.session.handler.OnStatus(int32(status))
 	}

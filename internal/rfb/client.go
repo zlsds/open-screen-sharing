@@ -21,7 +21,6 @@ import (
 	"github.com/nekohasekai/open-screen-sharing/internal/dirtyregion"
 	"github.com/nekohasekai/open-screen-sharing/internal/outbox"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/filecopy"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -98,9 +97,11 @@ type Client struct {
 	decoders     decoders
 	dirty        dirtyregion.Region
 	cursors      map[uint32]*Cursor
-	pendingRekey bool
-	rekeyKeys    recordKeys
-	running      bool
+	pendingRekey    bool
+	rekeyKeys       recordKeys
+	recordEncoderMu sync.Mutex
+	recordEncoder   *recordEncoder
+	running         bool
 
 	framebufferAccess sync.Mutex
 	framebuffer       *bgra.Image
@@ -273,10 +274,10 @@ func (c *Client) ViaProxyTunnel() bool {
 }
 
 func (c *Client) startApple() error {
-	if c.wrapKey == [16]byte{} {
+	if _, key := c.wrapCipher(); key == [16]byte{} {
 		return E.New("rfb: security type ", c.info.SecurityType, " left no key for the record layer")
 	}
-	displayChanges, err := c.prepare()
+	err := c.prepare()
 	if err != nil {
 		return err
 	}
@@ -294,7 +295,7 @@ func (c *Client) startApple() error {
 	// (ScreenSharing 776.27, macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50,
 	// -[SSSession stConfigureSession] 0x1cc05fc10..0x1cc060590, _HandleFramebufferUpdate 0x1cc1511c4..0x1cc151e60;
 	// screensharingd 756.36.5.2, SendFrameBuffer 0x100021a5c..0x100021ae8, HandleSetEncodingsMessage 0x1000386b0).
-	err = c.writer.Write(append([][]byte{prelude}, c.firstMessages(displayChanges)...))
+	err = c.writer.Write(append([][]byte{prelude}, c.firstMessages()...))
 	if err != nil {
 		return err
 	}
@@ -314,27 +315,42 @@ func (c *Client) startApple() error {
 	if err != nil {
 		return err
 	}
-	c.writer.SetEncoder(encoder.encode)
+	c.recordEncoderMu.Lock()
+	c.recordEncoder = encoder
+	c.recordEncoderMu.Unlock()
+	c.writer.SetEncoder(c.encodeRecord)
 	c.logger.Debug("record layer active")
 	return nil
 }
 
-func (c *Client) firstMessages(displayChanges [][]byte) [][]byte {
+func (c *Client) firstMessages() [][]byte {
 	var messages [][]byte
 	messages = append(messages, setPixelFormatMessage(pixelFormatBGRA))
 	// ScreenSharing sends the virtual display configuration before SetEncodings
 	// (ScreenSharing 776.27, macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50,
 	// -[SSSession stConfigureSession] 0x1cc060514..0x1cc060590,
 	// -[SSSession stConfigureVirtualDisplaysWithDimensions:] 0x1cc0da478).
-	messages = append(messages, displayChanges...)
+	// When High Performance media is requested and supported by the server, keep
+	// display changes held until media negotiation completes (or first frame
+	// fallback) to avoid screensharingd's synchronous display reconfiguration
+	// deadlock before Pro Mode activates.
+	c.access.Lock()
+	if !c.holdsDisplayChangesLocked() && len(c.heldDisplay) > 0 {
+		held := c.heldDisplay
+		c.heldDisplay = nil
+		for _, change := range held {
+			messages = append(messages, change.message)
+		}
+	}
+	c.access.Unlock()
 	messages = append(messages, setEncodingsMessage(c.encodings()))
 	c.pushing = c.options.AutomaticUpdates && c.info.Accepts(0x09)
 	return append(messages, c.updateRequests(c.info.Width, c.info.Height)...)
 }
 
-func (c *Client) prepare() ([][]byte, error) {
+func (c *Client) prepare() error {
 	if c.options.Prepare == nil {
-		return nil, nil
+		return nil
 	}
 	c.access.Lock()
 	c.preparing = true
@@ -342,15 +358,11 @@ func (c *Client) prepare() ([][]byte, error) {
 	err := c.options.Prepare(c)
 	c.access.Lock()
 	c.preparing = false
-	held := c.heldDisplay
-	c.heldDisplay = nil
-	c.access.Unlock()
 	if err != nil {
-		return nil, err
+		c.heldDisplay = nil
 	}
-	return common.Map(held, func(change heldDisplayChange) []byte {
-		return change.message
-	}), nil
+	c.access.Unlock()
+	return err
 }
 
 func (c *Client) startStandard() error {
@@ -688,6 +700,14 @@ func (c *Client) receiveFramebufferUpdate() error {
 			if err != nil {
 				return err
 			}
+			c.access.Lock()
+			if !c.holdsDisplayChangesLocked() && len(c.heldDisplay) > 0 {
+				err = c.releaseDisplayChangesLocked()
+			}
+			c.access.Unlock()
+			if err != nil {
+				return err
+			}
 		}
 		c.handler.FramebufferUpdated(update)
 	}
@@ -816,21 +836,46 @@ func (c *Client) receiveRekey() error {
 	if err != nil {
 		return err
 	}
-	generation, keys, err := unwrapRekey(c.wrapKey, body)
+	_, wrapKey := c.wrapCipher()
+	generation, keys, err := unwrapRekey(wrapKey, body)
 	if err != nil {
 		return err
 	}
-	c.logger.Debug("rekey", "generation", generation, "pending", c.pendingRekey)
-	if !c.pendingRekey {
-		return E.New("rfb: unexpected rekey to generation ", generation, " during the session")
+	c.recordEncoderMu.Lock()
+	c.access.Lock()
+	wasPending := c.pendingRekey
+	prevSource := c.stream.source
+	var prevDecoder recordDecoder
+	hadRecordReader := false
+	if r, ok := prevSource.(*recordReader); ok {
+		prevDecoder = r.decoder
+		hadRecordReader = true
 	}
-	c.setWrapKey(keys.key[:])
-	c.rekeyKeys = keys
 	err = c.stream.startRecords(keys)
 	if err != nil {
+		c.access.Unlock()
+		c.recordEncoderMu.Unlock()
 		return err
 	}
+	if !wasPending && c.recordEncoder != nil {
+		err = c.recordEncoder.rekey(keys)
+		if err != nil {
+			if hadRecordReader {
+				prevSource.(*recordReader).decoder = prevDecoder
+			} else {
+				c.stream.source = prevSource
+			}
+			c.access.Unlock()
+			c.recordEncoderMu.Unlock()
+			return err
+		}
+	}
+	c.setWrapKeyLocked(keys.key[:])
+	c.rekeyKeys = keys
 	c.pendingRekey = false
+	c.access.Unlock()
+	c.recordEncoderMu.Unlock()
+	c.logger.Debug("rekey", "generation", generation, "pending", wasPending)
 	return nil
 }
 
@@ -882,6 +927,10 @@ func (c *Client) SetMediaStream(enabled bool) error {
 	c.access.Lock()
 	c.mediaStream = enabled
 	preparing := c.preparing
+	var releaseErr error
+	if !enabled && !c.holdsDisplayChangesLocked() && len(c.heldDisplay) > 0 {
+		releaseErr = c.releaseDisplayChangesLocked()
+	}
 	c.access.Unlock()
 	if preparing {
 		return nil
@@ -891,7 +940,10 @@ func (c *Client) SetMediaStream(enabled bool) error {
 		return err
 	}
 	width, height := c.FramebufferSize()
-	return c.rearm(width, height)
+	if err := c.rearm(width, height); err != nil {
+		return err
+	}
+	return releaseErr
 }
 
 func (c *Client) resetObserveInputLocked() *scrollMomentum {
@@ -947,12 +999,30 @@ func (c *Client) rearm(width, height int) error {
 }
 
 func (c *Client) setWrapKey(key []byte) {
+	c.access.Lock()
+	c.setWrapKeyLocked(key)
+	c.access.Unlock()
+}
+
+func (c *Client) setWrapKeyLocked(key []byte) {
 	copy(c.wrapKey[:], key)
 	if len(key) >= len(c.wrapKey) {
 		c.wrapBlock, _ = aes.NewCipher(c.wrapKey[:])
 	} else {
 		c.wrapBlock = nil
 	}
+}
+
+func (c *Client) wrapCipher() (cipher.Block, [16]byte) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.wrapBlock, c.wrapKey
+}
+
+func (c *Client) encodeRecord(wire []byte, messages [][]byte) []byte {
+	c.recordEncoderMu.Lock()
+	defer c.recordEncoderMu.Unlock()
+	return c.recordEncoder.encode(wire, messages)
 }
 
 func (c *Client) updateRequests(width, height int) [][]byte {

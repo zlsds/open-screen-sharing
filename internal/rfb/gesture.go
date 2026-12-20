@@ -457,11 +457,12 @@ func (c *Client) SendSystemCommand(command SystemCommand) error {
 		return E.New("rfb: system command ", command, " is not sent while observing")
 	}
 	supported := slices.Contains(c.gestures.systemCommands, command)
+	wrapBlock, wrapKey := c.wrapBlock, c.wrapKey
 	c.access.Unlock()
 	if !supported {
 		return E.New("rfb: the server does not offer system command ", command)
 	}
-	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, 0, uint32(command), true, 0, 0)
+	message, err := encryptedKeyMessageWithBlock(wrapBlock, wrapKey, 0, uint32(command), true, 0, 0)
 	if err != nil {
 		return err
 	}

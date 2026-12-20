@@ -282,6 +282,13 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         }
     }
 
+    func stopHighPerformance() {
+        lock.lock()
+        highPerformanceRunning = false
+        lock.unlock()
+        session?.stopHighPerformance()
+    }
+
     private func highPerformanceOptions() throws -> HighPerformanceOptions {
         let options = newHighPerformanceOptions()!
         let capabilities = DecoderCapabilities.current

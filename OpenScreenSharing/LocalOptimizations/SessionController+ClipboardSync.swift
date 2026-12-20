@@ -108,7 +108,8 @@ extension SessionController {
     #if os(iOS)
     func pasteboardDidChange() {
         guard local.clipboardWriteInFlightCount == 0, !sceneInBackground, phase == .connected,
-            clipboardSharing, capabilities.contains(.clipboard)
+            clipboardSharing, capabilities.contains(.clipboard),
+            ClipboardAccess.shared.allowsAutomaticReading
         else { return }
         let changeCount = ClipboardAccess.changeCount
         guard changeCount != local.syncedClipboardChangeCount,
@@ -120,7 +121,8 @@ extension SessionController {
         local.pasteboardSyncTask = Task { [weak self] in
             try? await Task.sleep(seconds: 0.15)
             guard !Task.isCancelled, let self, self.local.clipboardWriteInFlightCount == 0,
-                !self.sceneInBackground, self.phase == .connected, self.clipboardSharing
+                !self.sceneInBackground, self.phase == .connected, self.clipboardSharing,
+                ClipboardAccess.shared.allowsAutomaticReading
             else { return }
             self.sendChangedClipboard()
         }
@@ -131,6 +133,7 @@ extension SessionController {
     func sendChangedClipboard(completion: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) -> Bool {
         let changeCount = ClipboardAccess.changeCount
         guard clipboardSharing, phase == .connected, capabilities.contains(.clipboard),
+            ClipboardAccess.shared.allowsAutomaticReading,
             !readingClipboard, local.clipboardWriteInFlightCount == 0,
             changeCount != local.syncedClipboardChangeCount,
             changeCount != local.skippedAutoSyncClipboardChangeCount,
@@ -151,6 +154,14 @@ extension SessionController {
             self.readingClipboard = false
             if let explanation {
                 self.alert = explanation
+            }
+            if ClipboardAccess.containsConcealedOrTransient(in: content) {
+                self.local.skippedAutoSyncClipboardChangeCount = changeCount
+                Diagnostics.record(category: "clipboard", event: "auto_sync_skipped", fields: [
+                    "reason": "concealed_or_transient",
+                ])
+                completion(false)
+                return
             }
             let currentChangeCount = ClipboardAccess.changeCount
             let sameSession =

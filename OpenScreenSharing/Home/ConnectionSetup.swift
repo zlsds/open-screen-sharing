@@ -255,7 +255,7 @@ struct SetupSignInView: View {
             Section {
                 if asksForUsername {
                     TextField("User Name", text: $username)
-                        .textContentType(.oneTimeCode)
+                        .textContentType(.username)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
@@ -265,7 +265,7 @@ struct SetupSignInView: View {
                         .onSubmit { focusedField = .password }
                 }
                 SecureField("Password", text: $password)
-                    .textContentType(.oneTimeCode)
+                    .textContentType(.password)
                     .focused($focusedField, equals: .password)
                     .submitLabel(.go)
                     .onSubmit(signIn)

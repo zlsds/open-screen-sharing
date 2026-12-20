@@ -187,6 +187,9 @@ final class DiagnosticsServer {
     }
 
     private nonisolated static func discoverAddresses() -> [String] {
+        #if !DEBUG
+        return ["127.0.0.1"]
+        #else
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return ["127.0.0.1"] }
         defer { freeifaddrs(head) }
@@ -239,6 +242,7 @@ final class DiagnosticsServer {
             }
         }
         return combined
+        #endif
     }
 
     private nonisolated static func isRFC1918(_ b0: UInt8, _ b1: UInt8) -> Bool {
@@ -284,6 +288,7 @@ final class DiagnosticsServer {
         private var stateHandler: (@Sendable (UInt64, ListenerEvent) -> Void)?
         private var listener: NWListener?
         private var generation: UInt64 = 0
+        private var boundPort: UInt16 = 0
         private var connections: [ObjectIdentifier: ConnectionState] = [:]
 
         init(token: String) {
@@ -304,6 +309,7 @@ final class DiagnosticsServer {
             queue.async {
                 self.stopOnQueue()
                 self.generation = generation
+                self.boundPort = port
 
                 let parameters = NWParameters.tcp
                 parameters.allowLocalEndpointReuse = true
@@ -312,9 +318,17 @@ final class DiagnosticsServer {
                     return
                 }
 
+                #if !DEBUG
+                parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+                #endif
+
                 let newListener: NWListener
                 do {
+                    #if !DEBUG
+                    newListener = try NWListener(using: parameters)
+                    #else
                     newListener = try NWListener(using: parameters, on: nwPort)
+                    #endif
                 } catch {
                     self.stateHandler?(generation, .failed(error.localizedDescription))
                     return
@@ -325,6 +339,7 @@ final class DiagnosticsServer {
                     switch newState {
                     case .ready:
                         let boundPort = newListener.port?.rawValue ?? port
+                        self.boundPort = boundPort
                         self.stateHandler?(generation, .ready(boundPort))
                     case .waiting(let error):
                         self.stateHandler?(generation, .waiting(error.localizedDescription))
@@ -376,11 +391,19 @@ final class DiagnosticsServer {
         }
 
         private func acceptOnQueue(_ connection: NWConnection) {
+            #if !DEBUG
+            guard Self.isLoopbackPeer(connection.endpoint) else {
+                DiagnosticsServer.logger.warning("Rejected non-loopback diagnostics peer")
+                connection.cancel()
+                return
+            }
+            #else
             guard Self.isAllowedPeer(connection.endpoint) else {
                 DiagnosticsServer.logger.warning("Rejected non-private diagnostics peer")
                 connection.cancel()
                 return
             }
+            #endif
             guard connections.count < Self.maxConcurrentConnections else {
                 connection.cancel()
                 return
@@ -523,11 +546,44 @@ final class DiagnosticsServer {
                 guard let colon = line.firstIndex(of: ":") else { continue }
                 let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if (name == "host" || name == "origin"), headers[name] != nil {
+                    sendResponse(
+                        id: id,
+                        status: 400,
+                        reason: "Bad Request",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data("{\"error\":\"duplicate_header\"}".utf8)
+                    )
+                    return
+                }
                 headers[name] = value
+            }
+
+            guard let hostHeader = headers["host"], Self.isAllowedHostHeader(hostHeader, boundPort: boundPort) else {
+                sendResponse(
+                    id: id,
+                    status: 403,
+                    reason: "Forbidden",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"forbidden_host\"}".utf8)
+                )
+                return
+            }
+
+            if let originHeader = headers["origin"], !Self.isAllowedOriginHeader(originHeader, boundPort: boundPort) {
+                sendResponse(
+                    id: id,
+                    status: 403,
+                    reason: "Forbidden",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"forbidden_origin\"}".utf8)
+                )
+                return
             }
 
             let path = components.path
             let queryItems = components.queryItems ?? []
+            let redact = Self.shouldRedact(from: queryItems)
 
             if path == "/health" {
                 guard method == "GET" else {
@@ -564,7 +620,16 @@ final class DiagnosticsServer {
                     sendMethodNotAllowed(id: id)
                     return
                 }
-                guard let data = Diagnostics.shared.exportJSONData() else {
+                let data: Data?
+                if redact {
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    data = try? encoder.encode(Self.redactedSnapshot(Diagnostics.shared.snapshot()))
+                } else {
+                    data = Diagnostics.shared.exportJSONData()
+                }
+                guard let data else {
                     sendResponse(
                         id: id,
                         status: 500,
@@ -589,13 +654,14 @@ final class DiagnosticsServer {
                 }
                 let limit = Self.parseLimit(from: queryItems)
                 let category = queryItems.first(where: { $0.name == "category" })?.value
-                let events: [DiagnosticEvent]
+                let rawEvents: [DiagnosticEvent]
                 if let category, !category.isEmpty {
                     let filtered = Diagnostics.shared.recentEvents(limit: 512).filter { $0.category == category }
-                    events = Array(filtered.suffix(limit))
+                    rawEvents = Array(filtered.suffix(limit))
                 } else {
-                    events = Diagnostics.shared.recentEvents(limit: limit)
+                    rawEvents = Diagnostics.shared.recentEvents(limit: limit)
                 }
+                let events = redact ? rawEvents.map(Self.redactedEvent) : rawEvents
                 let body = Self.encodeNDJSON(events)
                 sendResponse(
                     id: id,
@@ -611,7 +677,8 @@ final class DiagnosticsServer {
                     return
                 }
                 let limit = Self.parseLimit(from: queryItems)
-                let logs = Diagnostics.shared.recentLogs(limit: limit)
+                let rawLogs = Diagnostics.shared.recentLogs(limit: limit)
+                let logs = redact ? rawLogs.map(Self.redactedLog) : rawLogs
                 let body = Self.encodeNDJSON(logs)
                 sendResponse(
                     id: id,
@@ -743,6 +810,260 @@ final class DiagnosticsServer {
                 let value = Int(raw)
             else { return 200 }
             return min(max(value, 1), 512)
+        }
+
+        private static func shouldRedact(from queryItems: [URLQueryItem]) -> Bool {
+            guard let raw = queryItems.first(where: { $0.name == "redacted" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            else { return false }
+            return raw == "1" || raw == "true" || raw == "yes"
+        }
+
+        private static func isAllowedHostHeader(_ raw: String, boundPort: UInt16) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                !trimmed.contains(where: { $0.isWhitespace || $0 == "@" || $0 == "/" || $0 == "\\" })
+            else { return false }
+
+            let hostPart: String
+            let portPart: String?
+            if trimmed.hasPrefix("[") {
+                guard let closing = trimmed.firstIndex(of: "]") else { return false }
+                hostPart = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closing])
+                let remainder = trimmed[trimmed.index(after: closing)...]
+                if remainder.isEmpty {
+                    portPart = nil
+                } else if remainder.hasPrefix(":") {
+                    portPart = String(remainder.dropFirst())
+                } else {
+                    return false
+                }
+            } else if let colon = trimmed.lastIndex(of: ":") {
+                hostPart = String(trimmed[..<colon])
+                portPart = String(trimmed[trimmed.index(after: colon)...])
+            } else {
+                hostPart = trimmed
+                portPart = nil
+            }
+
+            if let portPart {
+                guard let port = UInt16(portPart), boundPort == 0 || port == boundPort else {
+                    return false
+                }
+            } else if boundPort > 0 && 80 != Int(boundPort) {
+                return false
+            }
+            return isAllowedHostLiteral(hostPart)
+        }
+
+        private static func isAllowedOriginHeader(_ raw: String, boundPort: UInt16) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                trimmed.lowercased() != "null",
+                let components = URLComponents(string: trimmed),
+                let scheme = components.scheme?.lowercased(),
+                scheme == "http",
+                components.user == nil,
+                components.password == nil,
+                components.path.isEmpty,
+                components.query == nil,
+                components.fragment == nil,
+                let host = components.host
+            else { return false }
+
+            if let port = components.port {
+                guard boundPort > 0 && port == Int(boundPort) else { return false }
+            } else if boundPort > 0 && 80 != Int(boundPort) {
+                return false
+            }
+            let strippedHost = host.hasPrefix("[") && host.hasSuffix("]")
+                ? String(host.dropFirst().dropLast())
+                : host
+            return isAllowedHostLiteral(strippedHost)
+        }
+
+        private static func isAllowedHostLiteral(_ host: String) -> Bool {
+            let lowered = host.lowercased()
+            #if !DEBUG
+            if lowered == "localhost" || lowered == "127.0.0.1" {
+                return true
+            }
+            #else
+            if lowered == "localhost" || lowered == "127.0.0.1" || lowered == "::1" {
+                return true
+            }
+            #endif
+            #if DEBUG
+            if let v4 = IPv4Address(lowered) {
+                return isAllowedIPv4(v4.rawValue)
+            }
+            if let v6 = IPv6Address(lowered) {
+                if let mapped = v6.asIPv4 {
+                    return isAllowedIPv4(mapped.rawValue)
+                }
+                return isAllowedIPv6(v6.rawValue)
+            }
+            #endif
+            return false
+        }
+
+        private nonisolated(unsafe) static let bearerTokenRegex = try! NSRegularExpression(
+            pattern: #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"#
+        )
+        private nonisolated(unsafe) static let credentialPairRegex = try! NSRegularExpression(
+            pattern: #"(?i)(["']?\b(?:password|passwd|pwd|secret|token|authorization|api[_-]?key|credential|x-oss-token|cookie|set-cookie)\b["']?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#
+        )
+        private nonisolated(unsafe) static let userInfoURLRegex = try! NSRegularExpression(
+            pattern: #"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+(?::[^/\s@]*)?)@"#
+        )
+        private nonisolated(unsafe) static let usernamePairRegex = try! NSRegularExpression(
+            pattern: #"(?i)(["']?\b(?:username|user)\b["']?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#
+        )
+        private nonisolated(unsafe) static let ipv4Regex = try! NSRegularExpression(
+            pattern: #"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?::\d{1,5})?\b"#
+        )
+        private nonisolated(unsafe) static let ipv6CandidateRegex = try! NSRegularExpression(
+            pattern: #"\[[0-9a-fA-F:]+\](?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}"#
+        )
+        private nonisolated(unsafe) static let hostnameRegex = try! NSRegularExpression(
+            pattern: #"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:local|lan|internal|home|arpa|ts\.net|net|com|org|io|dev|app|edu|gov)\b"#
+        )
+        private static let ignoredDomainSuffixes: Set<String> = [
+            ".swift", ".json", ".jsonl", ".log", ".txt", ".plist", ".metal", ".cpp", ".h", ".c", ".m", ".mm",
+        ]
+        private static let ignoredReverseDNSPrefixes: [String] = [
+            "com.apple.", "io.nekohasekai.",
+        ]
+        private static let sensitiveCredentialKeys: [String] = [
+            "password", "passwd", "pwd", "secret", "token", "authorization", "cookie", "apikey", "api_key", "api-key", "credential",
+        ]
+        private static let sensitiveHostKeys: Set<String> = [
+            "host", "hostname", "ip", "addr", "address", "peer", "endpoint", "remote", "server",
+        ]
+        private static let sensitiveUserKeys: Set<String> = [
+            "user", "username", "account", "login",
+        ]
+
+        private static func redacted(_ text: String) -> String {
+            guard !text.isEmpty else { return text }
+            var output = text
+
+            output = bearerTokenRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1 <redacted>"
+            )
+            output = credentialPairRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1$2<redacted>"
+            )
+            output = userInfoURLRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1<redacted>@"
+            )
+            output = usernamePairRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1$2<redacted-user>"
+            )
+            output = ipv4Regex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "<ip>"
+            )
+
+            let ipv6Matches = ipv6CandidateRegex.matches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output)
+            )
+            for match in ipv6Matches.reversed() {
+                guard let range = Range(match.range, in: output) else { continue }
+                let token = String(output[range])
+                let candidate: String
+                if token.hasPrefix("["), let close = token.firstIndex(of: "]") {
+                    candidate = String(token[token.index(after: token.startIndex)..<close])
+                } else {
+                    candidate = token
+                }
+                if IPv6Address(candidate) != nil {
+                    output.replaceSubrange(range, with: "<ipv6>")
+                }
+            }
+
+            let hostMatches = hostnameRegex.matches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output)
+            )
+            for match in hostMatches.reversed() {
+                guard let range = Range(match.range, in: output) else { continue }
+                let lowered = output[range].lowercased()
+                if ignoredDomainSuffixes.contains(where: { lowered.hasSuffix($0) })
+                    || ignoredReverseDNSPrefixes.contains(where: { lowered.hasPrefix($0) })
+                {
+                    continue
+                }
+                output.replaceSubrange(range, with: "<host>")
+            }
+
+            return output
+        }
+
+        private static func redactedEvent(_ event: DiagnosticEvent) -> DiagnosticEvent {
+            var scrubbedFields: [String: String] = [:]
+            scrubbedFields.reserveCapacity(event.fields.count)
+            for (key, value) in event.fields {
+                let loweredKey = key.lowercased()
+                if sensitiveCredentialKeys.contains(where: { loweredKey.contains($0) }) {
+                    scrubbedFields[key] = "<redacted>"
+                } else if sensitiveUserKeys.contains(loweredKey) {
+                    scrubbedFields[key] = "<redacted-user>"
+                } else if sensitiveHostKeys.contains(loweredKey) {
+                    scrubbedFields[key] = "<host>"
+                } else {
+                    scrubbedFields[key] = redacted(value)
+                }
+            }
+            return DiagnosticEvent(
+                id: event.id,
+                timestamp: event.timestamp,
+                uptimeMs: event.uptimeMs,
+                category: event.category,
+                event: redacted(event.event),
+                fields: scrubbedFields
+            )
+        }
+
+        private static func redactedLog(_ log: DiagnosticLogEntry) -> DiagnosticLogEntry {
+            DiagnosticLogEntry(
+                id: log.id,
+                timestamp: log.timestamp,
+                level: log.level,
+                message: redacted(log.message)
+            )
+        }
+
+        private static func redactedSnapshot(_ snapshot: DiagnosticSnapshot) -> DiagnosticSnapshot {
+            let scrubbedSessions = snapshot.sessions.map { session -> DiagnosticSessionMetrics in
+                var copy = session
+                copy.sessionID = redacted(session.sessionID)
+                copy.title = redacted(session.title)
+                return copy
+            }
+            return DiagnosticSnapshot(
+                generatedAt: snapshot.generatedAt,
+                appVersion: snapshot.appVersion,
+                appBuild: snapshot.appBuild,
+                deviceModel: snapshot.deviceModel,
+                osVersion: snapshot.osVersion,
+                collectEnabled: snapshot.collectEnabled,
+                liveServerRunning: snapshot.liveServerRunning,
+                sessions: scrubbedSessions,
+                events: snapshot.events.map(redactedEvent),
+                logs: snapshot.logs.map(redactedLog)
+            )
         }
 
         private static func encodeNDJSON<T: Encodable>(_ items: [T]) -> Data {

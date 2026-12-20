@@ -8,7 +8,7 @@ import AppKit
 #endif
 
 struct SettingsView: View {
-    private static let sourceCode = URL(string: "https://github.com/nekohasekai/open-screen-sharing")!
+    private static let sourceCode = URL(string: "https://github.com/zlsds/open-screen-sharing")!
 
     private let settings = AppSettings.shared
     private let themes = CursorThemeStore.shared

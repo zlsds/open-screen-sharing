@@ -110,7 +110,8 @@ func (c *Client) SendKeyCode(keyCode uint16, keyboardType KeyboardType, keysym u
 		return E.New("rfb: key events are not sent while observing")
 	}
 	c.trackKey(keysym, down)
-	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
+	wrapBlock, wrapKey := c.wrapCipher()
+	message, err := encryptedKeyMessageWithBlock(wrapBlock, wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
 	if err != nil {
 		return err
 	}

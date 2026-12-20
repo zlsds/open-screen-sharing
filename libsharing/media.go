@@ -346,6 +346,33 @@ func (s *Session) RestartHighPerformance(options *HighPerformanceOptions) error 
 	return s.restartHighPerformance(options)
 }
 
+func (s *Session) StopHighPerformance() {
+	if s.options.Protocol != ProtocolRFB {
+		return
+	}
+	s.access.Lock()
+	s.mediaGeneration++
+	s.plannedMediaStop = false
+	s.setup.highPerformance = nil
+	s.pendingMediaRestart = nil
+	if s.highPerformance != nil {
+		s.highPerformance.active.Store(false)
+		s.highPerformance = nil
+	}
+	remote := s.remote
+	s.access.Unlock()
+	if remote == nil {
+		return
+	}
+	client, err := rfbClient(remote)
+	if err != nil {
+		return
+	}
+	if err := client.StopMediaStream(); err != nil {
+		client.Logger().Debug("stop High Performance", "error", err)
+	}
+}
+
 func (s *Session) SetHDR(enabled bool) error {
 	if s.options.Protocol != ProtocolRFB {
 		return E.New("HDR is not supported over RDP")

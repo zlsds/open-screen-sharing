@@ -122,7 +122,7 @@ struct ComputerEditor: View {
         if endpoints.count == 1 {
             return first.address.description(defaultPort: choice.remoteProtocol.defaultPort)
         }
-        return String(endpoints.count)
+        return String(localized: "\(endpoints.count) addresses")
     }
 
     private var resolvedComputerName: String {

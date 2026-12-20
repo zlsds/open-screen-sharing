@@ -20,6 +20,9 @@ func newStream(conn net.Conn) *stream {
 }
 
 func (s *stream) startRecords(keys recordKeys) error {
+	if r, ok := s.source.(*recordReader); ok {
+		return r.decoder.rekey(keys)
+	}
 	records := &recordReader{source: s.raw}
 	err := records.decoder.rekey(keys)
 	if err != nil {

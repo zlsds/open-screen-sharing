@@ -16,8 +16,10 @@ const (
 	senderClockWindow       = 30 * time.Second
 	maxRateLossGaps         = 64
 	maxRateLossExtraGaps    = 512
-	rateLossReorderGrace    = 35 * time.Millisecond
-	maxRateLossReorderGrace = 95 * time.Millisecond
+	rateLossReorderGrace       = 35 * time.Millisecond
+	maxRateLossReorderGrace    = 95 * time.Millisecond
+	rateFeedbackStaleWindow    = 250 * time.Millisecond
+	singleIntervalBurstLossCap = 3
 )
 
 type receptionStats struct {
@@ -209,6 +211,7 @@ type rateFeedback struct {
 	sequences       map[uint32]*rateLossWindow
 	seqCache        [4]rateWindowSlot
 	videoArrived    bool
+	lossStreak      int
 }
 
 type rateLossGap struct {
@@ -375,6 +378,14 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	if !f.haveSample || !f.videoArrived {
 		return out, false
 	}
+	if now.Sub(f.sampleArrival) > rateFeedbackStaleWindow {
+		f.lossStreak = 0
+		for _, window := range f.sequences {
+			window.gapLen = 0
+			window.extra = nil
+		}
+		return out, false
+	}
 	// AVConference sendRateControlFeedback passes serializer configuration bytes
 	// {2,1,1,1,0,0}, shifts the echo timestamp right by 8 when
 	// _useLowPrecisionEchoTimeStamp is set, and counts the clock in 1024 ticks
@@ -410,6 +421,14 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	var burstLoss uint32
 	for _, window := range f.sequences {
 		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch), grace))
+	}
+	if burstLoss > 0 {
+		f.lossStreak++
+		if f.lossStreak == 1 && burstLoss > singleIntervalBurstLossCap {
+			burstLoss = singleIntervalBurstLossCap
+		}
+	} else {
+		f.lossStreak = 0
 	}
 	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))
 	return out, true

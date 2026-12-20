@@ -106,6 +106,8 @@ nonisolated final class DemoRemoteSession: RemoteSession, @unchecked Sendable {
         }
     }
 
+    func stopHighPerformance() {}
+
     private func show(_ image: CGImage, at mode: VirtualDisplayMode) {
         guard mode == requested else { return }
         let framebuffer: Framebuffer

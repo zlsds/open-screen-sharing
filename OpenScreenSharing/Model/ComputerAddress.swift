@@ -226,6 +226,13 @@ nonisolated struct RemoteLink: Hashable, Sendable {
     var username: String?
     var password: String?
 
+    init(address: ComputerAddress, remoteProtocol: RemoteProtocol, username: String? = nil, password: String? = nil) {
+        self.address = address
+        self.remoteProtocol = remoteProtocol
+        self.username = username
+        self.password = password
+    }
+
     init?(string: String) {
         guard let separator = string.range(of: "://"),
             let remoteProtocol = RemoteProtocol(rawValue: string[..<separator.lowerBound].lowercased())

@@ -26,8 +26,9 @@ const (
 	// AVConference 2260.14.1, macOS 27.2 26B5101f, UUID
 	// EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
 	// -[VCVideoStreamRateAdaptationFeedbackOnly startFeedbackSource] 0x1c0806298..0x1c08062a8).
-	rateFeedbackInterval = 50 * time.Millisecond
-	reportInterval       = time.Second
+	rateFeedbackInterval  = 50 * time.Millisecond
+	wifiKeepaliveInterval = 150 * time.Millisecond
+	reportInterval        = time.Second
 	// AVConference GetNextFrame repeats packet-loss refresh requests after
 	// 0.25 s; DecoderRequestKeyFrame independently handles decoder failures
 	// (26A434 AVConference, _VideoPacketBuffer_GetNextFrame
@@ -1343,6 +1344,7 @@ func (s *Stream) feedback() {
 	defer rateTicker.Stop()
 	s.sendReports()
 	now := time.Now()
+	lastKeepalive := now
 	schedule := newIdleReportSchedule(now)
 	if s.reportReset.Swap(false) {
 		schedule = newReportSchedule(now)
@@ -1361,7 +1363,9 @@ func (s *Stream) feedback() {
 			}
 			if s.reportReset.Swap(false) {
 				s.sendReports()
-				schedule = newReportSchedule(time.Now())
+				now = time.Now()
+				lastKeepalive = now
+				schedule = newReportSchedule(now)
 			}
 		case <-s.ltrCh:
 			if s.isDone() {
@@ -1375,16 +1379,25 @@ func (s *Stream) feedback() {
 			}
 		case now := <-rateTicker.C:
 			var report bool
+			var keepalive bool
 			var heard bool
 			s.access.Lock()
 			s.feedbackRTCP, report = s.rate.appendReport(s.feedbackRTCP[:0], s.video.localSSRC, now)
 			heard = s.video.heard.Load()
+			if !report && heard && !s.displaysAsleep && s.rate.haveSample && s.rate.videoArrived &&
+				now.Sub(s.rate.sampleArrival) > rateFeedbackStaleWindow &&
+				now.Sub(lastKeepalive) >= wifiKeepaliveInterval {
+				s.feedbackRTCP = appendReceiverReport(s.feedbackRTCP[:0], s.video.localSSRC, s.video.sources, now)
+				keepalive = true
+			}
 			s.access.Unlock()
-			if report {
+			if report || keepalive {
 				s.send(s.video, s.feedbackRTCP)
+				lastKeepalive = now
 			}
 			if schedule.shouldSend(now, heard) {
 				s.sendReports()
+				lastKeepalive = now
 			}
 		}
 	}

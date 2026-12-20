@@ -280,6 +280,9 @@ final class SessionController: Identifiable {
     @PerceptionIgnored var pressedKeys: [Int: MacKey] = [:]
     @PerceptionIgnored var sentModifiers: [ModifierKey: MacKey] = [:]
     @PerceptionIgnored var commandTapPending = false
+    #if os(iOS)
+    @PerceptionIgnored private var appSwitcherChord = AppSwitcherChord()
+    #endif
     @PerceptionIgnored private var repeatTask: Task<Void, Never>?
     @PerceptionIgnored private var capsLockEngaged = false
     @PerceptionIgnored private var capsLockPressedAt: TimeInterval?
@@ -1062,14 +1065,23 @@ final class SessionController: Identifiable {
         let reconnecting = inReconnectingPhase || local.isRecoveringReconnect
         if inReconnectingPhase, newPhase == .connecting || newPhase == .authenticating { return }
         if case .failed(let failure) = newPhase {
-            let unreachable = failure.kind == .unreachable || failure.kind == .hostNotFound
-            let retryable = failure.kind == .connectionLost || (reconnecting && unreachable)
-            if retryable, hasConnected, reconnectAttempts < Self.reconnectLimit, let credentials {
-                scheduleReconnect(with: credentials)
-                return
-            }
-            if reconnecting, unreachable {
-                newPhase = .failed(SessionFailure(.connectionLost, message: failure.message))
+            if !Self.shouldReconnect(for: failure.kind) {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                local.reconnectBackoffActive = false
+                local.waitingForNetworkPath = false
+                reconnectsOnReturn = false
+                reconnectAttempts = 0
+            } else {
+                let unreachable = failure.kind == .unreachable || failure.kind == .hostNotFound
+                let retryable = failure.kind == .connectionLost || (reconnecting && unreachable)
+                if retryable, hasConnected, reconnectAttempts < Self.reconnectLimit, let credentials {
+                    scheduleReconnect(with: credentials)
+                    return
+                }
+                if reconnecting, unreachable {
+                    newPhase = .failed(SessionFailure(.connectionLost, message: failure.message))
+                }
             }
         }
         if newPhase == .connected, prepareCursorAssets() { return }
@@ -1254,6 +1266,29 @@ final class SessionController: Identifiable {
         if gained.contains(.virtualDisplay), phase == .connected {
             requestVirtualDisplay()
         }
+    }
+
+    func fallbackToStandardMode(reason failure: MediaFailure) {
+        local.videoStabilityTask?.cancel()
+        local.videoStabilityTask = nil
+        local.activeVideoBands = nil
+        highPerformanceStartPending = false
+        restartsHighPerformanceOnReturn = false
+        usesHighPerformance = false
+        isVideo = false
+        hdrEnabled = false
+        pipeline.setExpectsVideo(false)
+        reconnectAttempts = 0
+        Diagnostics.record(
+            category: "session",
+            event: "hp_fallback_to_standard",
+            fields: [
+                "failureKind": "\(failure.kind)",
+                "message": failure.message,
+            ]
+        )
+        session?.stopHighPerformance()
+        session?.requestRefresh()
     }
 
     func failHighPerformance(_ failure: MediaFailure) {
@@ -2430,6 +2465,46 @@ final class SessionController: Identifiable {
 
 
     #if os(iOS)
+    private struct AppSwitcherChord {
+        private(set) var isActive = false
+
+        static func isOption(_ usage: UIKeyboardHIDUsage) -> Bool {
+            usage == .keyboardLeftAlt || usage == .keyboardRightAlt
+        }
+
+        static func isSwitcherKey(_ usage: UIKeyboardHIDUsage) -> Bool {
+            switch usage {
+            case .keyboardTab, .keyboardQ, .keyboardH, .keyboardGraveAccentAndTilde,
+                 .keyboardLeftArrow, .keyboardRightArrow, .keyboardUpArrow, .keyboardDownArrow, .keyboardEscape:
+                return true
+            default:
+                return false
+            }
+        }
+
+        mutating func begin() {
+            isActive = true
+        }
+
+        mutating func reset() -> Bool {
+            let wasActive = isActive
+            isActive = false
+            return wasActive
+        }
+    }
+
+    private func appSwitcherMacKey(for key: UIKey) -> MacKey? {
+        if let special = Keysym.special(for: key.keyCode) {
+            return MacKey(keyCode: MacKey.keyCode(for: key.keyCode, type: keyboardType), keysym: special)
+        }
+        let base = key.charactersIgnoringModifiers.lowercased()
+        let sym = base.unicodeScalars.first.map(Keysym.character) ?? 0
+        guard let keyCode = MacKey.keyCode(for: key.keyCode, type: keyboardType) else {
+            return sym > 0 ? MacKey(keyCode: nil, keysym: sym) : nil
+        }
+        return MacKey(keyCode: keyCode, keysym: sym)
+    }
+
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
         if down {
             cancelAutoKeyboardPending()
@@ -2442,6 +2517,32 @@ final class SessionController: Identifiable {
             if down { capsLockPressed() } else { capsLockReleased() }
             return true
         }
+        let held = heldModifiers(from: key.modifierFlags)
+        if appSwitcherChord.isActive {
+            if AppSwitcherChord.isOption(usage) {
+                if !down, appSwitcherChord.reset() {
+                    stopRepeat()
+                    if !lockedModifiers.contains(.command), !pressedModifiers.contains(.command) {
+                        send(.command, down: false)
+                    }
+                }
+                return true
+            }
+            if AppSwitcherChord.isSwitcherKey(usage) {
+                let effectiveHeld = held.subtracting([.option]).union([.command])
+                return handleKey(id: usage.rawValue, down: down, held: effectiveHeld, shortcut: nil, repeats: true) {
+                    appSwitcherMacKey(for: key)
+                }
+            }
+            if down, usage != .keyboardLeftShift, usage != .keyboardRightShift {
+                if appSwitcherChord.reset() {
+                    stopRepeat()
+                    if !lockedModifiers.contains(.command), !pressedModifiers.contains(.command) {
+                        send(.command, down: false)
+                    }
+                }
+            }
+        }
         var shortcut: KeyShortcut?
         if down, isControlling {
             shortcut = KeyShortcut(key: key)
@@ -2451,11 +2552,28 @@ final class SessionController: Identifiable {
             }
             keyboardType = keyboardType.learning(from: usage)
             if let shortcut, let mapping = KeyShortcuts.shared.mapping(triggeredBy: shortcut, for: mappingTarget) {
-                performMapping(mapping.steps, held: heldModifiers(from: key.modifierFlags))
+                performMapping(mapping.steps, held: held)
                 return true
             }
+            if info.platform != .pc,
+                usage == .keyboardTab,
+                held.contains(.option),
+                !held.contains(.command),
+                !held.contains(.control)
+            {
+                for (id, pressed) in pressedKeys where ModifierKey(keysym: pressed.keysym) == .option {
+                    pressedKeys.removeValue(forKey: id)
+                    release(pressed)
+                }
+                appSwitcherChord.begin()
+                send(.command, down: true)
+                let effectiveHeld = held.subtracting([.option]).union([.command])
+                return handleKey(id: usage.rawValue, down: true, held: effectiveHeld, shortcut: nil, repeats: true) {
+                    appSwitcherMacKey(for: key)
+                }
+            }
         }
-        return handleKey(id: usage.rawValue, down: down, held: heldModifiers(from: key.modifierFlags), shortcut: shortcut, repeats: true) {
+        return handleKey(id: usage.rawValue, down: down, held: held, shortcut: shortcut, repeats: true) {
             macKey(for: key)
         }
     }
@@ -3062,6 +3180,11 @@ final class SessionController: Identifiable {
         }
         sentModifiers.removeAll()
         commandTapPending = false
+        #if os(iOS)
+        if appSwitcherChord.reset() {
+            send(.command, down: false)
+        }
+        #endif
         if capsLockEngaged {
             capsLockEngaged = false
             send(.capsLock, down: false)

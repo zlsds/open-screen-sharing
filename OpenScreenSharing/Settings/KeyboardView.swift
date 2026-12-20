@@ -18,21 +18,7 @@ struct KeyboardView: View {
 
     var body: some View {
         WithPerceptionTracking {
-            Group {
-                #if os(iOS)
-                if keyboard.isConnected {
-                    form
-                } else {
-                    ContentUnavailableViewCompat {
-                        Label("No Keyboard", systemImage: "keyboard")
-                    } description: {
-                        Text("Connect a keyboard to set up shortcuts.")
-                    }
-                }
-                #else
-                form
-                #endif
-            }
+            form
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -45,6 +31,15 @@ struct KeyboardView: View {
 
     private var form: some View {
         Form {
+            #if os(iOS)
+            if !keyboard.isConnected {
+                Section {
+                    Label("No hardware keyboard connected. You can still configure shortcuts in advance.", systemImage: "keyboard")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            #endif
             ForEach(MappingTarget.allCases) { target in
                 WithPerceptionTracking {
                     Section(target.title) {

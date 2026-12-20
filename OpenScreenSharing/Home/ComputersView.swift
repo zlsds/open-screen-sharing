@@ -6,14 +6,17 @@ struct ComputersView: View {
     let openInNewWindow: ((SessionRoute) -> Void)?
     let edit: (Computer) -> Void
     let newConnection: () -> Void
+    var connectNearby: ((NearbyComputer) -> Void)? = nil
 
     @Environment(AvailabilityMonitor.self) private var availabilityMonitor
+    @Environment(NearbyBrowser.self) private var nearby
     private let store = ComputerStore.shared
     private let settings = AppSettings.shared
     @State private var computerToDelete: Computer?
     @State private var alert: AlertState?
     @State private var visibleSize: CGSize = .zero
-    @State private var cardLabelHeight: CGFloat = 0
+    @State private var searchText = ""
+    @State private var cardLabelHeights: [Computer.ID: CGFloat] = [:]
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.locale) private var locale
@@ -37,6 +40,7 @@ struct ComputersView: View {
                 #endif
                 .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { visibleSize = $0 }
                 .navigationTitle("Connections")
+                .searchable(text: $searchText, prompt: Text("Search Connections"))
                 .primaryActionsCompat {
                     Button(action: newConnection) { Label("New Connection", systemImage: "plus") }
                 } trailing: {
@@ -75,30 +79,96 @@ struct ComputersView: View {
         }
     }
 
+    private var trimmedSearch: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredComputers: [Computer] {
+        let query = trimmedSearch
+        guard !query.isEmpty else { return store.orderedComputers }
+        return store.orderedComputers.filter { computer in
+            computer.displayName.localizedCaseInsensitiveContains(query)
+                || computer.name.localizedCaseInsensitiveContains(query)
+                || computer.endpoints.contains {
+                    $0.address.description(defaultPort: computer.remoteProtocol.defaultPort).localizedCaseInsensitiveContains(query)
+                }
+        }
+    }
+
+    private var nearbyUnadded: [NearbyComputer] {
+        let query = trimmedSearch
+        return nearby.computers.filter { found in
+            let isSaved = store.computers.contains { saved in
+                saved.remoteProtocol == found.remoteProtocol
+                    && saved.endpoints.contains { endpoint in
+                        found.address.map(endpoint.address.matches) == true
+                            || nearby.computer(matching: endpoint.address, remoteProtocol: saved.remoteProtocol)?.id == found.id
+                    }
+            }
+            guard !isSaved else { return false }
+            guard !query.isEmpty else { return true }
+            let addressText = found.address?.description(defaultPort: found.remoteProtocol.defaultPort) ?? ""
+            return found.name.localizedCaseInsensitiveContains(query)
+                || addressText.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var cardLabelHeight: CGFloat {
+        cardLabelHeights.values.max() ?? 44
+    }
+
+    private func recordCardLabelHeight(_ height: CGFloat, for id: Computer.ID) {
+        guard height > 0, abs((cardLabelHeights[id] ?? 0) - height) > 1 else { return }
+        cardLabelHeights[id] = height
+    }
+
     @ViewBuilder
     private var content: some View {
-        let shown = store.orderedComputers
-        if shown.isEmpty {
+        let shown = filteredComputers
+        let discovered = nearbyUnadded
+        if store.orderedComputers.isEmpty, discovered.isEmpty {
+            VStack(spacing: 16) {
+                ContentUnavailableViewCompat {
+                    Label("No Connections", systemImage: "desktopcomputer")
+                } description: {
+                    #if os(iOS)
+                    Text("Tap \(Image(systemName: "plus")) to add a connection.")
+                    #else
+                    Text("Click \(Image(systemName: "plus")) to add a connection.")
+                    #endif
+                }
+                Button(action: newConnection) {
+                    Label("Add Computer", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if shown.isEmpty, discovered.isEmpty {
             ContentUnavailableViewCompat {
-                Label("No Connections", systemImage: "desktopcomputer")
+                Label("No Results", systemImage: "magnifyingglass")
             } description: {
-                #if os(iOS)
-                Text("Tap \(Image(systemName: "plus")) to add a connection.")
-                #else
-                Text("Click \(Image(systemName: "plus")) to add a connection.")
-                #endif
+                Text("No connections match “\(trimmedSearch)”.")
             }
         } else if settings.computerLayout == .list {
             #if os(iOS)
             List {
-                ForEach(shown) { computer in WithPerceptionTracking { row(computer) } }
-                    .onMove { move(from: $0, to: $1) }
+                if !shown.isEmpty {
+                    Section {
+                        ForEach(shown) { computer in WithPerceptionTracking { row(computer) } }
+                            .onMove(perform: trimmedSearch.isEmpty ? { move(from: $0, to: $1) } : nil)
+                    }
+                }
+                nearbyListSection(discovered)
             }
             .listStyle(.insetGrouped)
             #else
             List(selection: $selection) {
-                ForEach(shown) { row($0) }
-                    .onMove { move(from: $0, to: $1) }
+                if !shown.isEmpty {
+                    Section {
+                        ForEach(shown) { row($0) }
+                            .onMove(perform: trimmedSearch.isEmpty ? { move(from: $0, to: $1) } : nil)
+                    }
+                }
+                nearbyListSection(discovered)
             }
             .listStyle(.inset)
             .focused($focusedLayout, equals: .list)
@@ -112,23 +182,83 @@ struct ComputersView: View {
             }
             .onDeleteCommand(perform: deleteSelection)
             #endif
-        } else if #available(iOS 27, macOS 27, *) {
-            cardGrid {
+        } else if #available(iOS 27, macOS 27, *), trimmedSearch.isEmpty {
+            cardGrid(showsComputers: !shown.isEmpty, nearby: discovered) {
                 ForEach(shown) { computer in WithPerceptionTracking { card(computer) } }
                     .reorderable()
             }
             .reorderContainer(for: Computer.self) { move($0) }
         } else {
-            cardGrid {
+            cardGrid(showsComputers: !shown.isEmpty, nearby: discovered) {
                 ForEach(shown) { computer in WithPerceptionTracking { card(computer) } }
             }
         }
     }
 
-    private func cardGrid(@ViewBuilder cards: () -> some View) -> some View {
+    @ViewBuilder
+    private func nearbyListSection(_ discovered: [NearbyComputer]) -> some View {
+        if !discovered.isEmpty {
+            Section("Nearby") {
+                ForEach(discovered) { computer in
+                    Button {
+                        if let connectNearby { connectNearby(computer) } else { newConnection() }
+                    } label: {
+                        ComputerRow(
+                            name: computer.name,
+                            detail: computer.address?.description(defaultPort: computer.remoteProtocol.defaultPort),
+                            device: DeviceAppearance(model: computer.model ?? ""),
+                            availability: .available,
+                            protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC"
+                        )
+                    }
+                    #if os(macOS)
+                    .buttonStyle(.plain)
+                    #endif
+                    .foregroundStyle(.primary)
+                    .disabled(computer.address == nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func nearbyGridSection(_ discovered: [NearbyComputer]) -> some View {
+        if !discovered.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Nearby")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
+                    ForEach(discovered) { computer in
+                        Button {
+                            if let connectNearby { connectNearby(computer) } else { newConnection() }
+                        } label: {
+                            ComputerCard(
+                                name: computer.name,
+                                detail: computer.address?.description(defaultPort: computer.remoteProtocol.defaultPort),
+                                device: DeviceAppearance(model: computer.model ?? ""),
+                                availability: .available,
+                                protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .hoverEffectDisabledCompat()
+                        .disabled(computer.address == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func cardGrid(showsComputers: Bool, nearby discovered: [NearbyComputer], @ViewBuilder cards: () -> some View) -> some View {
         #if os(iOS)
         ScrollView {
-            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing, content: cards)
+            VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                if showsComputers {
+                    LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing, content: cards)
+                }
+                nearbyGridSection(discovered)
+            }
                 .padding(.horizontal, margin)
                 .padding(.vertical, Self.gridPadding)
         }
@@ -136,7 +266,12 @@ struct ComputersView: View {
         let cards = cards()
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) { cards }
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    if showsComputers {
+                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) { cards }
+                    }
+                    nearbyGridSection(discovered)
+                }
                     .padding(.horizontal, margin)
                     .padding(.vertical, Self.gridPadding)
                     .frame(maxWidth: .infinity, minHeight: max(0, visibleSize.height), alignment: .topLeading)
@@ -201,7 +336,7 @@ struct ComputersView: View {
     }
 
     private var gridLayout: (columns: Int, cardWidth: CGFloat?) {
-        let count = store.computers.count
+        let count = max(1, max(filteredComputers.count, nearbyUnadded.count))
         let width = visibleSize.width - margin * 2
         let height = visibleSize.height - Self.gridPadding * 2
         let maxColumns = max(1, Int((width + Self.cardSpacing) / (Self.cardWidth + Self.cardSpacing)))
@@ -210,14 +345,14 @@ struct ComputersView: View {
             let cardWidth = (width - Self.cardSpacing * CGFloat(columns - 1)) / CGFloat(columns)
             let cardHeight = cardWidth / ComputerCard.aspectRatio + cardLabelHeight
             if CGFloat(rows) * cardHeight + Self.rowSpacing * CGFloat(rows - 1) <= height {
-                return (columns, nil)
+                return (max(1, columns), nil)
             }
         }
         let cardWidth = ((height - cardLabelHeight) * ComputerCard.aspectRatio).rounded(.down)
         if count <= maxColumns, cardWidth >= Self.cardWidth {
-            return (count, cardWidth)
+            return (max(1, count), cardWidth)
         }
-        return (maxColumns, nil)
+        return (max(1, maxColumns), nil)
     }
 
     #if os(iOS)
@@ -227,11 +362,14 @@ struct ComputersView: View {
         } label: {
             ComputerCard(
                 name: computer.displayName, detail: computer.detailText(in: locale), device: computer.device,
-                thumbnail: computer.thumbnail, availability: availabilityMonitor.availability(of: computer))
+                thumbnail: computer.thumbnail, availability: availabilityMonitor.availability(of: computer),
+                protocolBadge: computer.protocolBadge)
         }
         .buttonStyle(.plain)
         .hoverEffectDisabledCompat()
-        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) { cardLabelHeight = $0 }
+        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) {
+            recordCardLabelHeight($0, for: computer.id)
+        }
         .contextMenu { menu(computer) }
     }
 
@@ -241,7 +379,8 @@ struct ComputersView: View {
         } label: {
             ComputerRow(
                 name: computer.displayName, detail: computer.detailText(in: locale), device: computer.device,
-                availability: availabilityMonitor.availability(of: computer))
+                thumbnail: computer.thumbnail, availability: availabilityMonitor.availability(of: computer),
+                protocolBadge: computer.protocolBadge)
         }
         .foregroundStyle(.primary)
         .contextMenu { menu(computer) }
@@ -256,8 +395,11 @@ struct ComputersView: View {
         ComputerCard(
             name: computer.displayName, detail: computer.detailText, device: computer.device,
             thumbnail: computer.thumbnail, availability: availabilityMonitor.availability(of: computer),
+            protocolBadge: computer.protocolBadge,
             isSelected: selection.contains(computer.id))
-        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) { cardLabelHeight = $0 }
+        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) {
+            recordCardLabelHeight($0, for: computer.id)
+        }
         .onTapGesture(count: 2) { connect(SessionRoute(computer: computer)) }
         .simultaneousGesture(
             TapGesture().onEnded {
@@ -271,7 +413,8 @@ struct ComputersView: View {
     private func row(_ computer: Computer) -> some View {
         ComputerRow(
             name: computer.displayName, detail: computer.detailText, device: computer.device,
-            availability: availabilityMonitor.availability(of: computer))
+            thumbnail: computer.thumbnail, availability: availabilityMonitor.availability(of: computer),
+            protocolBadge: computer.protocolBadge)
     }
 
     private func selectedComputer(in ids: Set<Computer.ID>) -> Computer? {
@@ -284,7 +427,7 @@ struct ComputersView: View {
     }
 
     private func moveSelection(_ direction: MoveCommandDirection) {
-        let shown = store.orderedComputers
+        let shown = filteredComputers
         guard let first = shown.first else { return }
         guard let current = shown.firstIndex(where: { selection.contains($0.id) }) else {
             selection = [first.id]
@@ -373,9 +516,9 @@ struct ComputersView: View {
     }
 
     private func delete(_ computer: Computer) {
-        let name = computer.displayName
         do {
             try ComputerStore.shared.delete(computer.id)
+            cardLabelHeights.removeValue(forKey: computer.id)
         } catch {
             alert = AlertState(String(localized: "Delete Failed"), error: error)
         }

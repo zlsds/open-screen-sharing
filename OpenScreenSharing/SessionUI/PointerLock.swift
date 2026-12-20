@@ -7,6 +7,12 @@ import SwiftUI
 import UIKit
 
 enum PointerLock {
+    private struct RequestEntry {
+        weak var scene: UIWindowScene?
+        weak var controller: UIViewController?
+        let isScopedToController: Bool
+    }
+
     private struct WeakScene {
         weak var value: UIWindowScene?
     }
@@ -19,20 +25,23 @@ enum PointerLock {
         weak var value: GCMouse?
     }
 
-    private static var requests: [WeakScene] = []
+    private static var requests: [RequestEntry] = []
     private static var receivers: [WeakReceiver] = []
     private static var attachedMice: [WeakMouse] = []
     private static var lockedScenes: [WeakScene] = []
     private static var isInstalled = false
     nonisolated private static let hasMoveListener = ManagedAtomic<Bool>(false)
 
-    static func request(_ locked: Bool, in scene: UIWindowScene) {
+    static func request(_ locked: Bool, in scene: UIWindowScene, for controller: UIViewController? = nil) {
         install()
         pruneRequests()
-        let existingIndex = requests.firstIndex { $0.value === scene }
+        let scoped = controller != nil
+        let existingIndex = requests.firstIndex {
+            $0.scene === scene && $0.isScopedToController == scoped && $0.controller === controller
+        }
         guard locked != (existingIndex != nil) else { return }
         if locked {
-            requests.append(WeakScene(value: scene))
+            requests.append(RequestEntry(scene: scene, controller: controller, isScopedToController: scoped))
         } else if let existingIndex {
             requests.remove(at: existingIndex)
         }
@@ -63,17 +72,47 @@ enum PointerLock {
 
     private static let mice = ConnectedMice()
 
-    private static func prefersLock(_ scene: UIWindowScene) -> Bool {
-        mice.isConnected && requests.contains { $0.value === scene }
+    private static func isAncestor(_ ancestor: UIViewController, of descendant: UIViewController) -> Bool {
+        var current: UIViewController? = descendant
+        while let candidate = current {
+            if candidate === ancestor { return true }
+            current = candidate.parent
+        }
+        return false
+    }
+
+    private static func hasPresentedModal(for controller: UIViewController) -> Bool {
+        var current: UIViewController? = controller
+        while let candidate = current {
+            if candidate.presentedViewController != nil { return true }
+            current = candidate.parent
+        }
+        return false
+    }
+
+    private static func prefersLock(for controller: UIViewController) -> Bool {
+        pruneRequests()
+        guard mice.isConnected,
+            let scene = controller.viewIfLoaded?.window?.windowScene,
+            !hasPresentedModal(for: controller)
+        else { return false }
+        return requests.contains { entry in
+            guard entry.scene === scene else { return false }
+            if entry.isScopedToController {
+                guard let owner = entry.controller else { return false }
+                return owner === controller || isAncestor(controller, of: owner)
+            }
+            return controller.viewIfLoaded?.window?.rootViewController === controller
+        }
     }
 
     private static func pruneRequests() {
-        requests.removeAll { $0.value == nil }
+        requests.removeAll { $0.scene == nil || ($0.isScopedToController && $0.controller == nil) }
     }
 
     private static func updateMoveListenerFlag() {
         let active = receivers.contains { $0.value != nil }
-            && (requests.contains { $0.value != nil } || lockedScenes.contains { $0.value != nil })
+            && (requests.contains { $0.scene != nil } || lockedScenes.contains { $0.value != nil })
         hasMoveListener.store(active, ordering: .relaxed)
     }
 
@@ -85,12 +124,19 @@ enum PointerLock {
                 controller = current.presentedViewController
             }
         }
+        for entry in requests where entry.scene === scene {
+            var current = entry.controller
+            while let controller = current {
+                controller.setNeedsUpdateOfPrefersPointerLocked()
+                current = controller.parent
+            }
+        }
     }
 
     private static func updateRequestedScenes() {
         pruneRequests()
         for entry in requests {
-            if let scene = entry.value {
+            if let scene = entry.scene {
                 update(scene)
             }
         }
@@ -104,7 +150,7 @@ enum PointerLock {
             typealias Getter = @convention(c) (UIViewController, Selector) -> Bool
             let original = unsafeBitCast(method_getImplementation(method), to: Getter.self)
             let getter: @convention(block) (UIViewController) -> Bool = { controller in
-                if let scene = controller.viewIfLoaded?.window?.windowScene, prefersLock(scene) { return true }
+                if prefersLock(for: controller) { return true }
                 return original(controller, selector)
             }
             method_setImplementation(method, imp_implementationWithBlock(getter))
@@ -238,6 +284,7 @@ struct PointerLockRequest: UIViewRepresentable {
 
     final class RequestView: UIView {
         private weak var scene: UIWindowScene?
+        private weak var owningController: UIViewController?
 
         var locked = false {
             didSet {
@@ -259,14 +306,25 @@ struct PointerLockRequest: UIViewRepresentable {
             report()
         }
 
+        private func findOwningViewController() -> UIViewController? {
+            var responder: UIResponder? = next
+            while let current = responder {
+                if let controller = current as? UIViewController { return controller }
+                responder = current.next
+            }
+            return nil
+        }
+
         private func report() {
             let current = window?.windowScene
-            if let scene, scene !== current {
-                PointerLock.request(false, in: scene)
+            let controller = current != nil ? findOwningViewController() : nil
+            if let scene, scene !== current || owningController !== controller {
+                PointerLock.request(false, in: scene, for: owningController)
             }
             scene = current
+            owningController = controller
             if let current {
-                PointerLock.request(locked, in: current)
+                PointerLock.request(locked, in: current, for: controller)
             }
         }
     }

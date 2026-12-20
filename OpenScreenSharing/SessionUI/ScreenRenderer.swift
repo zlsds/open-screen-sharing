@@ -3,6 +3,9 @@ import CoreGraphics
 import CoreVideo
 import Metal
 import QuartzCore
+#if os(iOS)
+import UIKit
+#endif
 
 final class ScreenRenderer {
     private static let commonShaderSource = """
@@ -664,6 +667,7 @@ final class ScreenRenderer {
                 entry.texture, inversion, cursorRect, mipmapped ? mipmappedSampler : sampler(pixelsPerTexel: frame.pixelsPerCursorPixel), cursor.material
             )
         }
+        guard !Self.isPresentationProhibited(for: layer) else { return false }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         let drawableStart = CACurrentMediaTime()
         let drawable = layer.nextDrawable()
@@ -923,6 +927,23 @@ final class ScreenRenderer {
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return true
+    }
+
+    fileprivate static func isPresentationProhibited(for layer: CAMetalLayer) -> Bool {
+        #if os(iOS)
+        let app = UIApplication.shared
+        if !app.isProtectedDataAvailable || app.applicationState == .background {
+            return true
+        }
+        if let scene = (layer.delegate as? UIView)?.window?.windowScene,
+            scene.activationState == .background
+        {
+            return true
+        }
+        return false
+        #else
+        return false
+        #endif
     }
 
     private static func copyAttachmentString(_ pixelBuffer: CVPixelBuffer, key: CFString) -> CFString? {
@@ -1763,6 +1784,9 @@ final class ScreenPresenter {
             return .retry
         }
         #endif
+        guard !ScreenRenderer.isPresentationProhibited(for: layer) else {
+            return .deferUntilChanged
+        }
         let viewSize = screen.bounds.size
         guard let renderer, viewSize.width > 0, viewSize.height > 0 else { return .deferUntilChanged }
         let snapshot: DisplayPipeline.Snapshot

@@ -27,7 +27,7 @@ enum SessionTutorial: String, CaseIterable, Codable, Identifiable {
 
 #if os(iOS)
 struct SessionTutorialView: View {
-    private static let repositoryURL = URL(string: "https://github.com/nekohasekai/open-screen-sharing")!
+    private static let repositoryURL = URL(string: "https://github.com/zlsds/open-screen-sharing")!
 
     let pages: [SessionTutorial]
     let onDone: () -> Void

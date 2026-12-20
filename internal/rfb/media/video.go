@@ -32,7 +32,7 @@ const (
 	// tail-loss recovery to 220ms and keeping the RTP clock reset threshold at 500ms.
 	// On single-band internet/Tailscale streams, once a strictly newer frame timestamp
 	// arrives while an older packet is still missing, the link is actively delivering
-	// packets rather than stalled, so recover faster (55ms) to cut loss freezes.
+	// packets rather than stalled, so recover faster (95ms) to cut loss freezes.
 	minReorderWait                   = 110 * time.Millisecond
 	maxReorderWait                   = 220 * time.Millisecond
 	newerSingleBandReorderWait       = 95 * time.Millisecond

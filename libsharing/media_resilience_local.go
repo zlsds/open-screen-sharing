@@ -1,6 +1,7 @@
 package libsharing
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -8,6 +9,8 @@ import (
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+var errMediaStartInvalidated = errors.New("media start invalidated")
 
 type pendingHighPerformance struct {
 	offer                       media.OfferOptions
@@ -85,6 +88,10 @@ func shouldApplySetupHDR(hdr bool, resolvedOffer *media.OfferOptions) bool {
 }
 
 func (s *Session) startMediaStreamWithFallback(client *rfb.Client, offer media.OfferOptions, fallback *media.OfferOptions) error {
+	return s.startMediaStreamWithGeneration(client, offer, fallback, nil)
+}
+
+func (s *Session) startMediaStreamWithGeneration(client *rfb.Client, offer media.OfferOptions, fallback *media.OfferOptions, expectedGen *uint64) error {
 	offer.Codecs = slices.Clone(offer.Codecs)
 	events := &mediaEvents{
 		session:       s,
@@ -96,6 +103,10 @@ func (s *Session) startMediaStreamWithFallback(client *rfb.Client, offer media.O
 	}
 	events.active.Store(true)
 	s.access.Lock()
+	if expectedGen != nil && s.mediaGeneration != *expectedGen {
+		s.access.Unlock()
+		return errMediaStartInvalidated
+	}
 	if old := s.highPerformance; old != nil {
 		old.active.Store(false)
 	}
@@ -116,8 +127,25 @@ func (s *Session) startMediaStreamWithFallback(client *rfb.Client, offer media.O
 			s.highPerformance = nil
 		}
 		s.access.Unlock()
+		return err
 	}
-	return err
+	if expectedGen != nil {
+		s.access.Lock()
+		stale := s.mediaGeneration != *expectedGen
+		stillOurs := s.highPerformance == nil || s.highPerformance == events
+		if stale && s.highPerformance == events {
+			events.active.Store(false)
+			s.highPerformance = nil
+		}
+		s.access.Unlock()
+		if stale {
+			if stillOurs {
+				_ = client.StopMediaStream()
+			}
+			return errMediaStartInvalidated
+		}
+	}
+	return nil
 }
 
 func (s *Session) restartHighPerformance(options *HighPerformanceOptions) error {
@@ -141,10 +169,10 @@ func (s *Session) restartHighPerformance(options *HighPerformanceOptions) error 
 	s.pendingMediaRestart = &pending
 	if !s.restartingMedia {
 		s.restartingMedia = true
-		go s.runMediaRestarts(
+		go s.runMediaRestartsWithStart(
 			client.StopMediaStream,
-			func(offer media.OfferOptions, fallback *media.OfferOptions) error {
-				return s.startMediaStreamWithFallback(client, offer, fallback)
+			func(offer media.OfferOptions, fallback *media.OfferOptions, gen uint64) error {
+				return s.startMediaStreamWithGeneration(client, offer, fallback, &gen)
 			},
 			client.ViaProxyTunnel,
 		)
@@ -154,6 +182,12 @@ func (s *Session) restartHighPerformance(options *HighPerformanceOptions) error 
 }
 
 func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOptions, *media.OfferOptions) error, viaProxyTunnel func() bool) {
+	s.runMediaRestartsWithStart(stop, func(offer media.OfferOptions, fallback *media.OfferOptions, _ uint64) error {
+		return start(offer, fallback)
+	}, viaProxyTunnel)
+}
+
+func (s *Session) runMediaRestartsWithStart(stop func() error, start func(media.OfferOptions, *media.OfferOptions, uint64) error, viaProxyTunnel func() bool) {
 	for {
 		s.access.Lock()
 		pending := s.pendingMediaRestart
@@ -163,6 +197,7 @@ func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOpti
 			s.access.Unlock()
 			return
 		}
+		generation := s.mediaGeneration
 		s.pendingMediaRestart = nil
 		fallback := cloneOffer(s.lastRunningOffer)
 		s.plannedMediaStop = true
@@ -183,7 +218,7 @@ func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOpti
 
 		s.access.Lock()
 		s.plannedMediaStop = false
-		if s.disconnecting || s.finished {
+		if s.disconnecting || s.finished || s.mediaGeneration != generation {
 			s.pendingMediaRestart = nil
 			s.restartingMedia = false
 			s.access.Unlock()
@@ -217,12 +252,37 @@ func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOpti
 			}
 		}
 
+		s.access.Lock()
+		if s.disconnecting || s.finished || s.mediaGeneration != generation {
+			s.pendingMediaRestart = nil
+			s.restartingMedia = false
+			s.access.Unlock()
+			return
+		}
+		s.access.Unlock()
+
 		offer := resolveOfferForProxyTunnel(*pending, viaProxyTunnel())
 		var fallbackForOffer *media.OfferOptions
 		if !pending.isRollback && fallback != nil && offersDiffer(*fallback, offer) {
 			fallbackForOffer = fallback
 		}
-		err := start(offer, fallbackForOffer)
+		err := start(offer, fallbackForOffer, generation)
+
+		s.access.Lock()
+		invalidated := s.mediaGeneration != generation
+		stillNoNewOwner := s.highPerformance == nil
+		if invalidated {
+			s.pendingMediaRestart = nil
+			s.restartingMedia = false
+		}
+		s.access.Unlock()
+		if invalidated {
+			if err == nil && stillNoNewOwner {
+				_ = stop()
+			}
+			return
+		}
+
 		if err != nil {
 			select {
 			case <-s.done:
@@ -234,12 +294,33 @@ func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOpti
 			default:
 			}
 			s.access.Lock()
+			if s.mediaGeneration != generation {
+				s.pendingMediaRestart = nil
+				s.restartingMedia = false
+				s.access.Unlock()
+				return
+			}
 			alive := !s.disconnecting && !s.finished
 			hasNext := alive && s.pendingMediaRestart != nil
 			s.access.Unlock()
 			if alive && !hasNext {
 				if fallbackForOffer != nil {
-					if rbErr := start(*fallbackForOffer, nil); rbErr == nil {
+					rbErr := start(*fallbackForOffer, nil, generation)
+					s.access.Lock()
+					rbInvalidated := s.mediaGeneration != generation
+					rbNoNewOwner := s.highPerformance == nil
+					if rbInvalidated {
+						s.pendingMediaRestart = nil
+						s.restartingMedia = false
+					}
+					s.access.Unlock()
+					if rbInvalidated {
+						if rbErr == nil && rbNoNewOwner {
+							_ = stop()
+						}
+						return
+					}
+					if rbErr == nil {
 						continue
 					}
 					select {
@@ -252,12 +333,28 @@ func (s *Session) runMediaRestarts(stop func() error, start func(media.OfferOpti
 					default:
 					}
 					s.access.Lock()
+					if s.mediaGeneration != generation {
+						s.pendingMediaRestart = nil
+						s.restartingMedia = false
+						s.access.Unlock()
+						return
+					}
 					alive = !s.disconnecting && !s.finished
 					hasNext = alive && s.pendingMediaRestart != nil
 					s.access.Unlock()
 					if !alive || hasNext {
 						continue
 					}
+				}
+				s.access.Lock()
+				emit := !s.disconnecting && !s.finished && s.mediaGeneration == generation
+				if !emit {
+					s.pendingMediaRestart = nil
+					s.restartingMedia = false
+				}
+				s.access.Unlock()
+				if !emit {
+					return
 				}
 				s.handler.OnMediaStopped(classifyMediaError(err))
 			}
@@ -354,10 +451,10 @@ func (e *mediaEvents) handleStreamStopped(err error) {
 				)
 			} else {
 				client := e.client
-				go s.runMediaRestarts(
+				go s.runMediaRestartsWithStart(
 					client.StopMediaStream,
-					func(offer media.OfferOptions, fb *media.OfferOptions) error {
-						return s.startMediaStreamWithFallback(client, offer, fb)
+					func(offer media.OfferOptions, fb *media.OfferOptions, gen uint64) error {
+						return s.startMediaStreamWithGeneration(client, offer, fb, &gen)
 					},
 					client.ViaProxyTunnel,
 				)

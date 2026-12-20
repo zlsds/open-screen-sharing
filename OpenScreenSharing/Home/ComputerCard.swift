@@ -7,6 +7,7 @@ struct ComputerCard: View {
     let device: DeviceAppearance
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
+    var protocolBadge: String? = nil
     var isSelected = false
 
     static let aspectRatio: CGFloat = 16 / 10
@@ -56,6 +57,12 @@ struct ComputerCard: View {
                         }
                     }
                 }
+                .overlay(alignment: .topLeading) {
+                    if let protocolBadge {
+                        ProtocolBadge(text: protocolBadge)
+                            .padding(8)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
                 .availabilityDot(availability, size: dotSize, inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
             ComputerLabel(name: name, detail: detail)
@@ -78,17 +85,27 @@ struct ComputerRow: View {
     let name: String
     let detail: String?
     let device: DeviceAppearance
+    var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
+    var protocolBadge: String? = nil
 
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 36
     @ScaledMetric(relativeTo: .body) private var dotSize: CGFloat = 8
 
     var body: some View {
         HStack(spacing: 14) {
-            DeviceIcon(device: device, size: CGSize(width: iconSize, height: iconSize), dimmed: availability == .unavailable)
-                .availabilityDot(availability, size: dotSize, inset: dotSize / 4)
-                .frame(width: iconSize, height: iconSize)
-            ComputerLabel(name: name, detail: detail)
+            Group {
+                if let thumbnail {
+                    ComputerThumbnail(data: thumbnail, dimmed: availability == .unavailable)
+                        .frame(width: iconSize, height: iconSize * 0.75)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    DeviceIcon(device: device, size: CGSize(width: iconSize, height: iconSize), dimmed: availability == .unavailable)
+                }
+            }
+            .availabilityDot(availability, size: dotSize, inset: dotSize / 4)
+            .frame(width: iconSize, height: iconSize)
+            ComputerLabel(name: name, detail: detail, protocolBadge: protocolBadge)
                 .font(.body)
             Spacer(minLength: 0)
         }
@@ -98,14 +115,34 @@ struct ComputerRow: View {
     }
 }
 
+private struct ProtocolBadge: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.regularMaterial, in: Capsule())
+            .fixedSize()
+    }
+}
+
 private struct ComputerLabel: View {
     let name: String
     let detail: String?
+    var protocolBadge: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(name)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(name)
+                    .lineLimit(1)
+                if let protocolBadge {
+                    ProtocolBadge(text: protocolBadge)
+                }
+            }
             if let detail {
                 Text(detail)
                     .font(.subheadline)
@@ -164,34 +201,42 @@ private struct ComputerThumbnail: View {
     let data: Data
     var dimmed = false
 
-    @State private var image: CGImage?
-
-    init(data: Data, dimmed: Bool = false) {
-        self.data = data
-        self.dimmed = dimmed
-        _image = State(initialValue: Self.decode(data))
-    }
+    @State private var decodedImage: CGImage?
 
     var body: some View {
         Group {
-            if let image {
-                Image(decorative: image, scale: 1)
+            if let decodedImage {
+                Image(decorative: decodedImage, scale: 1)
                     .resizable()
-                    .aspectRatio(contentMode: image.height > image.width ? .fit : .fill)
+                    .aspectRatio(contentMode: decodedImage.height > decodedImage.width ? .fit : .fill)
                     .saturation(dimmed ? 0 : 1)
                     .opacity(dimmed ? 0.5 : 1)
             }
         }
-        .onChangeCompat(of: data) { image = Self.decode(data) }
+        .task(id: data) {
+            let imageData = data
+            let image = await Task.detached(priority: .userInitiated) {
+                Self.decode(imageData)
+            }.value
+            guard !Task.isCancelled else { return }
+            decodedImage = image
+        }
         .accessibilityHidden(true)
     }
 
-    private static func decode(_ data: Data) -> CGImage? {
+    nonisolated private static func decode(_ data: Data) -> CGImage? {
         CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
     }
 }
 
 extension Computer {
+    var protocolBadge: String {
+        switch remoteProtocol {
+        case .rdp: "RDP"
+        case .vnc: usesHighPerformance ? "Apple VNC" : "VNC"
+        }
+    }
+
     var detailText: String {
         detailText(in: .current)
     }
@@ -200,9 +245,11 @@ extension Computer {
         guard let lastConnected else { return addressDescription }
         if #available(iOS 16, macOS 13, *) {
             let date = lastConnected.formatted(Date.RelativeFormatStyle(presentation: .named, locale: locale))
-            return String(localized: LocalizedStringResource("Last connected \(date)", locale: locale))
+            let lastConnectedText = String(localized: LocalizedStringResource("Last connected \(date)", locale: locale))
+            return "\(addressDescription) · \(lastConnectedText)"
         }
         let date = lastConnected.formatted(.relative(presentation: .named))
-        return String(localized: "Last connected \(date)")
+        let lastConnectedText = String(localized: "Last connected \(date)")
+        return "\(addressDescription) · \(lastConnectedText)"
     }
 }

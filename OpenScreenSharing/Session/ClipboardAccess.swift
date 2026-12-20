@@ -118,6 +118,8 @@ final class ClipboardAccess {
     #if os(iOS)
     var allowsReading: Bool { setting == .allow }
 
+    var allowsAutomaticReading: Bool { setting != .ask }
+
     func sceneDidBecomeInactive() {
         if reading {
             systemAsked = true
@@ -198,6 +200,8 @@ final class ClipboardAccess {
     }
 
     var allowsReading: Bool { setting == .allow }
+
+    var allowsAutomaticReading: Bool { allowsReading }
 
     func readDirect() -> ClipboardContent {
         Self.readClipboard().content
@@ -361,6 +365,16 @@ final class ClipboardAccess {
     private nonisolated static let ignoredWrapperFlavorIdentifiers: Set<String> = [
         "com.apple.uikit.image",
     ]
+    private nonisolated static let concealedFlavorIdentifiers: Set<String> = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
+
+    nonisolated static func containsConcealedOrTransient(in content: ClipboardContent) -> Bool {
+        content.contains { item in
+            item.keys.contains { concealedFlavorIdentifiers.contains($0) }
+        }
+    }
 
     nonisolated static func nonTextFlavorBytes(in content: ClipboardContent) -> Int {
         var bytes = 0

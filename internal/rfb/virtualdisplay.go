@@ -87,7 +87,9 @@ type heldDisplayChange struct {
 // in SetServerStreamConfiguration; AVConference 2260.15.1, macOS 27.2.1 26B131,
 // _VCTransportStreamVTPSendOnePacket "VTP_Send failed with errno=65").
 func (c *Client) holdsDisplayChangesLocked() bool {
-	return c.preparing || c.media != nil && (c.media.starting || c.media.reconfiguring || c.media.unanswered)
+	return c.preparing ||
+		(c.mediaStream && c.info.Accepts(media.ClientMessageMediaStream) && !c.pixelsReceived.Load() && c.media == nil) ||
+		(c.media != nil && (c.media.starting || c.media.reconfiguring || c.media.unanswered))
 }
 
 func (c *Client) sendDisplayChangeLocked(message []byte, selection bool) error {

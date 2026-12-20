@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"slices"
 	"testing"
@@ -395,5 +396,116 @@ func TestInputMessageBuildersAndCachedECB(t *testing.T) {
 	}
 	if !bytes.Equal(keyUncached, keyCached) {
 		t.Fatalf("cached key ECB mismatch: %x != %x", keyCached, keyUncached)
+	}
+}
+
+func TestMidSessionRekeyPreservesSequenceAndPlaintext(t *testing.T) {
+	keys1 := recordKeys{key: [16]byte{1, 2, 3, 4}, iv: [16]byte{5, 6, 7, 8}}
+	keys2 := recordKeys{key: [16]byte{9, 10, 11, 12}, iv: [16]byte{13, 14, 15, 16}}
+
+	wrapBlock, err := aes.NewCipher(keys1.key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rekeyBody [rekeySize]byte
+	binary.BigEndian.PutUint32(rekeyBody[0:4], 2)
+	wrapBlock.Encrypt(rekeyBody[4:20], keys2.key[:])
+	wrapBlock.Encrypt(rekeyBody[20:36], keys2.iv[:])
+
+	trailing := []byte("after-rekey")
+	postRekey := []byte("post-rekey-payload")
+
+	// Server record #0 under keys1 contains rekeyBody followed immediately by trailing plaintext.
+	var serverEnc recordEncoder
+	if err := serverEnc.rekey(keys1); err != nil {
+		t.Fatal(err)
+	}
+	wire := serverEnc.encode(nil, [][]byte{rekeyBody[:], trailing})
+	// Server record #1 under keys2 continues at sequence 1 (not reset to 0).
+	if err := serverEnc.rekey(keys2); err != nil {
+		t.Fatal(err)
+	}
+	wire = serverEnc.encode(wire, [][]byte{postRekey})
+	if serverEnc.sequence != 2 {
+		t.Fatalf("serverEnc.sequence = %d, want 2", serverEnc.sequence)
+	}
+
+	// Client stream starts with keys1 and recordEncoder already at sequence 1.
+	clientEnc := &recordEncoder{}
+	if err := clientEnc.rekey(keys1); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientEnc.encode(nil, [][]byte{[]byte("warmup")})
+	if clientEnc.sequence != 1 {
+		t.Fatalf("clientEnc.sequence before rekey = %d, want 1", clientEnc.sequence)
+	}
+
+	s := &stream{raw: bufio.NewReader(bytes.NewReader(wire))}
+	s.source = s.raw
+	if err := s.startRecords(keys1); err != nil {
+		t.Fatal(err)
+	}
+	initialReader, ok := s.source.(*recordReader)
+	if !ok {
+		t.Fatal("expected *recordReader after initial startRecords")
+	}
+
+	client := &Client{
+		logger:        slog.New(slog.DiscardHandler),
+		stream:        s,
+		recordEncoder: clientEnc,
+		rekeyKeys:     keys1,
+		pendingRekey:  false,
+	}
+	client.setWrapKey(keys1.key[:])
+
+	if err := client.receiveRekey(); err != nil {
+		t.Fatalf("receiveRekey: %v", err)
+	}
+	if client.stream.source != initialReader {
+		t.Fatal("mid-session rekey replaced *recordReader instead of rekeying in place")
+	}
+	if initialReader.decoder.sequence != 1 {
+		t.Fatalf("decoder sequence after rekey = %d, want 1", initialReader.decoder.sequence)
+	}
+	if client.recordEncoder.sequence != 1 {
+		t.Fatalf("encoder sequence after rekey = %d, want 1", client.recordEncoder.sequence)
+	}
+
+	// Trailing plaintext from record #0 must still be intact.
+	gotTrailing, err := client.stream.bytes(len(trailing))
+	if err != nil {
+		t.Fatalf("read trailing plaintext: %v", err)
+	}
+	if !bytes.Equal(gotTrailing, trailing) {
+		t.Fatalf("trailing plaintext = %q, want %q", gotTrailing, trailing)
+	}
+
+	// Record #1 must decrypt under keys2 with sequence 1.
+	gotPost, err := client.stream.bytes(len(postRekey))
+	if err != nil {
+		t.Fatalf("read post-rekey record: %v", err)
+	}
+	if !bytes.Equal(gotPost, postRekey) {
+		t.Fatalf("post-rekey payload = %q, want %q", gotPost, postRekey)
+	}
+	if initialReader.decoder.sequence != 2 {
+		t.Fatalf("decoder sequence after post-rekey record = %d, want 2", initialReader.decoder.sequence)
+	}
+
+	// Client outbound record must encrypt under keys2 with sequence 1.
+	clientMsg := []byte("client-after-rekey")
+	clientWire := client.encodeRecord(nil, [][]byte{clientMsg})
+	if client.recordEncoder.sequence != 2 {
+		t.Fatalf("encoder sequence after send = %d, want 2", client.recordEncoder.sequence)
+	}
+	serverReader := &recordReader{source: bufio.NewReader(bytes.NewReader(clientWire))}
+	if err := serverReader.decoder.rekey(keys2); err != nil {
+		t.Fatal(err)
+	}
+	serverReader.decoder.sequence = 1
+	gotClientMsg, err := io.ReadAll(serverReader)
+	if err != nil || !bytes.Equal(gotClientMsg, clientMsg) {
+		t.Fatalf("server decode of client post-rekey record: got %q err=%v, want %q", gotClientMsg, err, clientMsg)
 	}
 }

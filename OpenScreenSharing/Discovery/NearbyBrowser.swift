@@ -80,7 +80,7 @@ final class NearbyBrowser {
         }
     }
 
-    private nonisolated static let browserQueue = DispatchQueue(label: "io.nekohasekai.screensharing.nearby", qos: .utility)
+    private nonisolated static let browserQueue = DispatchQueue(label: "io.nekohasekai.screensharing.nearby", qos: .userInitiated)
 
     /// NWBrowser can reach .ready before any results callback (observed on macOS 27.0.1 26A434).
     private static let searchPresentationDelay: TimeInterval = 2
@@ -244,6 +244,11 @@ final class NearbyBrowser {
                 updated.append(computer)
                 updated.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 setComputers(updated)
+            }
+            if !hasSearched {
+                search?.cancel()
+                search = nil
+                hasSearched = true
             }
         }
     }
@@ -422,6 +427,11 @@ final class NearbyBrowser {
         if !currentResults.contains(.vnc) {
             currentResults.insert(.vnc)
         }
+        if !names.isEmpty, !hasSearched {
+            search?.cancel()
+            search = nil
+            hasSearched = true
+        }
         serviceModels = models
         let unique = Set(names)
         for name in Array(resolvers.keys) where !unique.contains(name) {
@@ -479,7 +489,7 @@ final class NearbyBrowser {
 
 final class ServiceResolver {
     nonisolated private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenScreenSharing", category: "discovery")
-    nonisolated private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.resolver", qos: .utility)
+    nonisolated private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.resolver", qos: .userInitiated)
 
     nonisolated struct Failure: LocalizedError {
         let code: DNSServiceErrorType

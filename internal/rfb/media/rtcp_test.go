@@ -514,3 +514,35 @@ func TestRateLossWindowSplitAtCapacityPreservesGrace(t *testing.T) {
 		}
 	})
 }
+
+func TestRateFeedbackStaleWindowClearsOldLossGaps(t *testing.T) {
+	epoch := time.Unix(100, 0)
+	feedback := newRateFeedback(epoch)
+	feedback.videoArrived = true
+	feedback.lossStreak = 2
+	// Create a gap [101, 102] before a long silence.
+	feedback.record(1, 100, 1000, epoch)
+	feedback.record(1, 103, 1000, epoch)
+
+	// Report after stale window must return false and clear stale loss state.
+	if _, ok := feedback.appendReport(nil, 123, epoch.Add(rateFeedbackStaleWindow+time.Millisecond)); ok {
+		t.Fatal("expected stale appendReport to return false")
+	}
+	if feedback.lossStreak != 0 {
+		t.Fatalf("lossStreak after stale window = %d, want 0", feedback.lossStreak)
+	}
+	if w := feedback.sequences[1]; w.gapLen != 0 || len(w.extra) != 0 {
+		t.Fatalf("stale loss gaps were not cleared: gapLen=%d extra=%d", w.gapLen, len(w.extra))
+	}
+
+	// Resume video after silence: next sequential packet must report zero burst loss.
+	resumed := epoch.Add(2 * time.Minute)
+	feedback.record(1, 104, 2000, resumed)
+	data, ok := feedback.appendReport(nil, 123, resumed.Add(rateLossReorderGrace))
+	if !ok {
+		t.Fatal("expected RCTL report after resume")
+	}
+	if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 0 {
+		t.Fatalf("burstLoss leaked from stale window after resume = %d, want 0", got)
+	}
+}

@@ -41,6 +41,8 @@ struct FloatingToolbar: View {
         var dragging: Bool
         var hovered: Bool
         var stashed: Bool
+        var showingResolution: Bool
+        var interaction: Int
         var anchor: FloatingToolbarAnchor
     }
 
@@ -76,6 +78,7 @@ struct FloatingToolbar: View {
     @State private var dragStart: CGPoint?
     @State private var dragPoint: CGPoint?
     @State private var windowFrame = CGRect.zero
+    @State private var barInteractionRevision = 0
     private let settings = AppSettings.shared
     #endif
 
@@ -145,14 +148,31 @@ struct FloatingToolbar: View {
                 dragging: dragPoint != nil,
                 hovered: controller.isPointerNearToolbarHandle,
                 stashed: controller.isToolbarStashed,
+                showingResolution: controller.isShowingResolution,
+                interaction: barInteractionRevision,
                 anchor: settings.floatingToolbarAnchor
             )
         ) {
-            if controller.isToolbarVisible || dragPoint != nil || controller.isPointerNearToolbarHandle {
+            if dragPoint != nil || controller.isPointerNearToolbarHandle {
                 if controller.isToolbarStashed {
                     withAnimation(.smoothCompat(duration: 0.25)) {
                         controller.isToolbarStashed = false
                     }
+                }
+                return
+            }
+            if controller.isToolbarVisible {
+                if controller.isToolbarStashed {
+                    withAnimation(.smoothCompat(duration: 0.25)) {
+                        controller.isToolbarStashed = false
+                    }
+                }
+                guard !controller.isShowingResolution else { return }
+                do {
+                    try await Task.sleep(seconds: 8.0)
+                } catch { return }
+                withAnimation(.smoothCompat(duration: 0.25)) {
+                    controller.isToolbarVisible = false
                 }
                 return
             }
@@ -349,6 +369,7 @@ struct FloatingToolbar: View {
             onClose: closes ? onClose : nil
         )
         .environment(\.layoutDirection, layoutDirection)
+        .simultaneousGesture(TapGesture().onEnded { barInteractionRevision &+= 1 })
         .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
             if controller.isToolbarVisible { controller.toolbarBarFrame = frame }
         }

@@ -187,6 +187,14 @@ extension SessionController {
             return
         }
         guard usesHighPerformance else { return }
+        let tcpAlive = phase == .connected && session != nil && !isClosing
+        if tcpAlive,
+            failure.kind == .busy || failure.kind == .unsupported
+                || failure.kind == .undecodable || failure.kind == .refused || failure.kind == .other
+        {
+            fallbackToStandardMode(reason: failure)
+            return
+        }
         if hasConnected, !sceneInBackground, !isClosing,
             failure.kind == .silent || failure.kind == .network,
             reconnectAttempts < Self.reconnectLimit,
@@ -212,6 +220,10 @@ extension SessionController {
                 "networkQuality": local.sessionNetworkConfiguration?.quality.rawValue ?? "unknown",
             ])
             scheduleReconnect(with: credentials)
+            return
+        }
+        if tcpAlive {
+            fallbackToStandardMode(reason: failure)
             return
         }
         failHighPerformance(failure)
@@ -306,7 +318,21 @@ extension SessionController {
         connect(with: credentials)
     }
 
-    func scheduleReconnect(with credentials: SessionCredentials) {
+    static func shouldReconnect(for kind: SessionFailure.Kind) -> Bool {
+        switch kind {
+        case .closedByServer, .takenOver, .ended, .authenticationFailed, .permissionDenied:
+            return false
+        case .connectionLost, .unreachable, .hostNotFound:
+            return true
+        case .ownScreen, .unsupported, .certificateChanged, .unverifiedServer, .highPerformance, .drawingFailed, .other:
+            return false
+        }
+    }
+
+    func scheduleReconnect(with credentials: SessionCredentials, failureKind: SessionFailure.Kind? = nil) {
+        if let failureKind, !Self.shouldReconnect(for: failureKind) {
+            return
+        }
         if !NetworkPathMonitor.shared.isSatisfied {
             releaseAllKeys()
             teardown()
@@ -325,7 +351,8 @@ extension SessionController {
         local.reconnectBackoffActive = true
         let baseDelay = TimeInterval(min(1 << (attempt - 1), 8))
         let needsVNCCooldown = route.remoteProtocol != .rdp || usesHighPerformance
-        let delay = needsVNCCooldown ? max(1.5, baseDelay) : baseDelay
+        let nominalDelay = needsVNCCooldown ? max(1.5, baseDelay) : baseDelay
+        let delay = nominalDelay * Double.random(in: 0.8...1.2)
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(seconds: delay)
             guard let self, !Task.isCancelled, case .reconnecting = self.phase else { return }

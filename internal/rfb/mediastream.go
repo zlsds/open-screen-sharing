@@ -223,11 +223,12 @@ func (c *Client) StopMediaStream() error {
 	c.mediaLifecycle.Lock()
 	c.access.Lock()
 	session := c.media
+	mediaStream := c.mediaStream
 	c.media = nil
 	_ = c.releaseDisplayChangesLocked()
 	c.access.Unlock()
 	var err error
-	if session != nil {
+	if session != nil || mediaStream {
 		err = c.SetMediaStream(false)
 	}
 	c.mediaLifecycle.Unlock()

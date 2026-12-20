@@ -49,6 +49,7 @@ nonisolated protocol RemoteSession: AnyObject, Sendable {
     func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool)
     func startHighPerformance()
     func startHighPerformanceWithConnection()
+    func stopHighPerformance()
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64
     func downloadFile(_ remotePath: String, localFolder: URL) throws -> Int64
     func downloadFiles(_ remotePaths: [String], localFolder: URL) throws
