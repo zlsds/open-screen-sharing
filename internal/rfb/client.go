@@ -81,22 +81,22 @@ type Update struct {
 }
 
 type Client struct {
-	options Options
-	handler Handler
-	logger  *slog.Logger
-	conn    net.Conn
-	stream  *stream
-	outbox  *outbox.Outbox
-	writer  *outbox.Writer
+	options   Options
+	handler   Handler
+	logger    *slog.Logger
+	conn      net.Conn
+	stream    *stream
+	outbox    *outbox.Outbox
+	writer    *outbox.Writer
 	info      ServerInfo
 	wrapKey   [16]byte
 	wrapBlock cipher.Block
 	ctx       context.Context
-	cancel  context.CancelCauseFunc
+	cancel    context.CancelCauseFunc
 
-	decoders     decoders
-	dirty        dirtyregion.Region
-	cursors      map[uint32]*Cursor
+	decoders        decoders
+	dirty           dirtyregion.Region
+	cursors         map[uint32]*Cursor
 	pendingRekey    bool
 	rekeyKeys       recordKeys
 	recordEncoderMu sync.Mutex
@@ -109,38 +109,38 @@ type Client struct {
 	height            int
 	size              atomic.Uint64
 
-	mediaLifecycle   sync.Mutex
-	access           sync.Mutex
-	mode             Mode
-	quality          Quality
-	mediaStream      bool
-	mediaStopping    bool
-	preparing        bool
-	sharedClipboard  bool
-	media            *mediaSession
-	fileCopy         *filecopy.Manager
-	pushing          bool
-	downloading      bool
-	updateInterval   time.Duration
-	scale            float64
-	buttons          uint8
-	heldKeys         map[uint32]bool
-	scrollRemainderX float64
-	scrollRemainderY float64
-	layout           *DisplayLayout
+	mediaLifecycle    sync.Mutex
+	access            sync.Mutex
+	mode              Mode
+	quality           Quality
+	mediaStream       bool
+	mediaStopping     bool
+	preparing         bool
+	sharedClipboard   bool
+	media             *mediaSession
+	fileCopy          *filecopy.Manager
+	pushing           bool
+	downloading       bool
+	updateInterval    time.Duration
+	scale             float64
+	buttons           uint8
+	heldKeys          map[uint32]bool
+	scrollRemainderX  float64
+	scrollRemainderY  float64
+	layout            *DisplayLayout
 	clipboardEcho     uint32
 	clipboardGen      atomic.Uint64
 	localClipboardGen atomic.Uint64
-	virtualDisplay   *virtualDisplayRequest
-	heldDisplay      []heldDisplayChange
-	hdr              bool
-	mediaStarted     bool
-	gestures         gestureState
-	touch            touchState
-	keyboard         keyboardState
-	clipboardSend    clipboardSendState
-	clipboardRecv    clipboardRecvState
-	keepsAwake       bool
+	virtualDisplay    *virtualDisplayRequest
+	heldDisplay       []heldDisplayChange
+	hdr               bool
+	mediaStarted      bool
+	gestures          gestureState
+	touch             touchState
+	keyboard          keyboardState
+	clipboardSend     clipboardSendState
+	clipboardRecv     clipboardRecvState
+	keepsAwake        bool
 
 	lastUpdate     atomic.Int64
 	lastInput      atomic.Int64
@@ -345,6 +345,9 @@ func (c *Client) firstMessages() [][]byte {
 	c.access.Unlock()
 	messages = append(messages, setEncodingsMessage(c.encodings()))
 	c.pushing = c.options.AutomaticUpdates && c.info.Accepts(0x09)
+	if c.options.FileTransferOnly {
+		return messages
+	}
 	return append(messages, c.updateRequests(c.info.Width, c.info.Height)...)
 }
 
@@ -370,7 +373,9 @@ func (c *Client) startStandard() error {
 	messages := [][]byte{
 		setPixelFormatMessage(pixelFormatBGRA),
 		setEncodingsMessage(c.encodings()),
-		framebufferUpdateRequestMessage(false, c.info.Width, c.info.Height),
+	}
+	if !c.options.FileTransferOnly {
+		messages = append(messages, framebufferUpdateRequestMessage(false, c.info.Width, c.info.Height))
 	}
 	return c.writer.Write(messages)
 }
@@ -405,6 +410,9 @@ func (c *Client) armMessage(width, height int) []byte {
 }
 
 func (c *Client) SetUpdateInterval(interval time.Duration) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	c.access.Lock()
 	rearm := interval != c.updateInterval && c.pushing && !c.downloading && !c.mediaStream
 	c.updateInterval = interval
@@ -421,6 +429,9 @@ func (c *Client) SetUpdateInterval(interval time.Duration) error {
 }
 
 func (c *Client) watch(done <-chan struct{}) {
+	if c.options.FileTransferOnly {
+		return
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -459,7 +470,9 @@ func (c *Client) Run() error {
 	c.lastUpdate.Store(time.Now().UnixNano())
 	done := make(chan struct{})
 	defer close(done)
-	go c.watch(done)
+	if !c.options.FileTransferOnly {
+		go c.watch(done)
+	}
 	var err error
 	for err == nil {
 		err = c.receiveMessage()
@@ -526,8 +539,10 @@ func (c *Client) CloseWith(last []byte) error {
 			cancel()
 		}
 		c.StopScrollMomentum()
-		if err := c.SetMediaStream(false); err != nil {
-			c.logger.Debug("stop media stream while closing", "error", err)
+		if !c.options.FileTransferOnly {
+			if err := c.SetMediaStream(false); err != nil {
+				c.logger.Debug("stop media stream while closing", "error", err)
+			}
 		}
 		if last != nil {
 			_ = c.send(last)
@@ -620,6 +635,9 @@ func (c *Client) checkFramebuffer(framebuffer *bgra.Image) error {
 }
 
 func (c *Client) SetFramebuffer(framebuffer *bgra.Image) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	c.framebufferAccess.Lock()
 	err := c.checkFramebuffer(framebuffer)
 	if err == nil {
@@ -715,7 +733,7 @@ func (c *Client) receiveFramebufferUpdate() error {
 }
 
 func (c *Client) afterUpdate() error {
-	if !c.running || c.closed.Load() {
+	if c.options.FileTransferOnly || !c.running || c.closed.Load() {
 		return nil
 	}
 	c.access.Lock()
@@ -880,6 +898,9 @@ func (c *Client) receiveRekey() error {
 }
 
 func (c *Client) resizeAndRefresh(width, height int) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	changed, err := c.resizeLocked(width, height)
 	if err != nil || !changed || !c.running {
 		return err
@@ -904,6 +925,9 @@ func (c *Client) receiveExtendedDesktopSize(rectangle Rectangle) error {
 }
 
 func (c *Client) RequestRefresh() error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	width, height := c.FramebufferSize()
 	return c.send(framebufferUpdateRequestMessage(false, width, height))
 }
@@ -924,6 +948,9 @@ func (c *Client) SetQuality(quality Quality) error {
 }
 
 func (c *Client) SetMediaStream(enabled bool) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	c.access.Lock()
 	c.mediaStream = enabled
 	preparing := c.preparing
@@ -989,6 +1016,9 @@ func (c *Client) SelectDisplay(id uint32) error {
 }
 
 func (c *Client) rearm(width, height int) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	for _, message := range c.updateRequests(width, height) {
 		err := c.send(message)
 		if err != nil {
@@ -1026,6 +1056,9 @@ func (c *Client) encodeRecord(wire []byte, messages [][]byte) []byte {
 }
 
 func (c *Client) updateRequests(width, height int) [][]byte {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	c.access.Lock()
 	mediaStream := c.mediaStream
 	c.access.Unlock()

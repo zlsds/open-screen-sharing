@@ -44,6 +44,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.clientName = configuration.clientName
         options.decoderMaxPixelRate = DecoderCapabilities.current.maximumPixelRate
         options.updateRate = Int32(configuration.updateRate)
+        options.fileTransferOnly = configuration.fileTransferOnly
         options.awaitVirtualDisplay = configuration.awaitsVirtualDisplay
         options.keepAlive = configuration.keepsAlive
         options.disableUDP = configuration.disablesUDP
@@ -75,6 +76,9 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     }
 
     func connect() {
+        if configuration.fileTransferOnly {
+            try? session?.setVisible(false)
+        }
         do {
             try session?.connect()
         } catch {
@@ -413,7 +417,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     }
 
     func setVisible(_ visible: Bool) {
-        try? session?.setVisible(visible)
+        try? session?.setVisible(configuration.fileTransferOnly ? false : visible)
     }
 
     func setKeepsAwake(_ enabled: Bool) {

@@ -302,6 +302,7 @@ nonisolated struct SessionConfiguration: Sendable {
     var receivesAudio: Bool
     var sendsAudio: Bool
     var updateRate: Int
+    var fileTransferOnly = false
     var awaitsVirtualDisplay: Bool
     var networkConfiguration = NetworkConfiguration()
     var keepsAlive = false

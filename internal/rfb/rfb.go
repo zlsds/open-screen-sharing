@@ -92,6 +92,7 @@ type Options struct {
 	MaximumFrameRate    int
 
 	AutomaticUpdates bool
+	FileTransferOnly bool
 	UpdateInterval   time.Duration
 
 	Logger *slog.Logger

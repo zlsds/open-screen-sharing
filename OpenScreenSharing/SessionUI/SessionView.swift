@@ -32,6 +32,9 @@ struct SessionView: View {
     }
 
     @State private var portraitDeckMode: PortraitDeckMode = .controls
+    @State private var isEditingPortraitDeck = false
+    @State private var editingDeckSlot: Int? = nil
+    private let quickInputs = QuickInputs.shared
 
     private var showsPortraitDeck: Bool {
         controller.softwareKeyboard == nil || (controller.sessionGeometry.horizontalFold == nil && controller.softwareKeyboardHeight == 0)
@@ -72,7 +75,7 @@ struct SessionView: View {
     }
 
     private var locksPointer: Bool {
-        isActive && controller.isPointerLockOn && pointerLockAvailable && !pointerLockPaused && controller.pointerLockCanResume
+        isActive && controller.isPointerLockOn && pointerLockAvailable && !pointerLockPaused && !isEditingPortraitDeck && controller.pointerLockCanResume
             && (!isToolbarDocked || controller.isSystemPointerOverPicture)
     }
     #else
@@ -326,12 +329,29 @@ struct SessionView: View {
     }
 
     private var portraitDeckSwitcher: some View {
-        HStack(spacing: 2) {
-            portraitDeckSegment(title: "Controls", systemImage: "square.grid.2x2", mode: .controls)
-            portraitDeckSegment(title: "Trackpad", systemImage: "rectangle.and.hand.point.up.left", mode: .trackpad)
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
+                portraitDeckSegment(title: "Controls", systemImage: "square.grid.2x2", mode: .controls)
+                portraitDeckSegment(title: "Trackpad", systemImage: "rectangle.and.hand.point.up.left", mode: .trackpad)
+            }
+            .padding(3)
+            .background(Color.white.opacity(0.08), in: Capsule())
+            if portraitDeckMode == .controls {
+                Button {
+                    Self.clickFeedback.impactOccurred()
+                    editingDeckSlot = nil
+                    isEditingPortraitDeck = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Customize 4×3 Panel")
+            }
         }
-        .padding(3)
-        .background(Color.white.opacity(0.08), in: Capsule())
     }
 
     private func portraitDeckSegment(title: LocalizedStringKey, systemImage: String, mode: PortraitDeckMode) -> some View {
@@ -364,78 +384,132 @@ struct SessionView: View {
     }
 
     private var portraitControlGrid: some View {
-        let primaryModifier: ModifierKey = controller.info.platform == .pc ? .control : .command
-        let isControlling = controller.isControlling
+        let tiles = settings.portraitControlDeck(for: controller.info.platform)
+        let inputs = quickInputs.inputs
         return VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                deckTile(title: "Left", systemImage: "cursorarrow.click", accessibilityLabel: "Left Click", disabled: !isControlling) {
-                    controller.click(.primary)
-                }
-                deckTile(title: "Right", systemImage: "cursorarrow.click.2", accessibilityLabel: "Right Click", disabled: !isControlling) {
-                    controller.click(.secondary)
-                }
-                deckTile(title: "Return", systemImage: "return", disabled: !isControlling) {
-                    controller.typeKey(.returnKey)
-                }
-                deckTile(title: "Delete", systemImage: "delete.left", disabled: !isControlling) {
-                    controller.typeKey(.backspace)
-                }
-            }
-            HStack(spacing: 8) {
-                deckTile(title: "Copy", systemImage: "doc.on.doc", disabled: !isControlling) {
-                    sendDeckShortcut("c", modifier: primaryModifier)
-                }
-                deckTile(title: "Paste", systemImage: "doc.on.clipboard", disabled: !isControlling) {
-                    sendDeckShortcut("v", modifier: primaryModifier)
-                }
-                deckTile(title: "Undo", systemImage: "arrow.uturn.backward", disabled: !isControlling) {
-                    sendDeckShortcut("z", modifier: primaryModifier)
-                }
-                deckTile(title: "Select All", systemImage: "checkmark.square", disabled: !isControlling) {
-                    sendDeckShortcut("a", modifier: primaryModifier)
-                }
-            }
-            HStack(spacing: 8) {
-                if controller.info.platform == .mac {
-                    deckTile(title: "Spotlight", systemImage: "magnifyingglass", disabled: !isControlling) {
-                        controller.typeKey(.space, modifiers: [.command])
-                    }
-                    deckTile(title: "Mission", systemImage: "rectangle.3.group", disabled: !isControlling || !controller.canPerform(.missionControl)) {
-                        controller.perform(.missionControl)
-                    }
-                    deckTile(title: "Desktop", systemImage: "menubar.dock.rectangle", disabled: !isControlling || !controller.canPerform(.showDesktop)) {
-                        controller.perform(.showDesktop)
-                    }
-                    if BiometricUnlock.canAuthenticate {
-                        deckTile(
-                            title: "Unlock",
-                            systemImage: BiometricUnlock.biometryKind.systemImage,
-                            disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics
-                        ) {
-                            controller.unlockMacWithBiometrics(fromMenu: false)
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: 8) {
+                    ForEach(0..<4, id: \.self) { col in
+                        let index = row * 4 + col
+                        WithPerceptionTracking {
+                            configuredDeckTile(tiles[index], index: index, quickInputs: inputs)
                         }
-                    } else {
-                        deckTile(title: "Switch", systemImage: "rectangle.on.rectangle", disabled: !isControlling) {
-                            controller.typeKey(.tab, modifiers: [.command])
-                        }
-                    }
-                } else {
-                    deckTile(title: "Start", systemImage: "magnifyingglass", disabled: !isControlling) {
-                        controller.typeKey(.command)
-                    }
-                    deckTile(title: "Switch", systemImage: "rectangle.on.rectangle", disabled: !isControlling) {
-                        controller.typeKey(.tab, modifiers: [.option])
-                    }
-                    deckTile(title: "Close Tab", systemImage: "xmark.square", disabled: !isControlling) {
-                        sendDeckShortcut("w", modifier: primaryModifier)
-                    }
-                    deckTile(title: "Desktop", systemImage: "menubar.dock.rectangle", disabled: !isControlling) {
-                        sendDeckShortcut("d", modifier: .command)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func configuredDeckTile(_ tile: PortraitDeckTile, index: Int, quickInputs: [QuickInput]) -> some View {
+        let primaryModifier: ModifierKey = controller.info.platform == .pc ? .control : .command
+        let isControlling = controller.isControlling
+        let resolved = resolveDeckTile(tile, index: index, quickInputs: quickInputs, primaryModifier: primaryModifier, isControlling: isControlling)
+        deckTile(
+            title: resolved.title,
+            systemImage: resolved.systemImage,
+            accessibilityLabel: resolved.accessibilityLabel,
+            disabled: resolved.disabled,
+            isSubtleEmpty: resolved.isEmpty,
+            action: resolved.action
+        )
+        .contextMenu {
+            Button {
+                editingDeckSlot = index
+                isEditingPortraitDeck = true
+            } label: {
+                Label("Edit Tile…", systemImage: "slider.horizontal.3")
+            }
+        }
+    }
+
+    private struct ResolvedDeckTile {
+        let title: String
+        let systemImage: String
+        let accessibilityLabel: String?
+        let disabled: Bool
+        let isEmpty: Bool
+        let action: () -> Void
+    }
+
+    private func resolveDeckTile(
+        _ tile: PortraitDeckTile,
+        index: Int,
+        quickInputs: [QuickInput],
+        primaryModifier: ModifierKey,
+        isControlling: Bool
+    ) -> ResolvedDeckTile {
+        let customLabel = tile.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayTitle = tile.displayTitle(quickInputs: quickInputs)
+        switch tile.action {
+        case .leftClick:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "cursorarrow.click", accessibilityLabel: customLabel.isEmpty ? String(localized: "Left Click") : customLabel, disabled: !isControlling, isEmpty: false) { controller.click(.primary) }
+        case .rightClick:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "cursorarrow.click.2", accessibilityLabel: customLabel.isEmpty ? String(localized: "Right Click") : customLabel, disabled: !isControlling, isEmpty: false) { controller.click(.secondary) }
+        case .returnKey:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "return", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.returnKey) }
+        case .deleteKey:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "delete.left", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.backspace) }
+        case .copy:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "doc.on.doc", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("c", modifier: primaryModifier) }
+        case .paste:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "doc.on.clipboard", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("v", modifier: primaryModifier) }
+        case .undo:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "arrow.uturn.backward", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("z", modifier: primaryModifier) }
+        case .selectAll:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "checkmark.square", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("a", modifier: primaryModifier) }
+        case .spotlight:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "magnifyingglass", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.space, modifiers: [.command]) }
+        case .missionControl:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "rectangle.3.group", accessibilityLabel: nil, disabled: !isControlling || !controller.canPerform(.missionControl), isEmpty: false) { controller.perform(.missionControl) }
+        case .showDesktop:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "menubar.dock.rectangle", accessibilityLabel: nil, disabled: !isControlling || !controller.canPerform(.showDesktop), isEmpty: false) { controller.perform(.showDesktop) }
+        case .unlockOrSwitch:
+            if BiometricUnlock.canAuthenticate {
+                let title = customLabel.isEmpty ? String(localized: "Unlock") : customLabel
+                return ResolvedDeckTile(title: title, systemImage: BiometricUnlock.biometryKind.systemImage, accessibilityLabel: nil, disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics, isEmpty: false) { controller.unlockMacWithBiometrics(fromMenu: false) }
+            } else {
+                let title = customLabel.isEmpty ? String(localized: "Switch") : customLabel
+                return ResolvedDeckTile(title: title, systemImage: "rectangle.on.rectangle", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.tab, modifiers: [.command]) }
+            }
+        case .startMenu:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "magnifyingglass", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.command) }
+        case .switchApp:
+            let modifier: ModifierKey = controller.info.platform == .pc ? .option : .command
+            return ResolvedDeckTile(title: displayTitle, systemImage: "rectangle.on.rectangle", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { controller.typeKey(.tab, modifiers: [modifier]) }
+        case .closeTab:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "xmark.square", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("w", modifier: primaryModifier) }
+        case .pcDesktop:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "menubar.dock.rectangle", accessibilityLabel: nil, disabled: !isControlling, isEmpty: false) { sendDeckShortcut("d", modifier: .command) }
+        case .openApp(let name, let symbol, let openDelayMs, let submitDelayMs):
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ResolvedDeckTile(
+                title: displayTitle,
+                systemImage: symbol.isEmpty ? "app.fill" : symbol,
+                accessibilityLabel: trimmedName.isEmpty ? nil : String(localized: "Open \(trimmedName)"),
+                disabled: !isControlling || controller.secureInput || trimmedName.isEmpty,
+                isEmpty: false
+            ) {
+                controller.openRemoteApp(named: trimmedName, openDelayMs: openDelayMs, submitDelayMs: submitDelayMs)
+            }
+        case .quickInput(let id):
+            let matched = quickInputs.first(where: { $0.id == id })
+            return ResolvedDeckTile(
+                title: displayTitle,
+                systemImage: "text.insert",
+                accessibilityLabel: nil,
+                disabled: !isControlling || matched == nil,
+                isEmpty: false
+            ) {
+                if let matched { controller.perform(matched) }
+            }
+        case .empty:
+            return ResolvedDeckTile(title: "", systemImage: "plus", accessibilityLabel: String(localized: "Configure Empty Slot"), disabled: false, isEmpty: true) {
+                editingDeckSlot = index
+                isEditingPortraitDeck = true
+            }
+        }
     }
 
     private func sendDeckShortcut(_ character: Character, modifier: ModifierKey) {
@@ -446,10 +520,11 @@ struct SessionView: View {
     }
 
     private func deckTile(
-        title: LocalizedStringKey,
+        title: String,
         systemImage: String,
-        accessibilityLabel: LocalizedStringKey? = nil,
+        accessibilityLabel: String? = nil,
         disabled: Bool,
+        isSubtleEmpty: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -459,25 +534,27 @@ struct SessionView: View {
         } label: {
             VStack(spacing: 4) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .medium))
-                Text(title)
-                    .font(.caption2.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .font(.system(size: isSubtleEmpty ? 14 : 16, weight: .medium))
+                if !title.isEmpty {
+                    Text(verbatim: title)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
-            .foregroundStyle(.white.opacity(disabled ? 0.3 : 0.9))
+            .foregroundStyle(.white.opacity(isSubtleEmpty ? 0.28 : (disabled ? 0.3 : 0.9)))
             .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
-            .background(Color.white.opacity(0.075), in: shape)
+            .background(Color.white.opacity(isSubtleEmpty ? 0.035 : 0.075), in: shape)
             .overlay {
                 shape
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                    .strokeBorder(Color.white.opacity(isSubtleEmpty ? 0.08 : 0.12), lineWidth: 1)
                     .allowsHitTesting(false)
             }
             .contentShape(shape)
         }
         .buttonStyle(TrackpadClickButtonStyle())
         .disabled(disabled)
-        .accessibilityLabel(Text(accessibilityLabel ?? title))
+        .accessibilityLabel(Text(verbatim: accessibilityLabel ?? title))
     }
 
     private var trackpad: some View {
@@ -558,6 +635,11 @@ struct SessionView: View {
                 .sheet(isPresented: $controller.isShowingFileTransfers) {
                     WithPerceptionTracking {
                         FileTransfersSheet(controller: controller)
+                    }
+                }
+                .sheet(isPresented: $isEditingPortraitDeck) {
+                    WithPerceptionTracking {
+                        PortraitDeckEditor(platform: controller.info.platform, initialSlotIndex: editingDeckSlot)
                     }
                 }
                 .sheet(isPresented: $controller.isEditingQuickInputs) {

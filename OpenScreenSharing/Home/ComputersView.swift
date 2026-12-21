@@ -21,6 +21,7 @@ struct ComputersView: View {
     let edit: (Computer) -> Void
     let newConnection: () -> Void
     var connectNearby: ((NearbyComputer) -> Void)? = nil
+    var openFileTransfer: ((SessionRoute) -> Void)? = nil
 
     @Environment(AvailabilityMonitor.self) private var availabilityMonitor
     @Environment(NearbyBrowser.self) private var nearby
@@ -703,6 +704,7 @@ struct ComputersView: View {
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
                 availability: availabilityMonitor.availability(of: computer),
+                latencyMs: availabilityMonitor.latencyMs(of: computer),
                 protocolBadge: computer.protocolBadge,
                 linkBadge: computer.linkBadge,
                 groupBadge: settings.group(for: computer.id),
@@ -729,6 +731,7 @@ struct ComputersView: View {
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
                 availability: availabilityMonitor.availability(of: computer),
+                latencyMs: availabilityMonitor.latencyMs(of: computer),
                 protocolBadge: computer.protocolBadge,
                 linkBadge: computer.linkBadge,
                 groupBadge: settings.group(for: computer.id),
@@ -772,6 +775,7 @@ struct ComputersView: View {
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
             availability: availabilityMonitor.availability(of: computer),
+            latencyMs: availabilityMonitor.latencyMs(of: computer),
             protocolBadge: computer.protocolBadge,
             linkBadge: computer.linkBadge,
             groupBadge: settings.group(for: computer.id),
@@ -800,6 +804,7 @@ struct ComputersView: View {
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
             availability: availabilityMonitor.availability(of: computer),
+            latencyMs: availabilityMonitor.latencyMs(of: computer),
             protocolBadge: computer.protocolBadge,
             linkBadge: computer.linkBadge,
             groupBadge: settings.group(for: computer.id),
@@ -872,6 +877,15 @@ struct ComputersView: View {
                 Button {
                     openInNewWindow(SessionRoute(computer: computer))
                 } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
+            }
+        }
+        if let openFileTransfer {
+            Section {
+                Button {
+                    openFileTransfer(SessionRoute(computer: computer))
+                } label: {
+                    Label("File Transfer…", systemImage: "arrow.up.arrow.down.circle")
+                }
             }
         }
         Section {

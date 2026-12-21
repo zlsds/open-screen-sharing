@@ -14,6 +14,8 @@ struct FileTransfersSheet: View {
     @State private var isImportingFiles = false
     @State private var isDownloadExpanded = false
     @State private var remotePath = ""
+    @State private var destinationFolder = ""
+    @State private var copiedSMBFeedback = false
     #if os(iOS)
     @State private var sharedFile: SharedDownloadFile?
     #endif
@@ -30,23 +32,111 @@ struct FileTransfersSheet: View {
             let activeTransfers = controller.fileTransfers.filter(\.isActive)
             let finishedTransfers = controller.fileTransfers.filter { !$0.isActive }.reversed()
             let hasTransfers = !controller.fileTransfers.isEmpty
+            let effectiveDestination = controller.remoteUploadFolder
+            let canTransfer = controller.canTransferFiles
 
             NavigationStackCompat {
-                SheetForm(Text("File Transfers")) {
+                SheetForm(controller.isHeadlessFileTransfer ? Text(verbatim: controller.title) : Text("File Transfers")) {
+                    if controller.isHeadlessFileTransfer {
+                        headlessConnectionSection
+                    }
+
                     Section {
+                        HStack(spacing: 8) {
+                            Text("Destination")
+                                .foregroundStyle(.secondary)
+                            TextField("~/Desktop", text: $destinationFolder)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                                .multilineTextAlignment(.trailing)
+                                .submitLabel(.done)
+                                .onSubmit(commitDestinationFolder)
+                            Menu {
+                                ForEach(SessionController.commonRemoteFolders, id: \.self) { folder in
+                                    Button(folder) {
+                                        destinationFolder = folder
+                                        controller.setRemoteUploadFolder(folder)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "folder.badge.gearshape")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Choose Preset Folder")
+                        }
+
                         Button {
+                            commitDestinationFolder()
                             isImportingFiles = true
                         } label: {
-                            Label("Upload Files to Desktop…", systemImage: "arrow.up.doc")
+                            Label("Upload from Device, iCloud, or SMB…", systemImage: "arrow.up.doc")
                         }
-                        .disabled(!controller.canTransferFiles)
+                        .disabled(!canTransfer)
+                    } header: {
+                        Text("Upload")
                     } footer: {
-                        Text("Selected files are uploaded to ~/Desktop on the remote Mac.")
+                        Text("Files are uploaded to \(effectiveDestination) on the remote Mac. On iOS and iPadOS, you can pick from Local storage, iCloud Drive, or any SMB share mounted in Files.")
+                    }
+
+                    if let smbURL = controller.smbBrowseURL {
+                        Section {
+                            #if os(macOS)
+                            Button {
+                                NSWorkspace.shared.open(smbURL)
+                            } label: {
+                                Label("Open Remote Files in Finder (SMB)…", systemImage: "externaldrive.connected.to.line.below")
+                            }
+                            #else
+                            Button {
+                                copySMBAddress(smbURL.absoluteString)
+                                if let filesURL = URL(string: "shareddocuments://") {
+                                    UIApplication.shared.open(filesURL)
+                                }
+                            } label: {
+                                Label("Browse via Files App (SMB)…", systemImage: "folder.badge.person.crop")
+                            }
+                            #endif
+                            Button {
+                                copySMBAddress(smbURL.absoluteString)
+                            } label: {
+                                HStack {
+                                    Label(copiedSMBFeedback ? "Copied SMB Address" : "Copy SMB Address", systemImage: copiedSMBFeedback ? "checkmark" : "doc.on.doc")
+                                    Spacer()
+                                    Text(verbatim: smbURL.absoluteString)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                        } header: {
+                            Text("Remote Files (SMB)")
+                        } footer: {
+                            #if os(macOS)
+                            Text("Opens \(smbURL.absoluteString) directly in Finder without starting a screen sharing video stream.")
+                            #else
+                            Text("Copies the SMB address and opens the Files app. Use Connect to Server in Files to browse remote folders, then select files from there for upload or direct copying.")
+                            #endif
+                        }
                     }
 
                     Section {
                         DisclosureGroup("Download from Remote Path", isExpanded: $isDownloadExpanded) {
-                            TextField("~/Desktop/file.pdf", text: $remotePath)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(SessionController.commonRemoteFolders, id: \.self) { folder in
+                                        Button("\(folder)/") {
+                                            remotePath = "\(folder)/"
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            TextField("\(effectiveDestination)/file.pdf", text: $remotePath)
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 #endif
@@ -58,7 +148,7 @@ struct FileTransfersSheet: View {
                             } label: {
                                 Label("Download", systemImage: "arrow.down.doc")
                             }
-                            .disabled(!controller.canTransferFiles || trimmedRemotePath.isEmpty)
+                            .disabled(!canTransfer || trimmedRemotePath.isEmpty)
                         }
                     }
 
@@ -96,7 +186,9 @@ struct FileTransfersSheet: View {
                                     .foregroundStyle(.secondary)
                                 Text("No File Transfers")
                                     .font(.headline)
-                                Text("Uploaded files are saved to ~/Desktop on the remote Mac. You can also drag and drop files directly onto the session.")
+                                Text(controller.isHeadlessFileTransfer
+                                    ? "Upload files to \(effectiveDestination) or download by path without streaming the remote screen."
+                                    : "Uploaded files are saved to \(effectiveDestination) on the remote Mac. You can also drag and drop files directly onto the session.")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -107,11 +199,12 @@ struct FileTransfersSheet: View {
                     }
                 }
                 #if os(macOS)
-                .frame(minWidth: 420, idealWidth: 460, minHeight: 340, idealHeight: 460)
+                .frame(minWidth: 440, idealWidth: 480, minHeight: 380, idealHeight: 520)
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done", role: .confirmCompat) {
+                            commitDestinationFolder()
                             dismiss()
                         }
                     }
@@ -121,6 +214,13 @@ struct FileTransfersSheet: View {
                     FileTransferShareSheet(url: item.url)
                 }
                 #endif
+                .modifier(HeadlessTransferLifecycle(controller: controller))
+                .onAppear {
+                    destinationFolder = controller.remoteUploadFolder
+                }
+                .onDisappear {
+                    commitDestinationFolder()
+                }
             }
             .background {
                 Color.clear
@@ -141,8 +241,134 @@ struct FileTransfersSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var headlessConnectionSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                switch controller.phase {
+                case .connected:
+                    Image(systemName: controller.canTransferFiles ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(controller.canTransferFiles ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(controller.canTransferFiles ? "Connected for File Transfer" : "Connected (No RFB File Transfer)")
+                            .font(.subheadline.weight(.medium))
+                        Text(controller.canTransferFiles
+                            ? "Screen stream is off; file channel is ready."
+                            : "This host does not advertise Apple Screen Sharing file transfer. Use SMB below to browse files.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                case .failed(let failure):
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connection Failed")
+                            .font(.subheadline.weight(.medium))
+                        Text(failure.message.isEmpty ? failure.presentation(computerName: controller.title, remoteProtocol: controller.route.remoteProtocol).reason ?? "Connection failed." : failure.message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 6) {
+                        switch failure.kind {
+                        case .certificateChanged(let fingerprint):
+                            Button("Trust & Retry") {
+                                controller.trustCertificate(fingerprint)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        case .unverifiedServer:
+                            Button("Allow & Retry") {
+                                controller.allowUnverifiedLogin()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        default:
+                            EmptyView()
+                        }
+                        Button("Retry") {
+                            controller.retry()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .controlSize(.small)
+                case .disconnected:
+                    Image(systemName: "bolt.slash.circle")
+                        .foregroundStyle(.secondary)
+                    Text("Disconnected")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reconnect") {
+                        controller.retry()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .choosingSession(let prompt):
+                    Image(systemName: "person.2.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Choose Session")
+                            .font(.subheadline.weight(.medium))
+                        if !prompt.consoleUser.isEmpty {
+                            Text("\(prompt.consoleUser) is already logged in.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            if prompt.allowsOwnSession {
+                                Button("Own Session") {
+                                    controller.answerSessionChoice(.ownSession)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            if prompt.allowsShareConsole {
+                                Button("Share Console") {
+                                    controller.answerSessionChoice(.shareConsole)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            Button("Cancel", role: .cancel) {
+                                controller.answerSessionChoice(.cancel)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                case .idle, .connecting, .authenticating, .waitingForPermission, .preparingCursors, .reconnecting:
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Connecting to \(controller.title)…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
     private var trimmedRemotePath: String {
         remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func commitDestinationFolder() {
+        let normalized = AppSettings.normalizeRemoteFolder(destinationFolder)
+        destinationFolder = normalized
+        if normalized != controller.remoteUploadFolder {
+            controller.setRemoteUploadFolder(normalized)
+        }
+    }
+
+    private func copySMBAddress(_ address: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = address
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(address, forType: .string)
+        #endif
+        copiedSMBFeedback = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            copiedSMBFeedback = false
+        }
     }
 
     private func startDownload() {
@@ -284,6 +510,42 @@ struct FileTransfersSheet: View {
             .font(.caption)
         }
         #endif
+    }
+}
+
+private struct HeadlessTransferLifecycle: ViewModifier {
+    let controller: SessionController
+
+    func body(content: Content) -> some View {
+        WithPerceptionTracking {
+            if controller.isHeadlessFileTransfer {
+                content
+                    .alert(Binding(get: { controller.alert }, set: { controller.alert = $0 }))
+                    .sheet(
+                        item: Binding(
+                            get: { controller.credentialPrompt },
+                            set: { prompt in
+                                if prompt == nil, controller.credentialPrompt != nil {
+                                    controller.cancelCredentials()
+                                }
+                            }
+                        )
+                    ) { prompt in
+                        CredentialsView(prompt: prompt, computerName: controller.title) { credentials, remember in
+                            controller.submitCredentials(credentials, remember: remember)
+                        } onCancel: {
+                            controller.cancelCredentials()
+                        }
+                    }
+                    .onAppear {
+                        if controller.phase == .idle {
+                            controller.start()
+                        }
+                    }
+            } else {
+                content
+            }
+        }
     }
 }
 

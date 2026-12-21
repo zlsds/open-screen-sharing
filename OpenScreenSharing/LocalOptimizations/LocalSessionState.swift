@@ -36,6 +36,9 @@ final class LocalSessionState {
     // MARK: - Observable File Transfer State
     var isShowingFileTransfers = false
     var fileTransfers: [FileTransferItem] = []
+    @PerceptionIgnored var isHeadlessFileTransfer = false
+    @PerceptionIgnored var appLaunchTask: Task<Void, Never>?
+    @PerceptionIgnored var appLaunchGeneration: UInt64 = 0
     var fileTransferAlert: AlertState?
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 

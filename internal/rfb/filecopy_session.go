@@ -15,6 +15,9 @@ func (c *Client) FileCopy() *filecopy.Manager {
 }
 
 func (c *Client) SetDownloading(active bool) error {
+	if c.options.FileTransferOnly {
+		return nil
+	}
 	c.access.Lock()
 	changed := c.downloading != active && c.pushing && !c.mediaStream
 	c.downloading = active

@@ -94,10 +94,12 @@ nonisolated enum ComputerAvailability: Hashable, Sendable {
 @Perceptible
 final class AvailabilityMonitor {
     private(set) var availability: [ComputerAddress: ComputerAvailability] = [:]
+    private(set) var latencies: [ComputerAddress: Int] = [:]
 
     private let nearby: NearbyBrowser
     private var servers: [ComputerAddress: RemoteProtocol] = [:]
     @PerceptionIgnored private var probes: [ComputerAddress: Task<Void, Never>] = [:]
+    @PerceptionIgnored private var lastLatencySample: [ComputerAddress: TimeInterval] = [:]
     @PerceptionIgnored private var activeClients = 0
     @PerceptionIgnored private var pingedServers: Set<String>
     @PerceptionIgnored nonisolated(unsafe) private var pathObserverID: UUID?
@@ -109,6 +111,8 @@ final class AvailabilityMonitor {
     private static let maxRemoteRefreshInterval: TimeInterval = 45
     private static let nearbySteadyInterval: TimeInterval = 30
     private static let nearbyRefreshRecheckInterval: TimeInterval = 2.3
+    private static let privateLatencyInterval: TimeInterval = 10
+    private static let remoteLatencyInterval: TimeInterval = 25
 
     init(nearby: NearbyBrowser) {
         self.nearby = nearby
@@ -148,6 +152,20 @@ final class AvailabilityMonitor {
         return availability[address]
     }
 
+    func latencyMs(of address: ComputerAddress) -> Int? {
+        guard availability(of: address) == .available else { return nil }
+        return latencies[address]
+    }
+
+    func latencyMs(of computer: Computer) -> Int? {
+        var best: Int?
+        for endpoint in computer.endpoints {
+            guard let ms = latencyMs(of: endpoint.address) else { continue }
+            best = best.map { min($0, ms) } ?? ms
+        }
+        return best
+    }
+
     func start() {
         activeClients += 1
         guard activeClients == 1 else { return }
@@ -170,10 +188,13 @@ final class AvailabilityMonitor {
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
         availability.removeAll()
+        latencies.removeAll()
+        lastLatencySample.removeAll()
     }
 
     func refreshNow() {
         guard activeClients > 0 else { return }
+        lastLatencySample.removeAll()
         for address in servers.keys {
             probe(address)
         }
@@ -181,6 +202,7 @@ final class AvailabilityMonitor {
 
     private func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
         guard activeClients > 0, snapshot.isSatisfied else { return }
+        lastLatencySample.removeAll()
         for address in servers.keys {
             probe(address)
         }
@@ -191,12 +213,16 @@ final class AvailabilityMonitor {
             probes[address]?.cancel()
             probes[address] = nil
             availability[address] = nil
+            latencies[address] = nil
+            lastLatencySample[address] = nil
         }
         let changed = servers.keys.filter { self.servers[$0] != servers[$0] }
         self.servers = servers
         guard activeClients > 0 else { return }
         for address in changed {
             availability[address] = nil
+            latencies[address] = nil
+            lastLatencySample[address] = nil
             probe(address)
         }
     }
@@ -211,11 +237,33 @@ final class AvailabilityMonitor {
             var currentInterval = baseInterval
             var lastResult: ComputerAvailability?
             var hasSample = false
+            let latencyInterval = isPrivate ? Self.privateLatencyInterval : Self.remoteLatencyInterval
             while !Task.isCancelled {
                 let outcome = await check(address, isLocal: isLocal, serverKey: serverKey)
                 guard !Task.isCancelled else { return }
                 if availability[address] != outcome.result {
                     availability[address] = outcome.result
+                }
+                if outcome.result == .available {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if let measured = outcome.latencyMs {
+                        if latencies[address] != measured {
+                            latencies[address] = measured
+                        }
+                        lastLatencySample[address] = now
+                    } else if now - (lastLatencySample[address] ?? -.infinity) >= latencyInterval {
+                        lastLatencySample[address] = now
+                        let sampledMs = await sampleLatency(for: address, serverKey: serverKey)
+                        guard !Task.isCancelled else { return }
+                        if availability[address] == .available, latencies[address] != sampledMs {
+                            latencies[address] = sampledMs
+                        }
+                    }
+                } else if outcome.result == .unavailable {
+                    if latencies[address] != nil {
+                        latencies[address] = nil
+                    }
+                    lastLatencySample[address] = nil
                 }
                 let sleepInterval: TimeInterval
                 if outcome.viaNearby {
@@ -247,38 +295,50 @@ final class AvailabilityMonitor {
         }
     }
 
+    private func sampleLatency(for address: ComputerAddress, serverKey: String) async -> Int? {
+        if let ping = await PingProbe.measure(address.host), ping.availability == .available, let ms = ping.latencyMs {
+            return ms
+        }
+        guard !Task.isCancelled, !pingedServers.contains(serverKey) else { return nil }
+        switch await EndpointLatencyProbe.measure(host: address.host, port: address.port) {
+        case .latencyMs(let ms): return ms
+        case .unreachable: return nil
+        }
+    }
+
     private func check(
         _ address: ComputerAddress, isLocal: Bool, serverKey: String
-    ) async -> (result: ComputerAvailability?, viaNearby: Bool) {
+    ) async -> (result: ComputerAvailability?, viaNearby: Bool, latencyMs: Int?) {
         if servers[address] == .rdp {
             let answer = await AvailabilityProbe.check(address, remoteProtocol: .rdp)
-            return (answer == .nothing ? .unavailable : .available, false)
+            return (answer == .nothing ? .unavailable : .available, false, nil)
         }
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return (.available, true)
+            return (.available, true, nil)
         }
         if isLocal, nearby.lacksHost(matching: address) {
-            return (.unavailable, true)
+            return (.unavailable, true, nil)
         }
         if pingedServers.contains(serverKey) {
-            return (await PingProbe.check(address.host), false)
+            let ping = await PingProbe.measure(address.host)
+            return (ping?.availability, false, ping?.latencyMs)
         }
         await AvailabilityProbe.waitAfterVNCSessionClose()
-        guard !Task.isCancelled else { return (nil, false) }
+        guard !Task.isCancelled else { return (nil, false, nil) }
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return (.available, true)
+            return (.available, true, nil)
         }
         if isLocal, nearby.lacksHost(matching: address) {
-            return (.unavailable, true)
+            return (.unavailable, true, nil)
         }
         switch await AvailabilityProbe.check(address, remoteProtocol: .vnc) {
         case .mac:
-            return (.available, false)
+            return (.available, false, nil)
         case .otherServer:
             rememberPingedServer(address)
-            return (.available, false)
+            return (.available, false, nil)
         case .nothing:
-            return (.unavailable, false)
+            return (.unavailable, false, nil)
         }
     }
 
@@ -516,6 +576,11 @@ nonisolated enum AvailabilityProbe {
 }
 
 nonisolated enum PingProbe {
+    nonisolated struct Result: Sendable {
+        let availability: ComputerAvailability
+        let latencyMs: Int?
+    }
+
     private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.ping", qos: .utility)
     private static let retryInterval: TimeInterval = 1
     private static let timeout: TimeInterval = 5
@@ -524,6 +589,10 @@ nonisolated enum PingProbe {
     private static let coordinator = Coordinator()
 
     static func check(_ host: String) async -> ComputerAvailability? {
+        await measure(host)?.availability
+    }
+
+    static func measure(_ host: String) async -> Result? {
         guard !Task.isCancelled else { return nil }
         let waiter = coordinator.makeWaiter(host: host)
         return await withTaskCancellationHandler {
@@ -539,7 +608,7 @@ nonisolated enum PingProbe {
         let id: UInt64
         let key: String
         let host: String
-        var continuation: CheckedContinuation<ComputerAvailability?, Never>?
+        var continuation: CheckedContinuation<Result?, Never>?
         var cancelled = false
         weak var attempt: Attempt?
 
@@ -563,7 +632,7 @@ nonisolated enum PingProbe {
             return Waiter(id: id, key: host.lowercased(), host: host)
         }
 
-        func attach(waiter: Waiter, continuation: CheckedContinuation<ComputerAvailability?, Never>) {
+        func attach(waiter: Waiter, continuation: CheckedContinuation<Result?, Never>) {
             PingProbe.queue.async { [self] in
                 guard !waiter.cancelled else {
                     continuation.resume(returning: nil)
@@ -609,6 +678,7 @@ nonisolated enum PingProbe {
             let request: [UInt8]
             let sequence: UInt16
             let isIPv6: Bool
+            var sendNanos: UInt64 = 0
         }
 
         private let key: String
@@ -712,7 +782,7 @@ nonisolated enum PingProbe {
 
             let timeoutWork = DispatchWorkItem { [weak self] in
                 guard let self, !self.finished else { return }
-                self.finish(self.inconclusive ? nil : .unavailable)
+                self.finish(self.inconclusive ? nil : Result(availability: .unavailable, latencyMs: nil))
             }
             self.timeoutWork = timeoutWork
             PingProbe.queue.asyncAfter(deadline: .now() + PingProbe.timeout, execute: timeoutWork)
@@ -765,7 +835,11 @@ nonisolated enum PingProbe {
         }
 
         private func send(_ key: Data) {
-            guard let socket = sockets[key] else { return }
+            guard var socket = sockets[key] else { return }
+            if socket.sendNanos == 0 {
+                socket.sendNanos = DispatchTime.now().uptimeNanoseconds
+                sockets[key] = socket
+            }
             let sent = socket.address.withUnsafeBytes { address in
                 sendto(socket.descriptor, socket.request, socket.request.count, 0,
                     address.baseAddress!.assumingMemoryBound(to: sockaddr.self), socklen_t(address.count))
@@ -785,7 +859,7 @@ nonisolated enum PingProbe {
 
         private func settle() {
             guard sockets.isEmpty, !moreComing, unreachable || unansweredFamilies.isEmpty else { return }
-            finish(inconclusive ? nil : .unavailable)
+            finish(inconclusive ? nil : Result(availability: .unavailable, latencyMs: nil))
         }
 
         private func read(_ key: Data) {
@@ -813,14 +887,17 @@ nonisolated enum PingProbe {
                     let identifier = UInt16(base[offset + 4]) << 8 | UInt16(base[offset + 5])
                     let sequence = UInt16(base[offset + 6]) << 8 | UInt16(base[offset + 7])
                     if identifier == PingProbe.identifier, sequence == socket.sequence {
-                        finish(.available)
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let elapsed = now >= socket.sendNanos ? now - socket.sendNanos : 0
+                        let ms = max(1, Int((elapsed + 500_000) / 1_000_000))
+                        finish(Result(availability: .available, latencyMs: ms))
                         return
                     }
                 }
             }
         }
 
-        private func finish(_ result: ComputerAvailability?) {
+        private func finish(_ result: Result?) {
             guard !finished else { return }
             finished = true
             timeoutWork?.cancel()

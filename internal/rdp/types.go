@@ -31,6 +31,7 @@ type Options struct {
 	KeepAlive         bool
 	DisableUDP        bool
 	GraphicsCache     string
+	Headless          bool
 	Logger            *slog.Logger
 }
 

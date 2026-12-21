@@ -146,6 +146,8 @@ type SessionOptions struct {
 
 	UpdateRate int32
 
+	FileTransferOnly bool
+
 	AwaitVirtualDisplay bool
 
 	KeepAlive bool

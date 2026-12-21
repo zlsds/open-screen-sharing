@@ -195,7 +195,7 @@ func (r rfbRemote) apply(setup sessionSetup) {
 			r.session.handler.OnMediaStopped(classifyMediaError(err))
 		}
 	}
-	if setup.updateRate != nil {
+	if setup.updateRate != nil && !r.session.options.FileTransferOnly {
 		err := r.SetUpdateInterval(updateInterval(*setup.updateRate))
 		if err != nil {
 			r.Logger().Warn("apply the update rate set before connecting", "error", err)
@@ -250,6 +250,9 @@ func (s *Session) Connect() error {
 			return err
 		}
 		options.Display = func(ctx context.Context) (int, int, int, error) {
+			if s.options.FileTransferOnly {
+				return 0, 0, 0, nil
+			}
 			err := s.waitForDisplay(ctx)
 			if err != nil {
 				return 0, 0, 0, err
@@ -326,7 +329,8 @@ func rfbOptions(o *SessionOptions, seen func(fingerprint string)) (rfb.Options, 
 		Mode:                rfb.Mode(o.Mode),
 		Clipboard:           o.SharedClipboard,
 		DecoderMaxPixelRate: o.DecoderMaxPixelRate,
-		AutomaticUpdates:    true,
+		AutomaticUpdates:    !o.FileTransferOnly,
+		FileTransferOnly:    o.FileTransferOnly,
 		UpdateInterval:      updateInterval(o.UpdateRate),
 		Logger:              newLogger(),
 	}

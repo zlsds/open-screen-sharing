@@ -127,7 +127,7 @@ final class SessionController: Identifiable {
             case .connecting, .authenticating, .waitingForPermission, .choosingSession, .preparingCursors:
                 break
             }
-            SessionActivity.shared.set(self, active: phase.isActive, open: Self.isOpenPhase(phase), computerID: computerID)
+            SessionActivity.shared.set(self, active: !local.isHeadlessFileTransfer && phase.isActive, open: !local.isHeadlessFileTransfer && Self.isOpenPhase(phase), computerID: computerID)
             if phase != oldValue {
                 recordPhaseTransition(phase)
             }
@@ -360,15 +360,17 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var usedSavedPassword = false
     @PerceptionIgnored private var device: DeviceInfo?
 
-    init(route: SessionRoute) {
+    init(route: SessionRoute, headlessFileTransfer: Bool = false) {
         self.route = route
+        local.isHeadlessFileTransfer = headlessFileTransfer
+        screenVisible = !headlessFileTransfer
         activeAddress = route.address
         title = route.name
         info = SessionInfo(remoteProtocol: route.remoteProtocol, platform: route.knownPlatform)
         computerID = route.computerID
         server = route.server
         device = route.model.map { DeviceInfo(model: $0, enclosureColor: "") }
-        usesHighPerformance = route.remoteProtocol == .vnc && route.usesHighPerformance
+        usesHighPerformance = !headlessFileTransfer && route.remoteProtocol == .vnc && route.usesHighPerformance
         windowSize = route.computerID.flatMap { store.stored($0) }?.memory.windowSize
         debugInfo.configureDiagnostics(sessionID: route.computerID?.uuidString ?? UUID().uuidString, title: route.name)
         local.diagnosticsSettingsObserver = NotificationCenter.default.addObserver(
@@ -451,11 +453,19 @@ final class SessionController: Identifiable {
         if let stored {
             restore(stored.memory)
             device = device ?? stored.device
-            usesHighPerformance = stored.usesHighPerformance
+            usesHighPerformance = !local.isHeadlessFileTransfer && stored.usesHighPerformance
             keyboardSources = stored.keyboardSources.map(MacInputSource.init(id:))
             trustedFingerprint = stored.trustedFingerprint
         }
-        if !decidedClipboardSharing {
+        if local.isHeadlessFileTransfer {
+            usesHighPerformance = false
+            clipboardSharing = false
+            receivesAudio = false
+            sendsAudio = false
+            hdrPreference = false
+            hdrEnabled = false
+            decidedClipboardSharing = true
+        } else if !decidedClipboardSharing {
             decidedClipboardSharing = true
             clipboardSharing = clipboardSharing && ClipboardAccess.shared.allowsReading
         }
@@ -628,17 +638,18 @@ final class SessionController: Identifiable {
     }
 
     private func rememberState() {
-        guard let computerID else { return }
+        guard !local.isHeadlessFileTransfer, let computerID else { return }
         save { try $0.remember(memory, for: computerID) }
     }
 
     private func captureThumbnail() {
-        guard phase == .connected, let computerID, let thumbnail = pipeline.makeThumbnail() else { return }
+        guard !local.isHeadlessFileTransfer, phase == .connected, let computerID, let thumbnail = pipeline.makeThumbnail() else { return }
         save { try $0.setThumbnail(thumbnail, for: computerID) }
     }
 
     private func recordConnection() {
         guard let credentials else { return }
+        let existing = local.isHeadlessFileTransfer ? computerID.flatMap { store.stored($0) } : nil
         save { store in
             computerID = try store.record(
                 ConnectionRecord(
@@ -648,13 +659,13 @@ final class SessionController: Identifiable {
                     username: credentials.account?.username ?? "",
                     password: passwordUpdate,
                     remoteProtocol: route.remoteProtocol,
-                    usesHighPerformance: usesHighPerformance,
-                    memory: memory,
+                    usesHighPerformance: existing?.usesHighPerformance ?? usesHighPerformance,
+                    memory: existing?.memory ?? memory,
                     device: device
                 ))
             passwordUpdate = .keep
         }
-        SessionActivity.shared.set(self, active: phase.isActive, open: Self.isOpenPhase(phase), computerID: computerID)
+        SessionActivity.shared.set(self, active: !local.isHeadlessFileTransfer && phase.isActive, open: !local.isHeadlessFileTransfer && Self.isOpenPhase(phase), computerID: computerID)
         saveKeyboardSources()
         refreshUnlockPasswordState()
     }
@@ -758,13 +769,14 @@ final class SessionController: Identifiable {
             credentials: credentials,
             quality: quality,
             startsInObserveMode: mode == .observe,
-            sharesClipboard: clipboardSharing,
-            receivesAudio: receivesAudio,
-            sendsAudio: sendsAudio,
-            updateRate: screenRefreshRate,
+            sharesClipboard: local.isHeadlessFileTransfer ? false : clipboardSharing,
+            receivesAudio: local.isHeadlessFileTransfer ? false : receivesAudio,
+            sendsAudio: local.isHeadlessFileTransfer ? false : sendsAudio,
+            updateRate: local.isHeadlessFileTransfer ? 1 : screenRefreshRate,
+            fileTransferOnly: local.isHeadlessFileTransfer,
             awaitsVirtualDisplay: wantsVirtualDisplay,
             networkConfiguration: offerNetworkConfiguration(for: effectiveNetwork),
-            keepsAlive: keepsAlive,
+            keepsAlive: local.isHeadlessFileTransfer ? false : keepsAlive,
             disablesUDP: disablesUDP,
             cacheName: computerID?.uuidString ?? ""
         )
@@ -789,7 +801,7 @@ final class SessionController: Identifiable {
             session?.setVirtualDisplay(
                 mode, largestSide: VirtualDisplayMode.largestSide(onScreen: screenSize, screenScale: displayScale))
         }
-        restoresDisplay = chosenDisplay != nil
+        restoresDisplay = !local.isHeadlessFileTransfer && chosenDisplay != nil
         awaitsResolutionChange = false
         pipeline.holdPicture()
         if case .reconnecting = phase {} else {
@@ -797,14 +809,18 @@ final class SessionController: Identifiable {
         }
         // ScreenSharing configures virtual displays before SetEncodings (ScreenSharing 776.27, macOS 27.0.1 26A434,
         // UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50, -[SSSession stConfigureSession] 0x1cc060514..0x1cc060590).
-        if hdrEnabled {
-            session.setHDR(true)
-        }
-        awaitsVirtualDisplay = wantsVirtualDisplay
-        virtualDisplayRequests.open()
-        requestVirtualDisplay()
-        if usesHighPerformance {
-            session.startHighPerformanceWithConnection()
+        if !local.isHeadlessFileTransfer {
+            if hdrEnabled {
+                session.setHDR(true)
+            }
+            awaitsVirtualDisplay = wantsVirtualDisplay
+            virtualDisplayRequests.open()
+            requestVirtualDisplay()
+            if usesHighPerformance {
+                session.startHighPerformanceWithConnection()
+            }
+        } else {
+            awaitsVirtualDisplay = false
         }
         session.connect()
     }
@@ -889,6 +905,9 @@ final class SessionController: Identifiable {
         local.pathBandAdaptTask = nil
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
+        local.appLaunchTask?.cancel()
+        local.appLaunchTask = nil
+        local.appLaunchGeneration &+= 1
         if cursorAssets == nil {
             cursorAssetsAttempted = false
         }
@@ -1018,6 +1037,7 @@ final class SessionController: Identifiable {
     }
 
     func setScreenVisible(_ visible: Bool) {
+        let visible = visible && !local.isHeadlessFileTransfer
         guard screenVisible != visible else { return }
         screenVisible = visible
         updateRemoteWakefulness()
@@ -1029,7 +1049,7 @@ final class SessionController: Identifiable {
     }
 
     func updateRemoteWakefulness() {
-        session?.setKeepsAwake(keepsAlive || !sceneInBackground && screenVisible && !localScreensAsleep)
+        session?.setKeepsAwake(!local.isHeadlessFileTransfer && (keepsAlive || !sceneInBackground && screenVisible && !localScreensAsleep))
     }
 
     private func beginBackgroundTask() {
@@ -1132,7 +1152,9 @@ final class SessionController: Identifiable {
                 session?.setClipboardSharing(clipboardSharing)
             }
             refreshUnlockPasswordState()
-            startConnectLockScreenWindow()
+            if !local.isHeadlessFileTransfer {
+                startConnectLockScreenWindow()
+            }
             updateDebugSampling()
             scheduleVideoStabilityResetIfNeeded()
             if hdrEnabled {
@@ -1164,7 +1186,7 @@ final class SessionController: Identifiable {
     }
 
     private func prepareCursorAssets() -> Bool {
-        guard AppSettings.shared.cursorStyle == .remote, info.dialect == .apple, let session else { return false }
+        guard !local.isHeadlessFileTransfer, AppSettings.shared.cursorStyle == .remote, info.dialect == .apple, let session else { return false }
         if let cursorAssets {
             session.setCursorAssets(cursorAssets)
             return false
@@ -1537,7 +1559,7 @@ final class SessionController: Identifiable {
     private func droppedFileLoaded(_ url: URL?, temporary: Bool, name: String, error: (any Error)?, dragID: Int64?) {
         guard let dragID, var delivery = drops[dragID] else {
             if let url {
-                uploadFile(url, to: "~/Desktop", temporary: temporary)
+                uploadFile(url, to: remoteUploadFolder, temporary: temporary)
             } else {
                 reportSendFailure(name, error: error)
             }
@@ -2075,7 +2097,7 @@ final class SessionController: Identifiable {
     }
 
     var wantsVirtualDisplay: Bool {
-        usesHighPerformance || route.remoteProtocol == .rdp
+        !local.isHeadlessFileTransfer && (usesHighPerformance || route.remoteProtocol == .rdp)
     }
 
     var pictureMatchesWindow: Bool {
@@ -2909,6 +2931,10 @@ final class SessionController: Identifiable {
             tap(key, modifiers: [])
         }
         return typeText(run) && typed
+    }
+
+    func sendLauncherQuery(_ text: String) -> Bool {
+        typeText(text)
     }
 
     private func typeText(_ text: String) -> Bool {

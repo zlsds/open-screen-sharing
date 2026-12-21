@@ -8,6 +8,7 @@ struct ComputerCard: View {
     var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
+    var latencyMs: Int? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
     var groupBadge: String? = nil
@@ -108,6 +109,7 @@ struct ComputerCard: View {
                 detail: detail,
                 secondaryDetail: secondaryDetail,
                 linkBadge: linkBadge,
+                latencyMs: availability == .available ? latencyMs : nil,
                 groupBadge: groupBadge,
                 isResolving: isResolving
             )
@@ -133,6 +135,7 @@ struct ComputerRow: View {
     var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
+    var latencyMs: Int? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
     var groupBadge: String? = nil
@@ -177,11 +180,41 @@ struct ComputerRow: View {
                 isResolving: isResolving
             )
             .font(.body)
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            if availability == .available, let latencyMs {
+                LatencyBadge(milliseconds: latencyMs)
+            }
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+}
+
+struct LatencyBadge: View {
+    let milliseconds: Int
+
+    private var color: Color {
+        if milliseconds < 40 {
+            return .green
+        } else if milliseconds < 120 {
+            return .orange
+        } else {
+            return .red
+        }
+    }
+
+    var body: some View {
+        Text(verbatim: "\(milliseconds) ms")
+            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .fixedSize()
+            .accessibilityLabel(Text("Ping \(milliseconds) milliseconds"))
     }
 }
 
@@ -237,6 +270,7 @@ private struct ComputerLabel: View {
     var secondaryDetail: String? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
+    var latencyMs: Int? = nil
     var groupBadge: String? = nil
     var isFavorite = false
     var isLiveSession = false
@@ -261,13 +295,16 @@ private struct ComputerLabel: View {
                         .layoutPriority(1)
                 }
             }
-            if protocolBadge != nil || linkBadge != nil || groupBadge != nil {
+            if protocolBadge != nil || linkBadge != nil || latencyMs != nil || groupBadge != nil {
                 HStack(spacing: 4) {
                     if let protocolBadge {
                         ProtocolBadge(text: protocolBadge)
                     }
                     if let linkBadge {
                         ProtocolBadge(text: linkBadge)
+                    }
+                    if let latencyMs {
+                        LatencyBadge(milliseconds: latencyMs)
                     }
                     if let groupBadge {
                         ProtocolBadge(text: groupBadge, truncatable: true)

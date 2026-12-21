@@ -27,7 +27,7 @@ extension SessionController {
     }
 
     var canUnlockWithBiometrics: Bool {
-        phase == .connected && isControlling && info.platform == .mac && BiometricUnlock.canAuthenticate
+        !isHeadlessFileTransfer && phase == .connected && isControlling && info.platform == .mac && BiometricUnlock.canAuthenticate
     }
 
     var isLikelyLockScreen: Bool {
@@ -194,6 +194,7 @@ extension SessionController {
     }
 
     func startConnectLockScreenWindow() {
+        guard !isHeadlessFileTransfer else { return }
         local.connectBannerWindowTask?.cancel()
         local.autoBiometricUnlockTask?.cancel()
         local.autoBiometricUnlockTask = nil
@@ -211,7 +212,8 @@ extension SessionController {
     }
 
     func maybeScheduleAutoBiometricUnlock(wakeIfLocked: Bool = false) {
-        guard phase == .connected,
+        guard !isHeadlessFileTransfer,
+            phase == .connected,
             isControlling,
             info.platform == .mac,
             AppSettings.shared.biometricUnlock,

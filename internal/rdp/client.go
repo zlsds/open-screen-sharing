@@ -76,6 +76,7 @@ type Client struct {
 	channels     *channelRegistry
 	dynamic      *drdynvc
 	graphics     *graphics
+	headless     bool
 	input        *inputQueue
 	clipboard    *clipboardChannel
 	display      *displayChannel
@@ -183,6 +184,7 @@ func Dial(ctx context.Context, opts Options, events Events) (*Client, error) {
 		outbox:     outbox.New(),
 		writer:     outbox.NewWriter(t.conn),
 		writerDone: make(chan struct{}),
+		headless:   opts.Headless,
 	}
 	c.mcs = &mcsLayer{transport: t, outbox: c.outbox, fragments: make(map[uint16][]byte)}
 	c.autodetect = &autodetect{logger: c.logger, roundTrip: &c.roundTrip, respond: func(response []byte) error {
@@ -257,6 +259,14 @@ func Dial(ctx context.Context, opts Options, events Events) (*Client, error) {
 			err = ErrSessionEnded
 		}
 		return nil, err
+	}
+	if opts.Headless {
+		if err := c.SuppressOutput(true); err != nil {
+			c.abort(err)
+			c.shutdown()
+			c.cleanup()
+			return nil, err
+		}
 	}
 	return c, nil
 }
@@ -431,6 +441,9 @@ func (c *Client) cleanup() {
 }
 
 func (c *Client) SetFramebuffer(buffer *bgra.Image) error {
+	if c.headless {
+		return nil
+	}
 	err := c.graphics.attach(buffer)
 	if err != nil {
 		return err
@@ -450,6 +463,10 @@ func (c *Client) Info() Info {
 		Unicode:   c.session.inputFlags.Load()&inputFlagUnicode != 0,
 		Touch:     c.touch.enabled(),
 	}
+}
+
+func (c *Client) IsHeadless() bool {
+	return c.headless
 }
 
 func (c *Client) refreshInfo() {
@@ -500,6 +517,9 @@ func (c *Client) desktopArea() []byte {
 }
 
 func (c *Client) RequestRefresh() error {
+	if c.headless {
+		return nil
+	}
 	if !c.session.active.Load() {
 		return nil
 	}
@@ -510,6 +530,9 @@ func (c *Client) RequestRefresh() error {
 }
 
 func (c *Client) scheduleRefresh() {
+	if c.headless {
+		return
+	}
 	c.refreshAccess.Lock()
 	defer c.refreshAccess.Unlock()
 	if c.refreshPending {

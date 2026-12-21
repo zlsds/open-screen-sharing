@@ -4,17 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/aes"
 	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+	"github.com/nekohasekai/open-screen-sharing/internal/outbox"
 )
 
 func TestPasteboardWireRoundTrip(t *testing.T) {
@@ -341,6 +344,94 @@ func TestMediaStreamAutoUpdateImmediateCursor(t *testing.T) {
 	}
 	if w, h := binary.BigEndian.Uint16(stdMessages[1][12:]), binary.BigEndian.Uint16(stdMessages[1][14:]); w != 1920 || h != 1080 {
 		t.Fatalf("standard AutoFrameBufferUpdate rect = %dx%d, want 1920x1080", w, h)
+	}
+}
+
+func TestFileTransferOnlySuppressesFramebufferUpdates(t *testing.T) {
+	var commands [16]byte
+	commands[0x09/8] |= 0x80 >> (0x09 % 8)
+
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	box := outbox.New()
+	writer := outbox.NewWriter(clientConn)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		_ = writer.Run(ctx, box)
+	}()
+
+	var received bytes.Buffer
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = io.Copy(&received, serverConn)
+	}()
+
+	client := &Client{
+		logger:     slog.New(slog.DiscardHandler),
+		options:    Options{FileTransferOnly: true, AutomaticUpdates: true},
+		info:       ServerInfo{Width: 1920, Height: 1080, Dialect: DialectApple, Extended: true, Commands: commands},
+		width:      1920,
+		height:     1080,
+		pushing:    true,
+		conn:       clientConn,
+		outbox:     box,
+		writer:     writer,
+		writerDone: writerDone,
+		ctx:        ctx,
+		cancel:     cancel,
+		running:    true,
+	}
+	client.size.Store(uint64(1920)<<32 | 1080)
+
+	if msgs := client.updateRequests(1920, 1080); len(msgs) != 0 {
+		t.Fatalf("FileTransferOnly updateRequests len = %d, want 0", len(msgs))
+	}
+	if err := client.rearm(1920, 1080); err != nil {
+		t.Fatalf("rearm: %v", err)
+	}
+	if err := client.SetMediaStream(false); err != nil {
+		t.Fatalf("SetMediaStream(false): %v", err)
+	}
+	if err := client.SetDownloading(true); err != nil {
+		t.Fatalf("SetDownloading(true): %v", err)
+	}
+	if err := client.startStandard(); err != nil {
+		t.Fatalf("startStandard: %v", err)
+	}
+	if err := client.CloseWith(nil); err != nil {
+		t.Fatalf("CloseWith: %v", err)
+	}
+	<-readerDone
+
+	wire := received.Bytes()
+	var msgTypes []byte
+	for offset := 0; offset < len(wire); {
+		msgType := wire[offset]
+		msgTypes = append(msgTypes, msgType)
+		switch msgType {
+		case 0: // SetPixelFormat (20 bytes)
+			if len(wire)-offset < 20 {
+				t.Fatalf("truncated SetPixelFormat at offset %d", offset)
+			}
+			offset += 20
+		case 2: // SetEncodings (4 + 4*count bytes)
+			if len(wire)-offset < 4 {
+				t.Fatalf("truncated SetEncodings header at offset %d", offset)
+			}
+			count := int(binary.BigEndian.Uint16(wire[offset+2:]))
+			size := 4 + count*4
+			if len(wire)-offset < size {
+				t.Fatalf("truncated SetEncodings body at offset %d", offset)
+			}
+			offset += size
+		default:
+			t.Fatalf("unexpected message type 0x%x sent in FileTransferOnly mode (all bytes: %x)", msgType, wire)
+		}
+	}
+	if !bytes.Equal(msgTypes, []byte{0, 2}) {
+		t.Fatalf("FileTransferOnly sent message types %v, want [0 2] (only startStandard SetPixelFormat + SetEncodings)", msgTypes)
 	}
 }
 

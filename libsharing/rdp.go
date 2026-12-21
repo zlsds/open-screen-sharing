@@ -45,6 +45,7 @@ func rdpOptions(o *SessionOptions, seen func(fingerprint string)) (rdp.Options, 
 		KeepAlive:      o.KeepAlive,
 		DisableUDP:     o.DisableUDP,
 		GraphicsCache:  graphicsCache,
+		Headless:       o.FileTransferOnly,
 		VerifyCertificate: func(fingerprint string, authenticated bool) error {
 			seen(fingerprint)
 			if !authenticated && trusted != "" && !strings.EqualFold(fingerprint, trusted) {
@@ -111,7 +112,7 @@ func (r *rdpRemote) serverInfo() ServerInfo {
 }
 
 func (r *rdpRemote) apply(setup sessionSetup) {
-	if display := setup.display; display != nil {
+	if display := setup.display; display != nil && !r.IsHeadless() {
 		err := r.SetVirtualDisplay(int(display.width), int(display.height), display.density, 0, 0)
 		if err != nil {
 			r.logger.Warn("apply the virtual display requested before connecting", "error", err)

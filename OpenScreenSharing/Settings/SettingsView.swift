@@ -15,6 +15,7 @@ struct SettingsView: View {
     private let diagnosticsServer = DiagnosticsServer.shared
     @State private var defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
     @State private var defaultInternetFullChroma = NetworkConfiguration.defaultInternetFullChroma
+    @State private var defaultUploadFolder = AppSettings.shared.defaultRemoteUploadFolder
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var clipboardSetting: ClipboardAccess.Setting? = ClipboardAccess.shared.setting
@@ -66,6 +67,13 @@ struct SettingsView: View {
                     } label: {
                         Label("Quick Input", systemImage: "text.insert")
                     }
+                    #if os(iOS)
+                    NavigationLink {
+                        PortraitDeckEditor(showsPlatformPicker: true, showsDoneButton: false)
+                    } label: {
+                        Label("4×3 Control Panel", systemImage: "square.grid.3x3")
+                    }
+                    #endif
                     NavigationLink {
                         ControlSettingsView()
                     } label: {
@@ -123,6 +131,43 @@ struct SettingsView: View {
                     Text("Remote & Internet", tableName: "LocalOptimizations")
                 } footer: {
                     Text("Default for Tailscale and Internet High Definition connections. Uses 4:2:0 by default to reduce packet loss and jitter; enable 4:4:4 for sharper colored text on fast, stable links. Can be overridden per connection or switched live during a session.", tableName: "LocalOptimizations")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Label("Upload Folder", systemImage: "folder")
+                        Spacer(minLength: 12)
+                        TextField("~/Desktop", text: $defaultUploadFolder)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                let normalized = AppSettings.normalizeRemoteFolder(defaultUploadFolder)
+                                defaultUploadFolder = normalized
+                                settings.defaultRemoteUploadFolder = normalized
+                            }
+                        Menu {
+                            ForEach(SessionController.commonRemoteFolders, id: \.self) { folder in
+                                Button(folder) {
+                                    defaultUploadFolder = folder
+                                    settings.defaultRemoteUploadFolder = folder
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Preset Upload Folders")
+                    }
+                } header: {
+                    Text("File Transfer")
+                } footer: {
+                    Text("Default remote destination folder for uploads. Can also be customized per computer in the File Transfers sheet.")
                 }
 
                 #if os(iOS)
@@ -200,9 +245,16 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .onAppear {
                 defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
+                defaultUploadFolder = settings.defaultRemoteUploadFolder
                 #if os(iOS)
                 clipboardSetting = ClipboardAccess.shared.setting
                 #endif
+            }
+            .onDisappear {
+                let normalized = AppSettings.normalizeRemoteFolder(defaultUploadFolder)
+                if normalized != settings.defaultRemoteUploadFolder {
+                    settings.defaultRemoteUploadFolder = normalized
+                }
             }
             #if os(iOS)
             .onChangeCompat(of: scenePhase) { phase in

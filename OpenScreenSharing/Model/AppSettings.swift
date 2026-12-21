@@ -30,6 +30,10 @@ final class AppSettings {
         static let computerWakeMACs = "computerWakeMACs"
         static let computerGroups = "computerGroups"
         static let seenTutorials = "seenTutorials"
+        static let defaultRemoteUploadFolder = "defaultRemoteUploadFolder"
+        static let computerRemoteUploadFolders = "computerRemoteUploadFolders"
+        static let portraitControlDeckMac = "portraitControlDeckMac"
+        static let portraitControlDeckPC = "portraitControlDeckPC"
     }
 
     var showsDebugInfo: Bool {
@@ -150,6 +154,76 @@ final class AppSettings {
         didSet { store.set(seenTutorials, for: Key.seenTutorials) }
     }
 
+    static let fallbackRemoteUploadFolder = "~/Desktop"
+
+    var defaultRemoteUploadFolder: String {
+        didSet { store.set(defaultRemoteUploadFolder, for: Key.defaultRemoteUploadFolder) }
+    }
+
+    var computerRemoteUploadFolders: [String: String] {
+        didSet { store.set(computerRemoteUploadFolders, for: Key.computerRemoteUploadFolders) }
+    }
+
+    var portraitControlDeckMac: [PortraitDeckTile] {
+        didSet { store.set(portraitControlDeckMac, for: Key.portraitControlDeckMac) }
+    }
+
+    var portraitControlDeckPC: [PortraitDeckTile] {
+        didSet { store.set(portraitControlDeckPC, for: Key.portraitControlDeckPC) }
+    }
+
+    func portraitControlDeck(for platform: RemotePlatform) -> [PortraitDeckTile] {
+        if platform == .pc {
+            return PortraitDeckTile.normalized(portraitControlDeckPC, fallback: PortraitDeckTile.defaultPCDeck())
+        }
+        return PortraitDeckTile.normalized(portraitControlDeckMac, fallback: PortraitDeckTile.defaultMacDeck())
+    }
+
+    func setPortraitControlDeck(_ tiles: [PortraitDeckTile], for platform: RemotePlatform) {
+        if platform == .pc {
+            portraitControlDeckPC = PortraitDeckTile.normalized(tiles, fallback: PortraitDeckTile.defaultPCDeck())
+        } else {
+            portraitControlDeckMac = PortraitDeckTile.normalized(tiles, fallback: PortraitDeckTile.defaultMacDeck())
+        }
+    }
+
+    func resetPortraitControlDeck(for platform: RemotePlatform) {
+        if platform == .pc {
+            portraitControlDeckPC = PortraitDeckTile.defaultPCDeck()
+        } else {
+            portraitControlDeckMac = PortraitDeckTile.defaultMacDeck()
+        }
+    }
+
+    static func normalizeRemoteFolder(_ raw: String?) -> String {
+        let cleaned = (raw ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        var trimmed = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed.isEmpty ? fallbackRemoteUploadFolder : trimmed
+    }
+
+    func remoteUploadFolder(for computerID: UUID?) -> String {
+        if let computerID, let custom = computerRemoteUploadFolders[computerID.uuidString] {
+            return Self.normalizeRemoteFolder(custom)
+        }
+        return Self.normalizeRemoteFolder(defaultRemoteUploadFolder)
+    }
+
+    func setRemoteUploadFolder(_ folder: String?, for computerID: UUID?) {
+        let normalized = Self.normalizeRemoteFolder(folder)
+        if let computerID {
+            if normalized == Self.normalizeRemoteFolder(defaultRemoteUploadFolder) {
+                computerRemoteUploadFolders.removeValue(forKey: computerID.uuidString)
+            } else {
+                computerRemoteUploadFolders[computerID.uuidString] = normalized
+            }
+        } else {
+            defaultRemoteUploadFolder = normalized
+        }
+    }
+
     func isFavorite(_ id: UUID) -> Bool {
         favoriteComputerIDs.contains(id)
     }
@@ -194,6 +268,7 @@ final class AppSettings {
         favoriteComputerIDs.remove(id)
         computerWakeMACs.removeValue(forKey: id.uuidString)
         computerGroups.removeValue(forKey: id.uuidString)
+        computerRemoteUploadFolders.removeValue(forKey: id.uuidString)
         computerOrder.removeAll { $0 == id }
     }
 
@@ -223,6 +298,12 @@ final class AppSettings {
         computerWakeMACs = store.value([String: String].self, for: Key.computerWakeMACs) ?? [:]
         computerGroups = store.value([String: String].self, for: Key.computerGroups) ?? [:]
         seenTutorials = store.value(Set<SessionTutorial>.self, for: Key.seenTutorials) ?? []
+        defaultRemoteUploadFolder = Self.normalizeRemoteFolder(store.value(String.self, for: Key.defaultRemoteUploadFolder))
+        computerRemoteUploadFolders = store.value([String: String].self, for: Key.computerRemoteUploadFolders) ?? [:]
+        let savedMacDeck = store.value([PortraitDeckTile].self, for: Key.portraitControlDeckMac)
+        portraitControlDeckMac = PortraitDeckTile.normalized(savedMacDeck ?? PortraitDeckTile.defaultMacDeck(), fallback: PortraitDeckTile.defaultMacDeck())
+        let savedPCDeck = store.value([PortraitDeckTile].self, for: Key.portraitControlDeckPC)
+        portraitControlDeckPC = PortraitDeckTile.normalized(savedPCDeck ?? PortraitDeckTile.defaultPCDeck(), fallback: PortraitDeckTile.defaultPCDeck())
         #if os(macOS)
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main

@@ -41,6 +41,7 @@ struct HomeView: View {
     @State private var setup: SetupRequest?
     @State private var pendingRoute: SessionRoute?
     @State private var activeSession: SessionController?
+    @State private var fileTransferSession: SessionController?
     @State private var alert: AlertState?
     @State private var actions = HomeActions()
     @State private var isWatchingConnections = false
@@ -121,6 +122,12 @@ struct HomeView: View {
                     pendingRoute = route
                 }
             }
+            .sheet(item: $fileTransferSession) { controller in
+                FileTransfersSheet(controller: controller)
+                    .onDisappear {
+                        controller.close()
+                    }
+            }
             .onOpenURL(perform: open)
             .onAppear(perform: appear)
             .onDisappear {
@@ -136,6 +143,7 @@ struct HomeView: View {
                 watchConnections()
             }
             .onChangeCompat(of: activeSession == nil) { watchConnections() }
+            .onChangeCompat(of: fileTransferSession != nil) { watchConnections() }
             .onChangeCompat(of: selection) {
                 linkLookup?.task.cancel()
                 linkLookup = nil
@@ -239,6 +247,15 @@ struct HomeView: View {
                 } else {
                     newConnection()
                 }
+            },
+            openFileTransfer: { route in
+                let controller = SessionController(route: route, headlessFileTransfer: true)
+                controller.onClose = {
+                    if fileTransferSession?.id == controller.id {
+                        fileTransferSession = nil
+                    }
+                }
+                fileTransferSession = controller
             }
         )
     }
@@ -250,10 +267,10 @@ struct HomeView: View {
 
     private func watchConnections() {
         #if os(iOS)
-        let showsSession = activeSession != nil || !tabs.sessions.isEmpty
+        let showsSession = activeSession != nil || !tabs.sessions.isEmpty || fileTransferSession != nil
         let isWindowActive = true
         #else
-        let showsSession = activeSession != nil
+        let showsSession = activeSession != nil || fileTransferSession != nil
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
         setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)
