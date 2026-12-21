@@ -34,8 +34,7 @@ struct CredentialPrompt: Identifiable {
     var form: Form
     var username: String
     var remembers: Bool
-    var failed: Bool
-    var errorMessage = ""
+    var failure: SessionFailure?
     var server: ProbedServer
     var computerID: UUID?
     var allowsUnverifiedLogin: Bool
@@ -74,10 +73,6 @@ struct RemoteDragOffer {
     let image: CGImage?
 }
 
-nonisolated extension FileTransferError: LocalizedError {
-    var errorDescription: String? { message }
-}
-
 nonisolated struct SessionMemory: Equatable, Sendable {
     var quality = SessionQuality.adaptive
     var observes = false
@@ -93,7 +88,7 @@ nonisolated struct SessionMemory: Equatable, Sendable {
 
     @MainActor static var defaultUsesNativeTouch: Bool {
         #if os(iOS)
-        UIDevice.current.userInterfaceIdiom == .pad || DeviceModel.identifier == "iPhone19,4"
+        UIDevice.current.userInterfaceIdiom == .pad || DeviceModel.isDuo
         #else
         true
         #endif
@@ -583,7 +578,7 @@ final class SessionController: Identifiable {
             return
         }
         credentialPrompt = CredentialPrompt(
-            form: form, username: username, remembers: usedSavedPassword, failed: failure != nil, errorMessage: failure?.message ?? "",
+            form: form, username: username, remembers: usedSavedPassword, failure: failure,
             server: ProbedServer(
                 address: endpoint.address, remoteProtocol: route.remoteProtocol, authentication: server, fingerprint: trustedFingerprint,
                 viaProxyTunnel: viaProxyTunnel),
@@ -1938,7 +1933,7 @@ final class SessionController: Identifiable {
 
     var networkSupportsHDR: Bool {
         let network = local.sessionNetworkConfiguration ?? networkConfiguration
-        return network.chroma.pixelFormats(available: DecoderCapabilities.current.pixelFormats) & (1 << 5) != 0
+        return network.chroma.pixelFormats(available: DecoderCapabilities.current.pixelFormats) & DecoderCapabilities.hdrPixelFormats != 0
     }
 
     var canUseHDR: Bool {

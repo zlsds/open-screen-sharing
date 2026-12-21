@@ -177,11 +177,8 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 			return c.reconfigureVirtualDisplayForceLocked(true) == nil
 		},
 		RoundTrip: func() (time.Duration, bool) {
-			if _, ok := c.conn.(*net.TCPConn); !ok {
-				return 0, false
-			}
-			info, ok := c.ConnectionInfo()
-			return info.RoundTrip, ok
+			stats := c.Statistics()
+			return stats.RoundTrip, stats.RoundTripKnown
 		},
 	})
 	c.access.Lock()

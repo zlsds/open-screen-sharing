@@ -9,7 +9,6 @@ import (
 	"net"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
 	"github.com/nekohasekai/open-screen-sharing/internal/rdp"
@@ -22,7 +21,6 @@ func rdpOptions(o *SessionOptions, seen func(fingerprint string)) (rdp.Options, 
 	if o.LoginType != LoginAccount {
 		return rdp.Options{}, E.New("RDP signs in only with an account, not login type ", o.LoginType)
 	}
-	trusted := o.TrustedFingerprint
 	address := net.JoinHostPort(o.Host, strconv.Itoa(int(o.Port)))
 	var graphicsCache string
 	if o.CacheDirectory != "" {
@@ -43,17 +41,11 @@ func rdpOptions(o *SessionOptions, seen func(fingerprint string)) (rdp.Options, 
 		Audio:          o.Audio,
 		Microphone:     o.Microphone,
 		KeepAlive:      o.KeepAlive,
-		DisableUDP:     o.DisableUDP,
-		GraphicsCache:  graphicsCache,
-		Headless:       o.FileTransferOnly,
-		VerifyCertificate: func(fingerprint string, authenticated bool) error {
-			seen(fingerprint)
-			if !authenticated && trusted != "" && !strings.EqualFold(fingerprint, trusted) {
-				return E.Extend(rdp.ErrCertificateChanged, "fingerprint ", fingerprint, " is not the trusted ", trusted)
-			}
-			return nil
-		},
-		Logger: newLogger(),
+		DisableUDP:        o.DisableUDP,
+		GraphicsCache:     graphicsCache,
+		Headless:          o.FileTransferOnly,
+		VerifyCertificate: verifyFingerprint(o.TrustedFingerprint, seen, rdp.ErrCertificateChanged),
+		Logger:            newLogger(),
 	}, nil
 }
 

@@ -1,20 +1,13 @@
-package main
+package screenshots
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
-	"fmt"
+	_ "embed"
 	"image/png"
-	"io/fs"
-	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,22 +16,28 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+//go:embed desktop.js
+var macDesktop string
+
 const (
 	stagingTimeout = 5 * time.Minute
 	remoteDisplay  = "/private/tmp/screenshots-display"
 	remoteFrame    = "/private/tmp/screenshots-frame.png"
 )
 
-type macRemote struct {
+type Remote struct {
 	vm        string
 	ssh       string
-	desktop   string
 	capturing sync.Mutex
 	prepared  bool
 	startedVM bool
 }
 
-func (r *macRemote) frame(width, height, density int, appearance string) ([]byte, error) {
+func NewRemote(vm string, ssh string) *Remote {
+	return &Remote{vm: vm, ssh: ssh}
+}
+
+func (r *Remote) frame(width, height, density int, appearance string) ([]byte, error) {
 	if density != 2 {
 		return nil, E.New("remote frames are captured at 2 pixels per point, not ", density)
 	}
@@ -79,15 +78,15 @@ func (r *macRemote) frame(width, height, density int, appearance string) ([]byte
 	ctx, cancel := context.WithTimeout(context.Background(), stagingTimeout)
 	defer cancel()
 	stage := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", r.ssh, "osascript", "-l", "JavaScript", "-", appearance, remoteFrame)
-	stage.Stdin = strings.NewReader(r.desktop)
+	stage.Stdin = strings.NewReader(macDesktop)
 	stage.Stderr = os.Stderr
 	start := time.Now()
 	err = stage.Run()
 	if err != nil {
 		return nil, E.Cause(err, "stage the desktop of ", r.vm)
 	}
-	logTime(stage, start)
-	frame, err := output(exec.Command("ssh", "-o", "BatchMode=yes", r.ssh, "cat", remoteFrame))
+	LogTime(stage, start)
+	frame, err := Output(exec.Command("ssh", "-o", "BatchMode=yes", r.ssh, "cat", remoteFrame))
 	if err != nil {
 		return nil, err
 	}
@@ -101,13 +100,13 @@ func (r *macRemote) frame(width, height, density int, appearance string) ([]byte
 	return frame, nil
 }
 
-func (r *macRemote) prepare() error {
-	status, err := output(exec.Command("prlctl", "status", r.vm))
+func (r *Remote) prepare() error {
+	status, err := Output(exec.Command("prlctl", "status", r.vm))
 	if err != nil {
 		return err
 	}
 	if !strings.Contains(string(status), "running") {
-		err = run(exec.Command("prlctl", "start", r.vm))
+		err = Run(exec.Command("prlctl", "start", r.vm))
 		if err != nil {
 			return err
 		}
@@ -118,7 +117,7 @@ func (r *macRemote) prepare() error {
 			return E.New("no logged-in desktop session at ", r.ssh)
 		}
 	}
-	path, err := buildHelper("display", "macosx", displaySource, "-framework", "AppKit")
+	path, err := BuildHelper("display", "macosx", displaySource, "-framework", "AppKit")
 	if err != nil {
 		return err
 	}
@@ -129,19 +128,20 @@ func (r *macRemote) prepare() error {
 	defer helper.Close()
 	upload := exec.Command("ssh", "-o", "BatchMode=yes", r.ssh, "cat > "+remoteDisplay+" && chmod +x "+remoteDisplay)
 	upload.Stdin = helper
-	return run(upload)
+	return Run(upload)
 }
 
-func (r *macRemote) close() error {
+func (r *Remote) Close() error {
 	r.capturing.Lock()
 	defer r.capturing.Unlock()
 	if !r.startedVM {
 		return nil
 	}
 	r.startedVM = false
-	return run(exec.Command("prlctl", "suspend", r.vm))
+	return Run(exec.Command("prlctl", "suspend", r.vm))
 }
 
+// CGVirtualDisplay is CoreGraphics SPI. hiDPI = 1 backs every mode with twice its size in pixels.
 const displaySource = `
 #import <AppKit/AppKit.h>
 
@@ -213,129 +213,3 @@ int main(int argc, const char *argv[]) {
     }
 }
 `
-
-type frameCache struct {
-	directory  string
-	appearance string
-	remote     *macRemote
-	access     sync.Mutex
-	frames     map[string][]byte
-}
-
-func newFrameCache(appearance string, remote *macRemote) *frameCache {
-	desktopBytes, err := os.ReadFile(filepath.Join("cmd", "internal", "screenshots", "desktop.js"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if remote != nil {
-		remote.desktop = string(desktopBytes)
-	}
-	staging := sha256.Sum256(desktopBytes)
-	parent, err := filepath.Abs(filepath.Join("build", "screenshots", "frames", appearance))
-	if err != nil {
-		log.Fatal(err)
-	}
-	directory := filepath.Join(parent, hex.EncodeToString(staging[:8]))
-	cached, err := os.ReadDir(parent)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Fatal(err)
-	}
-	for _, entry := range cached {
-		if entry.Name() == filepath.Base(directory) {
-			continue
-		}
-		err = os.RemoveAll(filepath.Join(parent, entry.Name()))
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
-	err = os.MkdirAll(directory, 0o755)
-	if err != nil {
-		log.Fatal(err)
-	}
-	return &frameCache{directory: directory, appearance: appearance, remote: remote, frames: make(map[string][]byte)}
-}
-
-func (c *frameCache) get(name string) ([]byte, error) {
-	var width, height, density int
-	_, err := fmt.Sscanf(name, "%dx%d@%d", &width, &height, &density)
-	if err != nil {
-		return nil, E.Cause(err, "parse frame request ", name)
-	}
-	c.access.Lock()
-	if data, ok := c.frames[name]; ok {
-		c.access.Unlock()
-		return data, nil
-	}
-	c.access.Unlock()
-
-	path := filepath.Join(c.directory, name+".png")
-	if data, err := os.ReadFile(path); err == nil {
-		c.access.Lock()
-		c.frames[name] = data
-		c.access.Unlock()
-		return data, nil
-	}
-	if c.remote == nil {
-		return nil, E.New("frame ", name, " not cached; pass -mac-vm and -mac-ssh")
-	}
-	data, err := c.remote.frame(width, height, density, c.appearance)
-	if err != nil {
-		return nil, E.Cause(err, "capture frame ", name)
-	}
-	temporary, err := os.CreateTemp(c.directory, ".frame-*")
-	if err != nil {
-		return nil, err
-	}
-	_, err = temporary.Write(data)
-	err = E.Errors(err, temporary.Close())
-	if err == nil {
-		err = os.Rename(temporary.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(temporary.Name())
-		return nil, err
-	}
-	log.Print("frame ", path)
-	c.access.Lock()
-	c.frames[name] = data
-	c.access.Unlock()
-	return data, nil
-}
-
-func buildHelper(name, sdk, source string, flags ...string) (string, error) {
-	sdkOutput, err := output(exec.Command("xcrun", "--sdk", sdk, "--show-sdk-path"))
-	if err != nil {
-		return "", err
-	}
-	sdkPath := strings.TrimSpace(string(sdkOutput))
-	hash := sha256.Sum256([]byte(sdkPath + "\n" + source))
-	path, err := filepath.Abs(filepath.Join("build", "screenshots", name+"-"+hex.EncodeToString(hash[:8])))
-	if err != nil {
-		return "", err
-	}
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-		return path, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), "."+name+"-*")
-	if err != nil {
-		return "", err
-	}
-	_ = temporary.Close()
-	defer os.Remove(temporary.Name())
-	command := exec.Command("xcrun", slices.Concat([]string{"--sdk", sdk, "clang", "-isysroot", sdkPath, "-fobjc-arc"}, flags, []string{"-x", "objective-c", "-", "-o", temporary.Name()})...)
-	command.Stdin = strings.NewReader(source)
-	if err := run(command); err != nil {
-		return "", E.Cause(err, "build the ", name, " helper")
-	}
-	if err := os.Chmod(temporary.Name(), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.Rename(temporary.Name(), path); err != nil {
-		return "", err
-	}
-	return path, nil
-}

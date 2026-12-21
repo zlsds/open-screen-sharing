@@ -82,10 +82,6 @@ struct FloatingToolbar: View {
     private let settings = AppSettings.shared
     #endif
 
-    private var glassTint: Color? {
-        colorScheme == .dark ? .black.opacity(0.4) : nil
-    }
-
     var body: some View {
         #if os(iOS)
         WithPerceptionTracking {
@@ -296,7 +292,7 @@ struct FloatingToolbar: View {
                             .opacity(stashedAsTab ? 1 : 0)
                     }
                     .frame(width: glassSize.width, height: glassSize.height)
-                    .glassEffectCompat(tint: glassTint, in: shape)
+                    .glassEffectCompat(tint: colorScheme.barGlassTint, in: shape)
                     .overlay {
                         if stashedAsTab || !controller.isToolbarVisible {
                             shape
@@ -461,6 +457,12 @@ enum SessionBarStyle {
     }
 }
 
+private extension ColorScheme {
+    var barGlassTint: Color? {
+        self == .dark ? .black.opacity(0.4) : nil
+    }
+}
+
 nonisolated private struct SessionBarStyleKey: EnvironmentKey {
     static let defaultValue = SessionBarStyle.glass
 }
@@ -481,10 +483,6 @@ struct SessionCommandBar: View {
 
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
     @Environment(\.colorScheme) private var colorScheme
-
-    private var glassTint: Color? {
-        colorScheme == .dark ? .black.opacity(0.4) : nil
-    }
 
     var body: some View {
         WithPerceptionTracking {
@@ -538,14 +536,7 @@ struct SessionCommandBar: View {
                         .accessibilityShowsLargeContentViewer(),
                         in: Circle())
                     #else
-                    backdrop(
-                        Button {
-                            controller.isCustomizingToolbar = true
-                        } label: {
-                            Label("Customize Toolbar…", systemImage: "slider.horizontal.3")
-                        }
-                        .help("Customize Toolbar"),
-                        in: Circle())
+                    backdrop(CustomizeToolbarButton(controller: controller).help("Customize Toolbar"), in: Circle())
                     #endif
                 }
             }
@@ -567,7 +558,7 @@ struct SessionCommandBar: View {
     @ViewBuilder
     private func backdrop(_ content: some View, in shape: some Shape) -> some View {
         switch style {
-        case .glass: content.glassEffectCompat(tint: glassTint, in: shape)
+        case .glass: content.glassEffectCompat(tint: colorScheme.barGlassTint, in: shape)
         case .accessory: content.glassEffectCompat(in: shape)
         case .flat: content
         }

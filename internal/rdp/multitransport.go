@@ -174,6 +174,12 @@ func (c *Client) processTunnelPayload(t *tunnel, payload tunnelPayload) (owned b
 	return true, err
 }
 
+func (t *tunnel) closeUDP() {
+	if t.udp != nil {
+		_ = t.udp.Close()
+	}
+}
+
 func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 	t, err := c.dialTunnel(requestID, cookie)
 	if err != nil {
@@ -184,13 +190,15 @@ func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 		return
 	}
 	defer func() {
+		t.closeUDP()
 		c.clearTunnel(t)
 		_ = t.conn.Close()
 	}()
-	stop := context.AfterFunc(c.ctx, func() { _ = t.conn.Close() })
+	stop := context.AfterFunc(c.ctx, func() { t.closeUDP() })
 	defer stop()
 
 	if prev := c.installTunnel(t); prev != nil && prev != t {
+		prev.closeUDP()
 		_ = prev.conn.Close()
 	}
 
@@ -201,6 +209,7 @@ func (c *Client) runTunnel(requestID uint32, cookie []byte) {
 	c.logger.Debug("open the UDP tunnel", "rtt", t.udp.RoundTrip())
 	payloads := make(chan tunnelPayload, receiveQueue)
 	defer func() {
+		t.closeUDP()
 		_ = t.conn.Close()
 		for payload := range payloads {
 			_ = buf.Put(payload.buffer)
@@ -245,6 +254,7 @@ func (c *Client) failTunnel(t *tunnel, err error) {
 	if c.ctx.Err() != nil {
 		return
 	}
+	t.closeUDP()
 	if !c.clearTunnel(t) {
 		return
 	}

@@ -27,19 +27,28 @@ type Result struct {
 	Name string
 }
 
+type RemoteStatus int16
+
+const (
+	RemoteStatusNotAllowed  RemoteStatus = 1
+	RemoteStatusNotFound    RemoteStatus = 2
+	RemoteStatusNotWritable RemoteStatus = 3
+	RemoteStatusDiskFull    RemoteStatus = 4
+)
+
 type RemoteError struct {
-	Status int16
+	Status RemoteStatus
 }
 
 func (e *RemoteError) Error() string {
 	switch e.Status {
-	case 1:
+	case RemoteStatusNotAllowed:
 		return "filecopy: the Mac does not allow file transfer"
-	case 2:
+	case RemoteStatusNotFound:
 		return "filecopy: the item is not available"
-	case 3:
+	case RemoteStatusNotWritable:
 		return "filecopy: the Mac cannot write to the destination"
-	case 4:
+	case RemoteStatusDiskFull:
 		return "filecopy: the Mac's disk is full"
 	default:
 		return fmt.Sprint("filecopy: the Mac failed the transfer (status ", e.Status, ")")

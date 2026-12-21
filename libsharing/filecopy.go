@@ -42,13 +42,13 @@ func classifyFileError(err error) int32 {
 		return FileErrorUnsupported
 	case errors.As(err, &remote):
 		switch remote.Status {
-		case 1:
+		case filecopy.RemoteStatusNotAllowed:
 			return FileErrorNotAllowed
-		case 2:
+		case filecopy.RemoteStatusNotFound:
 			return FileErrorNotFound
-		case 3:
+		case filecopy.RemoteStatusNotWritable:
 			return FileErrorNotWritable
-		case 4:
+		case filecopy.RemoteStatusDiskFull:
 			return FileErrorDiskFull
 		}
 		return FileErrorFailed

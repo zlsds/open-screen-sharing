@@ -4,6 +4,7 @@ import Foundation
 import VideoToolbox
 
 nonisolated struct DecoderCapabilities: Sendable {
+    static let hdrPixelFormats: Int32 = 1 << 5
     private struct CacheState {
         var capabilities: DecoderCapabilities?
         var isTransientFailure = false

@@ -2,13 +2,13 @@ package rdpeudp
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"slices"
@@ -38,6 +38,7 @@ const (
 
 	mtu               = 1232
 	window            = 256
+	sendBuffer        = window * mtu
 	socketReadBuffer  = 8 << 20
 	receiveBatchSize  = 16
 	receivePacketSize = 2 * mtu
@@ -78,6 +79,7 @@ type Conn struct {
 
 	access   sync.Mutex
 	readable sync.Cond
+	writable sync.Cond
 	err      error
 
 	start            time.Time
@@ -105,6 +107,7 @@ type Conn struct {
 	nextCoded         uint32
 	queue             [][]byte
 	queueHead         int
+	queued            int
 	inflight          []*outgoing
 	lost              []*outgoing
 	inflightBytes     int
@@ -164,8 +167,6 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 	}
 	socket := conn.(*net.UDPConn)
 	setReadBufferBestEffort(socket, socketReadBuffer)
-	var isn [4]byte
-	_, _ = rand.Read(isn[:])
 	now := time.Now()
 	c := &Conn{
 		socket:           socket,
@@ -173,7 +174,7 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 		established:      make(chan struct{}),
 		done:             make(chan struct{}),
 		start:            now,
-		localISN:         binary.BigEndian.Uint32(isn[:]),
+		localISN:         rand.Uint32(),
 		floorRTO:         minimumRTO,
 		rto:              initialRTO,
 		congestionWindow: initialWindow,
@@ -182,6 +183,7 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 		reorder:          make(map[uint64][]byte),
 	}
 	c.readable.L = &c.access
+	c.writable.L = &c.access
 	c.handshake = binary.BigEndian.AppendUint32(nil, math.MaxUint32)
 	c.handshake = binary.BigEndian.AppendUint16(c.handshake, window)
 	c.handshake = binary.BigEndian.AppendUint16(c.handshake, flagSYN|flagSYNEX)
@@ -246,6 +248,12 @@ func (c *Conn) Read(b []byte) (int, error) {
 func (c *Conn) Write(b []byte) (int, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	if len(b) == 0 {
+		return 0, c.err
+	}
+	for c.err == nil && c.queued >= sendBuffer {
+		c.writable.Wait()
+	}
 	if c.err != nil {
 		return 0, c.err
 	}
@@ -256,6 +264,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 		}
 		c.queue = append(c.queue, slices.Clone(chunk))
 	}
+	c.queued += len(b)
 	now := time.Now()
 	c.flush(now)
 	c.arm(now)
@@ -332,6 +341,7 @@ func (c *Conn) fail(err error) {
 	}
 	_ = c.socket.Close()
 	c.readable.Broadcast()
+	c.writable.Broadcast()
 	c.logger.Debug("close the UDP transport", "error", err, "version", c.version, "sent", c.sentPackets, "retransmitted", c.retransmits, "received", c.receivedPackets, "rtt", c.srtt)
 }
 
@@ -741,6 +751,7 @@ func (c *Conn) flush(now time.Time) {
 	if c.err != nil || !c.connected {
 		return
 	}
+	queued := c.queued
 	for c.inflightBytes < c.congestionWindow || (c.ptoProbes > 0 && len(c.lost) > 0) {
 		var p *outgoing
 		if len(c.lost) > 0 {
@@ -764,6 +775,7 @@ func (c *Conn) flush(now time.Time) {
 				c.queueHead = 0
 				c.queue = c.queue[:0]
 			}
+			c.queued -= len(p.data)
 			c.nextSeq = c.following(c.nextSeq)
 			if c.retransmitAt.IsZero() {
 				c.retransmitAt = now.Add(c.rto)
@@ -778,6 +790,9 @@ func (c *Conn) flush(now time.Time) {
 		c.inflight = append(c.inflight, p)
 		c.inflightBytes += len(p.data)
 		c.send(p, now)
+	}
+	if c.queued < queued {
+		c.writable.Broadcast()
 	}
 	if len(c.lost) == 0 {
 		c.ptoProbes = 0

@@ -6,12 +6,11 @@ import (
 )
 
 const (
-	GesturePhaseBegan     int32 = 1
-	GesturePhaseChanged   int32 = 2
-	GesturePhaseEnded     int32 = 4
-	GesturePhaseCancelled int32 = 8
-
-	GesturePhaseMayBegin int32 = 0x80
+	GesturePhaseBegan     = int32(rfb.PhaseBegan)
+	GesturePhaseChanged   = int32(rfb.PhaseChanged)
+	GesturePhaseEnded     = int32(rfb.PhaseEnded)
+	GesturePhaseCancelled = int32(rfb.PhaseCancelled)
+	GesturePhaseMayBegin  = int32(rfb.PhaseMayBegin)
 )
 
 const (

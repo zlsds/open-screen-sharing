@@ -14,6 +14,10 @@ nonisolated final class LibsharingLog: LogHandler {
         return 0
     }()
 
+    static func install() {
+        _ = installed
+    }
+
     static let installed: Void = setLogHandler(LibsharingLog(), defaultLevel)
 
     func log(_ level: Int32, _ message: String) {

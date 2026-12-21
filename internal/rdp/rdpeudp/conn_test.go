@@ -132,6 +132,7 @@ func TestFlushQueueAndLostReclaimBackingMemory(t *testing.T) {
 		timer:            time.NewTimer(time.Hour),
 	}
 	defer c.timer.Stop()
+	c.writable.L = &c.access
 	c.connectUDP2()
 
 	// Drain lost slice and verify backing array is released (nil, cap == 0).
@@ -147,14 +148,16 @@ func TestFlushQueueAndLostReclaimBackingMemory(t *testing.T) {
 	// Drain outbound queue via head index and verify slice resets to index 0 with reusable capacity.
 	c.queue = make([][]byte, 0, 2)
 	c.queue = append(c.queue, []byte("one"), []byte("two"))
+	c.queued = len("one") + len("two")
 	c.flush(now)
-	if len(c.queue) != 0 || c.queueHead != 0 || cap(c.queue) != 2 {
-		t.Fatalf("drained queue = (len=%d, head=%d, cap=%d), want (0, 0, 2)", len(c.queue), c.queueHead, cap(c.queue))
+	if len(c.queue) != 0 || c.queueHead != 0 || cap(c.queue) != 2 || c.queued != 0 {
+		t.Fatalf("drained queue = (len=%d, head=%d, cap=%d, queued=%d), want (0, 0, 2, 0)", len(c.queue), c.queueHead, cap(c.queue), c.queued)
 	}
 
 	// Partial flush + Write compaction when queueHead > 0 and len == cap.
 	c.queue = make([][]byte, 0, 2)
 	c.queue = append(c.queue, []byte("p1"), []byte("p2"))
+	c.queued = len("p1") + len("p2")
 	c.congestionWindow = 2
 	c.inflightBytes = 0
 	c.flush(now)
@@ -198,6 +201,7 @@ func TestExpireRTODeclaresLostAndSendsPTOProbeEvenWhenCwndHalved(t *testing.T) {
 		timer:            time.NewTimer(time.Hour),
 	}
 	defer c.timer.Stop()
+	c.writable.L = &c.access
 	c.connectUDP2()
 
 	// Populate 10 inflight packets filling cwnd: oldest 2 have timed out (>= oldRTO),

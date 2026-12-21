@@ -14,12 +14,9 @@ func screenshotDeviceType(device device) (identifier string, profiles string, er
 		return device.deviceType, "", nil
 	}
 	var list struct {
-		DeviceTypes []struct {
-			Identifier string `json:"identifier"`
-			BundlePath string `json:"bundlePath"`
-		} `json:"devicetypes"`
+		DeviceTypes []simDeviceType `json:"devicetypes"`
 	}
-	err = decodeOutput(exec.Command("xcrun", "simctl", "list", "devicetypes", "--json"), &list)
+	err = decodeOutput(exec.Command(simctl, "list", "devicetypes", "--json"), &list)
 	if err != nil {
 		return "", "", err
 	}

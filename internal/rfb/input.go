@@ -314,6 +314,9 @@ func appleKeysym(keysym uint32) uint32 {
 }
 
 func (c *Client) SendText(text string) error {
+	if c.observing() {
+		return E.New("rfb: text is not typed while observing")
+	}
 	var messages []byte
 	for _, character := range text {
 		keysym := uint32(character)
@@ -329,9 +332,6 @@ func (c *Client) SendText(text string) error {
 		}
 		messages = append(messages, keyEventMessage(true, keysym)...)
 		messages = append(messages, keyEventMessage(false, keysym)...)
-	}
-	if c.observing() {
-		return E.New("rfb: text is not typed while observing")
 	}
 	return c.sendKeyboard(messages)
 }

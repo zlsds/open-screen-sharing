@@ -492,10 +492,6 @@ extension Computer {
         }
     }
 
-    var detailText: String {
-        detailText(in: .current)
-    }
-
     func lastConnectedText(in locale: Locale) -> String? {
         guard let lastConnected else { return nil }
         if #available(iOS 16, macOS 13, *) {

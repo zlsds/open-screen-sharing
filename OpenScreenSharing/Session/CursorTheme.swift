@@ -273,11 +273,7 @@ final class CursorThemeStore {
     @PerceptionIgnored private var themesByID: [String: CursorTheme] = [:]
 
     static let directory = Result<URL, any Error> {
-        #if os(iOS)
-        let parent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        #else
-        let parent = AppDirectory.group
-        #endif
+        let parent = AppDirectory.support
         let directory = parent.appendingPathComponent("CursorThemes", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory

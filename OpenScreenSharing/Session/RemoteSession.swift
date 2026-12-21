@@ -479,3 +479,7 @@ nonisolated struct VideoStreamStatistics: Sendable {
     var videoLatePackets: Int64 = 0
     var oneWayDelayMilliseconds: Double? = nil
 }
+
+nonisolated extension FileTransferError: LocalizedError {
+    var errorDescription: String? { message }
+}

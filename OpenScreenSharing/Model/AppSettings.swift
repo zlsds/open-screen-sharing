@@ -280,7 +280,7 @@ final class AppSettings {
         pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
         sharpenText = store.value(Bool.self, for: Key.sharpenText) ?? false
         #if os(iOS)
-        pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && DeviceModel.identifier != "iPhone19,4")
+        pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && !DeviceModel.isDuo)
         autoShowKeyboard = store.value(Bool.self, for: Key.autoShowKeyboard) ?? true
         autoHideKeyboard = store.value(Bool.self, for: Key.autoHideKeyboard) ?? true
         usesTabBar = store.value(Bool.self, for: Key.usesTabBar) ?? false

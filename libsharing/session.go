@@ -310,21 +310,24 @@ func (s *Session) Connect() error {
 	return nil
 }
 
+func verifyFingerprint(trusted string, seen func(fingerprint string), changed error) func(fingerprint string, authenticated bool) error {
+	return func(fingerprint string, authenticated bool) error {
+		seen(fingerprint)
+		if !authenticated && trusted != "" && !strings.EqualFold(fingerprint, trusted) {
+			return E.Extend(changed, "fingerprint ", fingerprint, " is not the trusted ", trusted)
+		}
+		return nil
+	}
+}
+
 func rfbOptions(o *SessionOptions, seen func(fingerprint string)) (rfb.Options, error) {
-	trusted := o.TrustedFingerprint
 	options := rfb.Options{
 		Address:              net.JoinHostPort(o.Host, strconv.Itoa(int(o.Port))),
 		Username:             o.Username,
 		Password:             o.Password,
 		ClientName:           o.ClientName,
 		AllowUnverifiedLogin: o.AllowUnverifiedLogin,
-		VerifyServerKey: func(fingerprint string, authenticated bool) error {
-			seen(fingerprint)
-			if !authenticated && trusted != "" && !strings.EqualFold(fingerprint, trusted) {
-				return E.Extend(rfb.ErrServerKeyChanged, "fingerprint ", fingerprint, " is not the trusted ", trusted)
-			}
-			return nil
-		},
+		VerifyServerKey:      verifyFingerprint(o.TrustedFingerprint, seen, rfb.ErrServerKeyChanged),
 		Quality:             rfb.Quality(o.Quality),
 		Mode:                rfb.Mode(o.Mode),
 		Clipboard:           o.SharedClipboard,

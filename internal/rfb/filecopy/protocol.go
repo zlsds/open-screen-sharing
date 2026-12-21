@@ -281,11 +281,11 @@ func parseEnd(body []byte) int32 {
 	return int32(binary.LittleEndian.Uint32(body))
 }
 
-func parseReceiverDone(body []byte) (int16, string, error) {
+func parseReceiverDone(body []byte) (RemoteStatus, string, error) {
 	if len(body) < 4 {
 		return 0, "", E.New("filecopy: receiver result of ", len(body), " bytes is shorter than 4")
 	}
-	status := int16(binary.BigEndian.Uint16(body))
+	status := RemoteStatus(binary.BigEndian.Uint16(body))
 	nameLength := int(binary.BigEndian.Uint16(body[2:]))
 	if nameLength > len(body)-4 {
 		return 0, "", E.New("filecopy: receiver result name of ", nameLength, " bytes exceeds the ", len(body)-4, " bytes in its record")

@@ -1828,16 +1828,7 @@ final class ScreenPresenter {
             }
             return
         }
-        let snapshot = pipeline.consume(through: now, now: now)
-        if let snapshot {
-            lastSnapshot = snapshot
-        }
-        guard snapshot != nil || needsRender else {
-            idleFrames += 1
-            if idleFrames >= idleThreshold { pauseIfIdle() }
-            return
-        }
-        performRender()
+        present(through: now, now: now)
     }
 
     private func presentScheduledFrames(generation: UInt64) {
@@ -1853,7 +1844,11 @@ final class ScreenPresenter {
             return
         }
         #endif
-        let snapshot = pipeline.consume(through: presentationTick, now: CACurrentMediaTime())
+        present(through: presentationTick, now: CACurrentMediaTime())
+    }
+
+    private func present(through time: CFTimeInterval, now: CFTimeInterval) {
+        let snapshot = pipeline.consume(through: time, now: now)
         if let snapshot {
             lastSnapshot = snapshot
         }

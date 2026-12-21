@@ -23,7 +23,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         receivesAudio = configuration.receivesAudio
         networkConfiguration = configuration.networkConfiguration
         let options = newSessionOptions()!
-        options.protocol = configuration.remoteProtocol == .rdp ? ProtocolRDP : ProtocolRFB
+        options.protocol = configuration.remoteProtocol.libsharingValue
         options.platform =
             switch configuration.platform {
             case .mac: PlatformMac
@@ -38,8 +38,8 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.host = configuration.address.host
         options.port = Int32(configuration.address.port)
         configuration.credentials.apply(to: options, observes: configuration.startsInObserveMode)
-        options.quality = Self.quality(configuration.quality)
-        options.mode = configuration.startsInObserveMode ? ModeObserve : ModeControl
+        options.quality = configuration.quality.libsharingValue
+        options.mode = (configuration.startsInObserveMode ? SessionMode.observe : .control).libsharingValue
         options.sharedClipboard = configuration.sharesClipboard
         options.clientName = configuration.clientName
         options.decoderMaxPixelRate = DecoderCapabilities.current.maximumPixelRate
@@ -166,27 +166,17 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         try? session?.selectKeyboardSource(id)
     }
 
-    private static func phaseValue(_ phase: GesturePhase) -> Int32 {
-        switch phase {
-        case .mayBegin: GesturePhaseMayBegin
-        case .began: GesturePhaseBegan
-        case .changed: GesturePhaseChanged
-        case .ended: GesturePhaseEnded
-        case .cancelled: GesturePhaseCancelled
-        }
-    }
-
     func sendMagnify(x: Int, y: Int, magnification: Double, phase: GesturePhase) {
-        try? session?.sendMagnify(Int32(x), Int32(y), magnification, Self.phaseValue(phase))
+        try? session?.sendMagnify(Int32(x), Int32(y), magnification, phase.libsharingValue)
     }
 
     func sendRotate(x: Int, y: Int, degrees: Double, phase: GesturePhase) {
-        try? session?.sendRotate(Int32(x), Int32(y), degrees, Self.phaseValue(phase))
+        try? session?.sendRotate(Int32(x), Int32(y), degrees, phase.libsharingValue)
     }
 
     func sendScrollPhase(x: Int, y: Int, deltaX: Double, deltaY: Double, phase: GesturePhase) {
         let pointsPerPixel = handler.pointsPerPixel
-        try? session?.sendScrollPhase(Int32(x), Int32(y), deltaX * pointsPerPixel, deltaY * pointsPerPixel, Self.phaseValue(phase))
+        try? session?.sendScrollPhase(Int32(x), Int32(y), deltaX * pointsPerPixel, deltaY * pointsPerPixel, phase.libsharingValue)
     }
 
     func startScrollMomentum(x: Int, y: Int, velocityX: Double, velocityY: Double) {
@@ -218,12 +208,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     }
 
     func setMode(_ mode: SessionMode) {
-        let value =
-            switch mode {
-            case .control: ModeControl
-            case .observe: ModeObserve
-            }
-        try? session?.setMode(value)
+        try? session?.setMode(mode.libsharingValue)
     }
 
     func selectDisplay(_ selection: DisplaySelection) {
@@ -234,7 +219,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
     }
 
     func setQuality(_ quality: SessionQuality) {
-        try? session?.setQuality(Self.quality(quality))
+        try? session?.setQuality(quality.libsharingValue)
     }
 
     func startHighPerformance() {
@@ -470,12 +455,6 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         }
     }
 
-    private static func quality(_ quality: SessionQuality) -> Int32 {
-        switch quality {
-        case .adaptive: QualityAdaptive
-        case .full: QualityFull
-        }
-    }
 }
 
 nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Sendable {
@@ -1028,6 +1007,45 @@ nonisolated extension SessionCredentials {
             options.loginType = observes ? LoginRequestObserve : LoginRequestControl
         case .noAuthentication:
             options.loginType = LoginNone
+        }
+    }
+}
+
+nonisolated private extension RemoteProtocol {
+    var libsharingValue: Int32 {
+        switch self {
+        case .vnc: ProtocolRFB
+        case .rdp: ProtocolRDP
+        }
+    }
+}
+
+nonisolated private extension SessionQuality {
+    var libsharingValue: Int32 {
+        switch self {
+        case .adaptive: QualityAdaptive
+        case .full: QualityFull
+        }
+    }
+}
+
+nonisolated private extension SessionMode {
+    var libsharingValue: Int32 {
+        switch self {
+        case .control: ModeControl
+        case .observe: ModeObserve
+        }
+    }
+}
+
+nonisolated private extension GesturePhase {
+    var libsharingValue: Int32 {
+        switch self {
+        case .mayBegin: GesturePhaseMayBegin
+        case .began: GesturePhaseBegan
+        case .changed: GesturePhaseChanged
+        case .ended: GesturePhaseEnded
+        case .cancelled: GesturePhaseCancelled
         }
     }
 }

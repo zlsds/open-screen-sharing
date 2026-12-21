@@ -32,10 +32,10 @@ type tcpInfoV0 struct {
 	SynRetrans        uint8
 }
 
-func tcpConnectionInfo(conn *net.TCPConn) (ConnectionInfo, bool) {
+func tcpStatistics(conn *net.TCPConn) Statistics {
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return ConnectionInfo{}, false
+		return Statistics{}
 	}
 	var (
 		version  uint32
@@ -56,7 +56,7 @@ func tcpConnectionInfo(conn *net.TCPConn) (ConnectionInfo, bool) {
 		)
 	})
 	if controlErr != nil || err != nil {
-		return ConnectionInfo{}, false
+		return Statistics{}
 	}
-	return ConnectionInfo{RoundTrip: time.Duration(info.RttUs) * time.Microsecond, ReceivedBytes: info.BytesIn}, true
+	return Statistics{RoundTrip: time.Duration(info.RttUs) * time.Microsecond, RoundTripKnown: true, ReceivedBytes: info.BytesIn}
 }

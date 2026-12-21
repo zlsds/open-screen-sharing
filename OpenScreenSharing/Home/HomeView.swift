@@ -1,10 +1,6 @@
 import Perception
 import SwiftUI
 
-final class HomeActions {
-    var newConnection: () -> Void = {}
-}
-
 @Perceptible
 final class HomeRequest {
     enum Pending: Equatable {
@@ -43,12 +39,12 @@ struct HomeView: View {
     @State private var activeSession: SessionController?
     @State private var fileTransferSession: SessionController?
     @State private var alert: AlertState?
-    @State private var actions = HomeActions()
     @State private var isWatchingConnections = false
     @State private var linkLookup: LinkLookup?
     #if os(iOS)
     @State private var tutorials = SessionTutorial.unseen
     @State private var tabs = SessionTabs()
+    @State private var sceneRequest = HomeRequest()
     #endif
     private let homeRequest = HomeRequest.shared
 
@@ -129,7 +125,7 @@ struct HomeView: View {
                     }
             }
             .onOpenURL(perform: open)
-            .onAppear(perform: appear)
+            .onAppear(perform: watchConnections)
             .onDisappear {
                 linkLookup?.task.cancel()
                 linkLookup = nil
@@ -149,7 +145,16 @@ struct HomeView: View {
                 linkLookup = nil
                 watchConnections()
             }
-            .focusedSceneValue(\.homeActions, actions)
+            #if os(iOS)
+            .focusedSceneValue(\.homeRequest, sceneRequest)
+            .onChangeCompat(of: sceneRequest.pending) { pending in
+                guard let pending else { return }
+                sceneRequest.pending = nil
+                handle(pending)
+            }
+            #else
+            .focusedSceneValue(\.homeRequest, homeRequest)
+            #endif
             #if os(macOS)
             .modifier(UpdatePresentation())
             .onChangeCompat(of: controlActiveState) { watchConnections() }
@@ -160,18 +165,7 @@ struct HomeView: View {
             .onChangeCompat(of: homeRequest.pending, initial: true) { pending in
                 guard let pending else { return }
                 homeRequest.pending = nil
-                switch pending {
-                case .newConnection: newConnection()
-                case .settings: selection = .settings
-                case .connect(let route):
-                    if editing != nil || setup != nil {
-                        pendingRoute = route
-                        editing = nil
-                        setup = nil
-                    } else {
-                        connect(route)
-                    }
-                }
+                handle(pending)
             }
         }
     }
@@ -260,11 +254,6 @@ struct HomeView: View {
         )
     }
 
-    private func appear() {
-        watchConnections()
-        actions.newConnection = newConnection
-    }
-
     private func watchConnections() {
         #if os(iOS)
         let showsSession = activeSession != nil || !tabs.sessions.isEmpty || fileTransferSession != nil
@@ -285,6 +274,21 @@ struct HomeView: View {
         } else {
             availabilityMonitor.stop()
             nearby.stop()
+        }
+    }
+
+    private func handle(_ pending: HomeRequest.Pending) {
+        switch pending {
+        case .newConnection: newConnection()
+        case .settings: selection = .settings
+        case .connect(let route):
+            if editing != nil || setup != nil {
+                pendingRoute = route
+                editing = nil
+                setup = nil
+            } else {
+                connect(route)
+            }
         }
     }
 

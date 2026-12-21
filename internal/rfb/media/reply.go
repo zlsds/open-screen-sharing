@@ -162,7 +162,11 @@ func parseVideoAnswer(blob []byte) (*Answer, error) {
 	ssrc, _ := stream.uint(1)
 	width, _ := stream.uint(4)
 	height, _ := stream.uint(5)
-	tiles, _ := stream.uint(6)
+	// The answer omits tilesPerFrame for a single tile (AVConference defaults absent field to 1).
+	tiles, hasTiles := stream.uint(6)
+	if !hasTiles {
+		tiles = 1
+	}
 	ltrp, _ := stream.uint(7)
 	answer.SSRC = uint32(ssrc)
 	answer.Width = int(width)

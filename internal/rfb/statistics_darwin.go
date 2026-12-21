@@ -7,17 +7,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func tcpConnectionInfo(conn *net.TCPConn) (ConnectionInfo, bool) {
+func tcpStatistics(conn *net.TCPConn) Statistics {
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return ConnectionInfo{}, false
+		return Statistics{}
 	}
 	var info *unix.TCPConnectionInfo
 	controlErr := raw.Control(func(fd uintptr) {
 		info, err = unix.GetsockoptTCPConnectionInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO)
 	})
 	if controlErr != nil || err != nil {
-		return ConnectionInfo{}, false
+		return Statistics{}
 	}
 	rtt := info.Rttcur
 	if rtt == 0 {
@@ -25,5 +25,5 @@ func tcpConnectionInfo(conn *net.TCPConn) (ConnectionInfo, bool) {
 	} else if info.Srtt > 0 && rtt > info.Srtt*3 && rtt > 100 {
 		rtt = info.Srtt
 	}
-	return ConnectionInfo{RoundTrip: time.Duration(rtt) * time.Millisecond, ReceivedBytes: info.Rxbytes}, true
+	return Statistics{RoundTrip: time.Duration(rtt) * time.Millisecond, RoundTripKnown: true, ReceivedBytes: info.Rxbytes}
 }

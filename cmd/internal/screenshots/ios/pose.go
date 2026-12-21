@@ -3,6 +3,8 @@ package main
 import (
 	"os/exec"
 	"sync"
+
+	"github.com/nekohasekai/open-screen-sharing/cmd/internal/screenshots"
 )
 
 func setPose(udid, pose string) error {
@@ -10,11 +12,11 @@ func setPose(udid, pose string) error {
 	if err != nil {
 		return err
 	}
-	return run(exec.Command("xcrun", "simctl", "spawn", udid, helper, pose))
+	return screenshots.Run(exec.Command(simctl, "spawn", udid, helper, pose))
 }
 
 var poseHelper = sync.OnceValues(func() (string, error) {
-	return buildHelper("pose", "iphonesimulator", poseSource, "-mios-simulator-version-min=15.0", "-framework", "Foundation", "-framework", "IOKit")
+	return screenshots.BuildHelper("pose", "iphonesimulator", poseSource, "-mios-simulator-version-min=15.0", "-framework", "Foundation", "-framework", "IOKit")
 })
 
 // CoreSimulator's hinge control consumes vendor-defined HID events with a serialized

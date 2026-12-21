@@ -41,7 +41,7 @@ type plannedItem struct {
 }
 
 type remoteResult struct {
-	status int16
+	status RemoteStatus
 	name   string
 }
 

@@ -348,7 +348,7 @@ final class ScreenWindowTracker {
 extension UIWindowScene {
     // Duo uses 466×678 and 669×951 point canvases. The inner panel's native pixel size can differ from the canvas at 3x.
     fileprivate var isDuoInnerDisplay: Bool {
-        guard DeviceModel.identifier == "iPhone19,4" else { return false }
+        guard DeviceModel.isDuo else { return false }
         let size = screen.bounds.size
         return min(size.width, size.height) >= 600
     }

@@ -29,7 +29,7 @@ type Statistics struct {
 func (s *Session) Statistics() Statistics {
 	var statistics Statistics
 	if encoding := s.pictureEncoding.Load(); encoding != 0 {
-		statistics.Encoding = encodingName(rfb.Encoding(encoding - 1))
+		statistics.Encoding = rfb.Encoding(encoding - 1).String()
 	}
 	connected, err := s.connectedRemote()
 	if err != nil {
@@ -40,17 +40,17 @@ func (s *Session) Statistics() Statistics {
 }
 
 func (r rfbRemote) statistics(statistics *Statistics) {
-	info, known := r.ConnectionInfo()
-	if known {
+	info := r.Statistics()
+	statistics.ReceivedBytes = int64(info.ReceivedBytes)
+	if info.RoundTripKnown {
 		statistics.RoundTripMilliseconds = float64(info.RoundTrip.Microseconds()) / 1000
 		statistics.RoundTripKnown = true
-		statistics.ReceivedBytes = int64(info.ReceivedBytes)
 	}
 	stream := r.MediaStream()
 	if stream == nil {
 		return
 	}
-	if known && info.RoundTrip > 0 {
+	if info.RoundTripKnown && info.RoundTrip > 0 {
 		stream.SetRoundTrip(info.RoundTrip)
 	}
 	streamStatistics := stream.Stats()
@@ -63,29 +63,4 @@ func (r rfbRemote) statistics(statistics *Statistics) {
 	statistics.KeyframeRequests = int64(streamStatistics.KeyframeRequests)
 	statistics.VideoLatePackets = int64(streamStatistics.VideoLatePackets)
 	statistics.OneWayDelayMilliseconds = float64(streamStatistics.OneWayDelay.Microseconds()) / 1000
-}
-
-func encodingName(encoding rfb.Encoding) string {
-	switch encoding {
-	case rfb.EncodingRaw:
-		return "Raw"
-	case rfb.EncodingCopyRect:
-		return "CopyRect"
-	case rfb.EncodingHextile:
-		return "Hextile"
-	case rfb.EncodingZlib:
-		return "Zlib"
-	case rfb.EncodingZRLE:
-		return "ZRLE"
-	case rfb.EncodingAppleHalftone:
-		return "Halftone"
-	case rfb.EncodingAppleGray:
-		return "Gray"
-	case rfb.EncodingAppleThousands:
-		return "Thousands"
-	case rfb.EncodingMVS:
-		return "MVS"
-	default:
-		return encoding.String()
-	}
 }

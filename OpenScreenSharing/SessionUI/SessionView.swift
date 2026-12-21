@@ -676,34 +676,7 @@ struct SessionView: View {
                 } message: {
                     Text("Only continue if your Mac’s lock screen or password field is currently active.")
                 }
-                .alert($controller.alert)
-                .sheet(
-                    item: Binding(
-                        get: { controller.credentialPrompt },
-                        set: { prompt in
-                            if prompt == nil, controller.credentialPrompt != nil {
-                                controller.cancelCredentials()
-                            }
-                        })
-                ) { prompt in
-                    WithPerceptionTracking {
-                        CredentialsView(prompt: prompt, computerName: controller.title) { credentials, remember in
-                            controller.submitCredentials(credentials, remember: remember)
-                        } onCancel: {
-                            controller.cancelCredentials()
-                        }
-                    }
-                }
-                .onAppear {
-                    controller.onClose = onClose
-                    controller.start()
-                }
-                .onDisappear {
-                    controller.abort()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
-                    controller.abort()
-                }
+                .modifier(SessionLifecycle(controller: controller, onClose: onClose))
                 .onChangeCompat(of: isToolbarDocked, initial: true) { docked in
                     controller.isToolbarDocked = docked
                 }
@@ -854,32 +827,7 @@ struct SessionView: View {
             } message: {
                 Text("Only continue if your Mac’s lock screen or password field is currently active.")
             }
-            .alert($controller.alert)
-            .sheet(
-                item: Binding(
-                    get: { controller.credentialPrompt },
-                    set: { prompt in
-                        if prompt == nil, controller.credentialPrompt != nil {
-                            controller.cancelCredentials()
-                        }
-                    })
-            ) { prompt in
-                CredentialsView(prompt: prompt, computerName: controller.title) { credentials, remember in
-                    controller.submitCredentials(credentials, remember: remember)
-                } onCancel: {
-                    controller.cancelCredentials()
-                }
-            }
-            .onAppear {
-                controller.onClose = onClose
-                controller.start()
-            }
-            .onDisappear {
-                controller.abort()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                controller.abort()
-            }
+            .modifier(SessionLifecycle(controller: controller, onClose: onClose))
     }
     #endif
 
@@ -1160,13 +1108,57 @@ private struct SessionWindowToolbar: ToolbarContent {
             }
         }
         ToolbarItem {
-            Button {
-                controller.isCustomizingToolbar = true
-            } label: {
-                Label("Customize Toolbar…", systemImage: "slider.horizontal.3")
-            }
-            .help("Customize Toolbar")
+            CustomizeToolbarButton(controller: controller)
+                .help("Customize Toolbar")
         }
     }
 }
 #endif
+
+private struct SessionLifecycle: ViewModifier {
+    #if os(macOS)
+    @SwiftUI.Bindable var controller: SessionController
+    #else
+    @Perception.Bindable var controller: SessionController
+    #endif
+    let onClose: () -> Void
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        let willTerminate = NSApplication.willTerminateNotification
+        #else
+        let willTerminate = UIApplication.willTerminateNotification
+        #endif
+        WithPerceptionTracking {
+            content
+                .alert($controller.alert)
+                .sheet(
+                    item: Binding(
+                        get: { controller.credentialPrompt },
+                        set: { prompt in
+                            if prompt == nil, controller.credentialPrompt != nil {
+                                controller.cancelCredentials()
+                            }
+                        })
+                ) { prompt in
+                    WithPerceptionTracking {
+                        CredentialsView(prompt: prompt, computerName: controller.title) { credentials, remember in
+                            controller.submitCredentials(credentials, remember: remember)
+                        } onCancel: {
+                            controller.cancelCredentials()
+                        }
+                    }
+                }
+                .onAppear {
+                    controller.onClose = onClose
+                    controller.start()
+                }
+                .onDisappear {
+                    controller.abort()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: willTerminate)) { _ in
+                    controller.abort()
+                }
+        }
+    }
+}

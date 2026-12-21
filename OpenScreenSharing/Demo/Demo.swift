@@ -79,8 +79,8 @@ extension Demo {
     }
 
     private enum Page: String {
-        case session = "01-Session"
-        case connections = "02-Connections"
+        case connections = "01-Connections"
+        case session = "02-Session"
     }
 
     private static let saved = [

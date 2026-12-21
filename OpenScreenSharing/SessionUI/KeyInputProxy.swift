@@ -175,7 +175,7 @@ final class KeyInputProxy: UIView, UITextInput {
     private lazy var emptyInputView = UIView(frame: .zero)
 
     var embeddedKeyboardType: UIViewController.Type? {
-        !isSystemInput && DeviceModel.identifier == "iPhone19,4" && GCKeyboard.coalesced == nil ? DuoKeyboard.availableType : nil
+        !isSystemInput && DeviceModel.isDuo && GCKeyboard.coalesced == nil ? DuoKeyboard.availableType : nil
     }
 
     override var inputView: UIView? {
