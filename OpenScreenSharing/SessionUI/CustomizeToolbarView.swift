@@ -128,7 +128,7 @@ struct CustomizeToolbarView: View {
     private func row(_ command: SessionCommand, inMore: Bool) -> some View {
         let offered = command.isOffered(by: controller)
         return HStack {
-            Label(String(localized: command.title), systemImage: command.systemImage)
+            Label(command.localizedTitle, systemImage: command.systemImage)
             Spacer(minLength: 8)
             if inMore {
                 Text("In More")

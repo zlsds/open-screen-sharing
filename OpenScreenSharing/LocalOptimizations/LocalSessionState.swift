@@ -29,6 +29,7 @@ final class LocalSessionState {
     var sessionNetworkConfiguration: NetworkConfiguration?
     var isProxyTunnel = false
     var streamBandMode: StreamBandMode = .automatic
+    var internetFullChroma = false
     var activeVideoBands: Int?
     var activeEndpointID: UUID?
 

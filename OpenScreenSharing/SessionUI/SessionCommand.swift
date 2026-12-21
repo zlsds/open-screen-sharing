@@ -2,7 +2,7 @@ import Perception
 import SwiftUI
 
 enum SessionCommand: String, CaseIterable, Identifiable {
-    case zoomMode, scale, displays, quality, resolution, hdr, sharpenText, streamMode
+    case zoomMode, scale, displays, quality, resolution, hdr, sharpenText, streamMode, fullChroma
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
@@ -23,6 +23,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .hdr: "High Dynamic Range"
         case .sharpenText: "Text Sharpening"
         case .streamMode: "Stream Mode"
+        case .fullChroma: "4:4:4 Full Chroma"
         case .audio: "Receive Audio"
         case .sendAudio: "Send Audio"
         case .observe: "Observe Mode"
@@ -40,6 +41,15 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         }
     }
 
+    var localizedTitle: String {
+        switch self {
+        case .streamMode, .fullChroma:
+            String(localized: title, table: "LocalOptimizations")
+        default:
+            String(localized: title)
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .zoomMode: "plus.magnifyingglass"
@@ -50,6 +60,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .hdr: "sun.max"
         case .sharpenText: "text.magnifyingglass"
         case .streamMode: "rectangle.split.1x2"
+        case .fullChroma: "paintpalette"
         case .audio: "speaker.wave.2"
         case .sendAudio: "mic"
         case .observe: "eye"
@@ -69,7 +80,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     var category: SessionCommandCategory {
         switch self {
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .screenshot: .view
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .fullChroma, .screenshot: .view
         case .audio, .sendAudio: .sound
         case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard, .files: .clipboard
@@ -90,7 +101,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     func applies(to platform: RemotePlatform) -> Bool {
         switch self {
         case .missionControl, .appWindows, .showDesktop, .launchpad, .unlockWithBiometrics: platform == .mac
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard, .files, .screenshot,
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .fullChroma, .audio, .sendAudio, .observe, .pointerLock, .quickInput, .clipboard, .files, .screenshot,
             .debugInfo, .diagnostics:
             true
         #if os(iOS)
@@ -121,6 +132,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
                 && controller.networkSupportsHDR
         case .streamMode:
             return controller.canSwitchStreamBandMode && offers(.highPerformance)
+        case .fullChroma:
+            return controller.canSwitchRemoteFullChroma && offers(.highPerformance)
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
         case .nativeTouch: return capabilities.contains(.touch) && !controller.automaticallyUsesNativeTouch
@@ -146,6 +159,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .resolution: return controller.isControlling
         case .hdr: return controller.canUseHDR
         case .streamMode: return connected && controller.canSwitchStreamBandMode
+        case .fullChroma: return connected && controller.canSwitchRemoteFullChroma
         case .observe: return controller.capabilities.contains(.control)
         case .pointerLock: return controller.canLockPointer
         case .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad:
@@ -255,6 +269,8 @@ struct SessionCommandView: View {
             items(isOn: controller.effectiveStreamBands == 1) {
                 StreamModePicker(controller: controller, inOwnMenu: style.isBar).pickerStyle(.inline)
             }
+        case .fullChroma:
+            toggle(isOn: Binding(get: { controller.isRemoteFullChromaEnabled }, set: { controller.setRemoteFullChroma($0) }))
         case .audio:
             toggle(isOn: Binding(get: { controller.receivesAudio }, set: { controller.setReceivesAudio($0) }))
         case .sendAudio:
@@ -312,7 +328,7 @@ struct SessionCommandView: View {
     }
 
     private var label: some View {
-        Label(String(localized: command.title), systemImage: command.systemImage)
+        Label(command.localizedTitle, systemImage: command.systemImage)
     }
 
     @ViewBuilder

@@ -9,6 +9,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
     var internetHighDefinition: Bool
     var internetBandwidthMbps: Int
     var streamBandMode: StreamBandMode?
+    var internetFullChroma: Bool?
 
     var endpoint: ComputerEndpoint {
         ComputerEndpoint(
@@ -18,7 +19,8 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
                 quality: quality,
                 internetHighDefinition: internetHighDefinition,
                 internetBandwidthMbps: internetBandwidthMbps,
-                streamBandMode: streamBandMode
+                streamBandMode: streamBandMode,
+                internetFullChroma: internetFullChroma
             )
         )
     }
@@ -31,10 +33,11 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         internetHighDefinition = endpoint.networkConfiguration.internetHighDefinition
         internetBandwidthMbps = endpoint.networkConfiguration.internetBandwidthMbps
         streamBandMode = endpoint.networkConfiguration.streamBandMode
+        internetFullChroma = endpoint.networkConfiguration.internetFullChroma
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps, streamBandMode
+        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps, streamBandMode, internetFullChroma
     }
 
     init(from decoder: any Decoder) throws {
@@ -46,6 +49,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         internetHighDefinition = try container.decode(Bool.self, forKey: .internetHighDefinition)
         internetBandwidthMbps = try container.decode(Int.self, forKey: .internetBandwidthMbps)
         streamBandMode = try container.decodeIfPresent(StreamBandMode.self, forKey: .streamBandMode)
+        internetFullChroma = try container.decodeIfPresent(Bool.self, forKey: .internetFullChroma)
     }
 }
 
@@ -95,6 +99,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
     var locksPointer = false
     var usesNativeTouch = true
     var primaryStreamBandMode: StreamBandMode? = nil
+    var primaryInternetFullChroma: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -172,6 +177,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
         locksPointer = try container.decode(Bool.self, forKey: .locksPointer)
         usesNativeTouch = try container.decode(Bool.self, forKey: .usesNativeTouch)
         primaryStreamBandMode = StreamBandPreferences.mode(for: id)
+        primaryInternetFullChroma = RemoteChromaPreferences.isEnabled(for: id)
     }
 
     init(name: String, address: ComputerAddress, remoteProtocol: RemoteProtocol = .vnc, username: String = "") {
@@ -188,7 +194,8 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
                 quality: networkQuality,
                 internetHighDefinition: internetHighDefinition,
                 internetBandwidthMbps: internetBandwidthMbps,
-                streamBandMode: primaryStreamBandMode
+                streamBandMode: primaryStreamBandMode,
+                internetFullChroma: primaryInternetFullChroma
             )
         }
         set {
@@ -196,6 +203,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
             internetHighDefinition = newValue.internetHighDefinition
             internetBandwidthMbps = newValue.internetBandwidthMbps
             primaryStreamBandMode = newValue.streamBandMode
+            primaryInternetFullChroma = newValue.internetFullChroma
         }
     }
 

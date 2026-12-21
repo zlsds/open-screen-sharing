@@ -64,6 +64,53 @@ nonisolated enum StreamBandPreferences {
     }
 }
 
+nonisolated enum RemoteChromaPreferences {
+    private static let defaultsKey = "endpointInternetFullChroma"
+    private static let lock = NSLock()
+
+    static func isEnabled(for endpointID: UUID) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Bool] else { return nil }
+        return map[endpointID.uuidString]
+    }
+
+    static func setEnabled(_ enabled: Bool?, for endpointID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Bool]) ?? [:]
+        if let enabled {
+            map[endpointID.uuidString] = enabled
+        } else {
+            map.removeValue(forKey: endpointID.uuidString)
+        }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+
+    static func removePreferences(for endpointIDs: [UUID]) {
+        guard !endpointIDs.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Bool] else { return }
+        var changed = false
+        for id in endpointIDs {
+            if map.removeValue(forKey: id.uuidString) != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+}
+
 nonisolated enum ChromaSampling: Sendable {
     case yuv420
     case yuv444
@@ -91,6 +138,12 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     static let gamingMaximumBitrateMbps = 35
     static let lanGamingModeDefaultsKey = "lowLatencyGamingMode"
     static let defaultStreamBandModeDefaultsKey = "defaultStreamBandMode"
+    static let defaultInternetFullChromaDefaultsKey = "defaultInternetFullChroma"
+
+    static var defaultInternetFullChroma: Bool {
+        get { UserDefaults.standard.bool(forKey: defaultInternetFullChromaDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: defaultInternetFullChromaDefaultsKey) }
+    }
 
     static var defaultStreamBandMode: StreamBandMode {
         get {
@@ -117,23 +170,26 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     var internetBandwidthMbps = defaultBandwidthMbps
     var lowLatencyGamingMode = false
     var streamBandMode: StreamBandMode? = nil
+    var internetFullChroma: Bool? = nil
 
     init(
         quality: NetworkQuality = .localNetwork,
         internetHighDefinition: Bool = false,
         internetBandwidthMbps: Int = defaultBandwidthMbps,
         lowLatencyGamingMode: Bool = false,
-        streamBandMode: StreamBandMode? = nil
+        streamBandMode: StreamBandMode? = nil,
+        internetFullChroma: Bool? = nil
     ) {
         self.quality = quality
         self.internetHighDefinition = internetHighDefinition
         self.internetBandwidthMbps = internetBandwidthMbps
         self.lowLatencyGamingMode = lowLatencyGamingMode
         self.streamBandMode = streamBandMode
+        self.internetFullChroma = internetFullChroma
     }
 
     private enum CodingKeys: String, CodingKey {
-        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode, streamBandMode
+        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode, streamBandMode, internetFullChroma
     }
 
     init(from decoder: any Decoder) throws {
@@ -150,6 +206,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         } else {
             streamBandMode = nil
         }
+        internetFullChroma = try container.decodeIfPresent(Bool.self, forKey: .internetFullChroma)
     }
 
     static func defaultConfiguration(for kind: AddressKind) -> NetworkConfiguration {
@@ -167,6 +224,10 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         streamBandMode ?? (lowLatencyGamingMode ? .singleBand : Self.defaultStreamBandMode)
     }
 
+    var resolvedInternetFullChroma: Bool {
+        internetFullChroma ?? Self.defaultInternetFullChroma
+    }
+
     func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
         guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
             return false
@@ -180,7 +241,12 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         isExpensiveOrConstrained: Bool = false
     ) -> Self {
         if isOffSubnetFallback(for: address) {
-            return NetworkConfiguration(quality: .internet, internetHighDefinition: true, internetBandwidthMbps: internetBandwidthMbps)
+            return NetworkConfiguration(
+                quality: .internet,
+                internetHighDefinition: true,
+                internetBandwidthMbps: internetBandwidthMbps,
+                internetFullChroma: internetFullChroma
+            )
         }
         var resolved = self
         if resolved.quality == .localNetwork {
@@ -213,6 +279,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     var isSingleBandLocal: Bool { quality == .localNetwork && resolvedStreamBandMode == .singleBand }
 
+    var isInternetHighDefinition: Bool { quality == .internet && internetHighDefinition }
+
     var usesCoreDevice: Bool { quality == .internet && !internetHighDefinition }
 
     var bands: Int { quality == .localNetwork && resolvedStreamBandMode != .singleBand ? 4 : 1 }
@@ -233,7 +301,17 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     /// Mode 5 negotiated 4:2:0 (observed on iPad17,1, iPadOS 27.2 24B5099f).
     /// Single-band local streams (both explicit gaming mode and automatic proxy/Tailscale single-band)
     /// also select 4:2:0 on Mode 7 (35 Mbps cap) to cut packet rate and HOL stalls.
-    var chroma: ChromaSampling { (usesCoreDevice || isSingleBandLocal || isLocalGaming) ? .yuv420 : .yuv444 }
+    /// Internet High Definition (including Tailscale and off-subnet fallback) defaults to 4:2:0
+    /// unless the user explicitly enables `internetFullChroma` (4:4:4).
+    var chroma: ChromaSampling {
+        if usesCoreDevice || isSingleBandLocal || isLocalGaming {
+            return .yuv420
+        }
+        if isInternetHighDefinition {
+            return resolvedInternetFullChroma ? .yuv444 : .yuv420
+        }
+        return .yuv444
+    }
 }
 
 private nonisolated struct IPv4Subnet {

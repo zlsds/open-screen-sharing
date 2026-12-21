@@ -6,6 +6,7 @@ extension SessionController {
 
     var isProxyTunnel: Bool { local.isProxyTunnel }
     var streamBandMode: StreamBandMode { local.streamBandMode }
+    var isRemoteFullChromaEnabled: Bool { local.internetFullChroma }
     var activeVideoBands: Int? { local.activeVideoBands }
     var activeEndpointID: UUID? { local.activeEndpointID }
 
@@ -82,6 +83,7 @@ extension SessionController {
             Diagnostics.record(category: "session", event: "mode5_stepdown_active")
         }
         local.sessionNetworkConfiguration = effectiveNetwork
+        local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
         local.offeredVideoBands = offerNetworkConfiguration(for: effectiveNetwork).bands
         local.serverNegotiatedSingleBand = false
         local.activeVideoBands = nil
@@ -125,6 +127,55 @@ extension SessionController {
 
     var canSwitchStreamBandMode: Bool {
         offersStreamBandMode && capabilities.contains(.highPerformance)
+    }
+
+    var offersRemoteFullChroma: Bool {
+        usesHighPerformance
+            && DecoderCapabilities.current.supportsFullChroma
+            && (local.sessionNetworkConfiguration ?? networkConfiguration).isInternetHighDefinition
+    }
+
+    var canSwitchRemoteFullChroma: Bool {
+        offersRemoteFullChroma && capabilities.contains(.highPerformance)
+    }
+
+    func setRemoteFullChroma(_ enabled: Bool) {
+        guard offersRemoteFullChroma else { return }
+        local.internetFullChroma = enabled
+        networkConfiguration.internetFullChroma = enabled
+        if let computerID {
+            save { try $0.setInternetFullChroma(enabled, for: computerID, endpointID: local.activeEndpointID) }
+        } else if let activeEndpointID = local.activeEndpointID {
+            RemoteChromaPreferences.setEnabled(enabled, for: activeEndpointID)
+        }
+        let previous = local.sessionNetworkConfiguration
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+        let needsRestart = previous?.chroma != effectiveNetwork.chroma
+        local.sessionNetworkConfiguration = effectiveNetwork
+        local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        updateAudioJitterProfile()
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            setHDREnabledState(newHDR)
+            session?.setHDR(newHDR)
+        }
+        if needsRestart && phase == .connected {
+            local.offeredVideoBands = offerNetwork.bands
+            local.serverNegotiatedSingleBand = false
+            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "remote_chroma_changed",
+                fields: [
+                    "chroma": effectiveNetwork.chroma == .yuv444 ? "4:4:4" : "4:2:0",
+                    "proxyTunnel": local.isProxyTunnel ? "true" : "false",
+                ])
+        }
     }
 
     func setStreamBandMode(_ mode: StreamBandMode) {
@@ -268,6 +319,7 @@ extension SessionController {
             effectiveNetwork.internetHighDefinition = false
         }
         local.sessionNetworkConfiguration = effectiveNetwork
+        local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
         pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
         updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR

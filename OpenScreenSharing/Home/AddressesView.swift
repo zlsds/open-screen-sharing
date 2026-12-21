@@ -595,6 +595,16 @@ private struct AddressEditorView: View {
                                 #endif
                                 .accessibilityValue(Text("\(endpoint.networkConfiguration.bandwidthMbps) Mbps"))
                             }
+                            Toggle(
+                                String(localized: "4:4:4 Full Chroma", table: "LocalOptimizations"),
+                                isOn: Binding(
+                                    get: { endpoint.networkConfiguration.resolvedInternetFullChroma },
+                                    set: {
+                                        customizedNetwork = true
+                                        endpoint.networkConfiguration.internetFullChroma = $0
+                                    }
+                                )
+                            )
                         }
                     }
                 }
@@ -604,6 +614,8 @@ private struct AddressEditorView: View {
                         .foregroundStyle(.red)
                 } else if usesHighPerformance, endpoint.networkConfiguration.quality == .localNetwork {
                     Text("Auto uses 4-Band 4:4:4 on direct local networks and Single-Band low latency over proxy tunnels.", tableName: "LocalOptimizations")
+                } else if usesHighPerformance, endpoint.networkConfiguration.quality == .internet, endpoint.networkConfiguration.internetHighDefinition {
+                    Text("High Definition uses 4:2:0 by default for smoother streaming over Tailscale and the internet. Enable 4:4:4 Full Chroma for sharper colored text on fast, stable links.", tableName: "LocalOptimizations")
                 }
             }
             if !isNew, let onDelete {
@@ -692,7 +704,8 @@ extension ComputerEndpoint {
                 let prefix = kind == .tailscale ? "Tailscale" : String(localized: "Internet")
                 let hd = String(localized: "High Definition")
                 let rate = String(localized: "\(networkConfiguration.bandwidthMbps) Mbps")
-                return "\(prefix) · \(hd) · \(rate)"
+                let chroma = networkConfiguration.resolvedInternetFullChroma ? "4:4:4" : "4:2:0"
+                return "\(prefix) · \(hd) · \(rate) · \(chroma)"
             }
             let internet = String(localized: "Internet")
             return kind == .tailscale ? "Tailscale · \(internet)" : internet

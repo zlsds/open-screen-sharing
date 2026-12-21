@@ -33,6 +33,22 @@
         }
       }
     },
+    "4:4:4 Full Chroma" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4:4:4 Full Chroma"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "4:4:4 全色度"
+          }
+        }
+      }
+    },
     "Auto" : {
       "localizations" : {
         "en" : {
@@ -125,6 +141,54 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "本地网络连接的默认模式。“自动”会在直连局域网时使用 4 条带 4:4:4，经代理隧道连接时使用单条带 4:2:0（35 Mbps）。可针对单个连接覆盖，或在会话中实时切换。"
+          }
+        }
+      }
+    },
+    "Default for Tailscale and Internet High Definition connections. Uses 4:2:0 by default to reduce packet loss and jitter; enable 4:4:4 for sharper colored text on fast, stable links. Can be overridden per connection or switched live during a session." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default for Tailscale and Internet High Definition connections. Uses 4:2:0 by default to reduce packet loss and jitter; enable 4:4:4 for sharper colored text on fast, stable links. Can be overridden per connection or switched live during a session."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tailscale 和互联网高清连接的默认色度。默认使用 4:2:0 以降低丢包与抖动；在高速稳定网络下可开启 4:4:4 以获得更清晰的彩色文字。可针对单个连接覆盖，或在会话中实时切换。"
+          }
+        }
+      }
+    },
+    "High Definition uses 4:2:0 by default for smoother streaming over Tailscale and the internet. Enable 4:4:4 Full Chroma for sharper colored text on fast, stable links." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "High Definition uses 4:2:0 by default for smoother streaming over Tailscale and the internet. Enable 4:4:4 Full Chroma for sharper colored text on fast, stable links."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高清模式在 Tailscale 和互联网下默认使用 4:2:0 以保证流畅；在高速稳定网络下可开启 4:4:4 全色度以获得更清晰的彩色文字。"
+          }
+        }
+      }
+    },
+    "Remote & Internet" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remote & Internet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "远程与互联网"
           }
         }
       }

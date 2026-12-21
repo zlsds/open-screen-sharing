@@ -191,6 +191,13 @@ private struct ViewCommandItems: View {
                     }
                     .disabled(!SessionCommand.streamMode.isEnabled(in: session))
                 }
+                if let session, SessionCommand.fullChroma.isOffered(by: session) {
+                    Toggle(
+                        String(localized: "4:4:4 Full Chroma", table: "LocalOptimizations"),
+                        isOn: Binding(get: { session.isRemoteFullChromaEnabled }, set: { session.setRemoteFullChroma($0) })
+                    )
+                    .disabled(!SessionCommand.fullChroma.isEnabled(in: session))
+                }
             }
             Section {
                 #if os(iOS)

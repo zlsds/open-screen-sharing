@@ -14,6 +14,7 @@ struct SettingsView: View {
     private let themes = CursorThemeStore.shared
     private let diagnosticsServer = DiagnosticsServer.shared
     @State private var defaultStreamBandMode = NetworkConfiguration.defaultStreamBandMode
+    @State private var defaultInternetFullChroma = NetworkConfiguration.defaultInternetFullChroma
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var clipboardSetting: ClipboardAccess.Setting? = ClipboardAccess.shared.setting
@@ -104,6 +105,24 @@ struct SettingsView: View {
                     Text("Local Network")
                 } footer: {
                     Text("Default for local network connections. Auto uses 4-Band 4:4:4 on direct LAN and Single-Band 4:2:0 (35 Mbps) over proxy tunnels. Can be overridden per connection or switched live during a session.", tableName: "LocalOptimizations")
+                }
+
+                Section {
+                    Toggle(
+                        isOn: Binding(
+                            get: { defaultInternetFullChroma },
+                            set: {
+                                defaultInternetFullChroma = $0
+                                NetworkConfiguration.defaultInternetFullChroma = $0
+                            }
+                        )
+                    ) {
+                        Label(String(localized: "4:4:4 Full Chroma", table: "LocalOptimizations"), systemImage: SessionCommand.fullChroma.systemImage)
+                    }
+                } header: {
+                    Text("Remote & Internet", tableName: "LocalOptimizations")
+                } footer: {
+                    Text("Default for Tailscale and Internet High Definition connections. Uses 4:2:0 by default to reduce packet loss and jitter; enable 4:4:4 for sharper colored text on fast, stable links. Can be overridden per connection or switched live during a session.", tableName: "LocalOptimizations")
                 }
 
                 #if os(iOS)

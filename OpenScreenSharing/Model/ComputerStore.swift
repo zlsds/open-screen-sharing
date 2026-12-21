@@ -141,6 +141,7 @@ final class ComputerStore {
             modify(&saved)
             try saved.save(db)
             StreamBandPreferences.setMode(saved.primaryStreamBandMode, for: saved.id)
+            RemoteChromaPreferences.setEnabled(saved.primaryInternetFullChroma, for: saved.id)
             return saved
         }
     }
@@ -148,6 +149,7 @@ final class ComputerStore {
     func delete(_ id: UUID) throws {
         _ = try database.write { try Computer.deleteOne($0, key: id) }
         StreamBandPreferences.removeModes(for: [id])
+        RemoteChromaPreferences.removePreferences(for: [id])
         BiometricUnlock.deleteUnlockPassword(for: id)
     }
 
@@ -188,6 +190,7 @@ final class ComputerStore {
             }
             try computer.save(db)
             StreamBandPreferences.setMode(computer.primaryStreamBandMode, for: computer.id)
+            RemoteChromaPreferences.setEnabled(computer.primaryInternetFullChroma, for: computer.id)
             return computer.id
         }
     }
@@ -226,6 +229,38 @@ final class ComputerStore {
             try computer.save(db)
             if updatedPrimary {
                 StreamBandPreferences.setMode(computer.primaryStreamBandMode, for: computer.id)
+            }
+        }
+    }
+
+    func setInternetFullChroma(_ enabled: Bool, for computerID: UUID, endpointID: UUID? = nil) throws {
+        try database.write { db in
+            guard var computer = try Computer.fetchOne(db, key: computerID) else { return }
+            var updatedPrimary = false
+            var updatedAdditional = false
+            if let endpointID {
+                if endpointID == computer.id {
+                    computer.primaryInternetFullChroma = enabled
+                    updatedPrimary = true
+                } else if let index = computer.additionalEndpoints.firstIndex(where: { $0.id == endpointID }) {
+                    computer.additionalEndpoints[index].internetFullChroma = enabled
+                    updatedAdditional = true
+                } else {
+                    computer.primaryInternetFullChroma = enabled
+                    updatedPrimary = true
+                }
+            } else {
+                computer.primaryInternetFullChroma = enabled
+                updatedPrimary = true
+                for index in computer.additionalEndpoints.indices {
+                    computer.additionalEndpoints[index].internetFullChroma = enabled
+                    updatedAdditional = true
+                }
+            }
+            guard updatedPrimary || updatedAdditional else { return }
+            try computer.save(db)
+            if updatedPrimary {
+                RemoteChromaPreferences.setEnabled(computer.primaryInternetFullChroma, for: computer.id)
             }
         }
     }
