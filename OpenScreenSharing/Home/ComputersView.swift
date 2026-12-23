@@ -87,13 +87,7 @@ struct ComputersView: View {
                 }
             }
             .alert($alert)
-            .onChangeCompat(
-                of: Dictionary(
-                    store.computers.flatMap { computer in computer.endpoints.map { ($0.address, computer.remoteProtocol) } },
-                    uniquingKeysWith: { first, _ in first }
-                ),
-                initial: true
-            ) { servers in
+            .onChangeCompat(of: monitoredServers, initial: true) { servers in
                 availabilityMonitor.update(servers: servers)
             }
         }
@@ -210,6 +204,24 @@ struct ComputersView: View {
     private func recordCardLabelHeight(_ height: CGFloat, for id: Computer.ID) {
         guard height > 0, abs((cardLabelHeights[id] ?? 0) - height) > 1 else { return }
         cardLabelHeights[id] = height
+    }
+
+    private var monitoredServers: [ComputerAddress: RemoteProtocol] {
+        var result = Dictionary(
+            store.computers.flatMap { computer in computer.endpoints.map { ($0.address, computer.remoteProtocol) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for found in nearbyUnadded where found.remoteProtocol == .vnc {
+            guard let address = found.address, result[address] == nil else { continue }
+            result[address] = .vnc
+        }
+        return result
+    }
+
+    private func nearbyLatencyDisplay(for computer: NearbyComputer) -> LatencyDisplay? {
+        guard computer.remoteProtocol == .vnc else { return .unmeasured }
+        guard let address = computer.address else { return nil }
+        return availabilityMonitor.latencyDisplay(of: address, remoteProtocol: .vnc)
     }
 
     private func refreshDiscovery() {
@@ -491,6 +503,7 @@ struct ComputersView: View {
                             detail: computer.secondaryAddressDetail,
                             device: DeviceAppearance(model: computer.model ?? ""),
                             availability: .available,
+                            latencyDisplay: nearbyLatencyDisplay(for: computer),
                             protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
                             linkBadge: "LAN",
                             isResolving: computer.address == nil
@@ -523,6 +536,7 @@ struct ComputersView: View {
                                 detail: computer.secondaryAddressDetail,
                                 device: DeviceAppearance(model: computer.model ?? ""),
                                 availability: .available,
+                                latencyDisplay: nearbyLatencyDisplay(for: computer),
                                 protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
                                 linkBadge: "LAN",
                                 isResolving: computer.address == nil
@@ -704,7 +718,7 @@ struct ComputersView: View {
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
                 availability: availabilityMonitor.availability(of: computer),
-                latencyMs: availabilityMonitor.latencyMs(of: computer),
+                latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
                 protocolBadge: computer.protocolBadge,
                 linkBadge: computer.linkBadge,
                 groupBadge: settings.group(for: computer.id),
@@ -731,7 +745,7 @@ struct ComputersView: View {
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
                 availability: availabilityMonitor.availability(of: computer),
-                latencyMs: availabilityMonitor.latencyMs(of: computer),
+                latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
                 protocolBadge: computer.protocolBadge,
                 linkBadge: computer.linkBadge,
                 groupBadge: settings.group(for: computer.id),
@@ -775,7 +789,7 @@ struct ComputersView: View {
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
             availability: availabilityMonitor.availability(of: computer),
-            latencyMs: availabilityMonitor.latencyMs(of: computer),
+            latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
             protocolBadge: computer.protocolBadge,
             linkBadge: computer.linkBadge,
             groupBadge: settings.group(for: computer.id),
@@ -804,7 +818,7 @@ struct ComputersView: View {
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
             availability: availabilityMonitor.availability(of: computer),
-            latencyMs: availabilityMonitor.latencyMs(of: computer),
+            latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
             protocolBadge: computer.protocolBadge,
             linkBadge: computer.linkBadge,
             groupBadge: settings.group(for: computer.id),

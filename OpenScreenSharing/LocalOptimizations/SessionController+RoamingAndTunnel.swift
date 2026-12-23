@@ -74,6 +74,11 @@ extension SessionController {
         local.activeEndpointID = endpoint.id
         activeAddress = endpoint.address
         local.isProxyTunnel = viaProxyTunnel
+        VerifiedRouteRegistry.shared.record(
+            address: endpoint.address,
+            viaProxyTunnel: viaProxyTunnel,
+            path: NetworkPathMonitor.shared.currentPath
+        )
         networkConfiguration = endpoint.networkConfiguration
         local.streamBandMode = endpoint.networkConfiguration.resolvedStreamBandMode
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(

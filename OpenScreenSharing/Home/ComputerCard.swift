@@ -8,7 +8,7 @@ struct ComputerCard: View {
     var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
-    var latencyMs: Int? = nil
+    var latencyDisplay: LatencyDisplay? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
     var groupBadge: String? = nil
@@ -109,7 +109,7 @@ struct ComputerCard: View {
                 detail: detail,
                 secondaryDetail: secondaryDetail,
                 linkBadge: linkBadge,
-                latencyMs: availability == .available ? latencyMs : nil,
+                latencyDisplay: availability == .unavailable ? nil : latencyDisplay,
                 groupBadge: groupBadge,
                 isResolving: isResolving
             )
@@ -135,7 +135,7 @@ struct ComputerRow: View {
     var secondaryDetail: String? = nil
     var thumbnail: Data? = nil
     var availability: ComputerAvailability? = nil
-    var latencyMs: Int? = nil
+    var latencyDisplay: LatencyDisplay? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
     var groupBadge: String? = nil
@@ -181,8 +181,8 @@ struct ComputerRow: View {
             )
             .font(.body)
             Spacer(minLength: 8)
-            if availability == .available, let latencyMs {
-                LatencyBadge(milliseconds: latencyMs)
+            if availability != .unavailable, let latencyDisplay {
+                LatencyBadge(display: latencyDisplay)
             }
         }
         .padding(.vertical, 2)
@@ -192,20 +192,72 @@ struct ComputerRow: View {
 }
 
 struct LatencyBadge: View {
-    let milliseconds: Int
+    let display: LatencyDisplay
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .medium
+        return formatter
+    }()
 
     private var color: Color {
-        if milliseconds < 40 {
-            return .green
-        } else if milliseconds < 120 {
-            return .orange
-        } else {
-            return .red
+        switch display {
+        case let .measured(milliseconds, _, _, _, isPathUnverified):
+            if isPathUnverified {
+                return .secondary
+            }
+            if milliseconds < 40 {
+                return .green
+            } else if milliseconds < 120 {
+                return .orange
+            } else {
+                return .red
+            }
+        case .expired, .unmeasured:
+            return .secondary
+        }
+    }
+
+    private var text: String {
+        switch display {
+        case let .measured(milliseconds, _, _, isFastestSampled, isPathUnverified):
+            let value = isPathUnverified ? "~\(milliseconds) ms" : "\(milliseconds) ms"
+            return isFastestSampled ? "Fastest \(value)" : value
+        case .expired, .unmeasured:
+            return "—"
+        }
+    }
+
+    private var accessibilityText: String {
+        switch display {
+        case let .measured(milliseconds, sampledDate, sourceHost, isFastestSampled, isPathUnverified):
+            var parts: [String] = []
+            if isFastestSampled {
+                parts.append("Fastest sampled service response \(milliseconds) milliseconds")
+            } else {
+                parts.append("Service response \(milliseconds) milliseconds")
+            }
+            if let sourceHost {
+                parts.append("from \(sourceHost)")
+            }
+            if isPathUnverified {
+                parts.append("path unverified")
+            }
+            parts.append("sampled at \(Self.timeFormatter.string(from: sampledDate))")
+            return parts.joined(separator: ", ")
+        case let .expired(sampledDate, sourceHost):
+            if let sourceHost {
+                return "Service response expired from \(sourceHost), last sampled at \(Self.timeFormatter.string(from: sampledDate))"
+            }
+            return "Service response expired, last sampled at \(Self.timeFormatter.string(from: sampledDate))"
+        case .unmeasured:
+            return "Service response unmeasured"
         }
     }
 
     var body: some View {
-        Text(verbatim: "\(milliseconds) ms")
+        Text(verbatim: text)
             .font(.system(.caption2, design: .monospaced).weight(.semibold))
             .monospacedDigit()
             .foregroundStyle(color)
@@ -214,7 +266,8 @@ struct LatencyBadge: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
             .fixedSize()
-            .accessibilityLabel(Text("Ping \(milliseconds) milliseconds"))
+            .accessibilityLabel(Text(verbatim: accessibilityText))
+            .help(Text(verbatim: accessibilityText))
     }
 }
 
@@ -270,7 +323,7 @@ private struct ComputerLabel: View {
     var secondaryDetail: String? = nil
     var protocolBadge: String? = nil
     var linkBadge: String? = nil
-    var latencyMs: Int? = nil
+    var latencyDisplay: LatencyDisplay? = nil
     var groupBadge: String? = nil
     var isFavorite = false
     var isLiveSession = false
@@ -295,7 +348,7 @@ private struct ComputerLabel: View {
                         .layoutPriority(1)
                 }
             }
-            if protocolBadge != nil || linkBadge != nil || latencyMs != nil || groupBadge != nil {
+            if protocolBadge != nil || linkBadge != nil || latencyDisplay != nil || groupBadge != nil {
                 HStack(spacing: 4) {
                     if let protocolBadge {
                         ProtocolBadge(text: protocolBadge)
@@ -303,8 +356,8 @@ private struct ComputerLabel: View {
                     if let linkBadge {
                         ProtocolBadge(text: linkBadge)
                     }
-                    if let latencyMs {
-                        LatencyBadge(milliseconds: latencyMs)
+                    if let latencyDisplay {
+                        LatencyBadge(display: latencyDisplay)
                     }
                     if let groupBadge {
                         ProtocolBadge(text: groupBadge, truncatable: true)

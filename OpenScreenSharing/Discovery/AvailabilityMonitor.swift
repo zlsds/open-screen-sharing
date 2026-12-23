@@ -88,35 +88,239 @@ nonisolated enum ComputerAvailability: Hashable, Sendable {
     case unavailable
 }
 
+nonisolated enum AddressPathClassifier {
+    static func isAmbiguousHost(_ host: String) -> Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return true }
+        if trimmed == "localhost" { return false }
+        if trimmed.hasSuffix(".ts.net") || trimmed.hasSuffix(".tailscale.net") {
+            return true
+        }
+        let unzoned = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        if let ipv4 = IPv4Address(unzoned) {
+            return isFakeIPv4(Array(ipv4.rawValue))
+        }
+        if let ipv6 = IPv6Address(unzoned) {
+            let bytes = Array(ipv6.rawValue)
+            if bytes.count == 16, bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+                return isFakeIPv4(Array(bytes[12..<16]))
+            }
+            return false
+        }
+        if trimmed.hasSuffix(".local")
+            || trimmed.hasSuffix(".home.arpa")
+            || trimmed.hasSuffix(".lan")
+            || trimmed.hasSuffix(".internal")
+            || trimmed.hasSuffix(".localdomain")
+        {
+            return false
+        }
+        // Single-label short hostname may resolve differently via search domain, MagicDNS, or Go route resolver.
+        return !trimmed.contains(".")
+    }
+
+    private static func isFakeIPv4(_ bytes: [UInt8]) -> Bool {
+        // RFC 2544 benchmark range commonly used by Surge/Clash/mihomo FakeIP: 198.18.0.0/15.
+        bytes.count == 4 && bytes[0] == 198 && (bytes[1] & 0xfe) == 18
+    }
+}
+
+nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
+    nonisolated struct Entry: Equatable, Sendable {
+        let pathSignature: [String]
+        let viaProxyTunnel: Bool
+    }
+
+    static let shared = VerifiedRouteRegistry()
+
+    private let entries = LockedState<[String: Entry]>(initialState: [:])
+
+    private static func key(for address: ComputerAddress) -> String {
+        var host = address.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        let formatted = host.contains(":") ? "[\(host)]" : host
+        return "\(formatted):\(address.port)"
+    }
+
+    func record(address: ComputerAddress, viaProxyTunnel: Bool, path: NetworkPathSnapshot?) {
+        guard let path else { return }
+        let entry = Entry(pathSignature: path.interfaceSignature, viaProxyTunnel: viaProxyTunnel)
+        entries.withLock { $0[Self.key(for: address)] = entry }
+    }
+
+    func entry(for address: ComputerAddress, on path: NetworkPathSnapshot?) -> Entry? {
+        guard let path else { return nil }
+        let key = Self.key(for: address)
+        return entries.withLock { map in
+            guard let entry = map[key], entry.pathSignature == path.interfaceSignature else { return nil }
+            return entry
+        }
+    }
+
+    func isPathUnverified(address: ComputerAddress, on path: NetworkPathSnapshot?) -> Bool {
+        if let verified = entry(for: address, on: path) {
+            return verified.viaProxyTunnel
+        }
+        return AddressPathClassifier.isAmbiguousHost(address.host)
+    }
+
+    func clear() {
+        entries.withLock { $0.removeAll() }
+    }
+}
+
+nonisolated struct LatencySample: Equatable, Sendable {
+    let milliseconds: Int
+    let sampledAtUptime: TimeInterval
+    let sampledDate: Date
+    let answer: AvailabilityProbe.Answer
+    let isPathUnverified: Bool
+    let pathGeneration: UInt64
+}
+
+nonisolated enum LatencyDisplay: Equatable, Sendable {
+    case measured(
+        milliseconds: Int,
+        sampledDate: Date,
+        sourceHost: String?,
+        isFastestSampled: Bool,
+        isPathUnverified: Bool
+    )
+    case expired(sampledDate: Date, sourceHost: String?)
+    case unmeasured
+}
+
+struct NonAppleServerStore {
+    var load: () -> Set<String>
+    var save: (Set<String>) -> Void
+    var clearLegacy: () -> Void
+
+    static let shared = NonAppleServerStore(
+        load: {
+            Set(PreferenceStore.shared.value([String].self, for: AvailabilityMonitor.nonAppleServersKey) ?? [])
+        },
+        save: { keys in
+            PreferenceStore.shared.set(keys.sorted(), for: AvailabilityMonitor.nonAppleServersKey)
+        },
+        clearLegacy: {
+            PreferenceStore.shared.remove(AvailabilityMonitor.legacyPingedServersKey)
+        }
+    )
+
+    static let ephemeral = NonAppleServerStore(
+        load: { [] },
+        save: { _ in },
+        clearLegacy: {}
+    )
+}
+
 /// With its blacklist enabled, TigerVNC counts banner-only connections until authentication succeeds
 /// (tigervnc 086c692, common/rfb/Blacklist.cxx:52-89, common/rfb/VNCServerST.cxx:141-161,
 /// common/rfb/VNCServerST.cxx:741-745).
 @Perceptible
 final class AvailabilityMonitor {
+    typealias ProbeFunction = @Sendable (ComputerAddress, RemoteProtocol, TimeInterval) async -> AvailabilityProbe.Result
+
     private(set) var availability: [ComputerAddress: ComputerAvailability] = [:]
-    private(set) var latencies: [ComputerAddress: Int] = [:]
+    private(set) var samples: [ComputerAddress: LatencySample] = [:]
+    private(set) var expiryTick: UInt64 = 0
 
     private let nearby: NearbyBrowser
+    private let probeFunction: ProbeFunction
+    private let nonAppleStore: NonAppleServerStore
+    private let verifiedRoutes: VerifiedRouteRegistry
+    private let nowUptime: @Sendable () -> TimeInterval
+    private let nowDate: @Sendable () -> Date
+    private let pathProvider: () -> NetworkPathSnapshot?
+    private let observesSystemPath: Bool
+    private let skipSessionCloseWait: Bool
+    private let probeTimeout: TimeInterval
+    private let privateLatencyInterval: TimeInterval
+    private let remoteLatencyInterval: TimeInterval
+    private let privateSampleTTL: TimeInterval
+    private let remoteSampleTTL: TimeInterval
+    private let nonAppleCooldown: TimeInterval
+
     private var servers: [ComputerAddress: RemoteProtocol] = [:]
     @PerceptionIgnored private var probes: [ComputerAddress: Task<Void, Never>] = [:]
     @PerceptionIgnored private var lastLatencySample: [ComputerAddress: TimeInterval] = [:]
+    @PerceptionIgnored private var expiryTask: Task<Void, Never>?
     @PerceptionIgnored private var activeClients = 0
-    @PerceptionIgnored private var pingedServers: Set<String>
+    @PerceptionIgnored private var nonAppleServers: Set<String>
+    @PerceptionIgnored private var lastNonAppleProbeUptime: [String: TimeInterval] = [:]
+    @PerceptionIgnored private var pathGeneration: UInt64 = 0
+    @PerceptionIgnored private var runGeneration: UInt64 = 0
+    @PerceptionIgnored private var lastObservedPath: NetworkPathSnapshot?
     @PerceptionIgnored nonisolated(unsafe) private var pathObserverID: UUID?
-    private static let pingedServersKey = "availabilityPingedServers"
+
+    nonisolated static let legacyPingedServersKey = "availabilityPingedServers"
+    nonisolated static let nonAppleServersKey = "availabilityNonAppleRFBServers"
     private static let refreshInterval: TimeInterval = 1
     private static let maxRefreshInterval: TimeInterval = 5
     private static let maxOfflinePrivateRefreshInterval: TimeInterval = 30
     private static let remoteRefreshInterval: TimeInterval = 5
     private static let maxRemoteRefreshInterval: TimeInterval = 45
-    private static let nearbySteadyInterval: TimeInterval = 30
+    private static let nearbySteadyInterval: TimeInterval = 15
     private static let nearbyRefreshRecheckInterval: TimeInterval = 2.3
-    private static let privateLatencyInterval: TimeInterval = 10
-    private static let remoteLatencyInterval: TimeInterval = 25
+    private static let defaultPrivateLatencyInterval: TimeInterval = 10
+    private static let defaultRemoteLatencyInterval: TimeInterval = 25
+    private static let defaultPrivateSampleTTL: TimeInterval = 60
+    private static let defaultRemoteSampleTTL: TimeInterval = 90
+    private static let defaultNonAppleCooldown: TimeInterval = 300
 
-    init(nearby: NearbyBrowser) {
+    init(
+        nearby: NearbyBrowser,
+        probeFunction: @escaping ProbeFunction = { address, remoteProtocol, timeout in
+            await AvailabilityProbe.probe(address, remoteProtocol: remoteProtocol, timeout: timeout)
+        },
+        nonAppleStore: NonAppleServerStore = .shared,
+        verifiedRoutes: VerifiedRouteRegistry = .shared,
+        nowUptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        nowDate: @escaping @Sendable () -> Date = { Date() },
+        pathProvider: @escaping () -> NetworkPathSnapshot? = { NetworkPathMonitor.shared.currentPath },
+        observesSystemPath: Bool = true,
+        skipSessionCloseWait: Bool = false,
+        probeTimeout: TimeInterval = AvailabilityProbe.defaultTimeout,
+        privateLatencyInterval: TimeInterval = AvailabilityMonitor.defaultPrivateLatencyInterval,
+        remoteLatencyInterval: TimeInterval = AvailabilityMonitor.defaultRemoteLatencyInterval,
+        privateSampleTTL: TimeInterval = AvailabilityMonitor.defaultPrivateSampleTTL,
+        remoteSampleTTL: TimeInterval = AvailabilityMonitor.defaultRemoteSampleTTL,
+        nonAppleCooldown: TimeInterval = AvailabilityMonitor.defaultNonAppleCooldown
+    ) {
         self.nearby = nearby
-        pingedServers = Set(PreferenceStore.shared.value([String].self, for: Self.pingedServersKey) ?? [])
+        self.probeFunction = probeFunction
+        self.nonAppleStore = nonAppleStore
+        self.verifiedRoutes = verifiedRoutes
+        self.nowUptime = nowUptime
+        self.nowDate = nowDate
+        self.pathProvider = pathProvider
+        self.observesSystemPath = observesSystemPath
+        self.skipSessionCloseWait = skipSessionCloseWait
+        self.probeTimeout = probeTimeout
+        self.privateLatencyInterval = privateLatencyInterval
+        self.remoteLatencyInterval = remoteLatencyInterval
+        self.privateSampleTTL = privateSampleTTL
+        self.remoteSampleTTL = remoteSampleTTL
+        self.nonAppleCooldown = nonAppleCooldown
+        // Drop legacy permanent ping-only lockouts so Apple Macs always measure real RFB greetings.
+        nonAppleStore.clearLegacy()
+        let loaded = nonAppleStore.load()
+        nonAppleServers = loaded
+        let initialUptime = nowUptime()
+        for key in loaded {
+            lastNonAppleProbeUptime[key] = initialUptime
+        }
     }
 
     deinit {
@@ -152,29 +356,152 @@ final class AvailabilityMonitor {
         return availability[address]
     }
 
+    private func sampleTTL(for address: ComputerAddress) -> TimeInterval {
+        address.kind == .privateNetwork ? privateSampleTTL : remoteSampleTTL
+    }
+
+    private func isExpired(_ sample: LatencySample, for address: ComputerAddress, now: TimeInterval) -> Bool {
+        sample.pathGeneration != pathGeneration || (now - sample.sampledAtUptime) > sampleTTL(for: address)
+    }
+
     func latencyMs(of address: ComputerAddress) -> Int? {
-        guard availability(of: address) == .available else { return nil }
-        return latencies[address]
+        guard case let .measured(ms, _, _, _, _) = latencyDisplay(of: address) else { return nil }
+        return ms
     }
 
     func latencyMs(of computer: Computer) -> Int? {
-        var best: Int?
-        for endpoint in computer.endpoints {
-            guard let ms = latencyMs(of: endpoint.address) else { continue }
-            best = best.map { min($0, ms) } ?? ms
+        guard case let .measured(ms, _, _, _, _) = latencyDisplay(of: computer) else { return nil }
+        return ms
+    }
+
+    func latencyDisplay(of address: ComputerAddress, remoteProtocol: RemoteProtocol? = nil) -> LatencyDisplay? {
+        _ = expiryTick
+        let proto = remoteProtocol ?? servers[address] ?? .vnc
+        if proto != .vnc {
+            return .unmeasured
         }
-        return best
+        let currentAvailability = availability(of: address)
+        if currentAvailability == .unavailable {
+            return nil
+        }
+        guard let sample = samples[address] else {
+            return nonAppleServers.contains(address.serverKey) ? .unmeasured : nil
+        }
+        let now = nowUptime()
+        if isExpired(sample, for: address, now: now) {
+            return .expired(sampledDate: sample.sampledDate, sourceHost: nil)
+        }
+        return .measured(
+            milliseconds: sample.milliseconds,
+            sampledDate: sample.sampledDate,
+            sourceHost: nil,
+            isFastestSampled: false,
+            isPathUnverified: sample.isPathUnverified
+        )
+    }
+
+    func latencyDisplay(of computer: Computer) -> LatencyDisplay? {
+        _ = expiryTick
+        guard computer.remoteProtocol == .vnc else {
+            return .unmeasured
+        }
+        let endpoints = computer.endpoints
+        guard !endpoints.isEmpty else { return nil }
+        let isMultiEndpoint = endpoints.count > 1
+        let now = nowUptime()
+
+        var bestFresh: (address: ComputerAddress, sample: LatencySample)?
+        var mostRecentExpired: (address: ComputerAddress, sample: LatencySample)?
+        var hasKnownNonApple = false
+        var verifiedActive: ComputerAddress?
+        let currentPath = pathProvider()
+        if isMultiEndpoint, let currentPath {
+            for endpoint in endpoints {
+                if verifiedRoutes.entry(for: endpoint.address, on: currentPath) != nil {
+                    verifiedActive = endpoint.address
+                    break
+                }
+            }
+        }
+
+        for endpoint in endpoints {
+            let address = endpoint.address
+            if availability(of: address) == .unavailable {
+                continue
+            }
+            if nonAppleServers.contains(address.serverKey) {
+                hasKnownNonApple = true
+            }
+            guard let sample = samples[address] else { continue }
+            if isExpired(sample, for: address, now: now) {
+                if let current = mostRecentExpired {
+                    if sample.sampledDate > current.sample.sampledDate {
+                        mostRecentExpired = (address, sample)
+                    }
+                } else {
+                    mostRecentExpired = (address, sample)
+                }
+                continue
+            }
+            if let current = bestFresh {
+                if sample.milliseconds < current.sample.milliseconds {
+                    bestFresh = (address, sample)
+                }
+            } else {
+                bestFresh = (address, sample)
+            }
+        }
+
+        if let best = bestFresh {
+            let isSameVerifiedActive = verifiedActive.map { $0.matches(best.address) } ?? false
+            let showFastestLabel = isMultiEndpoint && !isSameVerifiedActive
+            let sourceHost = isMultiEndpoint
+                ? best.address.description(defaultPort: computer.remoteProtocol.defaultPort)
+                : nil
+            return .measured(
+                milliseconds: best.sample.milliseconds,
+                sampledDate: best.sample.sampledDate,
+                sourceHost: sourceHost,
+                isFastestSampled: showFastestLabel,
+                isPathUnverified: best.sample.isPathUnverified
+            )
+        }
+        if let expired = mostRecentExpired {
+            let sourceHost = isMultiEndpoint
+                ? expired.address.description(defaultPort: computer.remoteProtocol.defaultPort)
+                : nil
+            return .expired(sampledDate: expired.sample.sampledDate, sourceHost: sourceHost)
+        }
+        return hasKnownNonApple ? .unmeasured : nil
     }
 
     func start() {
         activeClients += 1
         guard activeClients == 1 else { return }
-        pathObserverID = NetworkPathMonitor.shared.addObserver { [weak self] snapshot, previous in
-            guard let self, previous != nil else { return }
-            self.handleNetworkPathChange(snapshot)
+        expiryTask?.cancel()
+        expiryTask = nil
+        runGeneration &+= 1
+        if let current = pathProvider() {
+            if let previous = lastObservedPath, previous != current {
+                handleNetworkPathChange(current)
+            } else {
+                lastObservedPath = current
+            }
         }
+        if observesSystemPath {
+            pathObserverID = NetworkPathMonitor.shared.addObserver { [weak self] snapshot, _ in
+                guard let self else { return }
+                if let last = self.lastObservedPath, last != snapshot {
+                    self.handleNetworkPathChange(snapshot)
+                } else {
+                    self.lastObservedPath = snapshot
+                }
+            }
+        }
+        // Returning to foreground always triggers a fresh cycle while keeping unexpired cached samples until replaced.
+        lastLatencySample.removeAll()
         for address in servers.keys {
-            probe(address)
+            probe(address, allowNonAppleProbe: false)
         }
     }
 
@@ -185,26 +512,38 @@ final class AvailabilityMonitor {
             pathObserverID = nil
             NetworkPathMonitor.shared.removeObserver(id)
         }
+        runGeneration &+= 1
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
-        availability.removeAll()
-        latencies.removeAll()
         lastLatencySample.removeAll()
+        // Keep cached samples with timestamps on focus loss; schedule one-shot expiry notification so stale values flip to "—".
+        scheduleNextExpiry()
     }
 
     func refreshNow() {
         guard activeClients > 0 else { return }
+        runGeneration &+= 1
         lastLatencySample.removeAll()
         for address in servers.keys {
-            probe(address)
+            probe(address, allowNonAppleProbe: true)
         }
     }
 
-    private func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
-        guard activeClients > 0, snapshot.isSatisfied else { return }
+    func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
+        lastObservedPath = snapshot
+        pathGeneration &+= 1
+        runGeneration &+= 1
+        probes.values.forEach { $0.cancel() }
+        probes.removeAll()
+        availability.removeAll()
+        samples.removeAll()
         lastLatencySample.removeAll()
+        expiryTask?.cancel()
+        expiryTask = nil
+        verifiedRoutes.clear()
+        guard activeClients > 0, snapshot.isSatisfied else { return }
         for address in servers.keys {
-            probe(address)
+            probe(address, allowNonAppleProbe: true)
         }
     }
 
@@ -213,7 +552,7 @@ final class AvailabilityMonitor {
             probes[address]?.cancel()
             probes[address] = nil
             availability[address] = nil
-            latencies[address] = nil
+            samples[address] = nil
             lastLatencySample[address] = nil
         }
         let changed = servers.keys.filter { self.servers[$0] != servers[$0] }
@@ -221,59 +560,109 @@ final class AvailabilityMonitor {
         guard activeClients > 0 else { return }
         for address in changed {
             availability[address] = nil
-            latencies[address] = nil
+            samples[address] = nil
             lastLatencySample[address] = nil
-            probe(address)
+            probe(address, allowNonAppleProbe: false)
         }
     }
 
-    private func probe(_ address: ComputerAddress) {
+    func probeOnceForTesting(_ address: ComputerAddress, remoteProtocol: RemoteProtocol, allowNonAppleProbe: Bool = false) async {
+        servers[address] = remoteProtocol
+        let expectedPathGen = pathGeneration
+        let expectedRunGen = runGeneration
+        let outcome = await check(
+            address,
+            remoteProtocol: remoteProtocol,
+            isLocal: address.isLocal,
+            serverKey: address.serverKey,
+            allowNonAppleProbe: allowNonAppleProbe,
+            shouldMeasureLatency: true
+        )
+        guard pathGeneration == expectedPathGen, runGeneration == expectedRunGen else { return }
+        applyOutcome(outcome, for: address, remoteProtocol: remoteProtocol, pathGeneration: expectedPathGen)
+    }
+
+    private func scheduleNextExpiry() {
+        expiryTask?.cancel()
+        expiryTask = nil
+        let now = nowUptime()
+        var earliestRemaining: TimeInterval?
+        for (address, sample) in samples {
+            guard sample.pathGeneration == pathGeneration else { continue }
+            let remaining = sampleTTL(for: address) - (now - sample.sampledAtUptime)
+            if remaining <= 0 {
+                expiryTick &+= 1
+                return
+            }
+            earliestRemaining = earliestRemaining.map { min($0, remaining) } ?? remaining
+        }
+        guard let delay = earliestRemaining else { return }
+        let expectedRunGen = runGeneration
+        expiryTask = Task { [weak self] in
+            try? await Task.sleep(seconds: max(0.05, delay + 0.02))
+            guard let self, !Task.isCancelled, self.runGeneration == expectedRunGen else { return }
+            self.expiryTick &+= 1
+            self.scheduleNextExpiry()
+        }
+    }
+
+    private func canProbeNonApple(_ serverKey: String, now: TimeInterval, allowCooldownBypass: Bool) -> Bool {
+        guard nonAppleServers.contains(serverKey) else { return true }
+        guard allowCooldownBypass else { return false }
+        let last = lastNonAppleProbeUptime[serverKey] ?? -.infinity
+        return (now - last) >= nonAppleCooldown
+    }
+
+    private func probe(_ address: ComputerAddress, allowNonAppleProbe: Bool) {
         probes[address]?.cancel()
         let isLocal = address.isLocal
         let serverKey = address.serverKey
+        let remoteProtocol = servers[address] ?? .vnc
         let isPrivate = address.kind == .privateNetwork
         let baseInterval = isPrivate ? Self.refreshInterval : Self.remoteRefreshInterval
-        probes[address] = Task {
+        let expectedPathGen = pathGeneration
+        let expectedRunGen = runGeneration
+
+        probes[address] = Task { [weak self] in
             var currentInterval = baseInterval
             var lastResult: ComputerAvailability?
             var hasSample = false
-            let latencyInterval = isPrivate ? Self.privateLatencyInterval : Self.remoteLatencyInterval
+            var firstIteration = true
+            let latencyInterval = isPrivate ? self?.privateLatencyInterval ?? Self.defaultPrivateLatencyInterval : self?.remoteLatencyInterval ?? Self.defaultRemoteLatencyInterval
+
             while !Task.isCancelled {
-                let outcome = await check(address, isLocal: isLocal, serverKey: serverKey)
-                guard !Task.isCancelled else { return }
-                if availability[address] != outcome.result {
-                    availability[address] = outcome.result
+                guard let self, self.pathGeneration == expectedPathGen, self.runGeneration == expectedRunGen else { return }
+                let now = self.nowUptime()
+                let shouldMeasureLatency = now - (self.lastLatencySample[address] ?? -.infinity) >= latencyInterval
+                let outcome = await self.check(
+                    address,
+                    remoteProtocol: remoteProtocol,
+                    isLocal: isLocal,
+                    serverKey: serverKey,
+                    allowNonAppleProbe: firstIteration && allowNonAppleProbe,
+                    shouldMeasureLatency: shouldMeasureLatency
+                )
+                firstIteration = false
+                guard !Task.isCancelled, self.pathGeneration == expectedPathGen, self.runGeneration == expectedRunGen else { return }
+                self.applyOutcome(outcome, for: address, remoteProtocol: remoteProtocol, pathGeneration: expectedPathGen)
+
+                // Known non-Apple RFB servers (e.g. TigerVNC) are never repeatedly auto-probed to avoid blacklisting.
+                if remoteProtocol == .vnc, self.nonAppleServers.contains(serverKey), !outcome.viaNearby {
+                    return
                 }
-                if outcome.result == .available {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if let measured = outcome.latencyMs {
-                        if latencies[address] != measured {
-                            latencies[address] = measured
-                        }
-                        lastLatencySample[address] = now
-                    } else if now - (lastLatencySample[address] ?? -.infinity) >= latencyInterval {
-                        lastLatencySample[address] = now
-                        let sampledMs = await sampleLatency(for: address, serverKey: serverKey)
-                        guard !Task.isCancelled else { return }
-                        if availability[address] == .available, latencies[address] != sampledMs {
-                            latencies[address] = sampledMs
-                        }
-                    }
-                } else if outcome.result == .unavailable {
-                    if latencies[address] != nil {
-                        latencies[address] = nil
-                    }
-                    lastLatencySample[address] = nil
-                }
+
                 let sleepInterval: TimeInterval
                 if outcome.viaNearby {
                     currentInterval = baseInterval
                     lastResult = outcome.result
                     hasSample = true
-                    let remoteProtocol = servers[address] ?? .vnc
-                    sleepInterval = nearby.isRefreshing(remoteProtocol)
-                        ? Self.nearbyRefreshRecheckInterval
-                        : Self.nearbySteadyInterval
+                    if self.nearby.isRefreshing(remoteProtocol) {
+                        sleepInterval = Self.nearbyRefreshRecheckInterval
+                    } else if self.nonAppleServers.contains(serverKey) {
+                        sleepInterval = Self.nearbySteadyInterval
+                    } else {
+                        sleepInterval = min(Self.nearbySteadyInterval, latencyInterval)
+                    }
                 } else {
                     let maxInterval: TimeInterval =
                         if isPrivate {
@@ -295,56 +684,119 @@ final class AvailabilityMonitor {
         }
     }
 
-    private func sampleLatency(for address: ComputerAddress, serverKey: String) async -> Int? {
-        if let ping = await PingProbe.measure(address.host), ping.availability == .available, let ms = ping.latencyMs {
-            return ms
+    private struct CheckOutcome {
+        let result: ComputerAvailability?
+        let viaNearby: Bool
+        let sample: AvailabilityProbe.Result?
+    }
+
+    private func applyOutcome(
+        _ outcome: CheckOutcome,
+        for address: ComputerAddress,
+        remoteProtocol: RemoteProtocol,
+        pathGeneration capturedPathGen: UInt64
+    ) {
+        guard capturedPathGen == pathGeneration else { return }
+        if availability[address] != outcome.result {
+            availability[address] = outcome.result
         }
-        guard !Task.isCancelled, !pingedServers.contains(serverKey) else { return nil }
-        switch await EndpointLatencyProbe.measure(host: address.host, port: address.port) {
-        case .latencyMs(let ms): return ms
-        case .unreachable: return nil
+        guard remoteProtocol == .vnc else {
+            if samples[address] != nil {
+                samples[address] = nil
+            }
+            return
+        }
+        if outcome.result == .available {
+            if let probeResult = outcome.sample,
+               probeResult.answer != .nothing,
+               let ms = probeResult.latencyMs
+            {
+                let unverified = verifiedRoutes.isPathUnverified(address: address, on: pathProvider())
+                samples[address] = LatencySample(
+                    milliseconds: ms,
+                    sampledAtUptime: probeResult.sampledAtUptime,
+                    sampledDate: probeResult.sampledAt,
+                    answer: probeResult.answer,
+                    isPathUnverified: unverified,
+                    pathGeneration: capturedPathGen
+                )
+                lastLatencySample[address] = probeResult.sampledAtUptime
+            }
+        } else if outcome.result == .unavailable {
+            if samples[address] != nil {
+                samples[address] = nil
+            }
+            lastLatencySample[address] = nil
         }
     }
 
     private func check(
-        _ address: ComputerAddress, isLocal: Bool, serverKey: String
-    ) async -> (result: ComputerAvailability?, viaNearby: Bool, latencyMs: Int?) {
-        if servers[address] == .rdp {
-            let answer = await AvailabilityProbe.check(address, remoteProtocol: .rdp)
-            return (answer == .nothing ? .unavailable : .available, false, nil)
+        _ address: ComputerAddress,
+        remoteProtocol: RemoteProtocol,
+        isLocal: Bool,
+        serverKey: String,
+        allowNonAppleProbe: Bool,
+        shouldMeasureLatency: Bool
+    ) async -> CheckOutcome {
+        if remoteProtocol == .rdp {
+            let result = await probeFunction(address, .rdp, probeTimeout)
+            return CheckOutcome(result: result.answer == .nothing ? .unavailable : .available, viaNearby: false, sample: nil)
         }
+        let now = nowUptime()
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return (.available, true, nil)
+            guard shouldMeasureLatency, canProbeNonApple(serverKey, now: now, allowCooldownBypass: allowNonAppleProbe) else {
+                return CheckOutcome(result: .available, viaNearby: true, sample: nil)
+            }
+            if !skipSessionCloseWait {
+                await AvailabilityProbe.waitAfterVNCSessionClose()
+                guard !Task.isCancelled else { return CheckOutcome(result: nil, viaNearby: false, sample: nil) }
+            }
+            if nonAppleServers.contains(serverKey) {
+                lastNonAppleProbeUptime[serverKey] = nowUptime()
+            }
+            let result = await probeFunction(address, .vnc, probeTimeout)
+            if result.answer == .otherServer {
+                rememberNonAppleServer(serverKey, at: result.sampledAtUptime)
+            }
+            lastLatencySample[address] = result.sampledAtUptime
+            return CheckOutcome(result: .available, viaNearby: true, sample: result.answer == .nothing ? nil : result)
         }
         if isLocal, nearby.lacksHost(matching: address) {
-            return (.unavailable, true, nil)
+            return CheckOutcome(result: .unavailable, viaNearby: true, sample: nil)
         }
-        if pingedServers.contains(serverKey) {
-            let ping = await PingProbe.measure(address.host)
-            return (ping?.availability, false, ping?.latencyMs)
+        if nonAppleServers.contains(serverKey), !canProbeNonApple(serverKey, now: now, allowCooldownBypass: allowNonAppleProbe) {
+            // Known non-Apple RFB stays read-only/unknown rather than repeatedly opening unauthenticated connections.
+            return CheckOutcome(result: nil, viaNearby: false, sample: nil)
         }
-        await AvailabilityProbe.waitAfterVNCSessionClose()
-        guard !Task.isCancelled else { return (nil, false, nil) }
+        if !skipSessionCloseWait {
+            await AvailabilityProbe.waitAfterVNCSessionClose()
+            guard !Task.isCancelled else { return CheckOutcome(result: nil, viaNearby: false, sample: nil) }
+        }
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
-            return (.available, true, nil)
+            return CheckOutcome(result: .available, viaNearby: true, sample: nil)
         }
         if isLocal, nearby.lacksHost(matching: address) {
-            return (.unavailable, true, nil)
+            return CheckOutcome(result: .unavailable, viaNearby: true, sample: nil)
         }
-        switch await AvailabilityProbe.check(address, remoteProtocol: .vnc) {
+        if nonAppleServers.contains(serverKey) {
+            lastNonAppleProbeUptime[serverKey] = nowUptime()
+        }
+        let result = await probeFunction(address, .vnc, probeTimeout)
+        switch result.answer {
         case .mac:
-            return (.available, false, nil)
+            return CheckOutcome(result: .available, viaNearby: false, sample: result)
         case .otherServer:
-            rememberPingedServer(address)
-            return (.available, false, nil)
+            rememberNonAppleServer(serverKey, at: result.sampledAtUptime)
+            return CheckOutcome(result: .available, viaNearby: false, sample: result)
         case .nothing:
-            return (.unavailable, false, nil)
+            return CheckOutcome(result: .unavailable, viaNearby: false, sample: nil)
         }
     }
 
-    private func rememberPingedServer(_ address: ComputerAddress) {
-        guard pingedServers.insert(address.serverKey).inserted else { return }
-        PreferenceStore.shared.set(pingedServers.sorted(), for: Self.pingedServersKey)
+    private func rememberNonAppleServer(_ serverKey: String, at uptime: TimeInterval) {
+        lastNonAppleProbeUptime[serverKey] = uptime
+        guard nonAppleServers.insert(serverKey).inserted else { return }
+        nonAppleStore.save(nonAppleServers)
     }
 }
 
@@ -361,7 +813,7 @@ extension ComputerAddress {
 }
 
 nonisolated enum AvailabilityProbe {
-    enum Answer: Sendable {
+    enum Answer: Sendable, Equatable {
         /// Apple's Screen Sharing, which announces RFB 3.889 (screensharingd 756.36.5.2, macOS 27.0.1 26A434,
         /// UUID 44908B06-F788-3822-ABC4-2285001F6A8D, sub_10002fcb4 0x10003061c..0x10003062c).
         case mac
@@ -369,9 +821,19 @@ nonisolated enum AvailabilityProbe {
         case nothing
     }
 
+    struct Result: Sendable, Equatable {
+        let answer: Answer
+        let latencyMs: Int?
+        let sampledAt: Date
+        let sampledAtUptime: TimeInterval
+    }
+
+    static let defaultTimeout: TimeInterval = 5
+    static let maxConcurrentAttempts = 3
+
     private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.availability", qos: .utility)
     private static let connectionTimeout = 15
-    private static let bannerTimeout: TimeInterval = 5
+    private static let bannerLength = 12
     private static let tcpParameters: NWParameters = {
         let tcp = NWProtocolTCP.Options()
         tcp.connectionTimeout = connectionTimeout
@@ -409,9 +871,20 @@ nonisolated enum AvailabilityProbe {
     }
 
     static func check(_ address: ComputerAddress, remoteProtocol: RemoteProtocol) async -> Answer {
-        guard !Task.isCancelled else { return .nothing }
+        await probe(address, remoteProtocol: remoteProtocol).answer
+    }
+
+    static func probe(
+        _ address: ComputerAddress,
+        remoteProtocol: RemoteProtocol,
+        timeout: TimeInterval = defaultTimeout
+    ) async -> Result {
+        guard !Task.isCancelled else {
+            return Result(answer: .nothing, latencyMs: nil, sampledAt: Date(), sampledAtUptime: ProcessInfo.processInfo.systemUptime)
+        }
+        let effectiveTimeout = timeout.isFinite ? max(0.05, timeout) : defaultTimeout
         let key = ProbeKey(host: address.host.lowercased(), port: address.port, remoteProtocol: remoteProtocol)
-        let waiter = coordinator.makeWaiter(key: key, address: address)
+        let waiter = coordinator.makeWaiter(key: key, address: address, timeout: effectiveTimeout)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 coordinator.attach(waiter: waiter, continuation: continuation)
@@ -421,23 +894,42 @@ nonisolated enum AvailabilityProbe {
         }
     }
 
-    private static func answer(for banner: Data?) -> Answer {
-        guard let banner, banner.starts(with: "RFB ".utf8) else { return .nothing }
-        return banner.starts(with: "RFB 003.889".utf8) ? .mac : .otherServer
+    /// Validates an RFC 6143 12-byte RFB server greeting ("RFB xxx.yyy\n") without sending any client bytes.
+    static func answer(for banner: Data?) -> Answer {
+        guard let banner, banner.count == bannerLength else { return .nothing }
+        let bytes = Array(banner)
+        guard bytes[0] == 0x52, // R
+              bytes[1] == 0x46, // F
+              bytes[2] == 0x42, // B
+              bytes[3] == 0x20, // ' '
+              (0x30...0x39).contains(bytes[4]),
+              (0x30...0x39).contains(bytes[5]),
+              (0x30...0x39).contains(bytes[6]),
+              bytes[7] == 0x2E, // '.'
+              (0x30...0x39).contains(bytes[8]),
+              (0x30...0x39).contains(bytes[9]),
+              (0x30...0x39).contains(bytes[10]),
+              bytes[11] == 0x0A // '\n'
+        else {
+            return .nothing
+        }
+        return bytes[4...10].elementsEqual("003.889".utf8) ? .mac : .otherServer
     }
 
     private nonisolated final class Waiter: @unchecked Sendable {
         let id: UInt64
         let key: ProbeKey
         let address: ComputerAddress
-        var continuation: CheckedContinuation<Answer, Never>?
+        let timeout: TimeInterval
+        var continuation: CheckedContinuation<Result, Never>?
         var cancelled = false
         weak var attempt: Attempt?
 
-        init(id: UInt64, key: ProbeKey, address: ComputerAddress) {
+        init(id: UInt64, key: ProbeKey, address: ComputerAddress, timeout: TimeInterval) {
             self.id = id
             self.key = key
             self.address = address
+            self.timeout = timeout
         }
     }
 
@@ -445,19 +937,21 @@ nonisolated enum AvailabilityProbe {
         private let nextID = LockedState(initialState: UInt64(0))
         // Accessed exclusively on AvailabilityProbe.queue.
         private var inFlight: [ProbeKey: Attempt] = [:]
+        private var pendingQueue: [Attempt] = []
+        private var activeCount = 0
 
-        func makeWaiter(key: ProbeKey, address: ComputerAddress) -> Waiter {
+        func makeWaiter(key: ProbeKey, address: ComputerAddress, timeout: TimeInterval) -> Waiter {
             let id = nextID.withLock { value in
                 value &+= 1
                 return value
             }
-            return Waiter(id: id, key: key, address: address)
+            return Waiter(id: id, key: key, address: address, timeout: timeout)
         }
 
-        func attach(waiter: Waiter, continuation: CheckedContinuation<Answer, Never>) {
+        func attach(waiter: Waiter, continuation: CheckedContinuation<Result, Never>) {
             AvailabilityProbe.queue.async { [self] in
                 guard !waiter.cancelled else {
-                    continuation.resume(returning: .nothing)
+                    continuation.resume(returning: Result(answer: .nothing, latencyMs: nil, sampledAt: Date(), sampledAtUptime: ProcessInfo.processInfo.systemUptime))
                     return
                 }
                 waiter.continuation = continuation
@@ -466,15 +960,35 @@ nonisolated enum AvailabilityProbe {
                     existing.addWaiter(waiter)
                     return
                 }
-                let attempt = Attempt(key: waiter.key, address: waiter.address) { [self] key, finishedAttempt in
+                let attempt = Attempt(key: waiter.key, address: waiter.address, timeout: waiter.timeout) { [self] key, finishedAttempt, wasStarted in
                     if inFlight[key] === finishedAttempt {
                         inFlight[key] = nil
                     }
+                    if wasStarted {
+                        activeCount = max(0, activeCount - 1)
+                    } else {
+                        pendingQueue.removeAll { $0 === finishedAttempt }
+                    }
+                    drainQueueOnQueue()
                 }
                 inFlight[waiter.key] = attempt
                 waiter.attempt = attempt
                 attempt.addWaiter(waiter)
-                attempt.startOnQueue()
+                if activeCount < AvailabilityProbe.maxConcurrentAttempts {
+                    activeCount += 1
+                    attempt.startOnQueue()
+                } else {
+                    pendingQueue.append(attempt)
+                }
+            }
+        }
+
+        private func drainQueueOnQueue() {
+            while activeCount < AvailabilityProbe.maxConcurrentAttempts, !pendingQueue.isEmpty {
+                let next = pendingQueue.removeFirst()
+                guard !next.isFinished else { continue }
+                activeCount += 1
+                next.startOnQueue()
             }
         }
 
@@ -486,7 +1000,7 @@ nonisolated enum AvailabilityProbe {
                     attempt.removeWaiter(waiter)
                 } else if let continuation = waiter.continuation {
                     waiter.continuation = nil
-                    continuation.resume(returning: .nothing)
+                    continuation.resume(returning: Result(answer: .nothing, latencyMs: nil, sampledAt: Date(), sampledAtUptime: ProcessInfo.processInfo.systemUptime))
                 }
             }
         }
@@ -495,18 +1009,24 @@ nonisolated enum AvailabilityProbe {
     private nonisolated final class Attempt: @unchecked Sendable {
         private let key: ProbeKey
         private let address: ComputerAddress
-        private let onFinish: (ProbeKey, Attempt) -> Void
+        private let timeout: TimeInterval
+        private let onFinish: (ProbeKey, Attempt, Bool) -> Void
         private var connection: NWConnection?
-        private var bannerTimeoutWork: DispatchWorkItem?
+        private var timeoutWork: DispatchWorkItem?
         private var waiters: [UInt64: Waiter] = [:]
+        private var bannerBuffer = Data()
+        private var startNanos: UInt64 = 0
+        private var started = false
         private var finished = false
 
         var isFinished: Bool { finished }
 
-        init(key: ProbeKey, address: ComputerAddress, onFinish: @escaping (ProbeKey, Attempt) -> Void) {
+        init(key: ProbeKey, address: ComputerAddress, timeout: TimeInterval, onFinish: @escaping (ProbeKey, Attempt, Bool) -> Void) {
             self.key = key
             self.address = address
+            self.timeout = timeout
             self.onFinish = onFinish
+            self.bannerBuffer.reserveCapacity(AvailabilityProbe.bannerLength)
         }
 
         func addWaiter(_ waiter: Waiter) {
@@ -517,400 +1037,118 @@ nonisolated enum AvailabilityProbe {
             waiters.removeValue(forKey: waiter.id)
             if let continuation = waiter.continuation {
                 waiter.continuation = nil
-                continuation.resume(returning: .nothing)
+                continuation.resume(returning: Result(answer: .nothing, latencyMs: nil, sampledAt: Date(), sampledAtUptime: ProcessInfo.processInfo.systemUptime))
             }
             if waiters.isEmpty {
-                finish(.nothing)
+                finish(.nothing, latencyMs: nil)
             }
         }
 
         func startOnQueue() {
-            guard !finished else { return }
+            guard !finished, !started else { return }
+            started = true
+            guard !address.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let portValue = UInt16(exactly: address.port),
+                  portValue > 0,
+                  let nwPort = NWEndpoint.Port(rawValue: portValue)
+            else {
+                finish(.nothing, latencyMs: nil)
+                return
+            }
+            // Single deadline covers DNS + TCP connect + complete valid RFB banner arrival.
+            let work = DispatchWorkItem { [weak self] in
+                self?.finish(.nothing, latencyMs: nil)
+            }
+            timeoutWork = work
+            AvailabilityProbe.queue.asyncAfter(deadline: .now() + timeout, execute: work)
+
+            // Default TCP parameters use system routing with no interface binding (TUN-compatible).
             let connection = NWConnection(
                 host: NWEndpoint.Host(address.host),
-                port: NWEndpoint.Port(integerLiteral: UInt16(clamping: address.port)),
+                port: nwPort,
                 using: AvailabilityProbe.tcpParameters
             )
             self.connection = connection
             let remoteProtocol = key.remoteProtocol
-            connection.stateUpdateHandler = { [self] state in
+            connection.stateUpdateHandler = { [weak self] state in
+                guard let self, !self.finished else { return }
                 switch state {
                 case .ready where remoteProtocol == .rdp:
-                    finish(.otherServer)
+                    // RDP has no safe zero-byte greeting latency probe; report availability only.
+                    self.finish(.otherServer, latencyMs: nil)
                 case .ready:
-                    let timeout = DispatchWorkItem { [weak self] in
-                        self?.finish(.nothing)
-                    }
-                    bannerTimeoutWork = timeout
-                    AvailabilityProbe.queue.asyncAfter(deadline: .now() + AvailabilityProbe.bannerTimeout, execute: timeout)
-                    connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { [self] data, _, _, _ in
-                        finish(AvailabilityProbe.answer(for: data))
-                    }
+                    self.receiveNextBannerChunk()
                 case .waiting, .failed, .cancelled:
-                    finish(.nothing)
+                    self.finish(.nothing, latencyMs: nil)
                 default:
                     break
                 }
             }
+            startNanos = DispatchTime.now().uptimeNanoseconds
             connection.start(queue: AvailabilityProbe.queue)
         }
 
-        private func finish(_ answer: Answer) {
-            guard !finished else { return }
-            finished = true
-            bannerTimeoutWork?.cancel()
-            bannerTimeoutWork = nil
-            connection?.stateUpdateHandler = nil
-            connection?.cancel()
-            connection = nil
-            onFinish(key, self)
-            let pending = waiters
-            waiters.removeAll()
-            for waiter in pending.values {
-                let continuation = waiter.continuation
-                waiter.continuation = nil
-                continuation?.resume(returning: answer)
+        private func receiveNextBannerChunk() {
+            guard !finished, let connection else { return }
+            let remaining = AvailabilityProbe.bannerLength - bannerBuffer.count
+            guard remaining > 0 else {
+                completeWithBanner()
+                return
             }
-        }
-    }
-}
-
-nonisolated enum PingProbe {
-    nonisolated struct Result: Sendable {
-        let availability: ComputerAvailability
-        let latencyMs: Int?
-    }
-
-    private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.ping", qos: .utility)
-    private static let retryInterval: TimeInterval = 1
-    private static let timeout: TimeInterval = 5
-    private static let identifier = UInt16.random(in: 1...UInt16.max)
-    private static let sequence = LockedState(initialState: UInt16(0))
-    private static let coordinator = Coordinator()
-
-    static func check(_ host: String) async -> ComputerAvailability? {
-        await measure(host)?.availability
-    }
-
-    static func measure(_ host: String) async -> Result? {
-        guard !Task.isCancelled else { return nil }
-        let waiter = coordinator.makeWaiter(host: host)
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                coordinator.attach(waiter: waiter, continuation: continuation)
-            }
-        } onCancel: {
-            coordinator.cancel(waiter: waiter)
-        }
-    }
-
-    private nonisolated final class Waiter: @unchecked Sendable {
-        let id: UInt64
-        let key: String
-        let host: String
-        var continuation: CheckedContinuation<Result?, Never>?
-        var cancelled = false
-        weak var attempt: Attempt?
-
-        init(id: UInt64, key: String, host: String) {
-            self.id = id
-            self.key = key
-            self.host = host
-        }
-    }
-
-    private nonisolated final class Coordinator: @unchecked Sendable {
-        private let nextID = LockedState(initialState: UInt64(0))
-        // Accessed exclusively on PingProbe.queue.
-        private var inFlight: [String: Attempt] = [:]
-
-        func makeWaiter(host: String) -> Waiter {
-            let id = nextID.withLock { value in
-                value &+= 1
-                return value
-            }
-            return Waiter(id: id, key: host.lowercased(), host: host)
-        }
-
-        func attach(waiter: Waiter, continuation: CheckedContinuation<Result?, Never>) {
-            PingProbe.queue.async { [self] in
-                guard !waiter.cancelled else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                waiter.continuation = continuation
-                if let existing = inFlight[waiter.key], !existing.isFinished {
-                    waiter.attempt = existing
-                    existing.addWaiter(waiter)
-                    return
-                }
-                let attempt = Attempt(key: waiter.key, host: waiter.host) { [self] key, finishedAttempt in
-                    if inFlight[key] === finishedAttempt {
-                        inFlight[key] = nil
-                    }
-                }
-                inFlight[waiter.key] = attempt
-                waiter.attempt = attempt
-                attempt.addWaiter(waiter)
-                attempt.startOnQueue()
-            }
-        }
-
-        func cancel(waiter: Waiter) {
-            PingProbe.queue.async {
-                guard !waiter.cancelled else { return }
-                waiter.cancelled = true
-                if let attempt = waiter.attempt {
-                    attempt.removeWaiter(waiter)
-                } else if let continuation = waiter.continuation {
-                    waiter.continuation = nil
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
-    }
-
-    private nonisolated final class Attempt: @unchecked Sendable {
-        private nonisolated struct Socket {
-            let descriptor: Int32
-            let reader: DispatchSourceRead
-            let address: Data
-            let request: [UInt8]
-            let sequence: UInt16
-            let isIPv6: Bool
-            var sendNanos: UInt64 = 0
-        }
-
-        private let key: String
-        private let host: String
-        private let onFinish: (String, Attempt) -> Void
-        private var waiters: [UInt64: Waiter] = [:]
-        private var finished = false
-        private var reference: DNSServiceRef?
-        private var sockets: [Data: Socket] = [:]
-        private var unansweredFamilies: Set<Int32> = []
-        private var moreComing = false
-        private var unreachable = false
-        private var inconclusive = false
-        private var retry: DispatchSourceTimer?
-        private var timeoutWork: DispatchWorkItem?
-
-        var isFinished: Bool { finished }
-
-        init(key: String, host: String, onFinish: @escaping (String, Attempt) -> Void) {
-            self.key = key
-            self.host = host
-            self.onFinish = onFinish
-        }
-
-        func addWaiter(_ waiter: Waiter) {
-            waiters[waiter.id] = waiter
-        }
-
-        func removeWaiter(_ waiter: Waiter) {
-            waiters.removeValue(forKey: waiter.id)
-            if let continuation = waiter.continuation {
-                waiter.continuation = nil
-                continuation.resume(returning: nil)
-            }
-            if waiters.isEmpty {
-                finish(nil)
-            }
-        }
-
-        func startOnQueue() {
-            guard !finished else { return }
-            var hints = addrinfo()
-            hints.ai_flags = AI_NUMERICHOST
-            hints.ai_socktype = SOCK_DGRAM
-            var list: UnsafeMutablePointer<addrinfo>?
-            if getaddrinfo(host, nil, &hints, &list) == 0, let list {
-                defer { freeaddrinfo(list) }
-                add(list.pointee.ai_addr)
-                guard !sockets.isEmpty else {
-                    finish(nil)
-                    return
-                }
-            } else {
-                // With protocol 0, mDNSResponder queries both A and AAAA with SuppressUnusable and, with
-                // ReturnIntermediates, answers a suppressed family negatively (mDNSResponder-2881.0.25,
-                // mDNSShared/ClientRequests.c:117-121, mDNSCore/mDNS.c:5482-5494).
-                unansweredFamilies = [AF_INET, AF_INET6]
-                let error = DNSServiceGetAddrInfo(
-                    &reference, DNSServiceFlags(kDNSServiceFlagsReturnIntermediates), 0, 0, host,
-                    { _, flags, _, error, _, address, _, context in
-                        guard let context else { return }
-                        let attempt = Unmanaged<Attempt>.fromOpaque(context).takeUnretainedValue()
-                        guard let address, error == kDNSServiceErr_NoError || error == kDNSServiceErr_NoSuchRecord else {
-                            attempt.finish(nil)
-                            return
-                        }
-                        attempt.moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
-                        attempt.unansweredFamilies.remove(Int32(address.pointee.sa_family))
-                        if error == kDNSServiceErr_NoError {
-                            if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
-                                attempt.add(address)
-                            } else {
-                                let key = Data(bytes: address, count: Int(address.pointee.sa_len))
-                                attempt.sockets.removeValue(forKey: key)?.reader.cancel()
-                            }
-                        }
-                        attempt.settle()
-                    }, Unmanaged.passUnretained(self).toOpaque())
-                guard error == kDNSServiceErr_NoError, let reference else {
-                    finish(nil)
-                    return
-                }
-                guard DNSServiceSetDispatchQueue(reference, PingProbe.queue) == kDNSServiceErr_NoError else {
-                    finish(nil)
-                    return
-                }
-            }
-            let retry = DispatchSource.makeTimerSource(queue: PingProbe.queue)
-            retry.schedule(deadline: .now() + PingProbe.retryInterval, repeating: PingProbe.retryInterval)
-            retry.setEventHandler { [self] in
-                if sockets.count == 1, let key = sockets.keys.first {
-                    send(key)
-                } else if sockets.count > 1 {
-                    for key in Array(sockets.keys) {
-                        send(key)
-                    }
-                }
-            }
-            self.retry = retry
-            retry.resume()
-
-            let timeoutWork = DispatchWorkItem { [weak self] in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
                 guard let self, !self.finished else { return }
-                self.finish(self.inconclusive ? nil : Result(availability: .unavailable, latencyMs: nil))
-            }
-            self.timeoutWork = timeoutWork
-            PingProbe.queue.asyncAfter(deadline: .now() + PingProbe.timeout, execute: timeoutWork)
-        }
-
-        private func add(_ address: UnsafePointer<sockaddr>) {
-            guard !finished else { return }
-            let family = Int32(address.pointee.sa_family)
-            guard family == AF_INET || family == AF_INET6 else { return }
-            let key = Data(bytes: address, count: Int(address.pointee.sa_len))
-            guard sockets[key] == nil else { return }
-            let isIPv6 = family == AF_INET6
-            let descriptor = Darwin.socket(family, SOCK_DGRAM, isIPv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP)
-            guard descriptor >= 0 else {
-                inconclusive = true
-                settle()
-                return
-            }
-            guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
-                close(descriptor)
-                inconclusive = true
-                settle()
-                return
-            }
-            let sequence = PingProbe.sequence.withLock { value in
-                value &+= 1
-                return value
-            }
-            var request = [UInt8](repeating: 0, count: 64)
-            request[0] = isIPv6 ? 128 : 8
-            request[4] = UInt8(PingProbe.identifier >> 8)
-            request[5] = UInt8(PingProbe.identifier & 0xff)
-            request[6] = UInt8(sequence >> 8)
-            request[7] = UInt8(sequence & 0xff)
-            for index in 8..<request.count {
-                request[index] = UInt8(truncatingIfNeeded: index)
-            }
-            if !isIPv6 {
-                let sum = PingProbe.checksum(request)
-                request[2] = UInt8(sum >> 8)
-                request[3] = UInt8(sum & 0xff)
-            }
-            let reader = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: PingProbe.queue)
-            reader.setCancelHandler { close(descriptor) }
-            reader.setEventHandler { [self] in read(key) }
-            sockets[key] = Socket(
-                descriptor: descriptor, reader: reader, address: key, request: request, sequence: sequence, isIPv6: isIPv6)
-            reader.resume()
-            send(key)
-        }
-
-        private func send(_ key: Data) {
-            guard var socket = sockets[key] else { return }
-            if socket.sendNanos == 0 {
-                socket.sendNanos = DispatchTime.now().uptimeNanoseconds
-                sockets[key] = socket
-            }
-            let sent = socket.address.withUnsafeBytes { address in
-                sendto(socket.descriptor, socket.request, socket.request.count, 0,
-                    address.baseAddress!.assumingMemoryBound(to: sockaddr.self), socklen_t(address.count))
-            }
-            guard sent < 0 else { return }
-            switch errno {
-            case EAGAIN, EWOULDBLOCK, EINTR:
-                return
-            case EHOSTDOWN, EHOSTUNREACH, ENETUNREACH, ENETDOWN:
-                unreachable = true
-            default:
-                inconclusive = true
-            }
-            sockets.removeValue(forKey: key)?.reader.cancel()
-            settle()
-        }
-
-        private func settle() {
-            guard sockets.isEmpty, !moreComing, unreachable || unansweredFamilies.isEmpty else { return }
-            finish(inconclusive ? nil : Result(availability: .unavailable, latencyMs: nil))
-        }
-
-        private func read(_ key: Data) {
-            guard let socket = sockets[key], !finished else { return }
-            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2048) { reply in
-                guard let base = reply.baseAddress else { return }
-                while true {
-                    let received = recv(socket.descriptor, base, reply.count, 0)
-                    guard received > 0 else {
-                        if received < 0, errno == EINTR { continue }
-                        if received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
-                            inconclusive = true
-                            sockets.removeValue(forKey: key)?.reader.cancel()
-                            settle()
-                        }
-                        return
-                    }
-                    var offset = 0
-                    if !socket.isIPv6 {
-                        guard received >= 20 else { continue }
-                        offset = Int(base[0] & 0x0f) * 4
-                        guard offset >= 20 else { continue }
-                    }
-                    guard received >= offset + 8, base[offset] == (socket.isIPv6 ? 129 : 0) else { continue }
-                    let identifier = UInt16(base[offset + 4]) << 8 | UInt16(base[offset + 5])
-                    let sequence = UInt16(base[offset + 6]) << 8 | UInt16(base[offset + 7])
-                    if identifier == PingProbe.identifier, sequence == socket.sequence {
-                        let now = DispatchTime.now().uptimeNanoseconds
-                        let elapsed = now >= socket.sendNanos ? now - socket.sendNanos : 0
-                        let ms = max(1, Int((elapsed + 500_000) / 1_000_000))
-                        finish(Result(availability: .available, latencyMs: ms))
-                        return
-                    }
+                if error != nil {
+                    self.finish(.nothing, latencyMs: nil)
+                    return
                 }
+                if let data, !data.isEmpty {
+                    let take = min(remaining, data.count)
+                    self.bannerBuffer.append(data.prefix(take))
+                    if self.bannerBuffer.count >= AvailabilityProbe.bannerLength {
+                        self.completeWithBanner()
+                        return
+                    }
+                    if isComplete {
+                        self.finish(.nothing, latencyMs: nil)
+                        return
+                    }
+                    self.receiveNextBannerChunk()
+                    return
+                }
+                // EOF or empty read before receiving a complete 12-byte RFB greeting.
+                self.finish(.nothing, latencyMs: nil)
             }
         }
 
-        private func finish(_ result: Result?) {
+        private func completeWithBanner() {
+            let answer = AvailabilityProbe.answer(for: bannerBuffer)
+            let latencyMs: Int? = answer == .nothing ? nil : elapsedMilliseconds()
+            finish(answer, latencyMs: latencyMs)
+        }
+
+        private func elapsedMilliseconds() -> Int {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = now >= startNanos ? now - startNanos : 0
+            let rounded = elapsed.addingReportingOverflow(500_000)
+            let ms = (rounded.overflow ? UInt64.max : rounded.partialValue) / 1_000_000
+            return max(1, Int(min(ms, UInt64(Int.max))))
+        }
+
+        private func finish(_ answer: Answer, latencyMs: Int?) {
             guard !finished else { return }
             finished = true
             timeoutWork?.cancel()
             timeoutWork = nil
-            if let reference {
-                DNSServiceRefDeallocate(reference)
-            }
-            reference = nil
-            retry?.cancel()
-            retry = nil
-            sockets.values.forEach { $0.reader.cancel() }
-            sockets.removeAll()
-            onFinish(key, self)
+            connection?.stateUpdateHandler = nil
+            connection?.cancel()
+            connection = nil
+            let result = Result(
+                answer: answer,
+                latencyMs: latencyMs,
+                sampledAt: Date(),
+                sampledAtUptime: ProcessInfo.processInfo.systemUptime
+            )
+            onFinish(key, self, started)
             let pending = waiters
             waiters.removeAll()
             for waiter in pending.values {
@@ -919,22 +1157,6 @@ nonisolated enum PingProbe {
                 continuation?.resume(returning: result)
             }
         }
-    }
-
-    private static func checksum(_ bytes: [UInt8]) -> UInt16 {
-        var sum: UInt32 = 0
-        var index = 0
-        while index + 1 < bytes.count {
-            sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
-            index += 2
-        }
-        if index < bytes.count {
-            sum += UInt32(bytes[index]) << 8
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16)
-        }
-        return ~UInt16(sum)
     }
 }
 
@@ -1116,125 +1338,4 @@ nonisolated enum WakeOnLAN {
     }
 }
 
-nonisolated enum EndpointLatencyProbe {
-    enum Result: Equatable, Sendable {
-        case latencyMs(Int)
-        case unreachable
-    }
 
-    private static let queue = DispatchQueue(label: "io.nekohasekai.screensharing.latency-probe", qos: .userInitiated)
-
-    private final class ProbeState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Result, Never>?
-        private var timeoutWorkItem: DispatchWorkItem?
-        private var cancelled = false
-        private let connection: NWConnection
-        private let startNanos: UInt64
-
-        init(connection: NWConnection, startNanos: UInt64) {
-            self.connection = connection
-            self.startNanos = startNanos
-        }
-
-        func start(
-            continuation: CheckedContinuation<Result, Never>,
-            timeout: TimeInterval,
-            queue: DispatchQueue
-        ) {
-            lock.lock()
-            if cancelled {
-                lock.unlock()
-                connection.stateUpdateHandler = nil
-                connection.cancel()
-                continuation.resume(returning: .unreachable)
-                return
-            }
-            let workItem = DispatchWorkItem { [weak self] in
-                self?.finish(with: .unreachable)
-            }
-            self.continuation = continuation
-            self.timeoutWorkItem = workItem
-            connection.stateUpdateHandler = { [weak self] connectionState in
-                guard let self else { return }
-                switch connectionState {
-                case .ready:
-                    self.finishWithElapsed()
-                case .waiting, .failed, .cancelled:
-                    self.finish(with: .unreachable)
-                default:
-                    break
-                }
-            }
-            queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
-            connection.start(queue: queue)
-            lock.unlock()
-        }
-
-        func cancel() {
-            lock.lock()
-            cancelled = true
-            guard let continuation else {
-                lock.unlock()
-                return
-            }
-            self.continuation = nil
-            let workItem = timeoutWorkItem
-            timeoutWorkItem = nil
-            lock.unlock()
-
-            workItem?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            continuation.resume(returning: .unreachable)
-        }
-
-        func finish(with result: Result) {
-            lock.lock()
-            guard let continuation else {
-                lock.unlock()
-                return
-            }
-            self.continuation = nil
-            let workItem = timeoutWorkItem
-            timeoutWorkItem = nil
-            lock.unlock()
-
-            workItem?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            continuation.resume(returning: result)
-        }
-
-        func finishWithElapsed() {
-            let now = DispatchTime.now().uptimeNanoseconds
-            let elapsedNanos = now >= startNanos ? now - startNanos : 0
-            let rounded = elapsedNanos.addingReportingOverflow(500_000)
-            let msUInt64 = (rounded.overflow ? UInt64.max : rounded.partialValue) / 1_000_000
-            let milliseconds = max(1, Int(min(msUInt64, UInt64(Int.max))))
-            finish(with: .latencyMs(milliseconds))
-        }
-    }
-
-    static func measure(host: String, port: Int, timeout: TimeInterval = 3) async -> Result {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty,
-              let portValue = UInt16(exactly: port),
-              portValue > 0,
-              let nwPort = NWEndpoint.Port(rawValue: portValue)
-        else {
-            return .unreachable
-        }
-        let effectiveTimeout = timeout.isFinite ? max(0.1, timeout) : 3
-        let connection = NWConnection(host: NWEndpoint.Host(trimmedHost), port: nwPort, using: .tcp)
-        let state = ProbeState(connection: connection, startNanos: DispatchTime.now().uptimeNanoseconds)
-
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                state.start(continuation: continuation, timeout: effectiveTimeout, queue: Self.queue)
-            }
-        } onCancel: {
-            state.cancel()
-        }
-    }
-}

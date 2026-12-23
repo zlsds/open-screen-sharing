@@ -214,7 +214,7 @@ struct DiagnosticsView: View {
                             metricRow("Encoding", value: session.encoding ?? "—")
                             metricRow("FPS (Shown / Ready)", value: Self.fpsText(shown: session.shownFPS, ready: session.readyFPS))
                             metricRow(
-                                "Latency (Net / Remote / Device)",
+                                "Est. Delay (RTT/2 / Remote / Device)",
                                 value: Self.latencyText(network: session.networkMs, remote: session.remoteMs, device: session.deviceMs),
                                 valueColor: Self.latencyColor(network: session.networkMs, remote: session.remoteMs, device: session.deviceMs)
                             )

@@ -33,9 +33,11 @@ struct AddressesView: View {
     )
     @State private var suggested: [ComputerAddress] = []
     @State private var isSearching = false
-    @State private var latencies: [UUID: EndpointLatencyProbe.Result] = [:]
+    @State private var latencies: [UUID: AddressLatencyResult] = [:]
     @State private var isTestingLatency = false
     @State private var latencyTask: Task<Void, Never>?
+    @State private var probeGeneration: UInt64 = 0
+    @State private var pathObserverID: UUID?
 
     private var availableSuggestions: [ComputerAddress] {
         suggested.filter { candidate in
@@ -84,7 +86,7 @@ struct AddressesView: View {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
-                                Text("Test Latency")
+                                Text("Test Response")
                             }
                         }
                         .font(.subheadline)
@@ -212,38 +214,89 @@ struct AddressesView: View {
             }
             #endif
             .task {
+                pathObserverID = NetworkPathMonitor.shared.addObserver { _, previous in
+                    guard previous != nil else { return }
+                    invalidateLatencyResults()
+                }
                 await discoverSuggestions()
             }
             .onDisappear {
-                latencyTask?.cancel()
-                latencyTask = nil
-                isTestingLatency = false
+                if let id = pathObserverID {
+                    pathObserverID = nil
+                    NetworkPathMonitor.shared.removeObserver(id)
+                }
+                invalidateLatencyResults()
             }
         }
     }
 
+    private func invalidateLatencyResults() {
+        probeGeneration &+= 1
+        latencyTask?.cancel()
+        latencyTask = nil
+        latencies.removeAll()
+        isTestingLatency = false
+    }
+
     private func testLatencies() {
         latencyTask?.cancel()
+        probeGeneration &+= 1
+        let expectedGeneration = probeGeneration
         isTestingLatency = true
         latencies.removeAll()
-        let targets = endpoints.map { (id: $0.id, host: $0.address.host, port: $0.address.port) }
+        let currentProtocol = remoteProtocol
+        let currentPath = NetworkPathMonitor.shared.currentPath
+        let targets = endpoints.map { (id: $0.id, address: $0.address) }
+        guard currentProtocol == .vnc else {
+            for target in targets {
+                latencies[target.id] = .unmeasured
+            }
+            isTestingLatency = false
+            latencyTask = nil
+            return
+        }
         latencyTask = Task {
-            await withTaskGroup(of: (UUID, EndpointLatencyProbe.Result).self) { group in
+            let knownNonApple = NonAppleServerStore.shared.load()
+            var discoveredNonApple: Set<String> = []
+            // AvailabilityProbe.Coordinator caps global concurrent probes at 3.
+            await withTaskGroup(of: (UUID, ComputerAddress, AvailabilityProbe.Result, Bool).self) { group in
                 for target in targets {
+                    let key = "\(target.address.host.lowercased()):\(target.address.port)"
+                    if knownNonApple.contains(key) {
+                        latencies[target.id] = .rateLimited
+                        continue
+                    }
                     group.addTask {
-                        let result = await EndpointLatencyProbe.measure(
-                            host: target.host,
-                            port: target.port
-                        )
-                        return (target.id, result)
+                        let result = await AvailabilityProbe.probe(target.address, remoteProtocol: .vnc)
+                        let unverified = VerifiedRouteRegistry.shared.isPathUnverified(address: target.address, on: currentPath)
+                        return (target.id, target.address, result, unverified)
                     }
                 }
-                for await (id, result) in group {
-                    if Task.isCancelled { break }
-                    latencies[id] = result
+                for await (id, address, result, unverified) in group {
+                    guard !Task.isCancelled, probeGeneration == expectedGeneration else { break }
+                    switch result.answer {
+                    case .mac:
+                        if let ms = result.latencyMs {
+                            latencies[id] = .measured(ms: ms, sampledAt: result.sampledAt, pathUnverified: unverified)
+                        } else {
+                            latencies[id] = .unmeasured
+                        }
+                    case .otherServer:
+                        discoveredNonApple.insert("\(address.host.lowercased()):\(address.port)")
+                        if let ms = result.latencyMs {
+                            latencies[id] = .measured(ms: ms, sampledAt: result.sampledAt, pathUnverified: unverified)
+                        } else {
+                            latencies[id] = .rateLimited
+                        }
+                    case .nothing:
+                        latencies[id] = .timeout
+                    }
                 }
             }
-            if !Task.isCancelled {
+            if !discoveredNonApple.isEmpty {
+                NonAppleServerStore.shared.save(knownNonApple.union(discoveredNonApple))
+            }
+            if !Task.isCancelled, probeGeneration == expectedGeneration {
                 isTestingLatency = false
                 latencyTask = nil
             }
@@ -372,11 +425,25 @@ struct AddressesView: View {
     }
 }
 
+nonisolated enum AddressLatencyResult: Equatable, Sendable {
+    case measured(ms: Int, sampledAt: Date, pathUnverified: Bool)
+    case timeout
+    case unmeasured
+    case rateLimited
+}
+
 private struct EndpointRow: View {
     let endpoint: ComputerEndpoint
     let remoteProtocol: RemoteProtocol
     let usesHighPerformance: Bool
-    var latency: EndpointLatencyProbe.Result? = nil
+    var latency: AddressLatencyResult? = nil
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .medium
+        return formatter
+    }()
 
     var body: some View {
         HStack(spacing: 12) {
@@ -403,28 +470,35 @@ private struct EndpointRow: View {
     }
 
     @ViewBuilder
-    private func latencyPill(for result: EndpointLatencyProbe.Result) -> some View {
-        let (label, color): (String, Color) = {
+    private func latencyPill(for result: AddressLatencyResult) -> some View {
+        let (label, color, a11y): (String, Color, String) = {
             switch result {
-            case let .latencyMs(ms):
-                if ms < 40 {
-                    return ("\(ms) ms", .green)
-                } else if ms < 120 {
-                    return ("\(ms) ms", .orange)
-                } else {
-                    return ("\(ms) ms", .red)
-                }
-            case .unreachable:
-                return (String(localized: "Timeout"), .secondary)
+            case let .measured(ms, sampledAt, pathUnverified):
+                let time = Self.timeFormatter.string(from: sampledAt)
+                let text = pathUnverified ? "~\(ms) ms" : "\(ms) ms"
+                let tint: Color = pathUnverified ? .secondary : (ms < 40 ? .green : (ms < 120 ? .orange : .red))
+                let description = pathUnverified
+                    ? "Service response \(ms) milliseconds, path unverified, sampled at \(time)"
+                    : "Service response \(ms) milliseconds, sampled at \(time)"
+                return (text, tint, description)
+            case .timeout:
+                return ("Timeout", .secondary, "Service response timed out")
+            case .unmeasured:
+                return ("—", .secondary, "Service response unmeasured")
+            case .rateLimited:
+                return ("—", .secondary, "Service response unmeasured, non-Apple VNC rate limited")
             }
         }()
         Text(verbatim: label)
             .font(.system(.caption2, design: .monospaced).weight(.semibold))
+            .monospacedDigit()
             .foregroundStyle(color)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
             .fixedSize()
+            .accessibilityLabel(Text(verbatim: a11y))
+            .help(Text(verbatim: a11y))
     }
 }
 

@@ -92,7 +92,7 @@ struct DebugInfoView: View {
 
     private func compactPill(figures: DebugInfoMonitor.Figures?, latency: Double?, statusColor: Color) -> some View {
         let fpsText = figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—"
-        let latencyText = latency.map { (0..<1).contains($0) ? "<1 ms" : String(format: "%.0f ms", $0) } ?? "—"
+        let latencyText = latency.map { (0..<1).contains($0) ? "~<1 ms" : String(format: "~%.0f ms", $0) } ?? "—"
         var summaryParts = [fpsText, latencyText]
         if let bits = figures?.bitsPerSecond {
             summaryParts.append(Self.compactBitrate(bits))
@@ -207,13 +207,13 @@ struct DebugInfoView: View {
                 }
                 VStack(spacing: 0) {
                     row(
-                        "Latency", latency.map(Self.milliseconds),
+                        "Est. Frame Delay", latency.map(Self.milliseconds),
                         color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere))
                     row(
                         "  " + remoteName, remote.map(Self.milliseconds),
                         color: Self.color(remote, warning: Self.remoteWarning, severe: Self.remoteSevere))
                     row(
-                        "  Network", network.map(Self.milliseconds),
+                        "  Socket RTT/2", network.map(Self.milliseconds),
                         color: Self.color(network, warning: Self.networkWarning, severe: Self.networkSevere))
                     row(
                         "  " + Self.deviceName, device.map(Self.milliseconds),
