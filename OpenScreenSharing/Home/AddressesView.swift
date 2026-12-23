@@ -256,8 +256,7 @@ struct AddressesView: View {
             return
         }
         latencyTask = Task {
-            let knownNonApple = NonAppleServerStore.shared.load()
-            var discoveredNonApple: Set<String> = []
+            let knownNonApple = NonAppleServerStore.shared.all()
             // AvailabilityProbe.Coordinator caps global concurrent probes at 3.
             await withTaskGroup(of: (UUID, ComputerAddress, AvailabilityProbe.Result, Bool).self) { group in
                 for target in targets {
@@ -282,7 +281,7 @@ struct AddressesView: View {
                             latencies[id] = .unmeasured
                         }
                     case .otherServer:
-                        discoveredNonApple.insert("\(address.host.lowercased()):\(address.port)")
+                        NonAppleServerStore.shared.insert("\(address.host.lowercased()):\(address.port)")
                         if let ms = result.latencyMs {
                             latencies[id] = .measured(ms: ms, sampledAt: result.sampledAt, pathUnverified: unverified)
                         } else {
@@ -292,9 +291,6 @@ struct AddressesView: View {
                         latencies[id] = .timeout
                     }
                 }
-            }
-            if !discoveredNonApple.isEmpty {
-                NonAppleServerStore.shared.save(knownNonApple.union(discoveredNonApple))
             }
             if !Task.isCancelled, probeGeneration == expectedGeneration {
                 isTestingLatency = false

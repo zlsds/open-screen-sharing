@@ -169,10 +169,12 @@ nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
     }
 
     func isPathUnverified(address: ComputerAddress, on path: NetworkPathSnapshot?) -> Bool {
-        if let verified = entry(for: address, on: path) {
-            return verified.viaProxyTunnel
+        // Ambiguous hosts (FakeIP, MagicDNS, short names) cannot prove Swift NWConnection and Go Quad100
+        // resolve to the same path, so an older successful session must not clear the unverified marker.
+        if AddressPathClassifier.isAmbiguousHost(address.host) {
+            return true
         }
-        return AddressPathClassifier.isAmbiguousHost(address.host)
+        return entry(for: address, on: path)?.viaProxyTunnel ?? false
     }
 
     func clear() {
@@ -201,28 +203,92 @@ nonisolated enum LatencyDisplay: Equatable, Sendable {
     case unmeasured
 }
 
-struct NonAppleServerStore {
-    var load: () -> Set<String>
-    var save: (Set<String>) -> Void
-    var clearLegacy: () -> Void
+final class NonAppleServerStore {
+    private let loadNew: () -> Set<String>
+    private let saveNew: (Set<String>) -> Bool
+    private let loadLegacy: () -> Set<String>
+    private let removeLegacy: () -> Void
+    private var hasMigratedLegacy = false
+    private var cached: Set<String> = []
+
+    init(
+        loadNew: @escaping () -> Set<String>,
+        saveNew: @escaping (Set<String>) -> Bool,
+        loadLegacy: @escaping () -> Set<String>,
+        removeLegacy: @escaping () -> Void
+    ) {
+        self.loadNew = loadNew
+        self.saveNew = saveNew
+        self.loadLegacy = loadLegacy
+        self.removeLegacy = removeLegacy
+    }
+
+    /// One-time migration merges historical `availabilityPingedServers` into the new protected
+    /// non-Apple RFB set and removes the legacy key only after the merged set is persisted.
+    @discardableResult
+    func all() -> Set<String> {
+        if !hasMigratedLegacy {
+            hasMigratedLegacy = true
+            var merged = loadNew()
+            let legacy = loadLegacy()
+            if !legacy.isEmpty {
+                merged.formUnion(legacy)
+                if saveNew(merged) {
+                    removeLegacy()
+                }
+            }
+            cached = merged
+        }
+        return cached
+    }
+
+    func contains(_ key: String) -> Bool {
+        all().contains(key)
+    }
+
+    @discardableResult
+    func insert(_ key: String) -> Set<String> {
+        union([key])
+    }
+
+    /// MainActor-serialized union avoids stale-snapshot full-table overwrites between manual
+    /// endpoint tests and background monitoring.
+    @discardableResult
+    func union(_ keys: Set<String>) -> Set<String> {
+        var current = all()
+        let before = current.count
+        current.formUnion(keys)
+        if current.count != before {
+            cached = current
+            _ = saveNew(current)
+        }
+        return current
+    }
 
     static let shared = NonAppleServerStore(
-        load: {
+        loadNew: {
             Set(PreferenceStore.shared.value([String].self, for: AvailabilityMonitor.nonAppleServersKey) ?? [])
         },
-        save: { keys in
+        saveNew: { keys in
             PreferenceStore.shared.set(keys.sorted(), for: AvailabilityMonitor.nonAppleServersKey)
         },
-        clearLegacy: {
+        loadLegacy: {
+            Set(PreferenceStore.shared.value([String].self, for: AvailabilityMonitor.legacyPingedServersKey) ?? [])
+        },
+        removeLegacy: {
             PreferenceStore.shared.remove(AvailabilityMonitor.legacyPingedServersKey)
         }
     )
 
-    static let ephemeral = NonAppleServerStore(
-        load: { [] },
-        save: { _ in },
-        clearLegacy: {}
-    )
+    static func ephemeral(initial: Set<String> = []) -> NonAppleServerStore {
+        var stored = initial
+        return NonAppleServerStore(
+            loadNew: { stored },
+            saveNew: { stored = $0; return true },
+            loadLegacy: { [] },
+            removeLegacy: {}
+        )
+    }
 }
 
 /// With its blacklist enabled, TigerVNC counts banner-only connections until authentication succeeds
@@ -313,9 +379,8 @@ final class AvailabilityMonitor {
         self.privateSampleTTL = privateSampleTTL
         self.remoteSampleTTL = remoteSampleTTL
         self.nonAppleCooldown = nonAppleCooldown
-        // Drop legacy permanent ping-only lockouts so Apple Macs always measure real RFB greetings.
-        nonAppleStore.clearLegacy()
-        let loaded = nonAppleStore.load()
+        // Preserve legacy pingedServers as protected non-Apple RFB entries via one-time merge.
+        let loaded = nonAppleStore.all()
         nonAppleServers = loaded
         let initialUptime = nowUptime()
         for key in loaded {
@@ -350,9 +415,7 @@ final class AvailabilityMonitor {
         if servers[address] == .vnc, nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
             return .available
         }
-        if servers[address] == .vnc, address.isLocal, nearby.lacksHost(matching: address) {
-            return .unavailable
-        }
+        // Under TUN, missing Bonjour/mDNS discovery does not prove a configured .local endpoint is unreachable.
         return availability[address]
     }
 
@@ -525,7 +588,7 @@ final class AvailabilityMonitor {
         runGeneration &+= 1
         lastLatencySample.removeAll()
         for address in servers.keys {
-            probe(address, allowNonAppleProbe: true)
+            probe(address, allowNonAppleProbe: false)
         }
     }
 
@@ -542,8 +605,9 @@ final class AvailabilityMonitor {
         expiryTask = nil
         verifiedRoutes.clear()
         guard activeClients > 0, snapshot.isSatisfied else { return }
+        // Network changes never bypass non-Apple RFB anti-blacklist protection.
         for address in servers.keys {
-            probe(address, allowNonAppleProbe: true)
+            probe(address, allowNonAppleProbe: false)
         }
     }
 
@@ -573,7 +637,6 @@ final class AvailabilityMonitor {
         let outcome = await check(
             address,
             remoteProtocol: remoteProtocol,
-            isLocal: address.isLocal,
             serverKey: address.serverKey,
             allowNonAppleProbe: allowNonAppleProbe,
             shouldMeasureLatency: true
@@ -606,8 +669,17 @@ final class AvailabilityMonitor {
         }
     }
 
+    private func isProtectedNonApple(_ serverKey: String) -> Bool {
+        let current = nonAppleStore.all()
+        if current.contains(serverKey) {
+            nonAppleServers.insert(serverKey)
+            return true
+        }
+        return nonAppleServers.contains(serverKey)
+    }
+
     private func canProbeNonApple(_ serverKey: String, now: TimeInterval, allowCooldownBypass: Bool) -> Bool {
-        guard nonAppleServers.contains(serverKey) else { return true }
+        guard isProtectedNonApple(serverKey) else { return true }
         guard allowCooldownBypass else { return false }
         let last = lastNonAppleProbeUptime[serverKey] ?? -.infinity
         return (now - last) >= nonAppleCooldown
@@ -615,7 +687,6 @@ final class AvailabilityMonitor {
 
     private func probe(_ address: ComputerAddress, allowNonAppleProbe: Bool) {
         probes[address]?.cancel()
-        let isLocal = address.isLocal
         let serverKey = address.serverKey
         let remoteProtocol = servers[address] ?? .vnc
         let isPrivate = address.kind == .privateNetwork
@@ -637,7 +708,6 @@ final class AvailabilityMonitor {
                 let outcome = await self.check(
                     address,
                     remoteProtocol: remoteProtocol,
-                    isLocal: isLocal,
                     serverKey: serverKey,
                     allowNonAppleProbe: firstIteration && allowNonAppleProbe,
                     shouldMeasureLatency: shouldMeasureLatency
@@ -733,7 +803,6 @@ final class AvailabilityMonitor {
     private func check(
         _ address: ComputerAddress,
         remoteProtocol: RemoteProtocol,
-        isLocal: Bool,
         serverKey: String,
         allowNonAppleProbe: Bool,
         shouldMeasureLatency: Bool
@@ -751,7 +820,7 @@ final class AvailabilityMonitor {
                 await AvailabilityProbe.waitAfterVNCSessionClose()
                 guard !Task.isCancelled else { return CheckOutcome(result: nil, viaNearby: false, sample: nil) }
             }
-            if nonAppleServers.contains(serverKey) {
+            if isProtectedNonApple(serverKey) {
                 lastNonAppleProbeUptime[serverKey] = nowUptime()
             }
             let result = await probeFunction(address, .vnc, probeTimeout)
@@ -761,10 +830,7 @@ final class AvailabilityMonitor {
             lastLatencySample[address] = result.sampledAtUptime
             return CheckOutcome(result: .available, viaNearby: true, sample: result.answer == .nothing ? nil : result)
         }
-        if isLocal, nearby.lacksHost(matching: address) {
-            return CheckOutcome(result: .unavailable, viaNearby: true, sample: nil)
-        }
-        if nonAppleServers.contains(serverKey), !canProbeNonApple(serverKey, now: now, allowCooldownBypass: allowNonAppleProbe) {
+        if isProtectedNonApple(serverKey), !canProbeNonApple(serverKey, now: now, allowCooldownBypass: allowNonAppleProbe) {
             // Known non-Apple RFB stays read-only/unknown rather than repeatedly opening unauthenticated connections.
             return CheckOutcome(result: nil, viaNearby: false, sample: nil)
         }
@@ -775,10 +841,7 @@ final class AvailabilityMonitor {
         if nearby.hasCurrentService(matching: address, remoteProtocol: .vnc) {
             return CheckOutcome(result: .available, viaNearby: true, sample: nil)
         }
-        if isLocal, nearby.lacksHost(matching: address) {
-            return CheckOutcome(result: .unavailable, viaNearby: true, sample: nil)
-        }
-        if nonAppleServers.contains(serverKey) {
+        if isProtectedNonApple(serverKey) {
             lastNonAppleProbeUptime[serverKey] = nowUptime()
         }
         let result = await probeFunction(address, .vnc, probeTimeout)
@@ -795,18 +858,12 @@ final class AvailabilityMonitor {
 
     private func rememberNonAppleServer(_ serverKey: String, at uptime: TimeInterval) {
         lastNonAppleProbeUptime[serverKey] = uptime
-        guard nonAppleServers.insert(serverKey).inserted else { return }
-        nonAppleStore.save(nonAppleServers)
+        nonAppleServers.insert(serverKey)
+        nonAppleServers.formUnion(nonAppleStore.insert(serverKey))
     }
 }
 
 extension ComputerAddress {
-    fileprivate var isLocal: Bool {
-        if bonjourServiceName != nil { return true }
-        let lowered = host.lowercased()
-        return lowered.hasSuffix(".local") || lowered.hasSuffix(".local.")
-    }
-
     fileprivate var serverKey: String {
         "\(host.lowercased()):\(port)"
     }
