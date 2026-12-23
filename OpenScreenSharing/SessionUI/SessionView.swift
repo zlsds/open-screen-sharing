@@ -82,6 +82,8 @@ struct SessionView: View {
     @State private var showsPointerLockHint = false
     @State private var toolbarArea = CGSize.zero
     @State private var screenWidth: CGFloat = 0
+    @State private var isDebugInfoExpanded = false
+    @State private var isWindowToolbarVisible = true
 
     private var locksPointer: Bool {
         controller.isPointerLockOn && pointerLockAvailable && !pointerLockPaused
@@ -700,6 +702,21 @@ struct SessionView: View {
         }
     }
     #else
+    private func usesTitlebarDebugInfo(dock: ToolbarDock?, commandCount: Int) -> Bool {
+        guard settings.showsDebugInfo,
+              controller.phase.isActive,
+              !controller.isFullScreen,
+              dock == nil,
+              isWindowToolbarVisible
+        else { return false }
+        let width = screenWidth > 0 ? screenWidth : toolbarArea.width
+        guard width > 0 else { return false }
+        let titleReserve: CGFloat = controller.mode == .observe ? 360 : 320
+        let controlsReserve = CGFloat(commandCount + 1) * 40
+        let readoutReserve: CGFloat = 150
+        return width >= titleReserve + controlsReserve + readoutReserve
+    }
+
     private func macTopBannerInset(dock: ToolbarDock?) -> CGFloat {
         let base: CGFloat = 12
         let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
@@ -714,6 +731,9 @@ struct SessionView: View {
         let dock = controller.isFullScreen ? nil : self.dock
         let dockSlots = dock.map { ToolbarLayout.capsuleSlots(width: $0.length, itemWidth: toolbarItemWidth) }
         let plan = ToolbarLayout.layout(for: controller).plan(for: controller, slots: dockSlots)
+        let showsDebug = settings.showsDebugInfo && controller.phase.isActive
+        let inTitlebar = usesTitlebarDebugInfo(dock: dock, commandCount: plan.inBar.count)
+        let showsDebugOverlay = showsDebug && (!inTitlebar || isDebugInfoExpanded)
         let placement = controller.isFullScreen
             ? MacSessionPanelPlacement(
                 size: toolbarArea,
@@ -724,11 +744,33 @@ struct SessionView: View {
         screen
             .onGeometryChangeCompat(for: CGFloat.self) { $0.size.width } action: { screenWidth = $0 }
             .background(Color.black)
+            .background(WindowToolbarVisibilityReader(isVisible: $isWindowToolbarVisible))
             .overlay(alignment: .topTrailing) {
-                if settings.showsDebugInfo, controller.phase.isActive {
-                    DebugInfoView(controller: controller)
-                        .padding(8)
+                if showsDebugOverlay {
+                    DebugInfoView(
+                        controller: controller,
+                        externalExpanded: $isDebugInfoExpanded,
+                        managesVisibility: false,
+                        showsCompactPill: !inTitlebar
+                    )
+                    .padding(8)
                 }
+            }
+            .onChangeCompat(of: showsDebug, initial: true) { visible in
+                controller.setDebugOverlayVisible(visible)
+                if !visible {
+                    isDebugInfoExpanded = false
+                    controller.debugOverlaySize = .zero
+                }
+            }
+            .onChangeCompat(of: showsDebugOverlay) { visible in
+                if !visible {
+                    controller.debugOverlaySize = .zero
+                }
+            }
+            .onDisappear {
+                controller.setDebugOverlayVisible(false)
+                controller.debugOverlaySize = .zero
             }
             .overlay {
                 if let placement {
@@ -776,7 +818,12 @@ struct SessionView: View {
             .navigationSubtitle(controller.mode == .observe ? String(localized: "Observing") : "")
             .toolbar {
                 if dock == nil {
-                    SessionWindowToolbar(controller: controller, commands: plan.inBar)
+                    SessionWindowToolbar(
+                        controller: controller,
+                        commands: plan.inBar,
+                        showsTitlebarDebugInfo: inTitlebar,
+                        isDebugInfoExpanded: $isDebugInfoExpanded
+                    )
                 }
             }
             .sheet(isPresented: $controller.isCustomizingToolbar) {
@@ -1099,8 +1146,22 @@ private struct FullScreenReader: UIViewRepresentable {
 private struct SessionWindowToolbar: ToolbarContent {
     let controller: SessionController
     let commands: [SessionCommand]
+    var showsTitlebarDebugInfo = false
+    @Binding var isDebugInfoExpanded: Bool
 
     var body: some ToolbarContent {
+        if showsTitlebarDebugInfo {
+            if #available(macOS 26, *) {
+                ToolbarItem(placement: .automatic) {
+                    TitlebarDebugInfoItem(controller: controller, isExpanded: $isDebugInfoExpanded)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .automatic) {
+                    TitlebarDebugInfoItem(controller: controller, isExpanded: $isDebugInfoExpanded)
+                }
+            }
+        }
         ForEach(commands) { command in
             ToolbarItem {
                 SessionCommandView(command: command, controller: controller, style: .windowToolbarItem)
@@ -1110,6 +1171,61 @@ private struct SessionWindowToolbar: ToolbarContent {
         ToolbarItem {
             CustomizeToolbarButton(controller: controller)
                 .help("Customize Toolbar")
+        }
+    }
+}
+
+private struct WindowToolbarVisibilityReader: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeNSView(context: Context) -> ObserverView {
+        ObserverView()
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onChange = { visible in
+            if isVisible != visible {
+                isVisible = visible
+            }
+        }
+        nsView.attachAndReport()
+    }
+
+    final class ObserverView: NSView {
+        var onChange: ((Bool) -> Void)?
+        private var observation: NSKeyValueObservation?
+        private weak var observedWindow: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachAndReport()
+        }
+
+        func attachAndReport() {
+            guard observedWindow !== window else {
+                reportCurrent()
+                return
+            }
+            observation?.invalidate()
+            observation = nil
+            observedWindow = window
+            if let toolbar = window?.toolbar {
+                observation = toolbar.observe(\.isVisible, options: [.initial, .new]) { [weak self] toolbar, _ in
+                    let visible = toolbar.isVisible
+                    DispatchQueue.main.async {
+                        self?.onChange?(visible)
+                    }
+                }
+            } else {
+                reportCurrent()
+            }
+        }
+
+        private func reportCurrent() {
+            let visible = window?.toolbar?.isVisible ?? true
+            DispatchQueue.main.async { [weak self] in
+                self?.onChange?(visible)
+            }
         }
     }
 }

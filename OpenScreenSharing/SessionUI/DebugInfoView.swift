@@ -6,10 +6,24 @@ import UIKit
 
 struct DebugInfoView: View {
     let controller: SessionController
+    var externalExpanded: Binding<Bool>? = nil
+    var managesVisibility = true
+    var showsCompactPill = true
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var isExpanded = false
+    @State private var localExpanded = false
     private let settings = AppSettings.shared
+
+    private var isExpanded: Bool {
+        get { externalExpanded?.wrappedValue ?? localExpanded }
+        nonmutating set {
+            if let externalExpanded {
+                externalExpanded.wrappedValue = newValue
+            } else {
+                localExpanded = newValue
+            }
+        }
+    }
 
     private static let columns = 27
     private static let dropWarning = 1.0
@@ -48,6 +62,20 @@ struct DebugInfoView: View {
         return ("0" as NSString).size(withAttributes: [.font: font]).width * CGFloat(Self.columns)
     }
 
+    static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
+        guard let network = figures?.networkMilliseconds,
+              let remote = figures?.remoteMilliseconds,
+              let device = figures?.deviceMilliseconds
+        else { return nil }
+        return remote + network + device
+    }
+
+    static func compactTitlebarSummary(figures: DebugInfoMonitor.Figures?) -> String {
+        let fpsText = figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—"
+        let latencyText = estimatedLatency(from: figures).map { (0..<1).contains($0) ? "~<1 ms" : String(format: "~%.0f ms", $0) } ?? "—"
+        return "\(fpsText) · \(latencyText)"
+    }
+
     var body: some View {
         WithPerceptionTracking {
             let monitor = controller.debugInfo
@@ -55,7 +83,7 @@ struct DebugInfoView: View {
             let network = figures?.networkMilliseconds
             let remote = figures?.remoteMilliseconds
             let device = figures?.deviceMilliseconds
-            let latency = network.flatMap { network in remote.flatMap { remote in device.map { remote + network + $0 } } }
+            let latency = Self.estimatedLatency(from: figures)
             let stutters = monitor.stutters
             let statusColor = healthColor(figures: figures, latency: latency, stutters: stutters)
             ZStack(alignment: .topTrailing) {
@@ -69,7 +97,7 @@ struct DebugInfoView: View {
                         latency: latency,
                         stutters: stutters
                     )
-                } else {
+                } else if showsCompactPill {
                     compactPill(figures: figures, latency: latency, statusColor: statusColor)
                 }
             }
@@ -81,10 +109,14 @@ struct DebugInfoView: View {
                 }
             }
             .onAppear {
-                controller.setDebugOverlayVisible(true)
+                if managesVisibility {
+                    controller.setDebugOverlayVisible(true)
+                }
             }
             .onDisappear {
-                controller.setDebugOverlayVisible(false)
+                if managesVisibility {
+                    controller.setDebugOverlayVisible(false)
+                }
                 controller.debugOverlaySize = .zero
             }
         }
@@ -351,6 +383,43 @@ struct DebugInfoView: View {
         (0..<1).contains(value) ? "<1ms" : String(format: "%.0fms", value)
     }
 }
+
+#if os(macOS)
+struct TitlebarDebugInfoItem: View {
+    let controller: SessionController
+    @Binding var isExpanded: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        WithPerceptionTracking {
+            let summary = DebugInfoView.compactTitlebarSummary(figures: controller.debugInfo.figures)
+            Button {
+                withAnimation(.smoothCompat(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                Text(verbatim: summary)
+                    .font(.system(size: 11.5, weight: .regular).monospacedDigit())
+                    .foregroundStyle(isExpanded ? .primary : .secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        Color.primary.opacity(isHovered || isExpanded ? 0.08 : 0),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel(Text(isExpanded ? "Collapse Debug Panel" : "Expand Debug Panel"))
+            .accessibilityValue(Text(verbatim: summary))
+            .help(Text(isExpanded ? "Collapse Debug Panel" : "Show Debug Panel Details"))
+        }
+    }
+}
+#endif
 
 private struct StutterTimeline: View {
     let monitor: DebugInfoMonitor
