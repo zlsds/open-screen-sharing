@@ -193,6 +193,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         "plaintext",
         "plain_text",
     ]
+    private static let allowedBooleanMetaKeys: Set<String> = [
+        "hasboundcredential",
+    ]
+    private static let allowedBooleanMetaValues: Set<String> = ["true", "false"]
     private static let allowedConnectionModes: Set<String> = ["lan", "tailscale", "remote", "proxyTunnel"]
     private static let allowedRemoteProtocols: Set<String> = ["apple_vnc", "vnc", "rdp"]
     private static let allowedWakeUnlockPhases: Set<String> = [
@@ -1378,7 +1382,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         for (rawKey, rawValue) in fields {
             let key = truncate(rawKey, maxLength: 128)
             let lowered = key.lowercased()
-            if sensitiveKeyFragments.contains(where: { lowered.contains($0) }) {
+            if allowedBooleanMetaKeys.contains(lowered), allowedBooleanMetaValues.contains(rawValue) {
+                result[key] = rawValue
+            } else if sensitiveKeyFragments.contains(where: { lowered.contains($0) }) {
                 result[key] = "<redacted>"
             } else {
                 result[key] = sanitizeText(rawValue, maxLength: maxFieldLength)

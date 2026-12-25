@@ -740,7 +740,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             "freshFrame": freshFrameConfirmed ? "true" : "false",
             "secureInput": context.secureInput ? "true" : "false",
             "secureEpochMatch": secureEpochConfirmed ? "true" : "false",
-            "hasBoundPassword": context.hasUnlockPassword ? "true" : "false",
+            "hasBoundCredential": context.hasUnlockPassword ? "true" : "false",
             "legacyNeedsLink": hasMigratableLegacyPassword ? "true" : "false",
             "bioEnabled": context.biometricUnlockEnabled ? "true" : "false",
             "bioAvailable": context.biometricHardwareAvailable ? "true" : "false",
@@ -1693,5 +1693,75 @@ nonisolated final class WakeUnlockCoordinator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return body(&machine)
+    }
+}
+
+nonisolated struct RemoteLockSignalMetadata: Equatable, Sendable {
+    let source: String
+    let version: Int
+    let sessionState: UInt32
+    let onConsole: Bool
+    let screenLockedBitmask: Bool
+    let displayCount: Int
+    let hasVirtualDisplay: Bool
+
+    var knownness: String {
+        if source != "apple_displays" {
+            return "non_apple_or_unknown"
+        }
+        if screenLockedBitmask {
+            return "bitmask_locked"
+        }
+        return "unconfirmed_or_unlocked"
+    }
+
+    var sessionStateHex: String {
+        String(format: "0x%x", sessionState)
+    }
+
+    func sanitizedDiagnosticFields(
+        clientInitiated: Bool,
+        changed: Bool,
+        secureInput: Bool
+    ) -> [String: String] {
+        [
+            "source": source,
+            "version": "\(version)",
+            "sessionStateHex": sessionStateHex,
+            "onConsole": onConsole ? "true" : "false",
+            "screenLockedBitmask": screenLockedBitmask ? "true" : "false",
+            "knownness": knownness,
+            "displayCount": "\(displayCount)",
+            "hasVirtual": hasVirtualDisplay ? "true" : "false",
+            "clientInitiated": clientInitiated ? "true" : "false",
+            "changed": changed ? "true" : "false",
+            "secureInput": secureInput ? "true" : "false",
+        ]
+    }
+
+    static func keyboardSourceDiagnosticFields(
+        flags: UInt32?,
+        secureInput: Bool,
+        changed: Bool,
+        screenLocked: Bool
+    ) -> [String: String] {
+        [
+            "source": "apple_keyboard_source",
+            "flagsHex": flags.map { String(format: "0x%x", $0) } ?? "unknown",
+            "secureInput": secureInput ? "true" : "false",
+            "changed": changed ? "true" : "false",
+            "screenLocked": screenLocked ? "true" : "false",
+        ]
+    }
+
+    static func appleStatusDiagnosticFields(
+        code: Int32,
+        name: String
+    ) -> [String: String] {
+        [
+            "source": "apple_status",
+            "code": "\(code)",
+            "name": String(name.prefix(64)),
+        ]
     }
 }

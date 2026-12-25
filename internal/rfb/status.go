@@ -132,6 +132,7 @@ func (c *Client) receiveStatus() error {
 
 type KeyboardSource struct {
 	ID          string
+	Flags       uint32
 	SecureInput bool
 }
 
@@ -151,9 +152,11 @@ func (c *Client) receiveKeyboardSource() error {
 	if 8+idLength > len(body) {
 		return nil
 	}
+	flags := binary.BigEndian.Uint32(body[2:])
 	c.handler.KeyboardSourceChanged(KeyboardSource{
 		ID:          string(body[8 : 8+idLength]),
-		SecureInput: binary.BigEndian.Uint32(body[2:])&1 != 0,
+		Flags:       flags,
+		SecureInput: flags&1 != 0,
 	})
 	return nil
 }

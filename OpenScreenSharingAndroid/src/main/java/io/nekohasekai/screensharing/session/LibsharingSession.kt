@@ -810,7 +810,7 @@ private class LibsharingHandler(
         sink?.sessionClipboardReceived(content)
     }
 
-    override fun onKeyboardSource(sourceID: String, secureInput: Boolean) {
+    override fun onKeyboardSource(sourceID: String, flags: Long, secureInput: Boolean) {
         sink?.sessionKeyboardSourceChanged(sourceID, secureInput)
     }
 
@@ -848,6 +848,8 @@ private class LibsharingHandler(
             StatusPointerShown -> sink?.sessionEvent(SessionEvent.PointerVisible(true))
         }
     }
+
+    override fun onAppleStatus(code: Int, name: String) {}
 
     override fun onBell() {
         sink?.sessionEvent(SessionEvent.Bell)

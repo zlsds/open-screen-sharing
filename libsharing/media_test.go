@@ -35,8 +35,9 @@ func (h *stubSessionHandler) OnDisplays(DisplayList)                {}
 func (h *stubSessionHandler) OnClipboard(Clipboard)                 {}
 func (h *stubSessionHandler) OnClipboardProblem(int32, string)      {}
 func (h *stubSessionHandler) OnBell()                               {}
-func (h *stubSessionHandler) OnKeyboardSource(string, bool)         {}
+func (h *stubSessionHandler) OnKeyboardSource(string, int64, bool)  {}
 func (h *stubSessionHandler) OnStatus(int32)                        {}
+func (h *stubSessionHandler) OnAppleStatus(int32, string)           {}
 func (h *stubSessionHandler) OnPrompt(Prompt)                       {}
 func (h *stubSessionHandler) OnVideoFormat(VideoFormat) {
 	h.mu.Lock()

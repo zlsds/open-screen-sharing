@@ -43,6 +43,10 @@ func (l *DisplayLayout) onConsole() bool {
 	return l.Version <= 2 || l.SessionState&sessionStateOnConsole != 0
 }
 
+func (l *DisplayLayout) OnConsole() bool {
+	return l.onConsole()
+}
+
 func (l *DisplayLayout) ScreenLocked() bool {
 	return l.SessionState&sessionStateScreenLocked != 0
 }

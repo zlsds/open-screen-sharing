@@ -703,7 +703,28 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         }
         result.sort { lhs, rhs in lhs.isMain && !rhs.isMain }
         let selection: DisplaySelection = displays.current == AllDisplays ? .all : .display(displays.current)
-        delegate?.sessionDisplaysAndScreenLockChanged(result, selection: selection, screenLocked: displays.screenLocked)
+        let dialect = locked { info.dialect }
+        let source: String =
+            switch dialect {
+            case .apple: "apple_displays"
+            case .rdp: "rdp_displays"
+            case .standard: "standard_displays"
+            }
+        let lockMetadata = RemoteLockSignalMetadata(
+            source: source,
+            version: Int(displays.version),
+            sessionState: UInt32(truncatingIfNeeded: displays.sessionState),
+            onConsole: displays.onConsole,
+            screenLockedBitmask: displays.screenLocked,
+            displayCount: result.count,
+            hasVirtualDisplay: result.contains(where: \.isVirtual)
+        )
+        delegate?.sessionDisplaysAndScreenLockChanged(
+            result,
+            selection: selection,
+            screenLocked: displays.screenLocked,
+            metadata: lockMetadata
+        )
     }
 
     func setCursorAssets(_ assets: MacCursorAssets?) {
@@ -808,8 +829,9 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         delegate?.sessionClipboardReceived(content)
     }
 
-    func onKeyboardSource(_ sourceID: String, _ secureInput: Bool) {
-        delegate?.sessionKeyboardSourceChanged(sourceID, secureInput: secureInput)
+    func onKeyboardSource(_ sourceID: String, _ flags: Int64, _ secureInput: Bool) {
+        let rawFlags = UInt32(truncatingIfNeeded: flags)
+        delegate?.sessionKeyboardSourceChanged(sourceID, secureInput: secureInput, flags: rawFlags)
     }
 
     func onPrompt(_ prompt: Prompt) {
@@ -842,6 +864,14 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         case StatusPointerShown: delegate?.sessionEvent(.pointerVisible(true))
         default: break
         }
+    }
+
+    func onAppleStatus(_ code: Int32, _ name: String) {
+        Diagnostics.record(
+            category: "biometric",
+            event: "apple_status_report",
+            fields: RemoteLockSignalMetadata.appleStatusDiagnosticFields(code: code, name: name)
+        )
     }
 
     func onBell() {

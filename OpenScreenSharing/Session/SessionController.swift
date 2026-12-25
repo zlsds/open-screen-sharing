@@ -1377,14 +1377,23 @@ final class SessionController: Identifiable {
         screen?.imageSizeDidChange()
     }
 
-    fileprivate func handle(displays: [RemoteDisplay], selection: DisplaySelection, screenLocked: Bool? = nil) {
+    fileprivate func handle(
+        displays: [RemoteDisplay],
+        selection: DisplaySelection,
+        screenLocked: Bool? = nil,
+        metadata: RemoteLockSignalMetadata? = nil
+    ) {
         let clientInitiated = awaitsResolutionChange || !virtualDisplayRequests.isIdle
         self.displays = displays
         displaySelection = selection
         let screen = pipeline.screenSize
         virtualDisplayRequests.displaysDidChange(displays, framebufferWidth: screen.width, framebufferHeight: screen.height)
         if let screenLocked {
-            handleBiometricDisplayLayoutAndScreenLock(clientInitiated: clientInitiated, locked: screenLocked)
+            handleBiometricDisplayLayoutAndScreenLock(
+                clientInitiated: clientInitiated,
+                locked: screenLocked,
+                metadata: metadata
+            )
         } else {
             handleBiometricDisplayLayout(clientInitiated: clientInitiated)
         }
@@ -1485,7 +1494,7 @@ final class SessionController: Identifiable {
         updateCursorAfterMotion()
     }
 
-    fileprivate func handle(keyboardSource source: String?, secureInput: Bool) {
+    fileprivate func handle(keyboardSource source: String?, secureInput: Bool, flags: UInt32? = nil) {
         let current = keyboardSourceID
         if let current, let source, source != current {
             previousKeyboardSource = current
@@ -1497,7 +1506,7 @@ final class SessionController: Identifiable {
             invalidatePendingAppSearch()
             cancelRemoteSwitcherChordIfActive()
         }
-        handleBiometricKeyboardSourceChange(wasSecureInput: wasSecureInput, secureInput: secureInput)
+        handleBiometricKeyboardSourceChange(wasSecureInput: wasSecureInput, secureInput: secureInput, flags: flags)
         handleAutoKeyboardSecureInputEntered(wasSecureInput: wasSecureInput)
         rememberKeyboardSource(source)
         guard let source, let request = keyboardSourceRequest else { return }
@@ -4215,14 +4224,19 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         onMain { $0.handle(displays: displays, selection: selection) }
     }
 
-    func sessionDisplaysAndScreenLockChanged(_ displays: [RemoteDisplay], selection: DisplaySelection, screenLocked: Bool) {
+    func sessionDisplaysAndScreenLockChanged(
+        _ displays: [RemoteDisplay],
+        selection: DisplaySelection,
+        screenLocked: Bool,
+        metadata: RemoteLockSignalMetadata? = nil
+    ) {
         guard !isDetached else { return }
         onMain {
             if screenLocked {
                 $0.invalidatePendingAppSearch()
                 $0.cancelRemoteSwitcherChordIfActive()
             }
-            $0.handle(displays: displays, selection: selection, screenLocked: screenLocked)
+            $0.handle(displays: displays, selection: selection, screenLocked: screenLocked, metadata: metadata)
         }
     }
 
@@ -4291,9 +4305,9 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         onMain { $0.handle(cursorMovedTo: CGPoint(x: x, y: y)) }
     }
 
-    func sessionKeyboardSourceChanged(_ source: String?, secureInput: Bool) {
+    func sessionKeyboardSourceChanged(_ source: String?, secureInput: Bool, flags: UInt32? = nil) {
         guard !isDetached else { return }
-        onMain { $0.handle(keyboardSource: source, secureInput: secureInput) }
+        onMain { $0.handle(keyboardSource: source, secureInput: secureInput, flags: flags) }
     }
 
     func sessionEvent(_ event: SessionEvent) {

@@ -278,6 +278,9 @@ type DisplayList struct {
 
 	// Local fork extensions
 	ScreenLocked bool
+	Version      int32
+	SessionState int64
+	OnConsole    bool
 }
 
 func newDisplayList(layout *rfb.DisplayLayout) DisplayList {
@@ -286,6 +289,9 @@ func newDisplayList(layout *rfb.DisplayLayout) DisplayList {
 		FramebufferWidth: int32(layout.FramebufferWidth),
 		DesktopWidth:     int32(layout.DesktopWidth),
 		ScreenLocked:     layout.ScreenLocked(),
+		Version:          int32(layout.Version),
+		SessionState:     int64(layout.SessionState),
+		OnConsole:        layout.OnConsole(),
 		Displays: common.Map(layout.Displays, func(display rfb.Display) Display {
 			return Display{
 				DisplayID:     int64(display.ID),

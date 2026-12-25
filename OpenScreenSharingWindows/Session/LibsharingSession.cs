@@ -906,7 +906,7 @@ public sealed class LibsharingSession
             Sink()?.ClipboardReceived(new ClipboardContent(items));
         }
 
-        public void OnKeyboardSource(string sourceID, bool secureInput) =>
+        public void OnKeyboardSource(string sourceID, long flags, bool secureInput) =>
             Sink()?.KeyboardSourceChanged(string.IsNullOrEmpty(sourceID) ? null : sourceID, secureInput);
 
         public void OnPrompt(GoPrompt prompt)
@@ -953,6 +953,8 @@ public sealed class LibsharingSession
                     break;
             }
         }
+
+        public void OnAppleStatus(int code, string name) { }
 
         public void OnBell() => Sink()?.EventReceived(SessionEvent.Bell);
 

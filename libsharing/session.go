@@ -36,9 +36,10 @@ type SessionHandler interface {
 	OnClipboard(clipboard Clipboard)
 	OnClipboardProblem(kind int32, message string)
 	OnBell()
-	OnKeyboardSource(sourceID string, secureInput bool)
+	OnKeyboardSource(sourceID string, flags int64, secureInput bool)
 
 	OnStatus(status int32)
+	OnAppleStatus(code int32, name string)
 
 	OnPrompt(prompt Prompt)
 
@@ -1033,15 +1034,22 @@ func (e *sessionEvents) Bell() {
 }
 
 func (e *sessionEvents) KeyboardSourceChanged(source rfb.KeyboardSource) {
-	e.session.handler.OnKeyboardSource(source.ID, source.SecureInput)
+	e.session.handler.OnKeyboardSource(source.ID, int64(source.Flags), source.SecureInput)
 }
 
 func (e *sessionEvents) StatusReceived(status rfb.Status) {
 	switch status {
 	case rfb.StatusSessionEnding:
 		e.session.ending.Store(true)
+		e.session.handler.OnAppleStatus(int32(status), status.String())
+	case rfb.StatusDisplaysSleep, rfb.StatusDisplaysWake, rfb.StatusConnectionPaused, rfb.StatusConnectionResumed, rfb.StatusUserSessionChanged:
+		e.session.handler.OnAppleStatus(int32(status), status.String())
 	case rfb.StatusControlAllowed, rfb.StatusObserveOnly, rfb.StatusPointerHidden, rfb.StatusPointerShown:
 		e.session.handler.OnStatus(int32(status))
+	case rfb.StatusPasteboardChanged, rfb.StatusPasteboardNeedsData, rfb.StatusHeartbeat, rfb.StatusBusyCursorStart, rfb.StatusBusyCursorEnd:
+		// Skip noisy heartbeat, pasteboard, and cursor status codes.
+	default:
+		e.session.handler.OnAppleStatus(int32(status), status.String())
 	}
 }
 

@@ -457,14 +457,37 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    func handleBiometricDisplayLayoutAndScreenLock(clientInitiated: Bool, locked: Bool) {
+    func handleBiometricDisplayLayoutAndScreenLock(
+        clientInitiated: Bool,
+        locked: Bool,
+        metadata: RemoteLockSignalMetadata? = nil
+    ) {
         if !clientInitiated {
             local.lastDisplayLayoutTime = CACurrentMediaTime()
         }
         let wasLocked = local.isRemoteScreenLocked
         local.hasKnownScreenLockState = true
         local.isRemoteScreenLocked = locked
-        if locked != wasLocked {
+        let changed = locked != wasLocked
+        let reportMetadata = metadata ?? RemoteLockSignalMetadata(
+            source: "unknown_displays",
+            version: 0,
+            sessionState: 0,
+            onConsole: false,
+            screenLockedBitmask: locked,
+            displayCount: displays.count,
+            hasVirtualDisplay: displays.contains(where: \.isVirtual)
+        )
+        Diagnostics.record(
+            category: "biometric",
+            event: "display_lock_state_report",
+            fields: reportMetadata.sanitizedDiagnosticFields(
+                clientInitiated: clientInitiated,
+                changed: changed,
+                secureInput: secureInput
+            )
+        )
+        if changed {
             Diagnostics.record(category: "biometric", event: "screen_lock_changed", fields: [
                 "locked": locked ? "true" : "false",
                 "secureInput": secureInput ? "true" : "false",
@@ -489,8 +512,23 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    func handleBiometricKeyboardSourceChange(wasSecureInput: Bool, secureInput: Bool) {
-        if secureInput != wasSecureInput {
+    func handleBiometricKeyboardSourceChange(
+        wasSecureInput: Bool,
+        secureInput: Bool,
+        flags: UInt32? = nil
+    ) {
+        let changed = secureInput != wasSecureInput
+        Diagnostics.record(
+            category: "biometric",
+            event: "keyboard_source_state_report",
+            fields: RemoteLockSignalMetadata.keyboardSourceDiagnosticFields(
+                flags: flags,
+                secureInput: secureInput,
+                changed: changed,
+                screenLocked: local.isRemoteScreenLocked
+            )
+        )
+        if changed {
             if secureInput {
                 local.secureInputExitedAt = 0
                 Diagnostics.record(category: "biometric", event: "secure_input_entered", fields: [
