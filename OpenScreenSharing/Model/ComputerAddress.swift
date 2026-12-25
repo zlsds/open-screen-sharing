@@ -237,35 +237,109 @@ nonisolated struct RemoteLink: Hashable, Sendable {
         guard let separator = string.range(of: "://"),
             let remoteProtocol = RemoteProtocol(rawValue: string[..<separator.lowerBound].lowercased())
         else { return nil }
-        if remoteProtocol == .rdp, let attributes = Self.rdpAttributes(string[separator.upperBound...]) {
-            guard let full = attributes["full address"], let endpoint = ConnectionTarget.endpoint(parsing: Substring(full)) else { return nil }
+        let restAfterScheme = string[separator.upperBound...]
+        if remoteProtocol == .rdp && Self.looksLikeRDPAttributeQuery(restAfterScheme) {
+            guard let attributes = Self.rdpAttributes(restAfterScheme),
+                let full = attributes["full address"],
+                let endpoint = ConnectionTarget.endpoint(parsing: Substring(full))
+            else { return nil }
             address = ComputerAddress(host: endpoint.host, port: endpoint.port ?? remoteProtocol.defaultPort)
             self.remoteProtocol = remoteProtocol
             if let user = attributes["username"], !user.isEmpty {
                 let domain = attributes["domain"] ?? ""
-                username = user.contains("\\") || domain.isEmpty ? user : "\(domain)\\\(user)"
+                username = user.contains("\\") || user.contains("@") || domain.isEmpty ? user : "\(domain)\\\(user)"
             }
             return
         }
+        // Reject explicit illegal/overflow/empty ports in the raw authority before trusting URLComponents.
+        guard Self.hasValidOptionalAuthorityPort(restAfterScheme) else { return nil }
         guard let components = URLComponents(string: string) else { return nil }
         let host = components.percentEncodedHost.flatMap { $0.removingPercentEncoding } ?? components.host
         guard let host, !host.isEmpty else { return nil }
         let unbracketed = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
-        address = ComputerAddress(host: unbracketed, port: components.port ?? remoteProtocol.defaultPort)
+        guard let validatedHost = ComputerAddress.host(parsing: unbracketed) else { return nil }
+        let port = components.port ?? remoteProtocol.defaultPort
+        guard (1...65535).contains(port) else { return nil }
+        address = ComputerAddress(host: validatedHost, port: port)
         self.remoteProtocol = remoteProtocol
         username = components.user.flatMap { $0.isEmpty ? nil : $0 }
         password = components.password.flatMap { $0.isEmpty && username == nil ? nil : $0 }
     }
 
+    private static let knownRDPAttributeKeys: Set<String> = ["full address", "username", "domain"]
+
+    private static func looksLikeRDPAttributeQuery(_ rest: Substring) -> Bool {
+        // Leading "?" with no authority is treated as typed RDP attribute query (fails closed if malformed).
+        if rest.hasPrefix("?") { return true }
+        // Never scan generic authority passwords or normal ?query strings for arbitrary "=".
+        let beforeQueryOrPath = rest[..<(rest.firstIndex(where: { $0 == "?" || $0 == "/" || $0 == "#" }) ?? rest.endIndex)]
+        for segment in beforeQueryOrPath.split(separator: "&", omittingEmptySubsequences: true) {
+            guard let equals = segment.firstIndex(of: "=") else { continue }
+            let rawKey = segment[..<equals]
+            // Generic URL `user:pass@host` contains ":" before "="; RDP attribute keys do not.
+            if rawKey.contains(":") { continue }
+            if let key = rawKey.removingPercentEncoding?.lowercased(), Self.knownRDPAttributeKeys.contains(key) {
+                return true
+            }
+            let afterEquals = segment[segment.index(after: equals)...]
+            if let first = afterEquals.first, first.isASCII, first.isLetter,
+                afterEquals.dropFirst().first == ":",
+                let decodedKey = rawKey.removingPercentEncoding,
+                !decodedKey.isEmpty,
+                !decodedKey.contains("@")
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasValidOptionalAuthorityPort(_ rest: Substring) -> Bool {
+        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        var hostPort = rest[..<authorityEnd]
+        if let at = hostPort.lastIndex(of: "@") {
+            hostPort = hostPort[hostPort.index(after: at)...]
+        }
+        let portPart: Substring?
+        if hostPort.hasPrefix("[") {
+            guard let closing = hostPort.firstIndex(of: "]") else { return false }
+            let suffix = hostPort[hostPort.index(after: closing)...]
+            if suffix.isEmpty {
+                portPart = nil
+            } else if suffix.hasPrefix(":") {
+                portPart = suffix.dropFirst()
+            } else {
+                return false
+            }
+        } else if let colon = hostPort.lastIndex(of: ":") {
+            guard hostPort.firstIndex(of: ":") == colon else { return false }
+            portPart = hostPort[hostPort.index(after: colon)...]
+        } else {
+            portPart = nil
+        }
+        guard let portPart else { return true }
+        guard !portPart.isEmpty, portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+            let port = Int(portPart), (1...65535).contains(port)
+        else { return false }
+        return true
+    }
+
     private static func rdpAttributes(_ query: Substring) -> [String: String]? {
+        let trimmedQuery = query.hasPrefix("?") ? query.dropFirst() : query
         var attributes: [String: String] = [:]
-        for pair in query.split(separator: "&") {
+        // Preserve legacy trailing "&" and consecutive "&&" by skipping empty segments.
+        for pair in trimmedQuery.split(separator: "&", omittingEmptySubsequences: true) {
             guard let equals = pair.firstIndex(of: "="), let colon = pair[equals...].firstIndex(of: ":"),
                 pair.distance(from: equals, to: colon) == 2,
-                let key = pair[..<equals].removingPercentEncoding, let value = pair[pair.index(after: colon)...].removingPercentEncoding
+                let key = pair[..<equals].removingPercentEncoding?.lowercased(), !key.isEmpty,
+                let value = pair[pair.index(after: colon)...].removingPercentEncoding
             else { return nil }
-            attributes[key.lowercased()] = value
+            if let existing = attributes[key], existing != value {
+                return nil
+            }
+            attributes[key] = value
         }
-        return attributes["full address"] == nil ? nil : attributes
+        guard let fullAddress = attributes["full address"], !fullAddress.isEmpty else { return nil }
+        return attributes
     }
 }
