@@ -196,7 +196,7 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 			session.renegotiating = true
 			c.access.Unlock()
 			c.logger.Warn("media stream is silent on physical display, renegotiating media stream in place")
-			go c.renegotiateMediaSession(session)
+			go c.renegotiateMediaSession(session, true)
 			return true
 		},
 		RoundTrip: func() (time.Duration, bool) {
@@ -239,7 +239,7 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 	return session, nil
 }
 
-func (c *Client) renegotiateMediaSession(session *mediaSession) {
+func (c *Client) renegotiateMediaSession(session *mediaSession, consumeRestartBudget bool) {
 	c.mediaLifecycle.Lock()
 	c.access.Lock()
 	if c.media != session || c.closed.Load() || c.mediaStopping {
@@ -249,13 +249,20 @@ func (c *Client) renegotiateMediaSession(session *mediaSession) {
 	}
 	options := session.options
 	sink := session.sink
-	nextRestarts := session.inPlaceRestarts + 1
+	nextRestarts := session.inPlaceRestarts
+	if consumeRestartBudget {
+		nextRestarts++
+	}
 	c.access.Unlock()
 
 	offer, err := media.NewOffer(options)
 	if err != nil {
 		c.mediaLifecycle.Unlock()
-		c.endMediaSession(session, media.ErrStreamSilent)
+		cause := err
+		if consumeRestartBudget {
+			cause = media.ErrStreamSilent
+		}
+		c.endMediaSession(session, cause)
 		return
 	}
 
@@ -274,8 +281,10 @@ func (c *Client) renegotiateMediaSession(session *mediaSession) {
 		c.mediaLifecycle.Unlock()
 		if c.closed.Load() {
 			session.notifyStopped(nil)
-		} else {
+		} else if consumeRestartBudget {
 			session.notifyStopped(media.ErrStreamSilent)
+		} else {
+			session.notifyStopped(err)
 		}
 		return
 	}
@@ -288,8 +297,10 @@ func (c *Client) renegotiateMediaSession(session *mediaSession) {
 		}
 		if c.closed.Load() {
 			session.notifyStopped(nil)
-		} else {
+		} else if consumeRestartBudget {
 			session.notifyStopped(media.ErrStreamSilent)
+		} else {
+			session.notifyStopped(err)
 		}
 	}
 }

@@ -485,9 +485,12 @@ func (s *Stream) ExpectRestart() {
 // macOS 27.0.1 26A434, UUID 44908B06-F788-3822-ABC4-2285001F6A8D,
 // DisplayNotification_HandlePowerChange 0x1000483d4..0x1000485b8,
 // SendFrameBuffer 0x100021720..0x1000217e0, 0x100021aa4..0x100021ad4).
-func (s *Stream) SetDisplaysAsleep(asleep bool) {
+func (s *Stream) SetDisplaysAsleep(asleep bool) bool {
 	s.access.Lock()
-	changed := s.displaysAsleep != asleep
+	if s.displaysAsleep == asleep {
+		s.access.Unlock()
+		return false
+	}
 	s.displaysAsleep = asleep
 	if !asleep {
 		s.restartExpected = false
@@ -503,12 +506,11 @@ func (s *Stream) SetDisplaysAsleep(asleep bool) {
 	if wakeVideo != nil && wakeVideo.conn != nil {
 		_ = wakeVideo.conn.SetReadDeadline(time.Now())
 	}
-	if changed {
-		select {
-		case s.rateWake <- struct{}{}:
-		default:
-		}
+	select {
+	case s.rateWake <- struct{}{}:
+	default:
 	}
+	return true
 }
 
 func (s *Stream) RequestKeyframe() {

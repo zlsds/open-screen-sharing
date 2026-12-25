@@ -101,7 +101,7 @@ func (c *Client) receiveStatus() error {
 		var renegotiate *mediaSession
 		c.access.Lock()
 		if c.media != nil {
-			c.media.stream.SetDisplaysAsleep(asleep)
+			changed := c.media.stream.SetDisplaysAsleep(asleep)
 			// When the displays wake, screensharingd asks ScreensharingAgent to monitor
 			// screen changes again only for connections that do not use the media stream
 			// encoding, so nothing restarts the media sender of this connection
@@ -111,7 +111,7 @@ func (c *Client) receiveStatus() error {
 			if !asleep {
 				if c.virtualDisplay != nil {
 					err = c.reconfigureVirtualDisplayLocked()
-				} else if !c.closed.Load() && !c.mediaStopping && !c.preparing && c.media.hasOptions && c.media.portsSeen && !c.media.renegotiating && c.mediaStream {
+				} else if changed && !c.closed.Load() && !c.mediaStopping && !c.preparing && c.media.hasOptions && c.media.portsSeen && !c.media.renegotiating && c.mediaStream {
 					c.media.renegotiating = true
 					renegotiate = c.media
 				}
@@ -120,7 +120,7 @@ func (c *Client) receiveStatus() error {
 		c.access.Unlock()
 		if renegotiate != nil {
 			c.logger.Debug("displays woke on physical display, renegotiating media stream")
-			go c.renegotiateMediaSession(renegotiate)
+			go c.renegotiateMediaSession(renegotiate, false)
 		}
 		if err != nil {
 			return err
