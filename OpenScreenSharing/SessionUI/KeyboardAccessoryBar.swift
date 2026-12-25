@@ -255,6 +255,7 @@ struct ModifierKeyButton: View {
     @State private var isHolding = false
     @State private var moved = false
     @State private var holdTask: Task<Void, Never>?
+    @State private var holdGeneration: UInt64 = 0
     @State private var lastTap: TimeInterval?
 
     private var isLocked: Bool { controller.lockedModifiers.contains(modifier) }
@@ -311,6 +312,14 @@ struct ModifierKeyButton: View {
                 .onChangeCompat(of: isTouching) { touching in
                     touching ? touchBegan() : touchEnded()
                 }
+                .onChangeCompat(of: controller.isControlling) { controlling in
+                    if !controlling {
+                        cancelHoldAndReleaseUI(clearAllUIForModifier: true)
+                    }
+                }
+                .onDisappear {
+                    cancelHoldAndReleaseUI(clearAllUIForModifier: true)
+                }
                 .allowsHitTesting(controller.isControlling)
                 .selectionFeedbackCompat(trigger: isActive)
                 .contentShape(.hoverEffect, Circle())
@@ -338,20 +347,35 @@ struct ModifierKeyButton: View {
 
     private func touchBegan() {
         moved = false
+        holdTask?.cancel()
+        holdTask = nil
+        holdGeneration &+= 1
+        let gen = holdGeneration
         holdTask = Task {
             try? await Task.sleep(seconds: Self.holdDelay)
-            guard !Task.isCancelled, !moved else { return }
+            guard !Task.isCancelled, holdGeneration == gen, !moved, isTouching, controller.isControlling else { return }
             isHolding = true
             controller.setModifier(modifier, pressed: true)
         }
     }
 
     private func touchEnded() {
+        holdGeneration &+= 1
         holdTask?.cancel()
         holdTask = nil
         guard isHolding else { return }
         isHolding = false
         controller.setModifier(modifier, pressed: false)
+    }
+
+    private func cancelHoldAndReleaseUI(clearAllUIForModifier: Bool = false) {
+        holdGeneration &+= 1
+        holdTask?.cancel()
+        holdTask = nil
+        if isHolding || clearAllUIForModifier {
+            isHolding = false
+            controller.releaseUIHeldModifier(modifier)
+        }
     }
 
     private func tapped() {

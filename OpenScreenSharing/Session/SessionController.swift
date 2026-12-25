@@ -218,6 +218,10 @@ final class SessionController: Identifiable {
         didSet {
             if (credentialPrompt == nil) != (oldValue == nil) {
                 handleBiometricCompetingPromptChanged()
+                if credentialPrompt != nil {
+                    invalidatePendingAppSearch()
+                    cancelRemoteSwitcherChordIfActive()
+                }
             }
         }
     }
@@ -226,6 +230,10 @@ final class SessionController: Identifiable {
         didSet {
             if (alert == nil) != (oldValue == nil) {
                 handleBiometricCompetingPromptChanged()
+                if alert != nil {
+                    invalidatePendingAppSearch()
+                    cancelRemoteSwitcherChordIfActive()
+                }
             }
         }
     }
@@ -388,6 +396,20 @@ final class SessionController: Identifiable {
                 self?.updateDebugSampling()
             }
         }
+        local.biometricSettingsObserver = NotificationCenter.default.addObserver(
+            forName: AppSettings.biometricSettingsDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleBiometricSettingsChanged()
+            }
+        }
+        local.biometricCredentialsObserver = NotificationCenter.default.addObserver(
+            forName: BiometricUnlock.credentialsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleBiometricCredentialsChanged()
+            }
+        }
         virtualDisplayRequests.onIdle = { [weak self] in self?.virtualDisplayDidSettle() }
         #if os(iOS)
         local.pasteboardObserver = NotificationCenter.default.addObserver(
@@ -441,6 +463,8 @@ final class SessionController: Identifiable {
             }
         }
         if let observer = local.diagnosticsSettingsObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = local.biometricSettingsObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = local.biometricCredentialsObserver { NotificationCenter.default.removeObserver(observer) }
         #if os(iOS)
         if let observer = local.pasteboardObserver { NotificationCenter.default.removeObserver(observer) }
         #else
@@ -499,6 +523,19 @@ final class SessionController: Identifiable {
 
     var effectiveTrustedFingerprint: String {
         allowsUnverifiedLogin ? "" : trustedFingerprint
+    }
+
+    /// True ONLY when actual server info has been received from an Apple Mac peer with an
+    /// authenticated, pinned fingerprint (never default SessionInfo or unverified login).
+    var isPeerAuthenticatedForBiometricUnlock: Bool {
+        guard info.hasServerInfo,
+              info.dialect == .apple,
+              info.platform == .mac,
+              !allowsUnverifiedLogin
+        else { return false }
+        let peerFP = info.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pinnedFP = trustedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !peerFP.isEmpty && !pinnedFP.isEmpty && peerFP == pinnedFP
     }
 
     func configuredEndpoints() -> [ComputerEndpoint] {
@@ -764,7 +801,7 @@ final class SessionController: Identifiable {
         local.clipboardWriteGuard.withLock { $0.sessionGeneration &+= 1 }
         invalidateRemoteClipboardSyncState(resetAutoSyncSkip: true)
         invalidatePendingAppSearch()
-        releaseRemoteAppSwitcherChordIfNeeded()
+        cancelRemoteSwitcherChordIfActive()
         handleBiometricSessionGenerationAdvanced()
         let effectiveNetwork = configureSessionNetwork(endpoint: endpoint, viaProxyTunnel: viaProxyTunnel)
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
@@ -934,7 +971,7 @@ final class SessionController: Identifiable {
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
         invalidatePendingAppSearch()
-        releaseRemoteAppSwitcherChordIfNeeded()
+        cancelRemoteSwitcherChordIfActive()
         cancelWakeOnLAN()
         if cursorAssets == nil {
             cursorAssetsAttempted = false
@@ -999,7 +1036,7 @@ final class SessionController: Identifiable {
         activeWhenBackgrounded = phase.isActive
         captureThumbnail()
         invalidatePendingAppSearch()
-        releaseRemoteAppSwitcherChordIfNeeded()
+        cancelRemoteSwitcherChordIfActive()
         releaseUIHeldModifiers()
         releaseAllKeys()
         stopScrollMomentum()
@@ -1077,7 +1114,8 @@ final class SessionController: Identifiable {
         updateDebugSampling()
         if !visible {
             invalidatePendingAppSearch()
-            releaseRemoteAppSwitcherChordIfNeeded()
+            cancelRemoteSwitcherChordIfActive()
+            releaseUIHeldModifiers()
         }
         handleBiometricVisibilityChanged(visible: visible && !sceneInBackground)
     }
@@ -1204,6 +1242,9 @@ final class SessionController: Identifiable {
             closeIfSuspending()
         case .failed(let failure):
             stopDebugSampling()
+            cancelBiometricAuth()
+            invalidatePendingAppSearch()
+            cancelRemoteSwitcherChordIfActive()
             releaseAllKeys()
             if failure.kind == .authenticationFailed {
                 switch credentials {
@@ -1213,7 +1254,14 @@ final class SessionController: Identifiable {
             }
         case .disconnected:
             stopDebugSampling()
+            cancelBiometricAuth()
+            invalidatePendingAppSearch()
+            cancelRemoteSwitcherChordIfActive()
             releaseAllKeys()
+        case .reconnecting:
+            cancelBiometricAuth()
+            invalidatePendingAppSearch()
+            cancelRemoteSwitcherChordIfActive()
         default:
             break
         }
@@ -1288,6 +1336,7 @@ final class SessionController: Identifiable {
         self.picture = picture
         if picture == .current {
             hasPicture = true
+            handleBiometricFreshFrameDisplayed()
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             } else {
@@ -1413,7 +1462,7 @@ final class SessionController: Identifiable {
         self.secureInput = secureInput
         if secureInput {
             invalidatePendingAppSearch()
-            releaseRemoteAppSwitcherChordIfNeeded()
+            cancelRemoteSwitcherChordIfActive()
         }
         handleBiometricKeyboardSourceChange(wasSecureInput: wasSecureInput, secureInput: secureInput)
         handleAutoKeyboardSecureInputEntered(wasSecureInput: wasSecureInput)
@@ -2355,6 +2404,9 @@ final class SessionController: Identifiable {
 
     func movePointer(to point: CGPoint) {
         noteUserInputActivity()
+        if local.isRemoteSwitcherChordActive {
+            cancelRemoteSwitcherChordIfActive()
+        }
         #if os(iOS)
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
@@ -2495,6 +2547,9 @@ final class SessionController: Identifiable {
 
     func press(_ button: PointerButtons, clickCount count: Int? = nil) {
         noteUserInputActivity()
+        if local.isRemoteSwitcherChordActive {
+            cancelRemoteSwitcherChordIfActive()
+        }
         #if os(iOS)
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
@@ -2704,6 +2759,9 @@ final class SessionController: Identifiable {
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
         if down {
             noteUserInputActivity()
+            if local.isRemoteSwitcherChordActive {
+                cancelRemoteSwitcherChordIfActive()
+            }
             cancelAutoKeyboardPending()
             cancelStealthProbeReturn()
         }
@@ -3135,6 +3193,9 @@ final class SessionController: Identifiable {
 
     func typeKey(_ key: MacKey) {
         guard isControlling else { return }
+        if local.isRemoteSwitcherChordActive {
+            cancelRemoteSwitcherChordIfActive()
+        }
         noteUserInputActivity()
         textCursorMayHaveMoved()
         tapKey(key)
@@ -3142,6 +3203,9 @@ final class SessionController: Identifiable {
 
     func typeKey(_ key: MacKey, modifiers: Set<ModifierKey>) {
         guard isControlling else { return }
+        if local.isRemoteSwitcherChordActive {
+            cancelRemoteSwitcherChordIfActive()
+        }
         noteUserInputActivity()
         textCursorMayHaveMoved()
         stickyModifiers = []
@@ -3389,26 +3453,123 @@ final class SessionController: Identifiable {
     func setModifier(_ modifier: ModifierKey, locked: Bool) {
         guard locked != lockedModifiers.contains(modifier), !locked || isControlling else { return }
         stickyModifiers.remove(modifier)
+        let wasHeldBefore = isModifierRemotelyHeld(modifier)
         if locked {
             lockedModifiers.insert(modifier)
         } else {
             lockedModifiers.remove(modifier)
         }
-        if !pressedModifiers.contains(modifier) {
-            send(modifier.macKey, down: locked)
+        let isHeldAfter = isModifierRemotelyHeld(modifier)
+        if wasHeldBefore != isHeldAfter {
+            send(modifier.macKey, down: isHeldAfter)
         }
     }
 
     func setModifier(_ modifier: ModifierKey, pressed: Bool) {
         guard pressed != pressedModifiers.contains(modifier), !pressed || isControlling else { return }
         stickyModifiers.remove(modifier)
+        let wasHeldBefore = isModifierRemotelyHeld(modifier)
         if pressed {
             pressedModifiers.insert(modifier)
         } else {
             pressedModifiers.remove(modifier)
         }
-        if !lockedModifiers.contains(modifier) {
-            send(modifier.macKey, down: pressed)
+        let isHeldAfter = isModifierRemotelyHeld(modifier)
+        if wasHeldBefore != isHeldAfter {
+            send(modifier.macKey, down: isHeldAfter)
+        }
+    }
+
+    func isModifierPhysicallyHeld(_ modifier: ModifierKey) -> Bool {
+        pressedKeys.values.contains { ModifierKey(keysym: $0.keysym) == modifier }
+    }
+
+    func isModifierOwnedBySyntheticSwitcher(_ modifier: ModifierKey) -> Bool {
+        local.remoteSwitcherOwnsSyntheticKey && local.remoteSwitcherChordModifier == modifier
+    }
+
+    func isModifierRemotelyHeld(_ modifier: ModifierKey) -> Bool {
+        isModifierPhysicallyHeld(modifier)
+            || lockedModifiers.contains(modifier)
+            || pressedModifiers.contains(modifier)
+            || isModifierOwnedBySyntheticSwitcher(modifier)
+    }
+
+    /// Always clears ALL UI ownership markers (`stickyModifiers`, `pressedModifiers`, `lockedModifiers`)
+    /// for `modifier`, and sends remote key-up ONLY when no other owner (physical key or synthetic switcher)
+    /// still holds that modifier.
+    func clearUIModifierOwnership(_ modifier: ModifierKey) {
+        let wasHeldBefore = isModifierRemotelyHeld(modifier)
+        stickyModifiers.remove(modifier)
+        pressedModifiers.remove(modifier)
+        lockedModifiers.remove(modifier)
+        let isHeldAfter = isModifierRemotelyHeld(modifier)
+        if wasHeldBefore && !isHeldAfter {
+            send(modifier.macKey, down: false)
+        }
+    }
+
+    /// Always clears ALL UI ownership markers across every modifier without disturbing physical keys or
+    /// sending premature key-ups for modifiers still owned by a physical key or independent switcher.
+    func clearAllUIModifierOwnership() {
+        let toClear = stickyModifiers.union(pressedModifiers).union(lockedModifiers)
+        guard !toClear.isEmpty else { return }
+        for modifier in ModifierKey.allCases where toClear.contains(modifier) {
+            clearUIModifierOwnership(modifier)
+        }
+    }
+
+    /// Acquires independent synthetic switcher modifier ownership. Fails closed if any physical key
+    /// or UI touch modifier already owns `modifier`.
+    @discardableResult
+    func acquireSyntheticSwitcherModifier(_ modifier: ModifierKey) -> Bool {
+        guard isControlling,
+              !isModifierPhysicallyHeld(modifier),
+              !pressedModifiers.contains(modifier),
+              !lockedModifiers.contains(modifier),
+              !stickyModifiers.contains(modifier),
+              !local.remoteSwitcherOwnsSyntheticKey
+        else { return false }
+        let wasHeldBefore = isModifierRemotelyHeld(modifier)
+        local.remoteSwitcherOwnsSyntheticKey = true
+        local.remoteSwitcherChordModifier = modifier
+        if !wasHeldBefore {
+            send(modifier.macKey, down: true)
+        }
+        return true
+    }
+
+    /// Releases ONLY independent synthetic switcher ownership; sends key-up iff no physical/UI owner holds it.
+    func releaseSyntheticSwitcherModifier() {
+        let owned = local.remoteSwitcherOwnsSyntheticKey
+        let modifier = local.remoteSwitcherChordModifier
+        guard owned, let modifier else {
+            local.remoteSwitcherOwnsSyntheticKey = false
+            local.remoteSwitcherChordModifier = nil
+            return
+        }
+        let wasHeldBefore = isModifierRemotelyHeld(modifier)
+        local.remoteSwitcherOwnsSyntheticKey = false
+        local.remoteSwitcherChordModifier = nil
+        let isHeldAfter = isModifierRemotelyHeld(modifier)
+        if wasHeldBefore && !isHeldAfter {
+            send(modifier.macKey, down: false)
+        }
+    }
+
+    /// Sends a key tap cleanly on behalf of the synthetic app switcher without cancelling the switcher itself.
+    func sendSyntheticSwitcherKey(_ key: MacKey, shift: Bool = false) {
+        guard isControlling, local.remoteSwitcherOwnsSyntheticKey else { return }
+        textCursorMayHaveMoved()
+        if shift {
+            let shiftAlreadyHeld = isModifierRemotelyHeld(.shift)
+            if !shiftAlreadyHeld { send(.shift, down: true) }
+            send(key, down: true)
+            send(key, down: false)
+            if !shiftAlreadyHeld { send(.shift, down: false) }
+        } else {
+            send(key, down: true)
+            send(key, down: false)
         }
     }
 
@@ -3453,6 +3614,15 @@ final class SessionController: Identifiable {
         }
         if !lockedModifiers.isEmpty { lockedModifiers = [] }
         if !pressedModifiers.isEmpty { pressedModifiers = [] }
+        if !stickyModifiers.isEmpty { stickyModifiers = [] }
+        if local.remoteSwitcherOwnsSyntheticKey, let switcherMod = local.remoteSwitcherChordModifier {
+            local.remoteSwitcherOwnsSyntheticKey = false
+            local.remoteSwitcherChordModifier = nil
+            local.isRemoteSwitcherChordActive = false
+            local.remoteSwitcherTimeoutTask?.cancel()
+            local.remoteSwitcherTimeoutTask = nil
+            send(switcherMod.macKey, down: false)
+        }
     }
 
     #if os(iOS)
@@ -3873,7 +4043,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         onMain {
             if locked {
                 $0.invalidatePendingAppSearch()
-                $0.releaseRemoteAppSwitcherChordIfNeeded()
+                $0.cancelRemoteSwitcherChordIfActive()
             }
             $0.handle(screenLocked: locked)
         }

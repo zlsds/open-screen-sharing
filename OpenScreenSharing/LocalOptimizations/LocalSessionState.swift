@@ -41,11 +41,19 @@ final class LocalSessionState {
     @PerceptionIgnored var appLaunchGeneration: UInt64 = 0
     @PerceptionIgnored var inputActivityGeneration: UInt64 = 0
     @PerceptionIgnored weak var pendingAppSearchSession: AnyObject?
+    @PerceptionIgnored var pendingAppSearchHostKey: String?
+    @PerceptionIgnored var pendingAppSearchInputGeneration: UInt64 = 0
     var pendingAppSearchName: String?
     var pendingAppSearchGeneration: UInt64 = 0
     var pendingAppSearchStatus: String?
     var isRemoteSwitcherChordActive = false
     var remoteSwitcherChordModifier: ModifierKey?
+    @PerceptionIgnored var remoteSwitcherOwnsSyntheticKey = false
+    @PerceptionIgnored var remoteSwitcherGeneration: UInt64 = 0
+    @PerceptionIgnored var remoteSwitcherLeaseGeneration: UInt64 = 0
+    @PerceptionIgnored var remoteSwitcherHostKey: String?
+    @PerceptionIgnored weak var remoteSwitcherSession: AnyObject?
+    @PerceptionIgnored var remoteSwitcherTimeoutTask: Task<Void, Never>?
     var isShowingIPadAppsPopover = false
     var fileTransferAlert: AlertState?
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
@@ -77,9 +85,16 @@ final class LocalSessionState {
     @PerceptionIgnored var biometricAuthTask: Task<Void, Never>?
     @PerceptionIgnored var biometricAuthGeneration: UInt64 = 0
     @PerceptionIgnored var biometricSessionGeneration: UInt64 = 0
+    @PerceptionIgnored var biometricFrameGeneration: UInt64 = 0
+    @PerceptionIgnored var biometricCredentialRevision: UInt64 = 0
+    @PerceptionIgnored var biometricLastCredentialDigest: String = ""
+    @PerceptionIgnored nonisolated(unsafe) var biometricSettingsObserver: (any NSObjectProtocol)?
+    @PerceptionIgnored nonisolated(unsafe) var biometricCredentialsObserver: (any NSObjectProtocol)?
     @PerceptionIgnored var biometricAuthAllowsUnverified = false
     @PerceptionIgnored var biometricStatusClearTask: Task<Void, Never>?
     @PerceptionIgnored var wakeOnLANTask: Task<Void, Never>?
+    @PerceptionIgnored var wolAttemptGeneration: UInt64 = 0
+    @PerceptionIgnored var wolActiveEndpointKey: String?
     @PerceptionIgnored var wakeDisplayWaitTask: Task<Void, Never>?
     @PerceptionIgnored var unlockConfirmTimeoutTask: Task<Void, Never>?
     @PerceptionIgnored var wakeUnlockCoordinatorStorage: AnyObject?
