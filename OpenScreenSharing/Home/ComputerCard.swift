@@ -60,8 +60,10 @@ nonisolated enum ComputersGridLayout {
     static let compactCardSpacing: CGFloat = 12
     static let compactRowSpacing: CGFloat = 16
 
-    static let regularMinCardWidth: CGFloat = 210
-    static let macOSMinCardWidth: CGFloat = 200
+    static let iPadMinCardWidth: CGFloat = 340
+    static let iPadMaxColumns: Int = 3
+    static let accessibilityIPadMinCardWidth: CGFloat = 480
+    static let macOSMinCardWidth: CGFloat = 220
     static let accessibilityWideMinCardWidth: CGFloat = 280
     static let maxSingleCardWidth: CGFloat = 320
     static let wideCardSpacing: CGFloat = 16
@@ -97,8 +99,31 @@ nonisolated enum ComputersGridLayout {
         }
 
         let contentWidth = max(0, availableContainerWidth - horizontalMargin * 2)
-        let baseMinWidth = isMacOS ? macOSMinCardWidth : regularMinCardWidth
-        let minCardWidth = isAccessibilityDynamicType ? max(baseMinWidth, accessibilityWideMinCardWidth) : baseMinWidth
+        if !isMacOS {
+            let minCardWidth = isAccessibilityDynamicType ? accessibilityIPadMinCardWidth : iPadMinCardWidth
+            guard contentWidth > 0 else {
+                return ComputersGridConfiguration(
+                    columns: 1,
+                    cardWidth: nil,
+                    cardSpacing: wideCardSpacing,
+                    rowSpacing: wideRowSpacing,
+                    isCompactTwoColumn: false
+                )
+            }
+            let maxColumns = min(
+                iPadMaxColumns,
+                max(1, Int((contentWidth + wideCardSpacing) / (minCardWidth + wideCardSpacing)))
+            )
+            return ComputersGridConfiguration(
+                columns: maxColumns,
+                cardWidth: nil,
+                cardSpacing: wideCardSpacing,
+                rowSpacing: wideRowSpacing,
+                isCompactTwoColumn: false
+            )
+        }
+
+        let minCardWidth = isAccessibilityDynamicType ? max(macOSMinCardWidth, accessibilityWideMinCardWidth) : macOSMinCardWidth
         guard contentWidth > 0 else {
             return ComputersGridConfiguration(
                 columns: 1,
