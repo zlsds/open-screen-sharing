@@ -1,3 +1,4 @@
+import Darwin
 import Perception
 import SwiftUI
 #if os(iOS)
@@ -12,6 +13,7 @@ struct RemoteAppsView: View {
     var showsHeaderEditButton: Bool = true
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .caption) private var tileWidth: CGFloat = 78
     @ScaledMetric(relativeTo: .caption) private var shortcutLabelSize: CGFloat = 12
     private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -20,13 +22,20 @@ struct RemoteAppsView: View {
     private let quickInputs = QuickInputs.shared
 
     @State private var liveAppsPairedSummary: LiveAppsPairedHostSummary?
-    @State private var liveApps: [LiveAppsAppSummary] = []
+    @State private var liveAppsDisplayState = LiveAppsViewDisplayState()
+    @State private var liveAppsTask: Task<Void, Never>?
+    @State private var liveAppsExpiryTask: Task<Void, Never>?
     @State private var liveAppsStatusMessage: String?
     @State private var liveAppsHasFetchedOnce = false
     @State private var liveAppsIsLoading = false
     @State private var liveAppsActivatingBundleID: String?
     @State private var isShowingLiveAppsPairSheet = false
+    @State private var isShowingForgetLiveAppsConfirmation = false
     @State private var liveAppsBoundComputerID: UUID?
+
+    private var liveApps: [LiveAppsAppSummary] {
+        liveAppsDisplayState.apps
+    }
 
     #if os(iOS)
     private static let clickFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -76,13 +85,25 @@ struct RemoteAppsView: View {
             }
             .onChangeCompat(of: controller.local.isRemoteScreenLocked) { locked in
                 if locked {
-                    clearLiveAppsUIState(status: liveAppsPairedSummary == nil ? nil : String(localized: "Mac is locked or unavailable."))
+                    clearLiveAppsUIState(
+                        status: liveAppsPairedSummary == nil ? nil : String(localized: "Mac is locked or unavailable."),
+                        reason: "locked"
+                    )
                     controller.invalidateLiveAppsSession()
                 }
             }
             .onChangeCompat(of: controller.phase) { phase in
                 if phase != .connected {
-                    clearLiveAppsUIState(status: liveAppsPairedSummary == nil ? nil : String(localized: "Connect to this Mac to refresh running apps."))
+                    clearLiveAppsUIState(
+                        status: liveAppsPairedSummary == nil ? nil : String(localized: "Connect to this Mac to refresh running apps."),
+                        reason: "disconnected"
+                    )
+                    controller.invalidateLiveAppsSession()
+                }
+            }
+            .onChangeCompat(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    clearLiveAppsUIState(status: nil, reason: "background")
                     controller.invalidateLiveAppsSession()
                 }
             }
@@ -93,12 +114,26 @@ struct RemoteAppsView: View {
                         ? nil
                         : (controller.local.isRemoteScreenLocked
                             ? String(localized: "Mac is locked or unavailable.")
-                            : String(localized: "Session refreshed. Tap Refresh to load running apps."))
-                    clearLiveAppsUIState(status: message)
+                            : (controller.sceneInBackground || !controller.screenVisible
+                                ? nil
+                                : String(localized: "Session refreshed. Tap Refresh to load running apps.")))
+                    clearLiveAppsUIState(status: message, reason: "invalidated")
                 }
             }
             .onDisappear {
-                clearLiveAppsUIState(status: nil)
+                clearLiveAppsUIState(status: nil, reason: "disappear")
+            }
+            .confirmationDialog(
+                LiveAppsPairingCopy.forgetConfirmationTitle,
+                isPresented: $isShowingForgetLiveAppsConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button(LiveAppsPairingCopy.forgetActionTitle, role: .destructive) {
+                    forgetLiveAppsPairing()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(verbatim: LiveAppsPairingCopy.forgetDisclosure(clientID: liveAppsPairedSummary?.clientID))
             }
             .sheet(isPresented: $isShowingLiveAppsPairSheet) {
                 if let computerID = controller.computerID {
@@ -592,9 +627,9 @@ struct RemoteAppsView: View {
 
                     Button {
                         triggerHaptic()
-                        revokeLiveAppsPairing()
+                        isShowingForgetLiveAppsConfirmation = true
                     } label: {
-                        Text("Revoke")
+                        Text(verbatim: LiveAppsPairingCopy.forgetActionTitle)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.white.opacity(0.72))
                             .padding(.horizontal, 8)
@@ -603,12 +638,15 @@ struct RemoteAppsView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Revoke Live Apps Pairing"))
+                    .accessibilityLabel(Text(verbatim: LiveAppsPairingCopy.forgetAccessibilityLabel))
                 }
             }
             .padding(.leading, 2)
 
             if liveAppsPairedSummary == nil {
+                if let status = liveAppsStatusMessage, !status.isEmpty {
+                    liveAppsNeutralRow(status)
+                }
                 Button {
                     triggerHaptic()
                     isShowingLiveAppsPairSheet = true
@@ -660,6 +698,14 @@ struct RemoteAppsView: View {
                 } else if liveAppsHasFetchedOnce && liveAppsStatusMessage == nil {
                     liveAppsNeutralRow(String(localized: "No running GUI apps reported."))
                 }
+            }
+
+            if let summary = liveAppsPairedSummary {
+                Text(verbatim: LiveAppsPairingCopy.forgetDisclosure(clientID: summary.clientID))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
             }
         }
     }
@@ -715,17 +761,55 @@ struct RemoteAppsView: View {
         .accessibilityLabel(Text(verbatim: app.active ? "\(app.displayName), active" : app.displayName))
     }
 
-    private func clearLiveAppsUIState(status: String?) {
-        liveApps = []
+    private func clearLiveAppsUIState(status: String?, reason: String = "clear") {
+        liveAppsTask?.cancel()
+        liveAppsTask = nil
+        liveAppsExpiryTask?.cancel()
+        liveAppsExpiryTask = nil
+        liveAppsDisplayState.clear(reason: reason)
         liveAppsStatusMessage = status
         liveAppsIsLoading = false
         liveAppsActivatingBundleID = nil
     }
 
+    private func scheduleLiveAppsExpiry(validUntilNs: UInt64, generation: UInt64) {
+        liveAppsExpiryTask?.cancel()
+        liveAppsExpiryTask = nil
+        let nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        guard nowNs < validUntilNs else {
+            if liveAppsDisplayState.generation == generation,
+               liveAppsDisplayState.expireIfNeeded(nowNs: nowNs) {
+                liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
+            }
+            return
+        }
+        liveAppsExpiryTask = Task { @MainActor in
+            while liveAppsDisplayState.generation == generation && !Task.isCancelled {
+                let currentNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+                if liveAppsDisplayState.expireIfNeeded(nowNs: currentNs) {
+                    liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
+                    liveAppsExpiryTask = nil
+                    return
+                }
+                guard let remaining = liveAppsDisplayState.remainingSeconds(nowNs: currentNs),
+                      remaining > 0
+                else {
+                    liveAppsExpiryTask = nil
+                    return
+                }
+                do {
+                    try await Task.sleep(seconds: remaining)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
     private func handleLiveAppsHostChanged() {
         let currentID = controller.computerID
         if liveAppsBoundComputerID != currentID {
-            clearLiveAppsUIState(status: nil)
+            clearLiveAppsUIState(status: nil, reason: "host_switch")
             liveAppsPairedSummary = nil
             liveAppsHasFetchedOnce = false
             controller.invalidateLiveAppsSession()
@@ -737,7 +821,7 @@ struct RemoteAppsView: View {
         guard supportsLiveAppsCompanion, let computerID = controller.computerID else {
             liveAppsBoundComputerID = nil
             liveAppsPairedSummary = nil
-            clearLiveAppsUIState(status: nil)
+            clearLiveAppsUIState(status: nil, reason: "unsupported_host")
             return
         }
         liveAppsBoundComputerID = computerID
@@ -748,21 +832,21 @@ struct RemoteAppsView: View {
                 guard controller.computerID == computerID else { return }
                 liveAppsPairedSummary = summary
                 guard summary != nil else {
-                    clearLiveAppsUIState(status: nil)
+                    clearLiveAppsUIState(status: nil, reason: "not_paired")
                     liveAppsHasFetchedOnce = false
                     return
                 }
                 if canQueryLiveApps {
                     refreshLiveAppsIfAllowed()
                 } else if controller.local.isRemoteScreenLocked {
-                    clearLiveAppsUIState(status: String(localized: "Mac is locked or unavailable."))
+                    clearLiveAppsUIState(status: String(localized: "Mac is locked or unavailable."), reason: "locked")
                 } else {
-                    clearLiveAppsUIState(status: String(localized: "Connect to this Mac to refresh running apps."))
+                    clearLiveAppsUIState(status: String(localized: "Connect to this Mac to refresh running apps."), reason: "disconnected")
                 }
             } catch {
                 guard controller.computerID == computerID else { return }
                 liveAppsPairedSummary = nil
-                clearLiveAppsUIState(status: String(describing: error))
+                clearLiveAppsUIState(status: String(describing: error), reason: "summary_error")
             }
         }
     }
@@ -774,30 +858,53 @@ struct RemoteAppsView: View {
                 let msg = controller.local.isRemoteScreenLocked
                     ? String(localized: "Mac is locked or unavailable.")
                     : String(localized: "Connect to this Mac to refresh running apps.")
-                clearLiveAppsUIState(status: msg)
+                clearLiveAppsUIState(status: msg, reason: "blocked")
             }
             return
         }
+        liveAppsTask?.cancel()
+        liveAppsExpiryTask?.cancel()
+        liveAppsExpiryTask = nil
+        let fetchGen = liveAppsDisplayState.beginFetch()
         let client = liveAppsClient
         liveAppsIsLoading = true
         liveAppsStatusMessage = nil
-        Task { @MainActor in
+        liveAppsTask = Task { @MainActor in
+            defer {
+                if liveAppsDisplayState.generation == fetchGen {
+                    liveAppsTask = nil
+                }
+            }
             do {
-                let fetched = try await client.fetchApps(for: computerID)
-                guard controller.computerID == computerID, canQueryLiveApps else {
-                    clearLiveAppsUIState(status: nil)
+                let result = try await client.fetchAppsWithMetadata(for: computerID)
+                guard !Task.isCancelled, controller.computerID == computerID, canQueryLiveApps else {
+                    if liveAppsDisplayState.generation == fetchGen {
+                        clearLiveAppsUIState(status: nil, reason: "blocked_after_fetch")
+                    }
                     return
                 }
-                liveApps = fetched
+                let nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+                guard liveAppsDisplayState.publish(result, forGeneration: fetchGen, nowNs: nowNs) else {
+                    if liveAppsDisplayState.generation == fetchGen {
+                        clearLiveAppsUIState(
+                            status: String(localized: "Running apps expired. Tap Refresh to update."),
+                            reason: "expired_on_arrival"
+                        )
+                    }
+                    return
+                }
                 liveAppsHasFetchedOnce = true
                 liveAppsIsLoading = false
                 liveAppsStatusMessage = nil
+                scheduleLiveAppsExpiry(validUntilNs: result.validUntilNs, generation: fetchGen)
             } catch is CancellationError {
-                guard controller.computerID == computerID else { return }
-                liveAppsIsLoading = false
+                guard controller.computerID == computerID, liveAppsDisplayState.generation == fetchGen else { return }
+                clearLiveAppsUIState(status: nil, reason: "cancelled")
             } catch {
-                guard controller.computerID == computerID else { return }
-                liveApps = []
+                guard controller.computerID == computerID, liveAppsDisplayState.generation == fetchGen else { return }
+                liveAppsExpiryTask?.cancel()
+                liveAppsExpiryTask = nil
+                liveAppsDisplayState.clear(reason: "refresh_error")
                 liveAppsHasFetchedOnce = true
                 liveAppsIsLoading = false
                 liveAppsStatusMessage = String(describing: error)
@@ -806,6 +913,12 @@ struct RemoteAppsView: View {
     }
 
     private func activateLiveApp(bundleID: String) {
+        if liveAppsDisplayState.expireIfNeeded(nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC)) {
+            liveAppsExpiryTask?.cancel()
+            liveAppsExpiryTask = nil
+            liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
+            return
+        }
         guard let computerID = controller.computerID,
               canQueryLiveApps,
               liveApps.contains(where: { $0.bundleID == bundleID })
@@ -830,14 +943,22 @@ struct RemoteAppsView: View {
         }
     }
 
-    private func revokeLiveAppsPairing() {
+    private func forgetLiveAppsPairing() {
         guard let computerID = controller.computerID else { return }
+        let summary = liveAppsPairedSummary
         let client = liveAppsClient
-        clearLiveAppsUIState(status: nil)
+        clearLiveAppsUIState(status: nil, reason: "forget")
         liveAppsPairedSummary = nil
         liveAppsHasFetchedOnce = false
         Task { @MainActor in
-            _ = await client.revokePairing(for: computerID)
+            let outcome = await client.forgetPairing(for: computerID)
+            guard controller.computerID == computerID else { return }
+            var messages: [String] = []
+            if !outcome.localResult.allSlotsCleared {
+                messages.append(LiveAppsPairingCopy.partialDeleteWarning)
+            }
+            messages.append(LiveAppsPairingCopy.forgetDisclosure(clientID: summary?.clientID))
+            liveAppsStatusMessage = messages.joined(separator: " ")
         }
     }
 
