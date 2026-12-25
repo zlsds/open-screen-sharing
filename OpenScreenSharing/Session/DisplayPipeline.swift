@@ -174,6 +174,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private let atomicPresentationEpoch = ManagedAtomic<Int>(0)
     private var sessionGeneration: UInt64 = 0
     private var realFrameGeneration: UInt64 = 0
+    private var framebufferAcquisitionGeneration: UInt64 = 0
     private var armedFrameNotification: RealFrameGeneration?
     private var framePresentedHandler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?
     private var dirty = false
@@ -308,6 +309,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return RealFrameGeneration(sessionGeneration: sessionGeneration, frameGeneration: realFrameGeneration)
     }
 
+    var currentFramebufferAcquisitionGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return framebufferAcquisitionGeneration
+    }
+
     func setFramePresentedHandler(_ handler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?) {
         lock.lock()
         framePresentedHandler = handler
@@ -360,6 +367,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     func advanceSessionGeneration() -> UInt64 {
         lock.lock()
         sessionGeneration &+= 1
+        framebufferAcquisitionGeneration = 0
         armedFrameNotification = nil
         let next = sessionGeneration
         lock.unlock()
@@ -384,6 +392,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             hold(.reconnection)
             framebufferUpdated = false
             framebufferHasPicture = false
+            framebufferAcquisitionGeneration = 0
             videoFrame = nil
             strips = []
         }
@@ -406,6 +415,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         presented = nil
         framebufferUpdated = false
         framebufferHasPicture = false
+        framebufferAcquisitionGeneration = 0
         isVideo = false
         videoFrame = nil
         strips = []
@@ -434,6 +444,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         droppedFrames.store(0, ordering: .relaxed)
         hold(.videoStart)
         presented = nil
+        framebufferAcquisitionGeneration = 0
         isVideo = true
         videoFrame = nil
         strips = []
@@ -461,6 +472,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         strips = []
         framebufferUpdated = false
         framebufferHasPicture = false
+        framebufferAcquisitionGeneration = 0
         if let framebuffer {
             width = framebuffer.width
             height = framebuffer.height
@@ -1010,6 +1022,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 presented = picture
                 if !isVideo {
                     framebufferUpdated = true
+                    framebufferAcquisitionGeneration &+= 1
                     if framebufferHasPicture || !expectsVideo {
                         pictureGeneration &+= 1
                         result = pictureGeneration
@@ -1040,13 +1053,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     func setExpectsVideo(_ expects: Bool) {
         lock.lock()
         expectsVideo = expects
-        let advanced = !expects && !isVideo && framebufferUpdated && !framebufferHasPicture
-        if advanced {
+        if !expects && !isVideo && framebufferUpdated && !framebufferHasPicture {
             pictureGeneration &+= 1
-            realFrameGeneration &+= 1
             framebufferHasPicture = true
         }
-        let callbacks = finishUpdateLocked(frameAdvanced: advanced)
+        let callbacks = finishUpdateLocked(frameAdvanced: false)
         lock.unlock()
         callbacks.wake?()
         callbacks.shown?()

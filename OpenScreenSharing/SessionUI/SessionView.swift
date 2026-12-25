@@ -936,7 +936,11 @@ struct SessionView: View {
                 .sheet(isPresented: $controller.isPromptingUnlockPassword) {
                     UnlockPasswordSheet(
                         computerName: controller.title,
-                        canSave: controller.computerID != nil
+                        canSave: controller.currentBiometricCredentialBinding() != nil,
+                        legacyMigrationAccount: controller.canConfirmLegacyUnlockMigration ? controller.legacyMigrationAccountLabel : nil,
+                        onConfirmLegacyMigration: {
+                            controller.confirmLegacyUnlockPasswordMigration()
+                        }
                     ) { password, remember in
                         controller.submitUnlockPassword(password, remember: remember)
                     } onCancel: {
@@ -1137,7 +1141,11 @@ struct SessionView: View {
             .sheet(isPresented: $controller.isPromptingUnlockPassword) {
                 UnlockPasswordSheet(
                     computerName: controller.title,
-                    canSave: controller.computerID != nil
+                    canSave: controller.currentBiometricCredentialBinding() != nil,
+                    legacyMigrationAccount: controller.canConfirmLegacyUnlockMigration ? controller.legacyMigrationAccountLabel : nil,
+                    onConfirmLegacyMigration: {
+                        controller.confirmLegacyUnlockPasswordMigration()
+                    }
                 ) { password, remember in
                     controller.submitUnlockPassword(password, remember: remember)
                 } onCancel: {
@@ -1202,6 +1210,8 @@ struct SessionView: View {
 private struct UnlockPasswordSheet: View {
     let computerName: String
     let canSave: Bool
+    var legacyMigrationAccount: String?
+    var onConfirmLegacyMigration: (() -> Void)?
     let onSubmit: (String, Bool) -> Void
     let onCancel: () -> Void
 
@@ -1212,6 +1222,15 @@ private struct UnlockPasswordSheet: View {
     var body: some View {
         NavigationStackCompat {
             SheetForm(Text("Unlock “\(computerName)”")) {
+                if let legacyMigrationAccount, !legacyMigrationAccount.isEmpty, let onConfirmLegacyMigration {
+                    Section {
+                        Button("Use Saved Password for \(legacyMigrationAccount) on \(computerName)") {
+                            onConfirmLegacyMigration()
+                        }
+                    } footer: {
+                        Text("An older saved password exists for this Mac. Confirm to link it to this verified host and account.")
+                    }
+                }
                 Section {
                     SecureField("Mac Login Password", text: $password)
                         .textContentType(.password)

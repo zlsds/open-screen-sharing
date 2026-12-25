@@ -501,17 +501,96 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
+    private func normalizedActiveUsername() -> String {
+        if let account = credentials?.account {
+            return account.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        if let routeUser = route.username?.trimmingCharacters(in: .whitespacesAndNewlines), !routeUser.isEmpty {
+            return routeUser.lowercased()
+        }
+        if let computerID,
+           let storedUser = store.stored(computerID)?.username.trimmingCharacters(in: .whitespacesAndNewlines),
+           !storedUser.isEmpty
+        {
+            return storedUser.lowercased()
+        }
+        return ""
+    }
+
+    func currentBiometricCredentialBinding() -> BiometricCredentialBinding? {
+        guard isPeerAuthenticatedForBiometricUnlock,
+              let computerID
+        else { return nil }
+        return BiometricCredentialBinding(
+            computerID: computerID,
+            trustedFingerprint: info.fingerprint,
+            username: normalizedActiveUsername()
+        )
+    }
+
+    var canConfirmLegacyUnlockMigration: Bool {
+        guard isPeerAuthenticatedForBiometricUnlock,
+              let binding = currentBiometricCredentialBinding(),
+              !BiometricUnlock.hasSavedUnlockPassword(for: binding)
+        else { return false }
+        return BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
+    }
+
+    var legacyMigrationAccountLabel: String {
+        currentBiometricCredentialBinding()?.username ?? ""
+    }
+
+    func confirmLegacyUnlockPasswordMigration() {
+        guard isPeerAuthenticatedForBiometricUnlock,
+              let binding = currentBiometricCredentialBinding(),
+              BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
+        else { return }
+        do {
+            try BiometricUnlock.migrateLegacyUnlockPassword(for: binding)
+            refreshCredentialRevision(forceIncrement: true)
+            local.isPromptingUnlockPassword = false
+            setBiometricStatus(String(localized: "Saved password linked to this account."))
+            let effects = wakeUnlockCoordinator.handle(.credentialsChanged(context: currentWakeUnlockContext()))
+            applyWakeUnlockEffects(effects)
+        } catch {
+            Diagnostics.record(category: "biometric", event: "legacy_migrate_failed", fields: [:])
+            alert = AlertState(String(localized: "Save Failed"), error: error)
+        }
+    }
+
+    private func matchingStoredAccountPassword() -> String? {
+        guard isPeerAuthenticatedForBiometricUnlock,
+              let computerID,
+              let stored = store.stored(computerID),
+              let password = stored.password,
+              !password.isEmpty
+        else { return nil }
+        let storedUser = stored.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let activeUser = normalizedActiveUsername()
+        guard !activeUser.isEmpty, storedUser == activeUser else {
+            return nil
+        }
+        return password
+    }
+
     private func currentCredentialDigest() -> String {
         var hasher = SHA256()
         if let id = computerID?.uuidString {
             hasher.update(data: Data("id:\(id)|".utf8))
+        }
+        let activeUser = normalizedActiveUsername()
+        hasher.update(data: Data("user:\(activeUser)|".utf8))
+        if let binding = currentBiometricCredentialBinding() {
+            hasher.update(data: Data("bind:\(binding.keychainAccount)|".utf8))
+        } else {
+            hasher.update(data: Data("bind:none|".utf8))
         }
         if let accountPassword = credentials?.account?.password, !accountPassword.isEmpty {
             hasher.update(data: Data("acct:".utf8))
             hasher.update(data: Data(accountPassword.utf8))
             hasher.update(data: Data("|".utf8))
         }
-        if let computerID, let storedPassword = store.stored(computerID)?.password, !storedPassword.isEmpty {
+        if let storedPassword = matchingStoredAccountPassword(), !storedPassword.isEmpty {
             hasher.update(data: Data("store:".utf8))
             hasher.update(data: Data(storedPassword.utf8))
             hasher.update(data: Data("|".utf8))
@@ -522,8 +601,10 @@ extension SessionController {
     }
 
     private func refreshCredentialRevision(forceIncrement: Bool = false) {
-        local.hasStoredAccountPassword = computerID.flatMap { store.stored($0)?.password }.map { !$0.isEmpty } ?? false
-        local.hasKeychainUnlockPassword = computerID.map { BiometricUnlock.hasSavedUnlockPassword(for: $0) } ?? false
+        local.hasStoredAccountPassword = matchingStoredAccountPassword() != nil
+        local.hasKeychainUnlockPassword = currentBiometricCredentialBinding().map {
+            BiometricUnlock.hasSavedUnlockPassword(for: $0)
+        } ?? false
         let digest = currentCredentialDigest()
         if forceIncrement || (!local.biometricLastCredentialDigest.isEmpty && digest != local.biometricLastCredentialDigest) {
             local.biometricCredentialRevision &+= 1
@@ -600,12 +681,17 @@ extension SessionController {
     func submitUnlockPassword(_ password: String, remember: Bool) {
         local.isPromptingUnlockPassword = false
         guard !password.isEmpty else { return }
-        if remember, let computerID {
-            do {
-                try BiometricUnlock.saveUnlockPassword(password, for: computerID)
-                refreshCredentialRevision(forceIncrement: true)
-            } catch {
-                alert = AlertState(String(localized: "Save Failed"), error: error)
+        if remember {
+            if let binding = currentBiometricCredentialBinding() {
+                do {
+                    try BiometricUnlock.saveUnlockPassword(password, for: binding)
+                    refreshCredentialRevision(forceIncrement: true)
+                } catch {
+                    alert = AlertState(String(localized: "Save Failed"), error: error)
+                }
+            } else {
+                Diagnostics.record(category: "biometric", event: "save_skipped_unbound", fields: [:])
+                setBiometricStatus(String(localized: "Cannot save password until host identity and username are verified."))
             }
         }
         let context = currentWakeUnlockContext()
@@ -649,7 +735,9 @@ extension SessionController {
         let id = computerID?.uuidString ?? ""
         let host = activeAddress.host.lowercased()
         let port = activeAddress.port
-        return "\(id)|\(host):\(port)|\(info.fingerprint)"
+        let fp = info.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let user = normalizedActiveUsername()
+        return "\(id)|\(host):\(port)|\(fp)|\(user)"
     }
 
     private func currentWakeUnlockContext(overrideFreshFrameForEpoch: UInt64? = nil) -> WakeUnlockContext {
@@ -968,10 +1056,13 @@ extension SessionController {
         if let account = credentials?.account, !account.password.isEmpty {
             return account.password
         }
-        if let computerID, let stored = store.stored(computerID), let password = stored.password, !password.isEmpty {
-            return password
+        if let storedPassword = matchingStoredAccountPassword() {
+            return storedPassword
         }
-        if let computerID, let password = BiometricUnlock.savedUnlockPassword(for: computerID), !password.isEmpty {
+        if let binding = currentBiometricCredentialBinding(),
+           let password = BiometricUnlock.savedUnlockPassword(for: binding),
+           !password.isEmpty
+        {
             return password
         }
         return nil

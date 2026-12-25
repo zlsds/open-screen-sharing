@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
@@ -87,10 +88,120 @@ nonisolated struct SystemBiometricKeychainBackend: BiometricKeychainBackend {
     }
 }
 
+nonisolated struct BiometricCredentialBinding: Equatable, Hashable, Sendable {
+    let computerID: UUID
+    let trustedFingerprint: String
+    let username: String
+
+    init?(computerID: UUID, trustedFingerprint: String, username: String) {
+        let normalizedFingerprint = trustedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedFingerprint.isEmpty, !normalizedUsername.isEmpty else {
+            return nil
+        }
+        self.computerID = computerID
+        self.trustedFingerprint = normalizedFingerprint
+        self.username = normalizedUsername
+    }
+
+    var keychainAccount: String {
+        let material = Data("fp:\(trustedFingerprint)|user:\(username)".utf8)
+        let digest = SHA256.hash(data: material)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "v2:\(computerID.uuidString):\(hex)"
+    }
+}
+
+nonisolated struct BiometricRevocationState: Codable, Equatable, Sendable {
+    var revokedLegacyComputerIDs: Set<String> = []
+    var revokedBoundAccounts: Set<String> = []
+    var legacyAllRevoked: Bool = false
+    /// Monotonic epoch bumped on `deleteAll()` so even unenumerable locked-Keychain v2 entries cannot resurrect.
+    var revokedAllBoundEpoch: UInt64 = 0
+    /// Per-computer monotonic epoch bumped on `delete(for:)` so even unenumerable locked-Keychain v2 entries for that computer cannot resurrect.
+    var revokedComputerBoundEpochs: [String: UInt64] = [:]
+    /// Per-account epoch recorded ONLY on explicit `save` or confirmed `migrateLegacyPassword`.
+    var activeBoundAccountEpochs: [String: UInt64] = [:]
+    /// Set to true when persisted revocation JSON fails to decode (strict fail-closed).
+    var failClosedCorrupted: Bool = false
+
+    func requiredBoundEpoch(forComputerID computerID: String) -> UInt64 {
+        max(revokedAllBoundEpoch, revokedComputerBoundEpochs[computerID] ?? 0)
+    }
+
+    mutating func markBoundAccountActive(_ account: String, computerID: String) {
+        if failClosedCorrupted {
+            failClosedCorrupted = false
+            legacyAllRevoked = true
+            if revokedAllBoundEpoch == 0 {
+                revokedAllBoundEpoch = 1
+            }
+            activeBoundAccountEpochs.removeAll()
+        }
+        revokedBoundAccounts.remove(account)
+        let floorEpoch = requiredBoundEpoch(forComputerID: computerID)
+        let existing = activeBoundAccountEpochs[account] ?? 0
+        activeBoundAccountEpochs[account] = max(existing, floorEpoch) + 1
+    }
+}
+
+nonisolated protocol BiometricRevocationStore: Sendable {
+    func load() -> BiometricRevocationState
+    func update(_ body: (inout BiometricRevocationState) -> Void)
+}
+
+nonisolated final class UserDefaultsBiometricRevocationStore: BiometricRevocationStore, @unchecked Sendable {
+    static let defaultKey = "io.nekohasekai.screensharing.biometric-revocation.v1"
+
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let key: String
+
+    init(defaults: UserDefaults = .standard, key: String = UserDefaultsBiometricRevocationStore.defaultKey) {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    func load() -> BiometricRevocationState {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    func update(_ body: (inout BiometricRevocationState) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        var state = loadLocked()
+        body(&state)
+        if let encoded = try? JSONEncoder().encode(state) {
+            defaults.set(encoded, forKey: key)
+            defaults.synchronize()
+        }
+    }
+
+    private func loadLocked() -> BiometricRevocationState {
+        guard let data = defaults.data(forKey: key) else {
+            return BiometricRevocationState()
+        }
+        if let decoded = try? JSONDecoder().decode(BiometricRevocationState.self, from: data) {
+            return decoded
+        }
+        // Fail closed if persisted revocation state cannot be decoded.
+        return BiometricRevocationState(legacyAllRevoked: true, revokedAllBoundEpoch: 1, failClosedCorrupted: true)
+    }
+}
+
+nonisolated struct BiometricDeleteResult: Equatable, Sendable {
+    let deletedAny: Bool
+    let allSlotsCleared: Bool
+    let failedStatuses: [OSStatus]
+}
+
 nonisolated struct BiometricUnlockKeychainVault: Sendable {
     static let canonicalService = "io.nekohasekai.screensharing.unlock-password"
 
     let backend: any BiometricKeychainBackend
+    let revocationStore: any BiometricRevocationStore
     let canonicalService: String
     let legacyServices: [String]
     let searchDataProtectionModes: [Bool]
@@ -98,12 +209,14 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
 
     init(
         backend: any BiometricKeychainBackend = SystemBiometricKeychainBackend(),
+        revocationStore: any BiometricRevocationStore = UserDefaultsBiometricRevocationStore(),
         canonicalService: String = Self.canonicalService,
         legacyServices: [String] = Self.defaultLegacyServices(bundleIdentifier: Bundle.main.bundleIdentifier),
         searchDataProtectionModes: [Bool] = Self.defaultSearchDataProtectionModes(),
         onDiagnostic: @escaping @Sendable (_ event: String, _ fields: [String: String]) -> Void = { _, _ in }
     ) {
         self.backend = backend
+        self.revocationStore = revocationStore
         self.canonicalService = canonicalService
         var seen: Set<String> = [canonicalService]
         var deduped: [String] = []
@@ -148,14 +261,58 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
         return query
     }
 
-    private func baseQuery(for computerID: UUID, service: String, dataProtection: Bool) -> [CFString: Any] {
+    private func baseQuery(account: String, service: String, dataProtection: Bool) -> [CFString: Any] {
         var query = serviceQuery(service: service, dataProtection: dataProtection)
-        query[kSecAttrAccount] = computerID.uuidString
+        query[kSecAttrAccount] = account
         return query
     }
 
-    private func upsert(_ data: Data, for computerID: UUID, service: String, dataProtection: Bool) -> OSStatus {
-        let matchQuery = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+    private func boundAccountPrefix(for computerID: UUID) -> String {
+        "v2:\(computerID.uuidString):"
+    }
+
+    private func normalizedLegacyID(_ account: String) -> String {
+        UUID(uuidString: account)?.uuidString ?? account
+    }
+
+    private func computerIDFromBoundAccount(_ account: String) -> String? {
+        guard account.hasPrefix("v2:") else { return nil }
+        let remainder = account.dropFirst(3)
+        guard let sep = remainder.firstIndex(of: ":") else { return nil }
+        let id = String(remainder[..<sep])
+        return id.isEmpty ? nil : id
+    }
+
+    private func isRevoked(account: String, in state: BiometricRevocationState) -> Bool {
+        if state.failClosedCorrupted {
+            return true
+        }
+        if account.hasPrefix("v2:") {
+            if state.revokedBoundAccounts.contains(account) {
+                return true
+            }
+            if let computerID = computerIDFromBoundAccount(account) {
+                let requiredEpoch = state.requiredBoundEpoch(forComputerID: computerID)
+                if requiredEpoch > 0 {
+                    let activeEpoch = state.activeBoundAccountEpochs[account] ?? 0
+                    if activeEpoch <= requiredEpoch {
+                        return true
+                    }
+                }
+            } else if state.revokedAllBoundEpoch > 0 {
+                return true
+            }
+            return false
+        }
+        return state.legacyAllRevoked || state.revokedLegacyComputerIDs.contains(normalizedLegacyID(account))
+    }
+
+    private func isIgnoredStatus(_ status: OSStatus) -> Bool {
+        status == errSecSuccess || status == errSecItemNotFound || status == errSecMissingEntitlement
+    }
+
+    private func upsert(_ data: Data, account: String, service: String, dataProtection: Bool) -> OSStatus {
+        let matchQuery = baseQuery(account: account, service: service, dataProtection: dataProtection)
         let attributes: [CFString: Any] = [
             kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -173,35 +330,158 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
         return updateStatus
     }
 
-    /// Non-destructive copy-migration into the canonical service / preferred Keychain store.
-    /// NEVER deletes the source/legacy entry, even on success or failure.
-    private func migrateCopyIfNeeded(data: Data, for computerID: UUID, fromService: String, fromDataProtection: Bool) {
+    private func upsertBoundWithFallback(_ data: Data, account: String) -> (status: OSStatus, targetStore: String) {
+        var lastStatus: OSStatus = errSecMissingEntitlement
+        var targetStore = searchDataProtectionModes[0] ? "dp" : "legacy"
+        for (index, dataProtection) in searchDataProtectionModes.enumerated() {
+            let status = upsert(data, account: account, service: canonicalService, dataProtection: dataProtection)
+            targetStore = dataProtection ? "dp" : "legacy"
+            if status == errSecSuccess {
+                if index > 0 {
+                    onDiagnostic("keychain_save_fallback", [
+                        "store": targetStore,
+                        "prevStatus": "\(lastStatus)",
+                    ])
+                }
+                return (errSecSuccess, targetStore)
+            }
+            lastStatus = status
+            if status != errSecMissingEntitlement {
+                break
+            }
+        }
+        return (lastStatus, targetStore)
+    }
+
+    /// Non-destructive copy-migration within the canonical service for the EXACT same v2 bound account.
+    /// NEVER deletes the source entry, even on success or failure.
+    private func migrateBoundStoreIfNeeded(data: Data, account: String, fromDataProtection: Bool) {
         let targetDP = searchDataProtectionModes[0]
-        if fromService == canonicalService && fromDataProtection == targetDP {
+        if fromDataProtection == targetDP {
             return
         }
-        var status = upsert(data, for: computerID, service: canonicalService, dataProtection: targetDP)
-        var targetSlot = targetDP ? "dp" : "legacy"
-        if status == errSecMissingEntitlement,
-           searchDataProtectionModes.count > 1,
-           fromService != canonicalService
-        {
-            let fallbackDP = searchDataProtectionModes[1]
-            status = upsert(data, for: computerID, service: canonicalService, dataProtection: fallbackDP)
-            targetSlot = fallbackDP ? "dp" : "legacy"
-        }
-        onDiagnostic("keychain_migrate_copy", [
-            "source": fromService == canonicalService ? "canonical" : "legacy_service",
+        let status = upsert(data, account: account, service: canonicalService, dataProtection: targetDP)
+        onDiagnostic("keychain_migrate_bound_store", [
             "sourceStore": fromDataProtection ? "dp" : "legacy",
-            "targetStore": targetSlot,
+            "targetStore": targetDP ? "dp" : "legacy",
             "status": "\(status)",
         ])
     }
 
-    func hasPassword(for computerID: UUID) -> Bool {
+    private func enumerateAccounts(service: String, dataProtection: Bool) -> (accounts: [String], status: OSStatus) {
+        var query = serviceQuery(service: service, dataProtection: dataProtection)
+        query[kSecMatchLimit] = kSecMatchLimitAll
+        query[kSecReturnAttributes] = true
+        let (status, result) = backend.copyMatching(query)
+        if status == errSecItemNotFound || status == errSecMissingEntitlement {
+            return ([], status)
+        }
+        guard status == errSecSuccess else {
+            return ([], status)
+        }
+        var found: [String] = []
+        if let items = result as? [[String: Any]] {
+            for item in items {
+                if let account = item[kSecAttrAccount as String] as? String, !account.isEmpty {
+                    found.append(account)
+                }
+            }
+        } else if let item = result as? [String: Any],
+                  let account = item[kSecAttrAccount as String] as? String,
+                  !account.isEmpty
+        {
+            found.append(account)
+        }
+        return (found, status)
+    }
+
+    func hasBoundPassword(for binding: BiometricCredentialBinding) -> Bool {
+        let account = binding.keychainAccount
+        let revocation = revocationStore.load()
+        guard !isRevoked(account: account, in: revocation) else {
+            return false
+        }
+        for dataProtection in searchDataProtectionModes {
+            var query = baseQuery(account: account, service: canonicalService, dataProtection: dataProtection)
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            query[kSecReturnAttributes] = true
+            let (status, _) = backend.copyMatching(query)
+            if status == errSecSuccess {
+                return true
+            }
+            if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                continue
+            }
+            onDiagnostic("keychain_lookup_error", [
+                "store": dataProtection ? "dp" : "legacy",
+                "status": "\(status)",
+            ])
+            return false
+        }
+        return false
+    }
+
+    func boundPassword(for binding: BiometricCredentialBinding) -> String? {
+        let account = binding.keychainAccount
+        let revocation = revocationStore.load()
+        guard !isRevoked(account: account, in: revocation) else {
+            return nil
+        }
+        for dataProtection in searchDataProtectionModes {
+            var query = baseQuery(account: account, service: canonicalService, dataProtection: dataProtection)
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            query[kSecReturnData] = true
+            let (status, result) = backend.copyMatching(query)
+            if status == errSecSuccess,
+               let data = result as? Data,
+               let value = String(data: data, encoding: .utf8),
+               !value.isEmpty
+            {
+                migrateBoundStoreIfNeeded(data: data, account: account, fromDataProtection: dataProtection)
+                return value
+            }
+            if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                continue
+            }
+            onDiagnostic("keychain_read_error", [
+                "store": dataProtection ? "dp" : "legacy",
+                "status": "\(status)",
+            ])
+            return nil
+        }
+        return nil
+    }
+
+    func save(_ password: String, for binding: BiometricCredentialBinding) -> OSStatus {
+        guard !password.isEmpty else {
+            return errSecParam
+        }
+        let account = binding.keychainAccount
+        let data = Data(password.utf8)
+        let (status, _) = upsertBoundWithFallback(data, account: account)
+        if status == errSecSuccess {
+            // Only un-revoke this exact newly saved v2 binding; NEVER clear legacy revocations.
+            revocationStore.update { state in
+                state.markBoundAccountActive(account, computerID: binding.computerID.uuidString)
+            }
+            return errSecSuccess
+        }
+        onDiagnostic("keychain_save_error", ["status": "\(status)"])
+        return status
+    }
+
+    /// Checks whether a non-revoked legacy UUID-only entry exists without reading secret bytes.
+    func hasMigratableLegacyPassword(for computerID: UUID) -> Bool {
+        let legacyAccount = computerID.uuidString
+        let revocation = revocationStore.load()
+        guard !revocation.legacyAllRevoked,
+              !revocation.revokedLegacyComputerIDs.contains(legacyAccount)
+        else {
+            return false
+        }
         for service in allServices {
             for dataProtection in searchDataProtectionModes {
-                var query = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+                var query = baseQuery(account: legacyAccount, service: service, dataProtection: dataProtection)
                 query[kSecMatchLimit] = kSecMatchLimitOne
                 query[kSecReturnAttributes] = true
                 let (status, _) = backend.copyMatching(query)
@@ -211,7 +491,7 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
                 if status == errSecItemNotFound || status == errSecMissingEntitlement {
                     continue
                 }
-                onDiagnostic("keychain_lookup_error", [
+                onDiagnostic("keychain_legacy_lookup_error", [
                     "store": dataProtection ? "dp" : "legacy",
                     "status": "\(status)",
                 ])
@@ -221,68 +501,113 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
         return false
     }
 
-    func password(for computerID: UUID) -> String? {
+    /// Explicitly requested one-time non-destructive migration of a legacy UUID-only entry
+    /// into a verified v2 bound account. NEVER deletes the legacy entry and NEVER returns the secret.
+    func migrateLegacyPassword(for binding: BiometricCredentialBinding) -> OSStatus {
+        let legacyAccount = binding.computerID.uuidString
+        let revocation = revocationStore.load()
+        guard !revocation.legacyAllRevoked,
+              !revocation.revokedLegacyComputerIDs.contains(legacyAccount)
+        else {
+            return errSecItemNotFound
+        }
         for service in allServices {
             for dataProtection in searchDataProtectionModes {
-                var query = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+                var query = baseQuery(account: legacyAccount, service: service, dataProtection: dataProtection)
                 query[kSecMatchLimit] = kSecMatchLimitOne
                 query[kSecReturnData] = true
                 let (status, result) = backend.copyMatching(query)
-                if status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8), !value.isEmpty {
-                    migrateCopyIfNeeded(data: data, for: computerID, fromService: service, fromDataProtection: dataProtection)
-                    return value
+                if status == errSecSuccess,
+                   let data = result as? Data,
+                   let value = String(data: data, encoding: .utf8),
+                   !value.isEmpty
+                {
+                    let (saveStatus, targetStore) = upsertBoundWithFallback(data, account: binding.keychainAccount)
+                    if saveStatus == errSecSuccess {
+                        revocationStore.update { state in
+                            state.markBoundAccountActive(binding.keychainAccount, computerID: binding.computerID.uuidString)
+                        }
+                    }
+                    onDiagnostic("keychain_explicit_legacy_migrate", [
+                        "source": service == canonicalService ? "canonical" : "legacy_service",
+                        "sourceStore": dataProtection ? "dp" : "legacy",
+                        "targetStore": targetStore,
+                        "status": "\(saveStatus)",
+                    ])
+                    return saveStatus
                 }
                 if status == errSecItemNotFound || status == errSecMissingEntitlement {
                     continue
                 }
-                onDiagnostic("keychain_read_error", [
+                onDiagnostic("keychain_legacy_read_error", [
                     "store": dataProtection ? "dp" : "legacy",
                     "status": "\(status)",
                 ])
-                return nil
+                return status
             }
         }
-        return nil
-    }
-
-    func save(_ password: String, for computerID: UUID) -> OSStatus {
-        let data = Data(password.utf8)
-        var lastStatus: OSStatus = errSecMissingEntitlement
-        for (index, dataProtection) in searchDataProtectionModes.enumerated() {
-            let status = upsert(data, for: computerID, service: canonicalService, dataProtection: dataProtection)
-            if status == errSecSuccess {
-                if index > 0 {
-                    onDiagnostic("keychain_save_fallback", [
-                        "store": dataProtection ? "dp" : "legacy",
-                        "prevStatus": "\(lastStatus)",
-                    ])
-                }
-                return errSecSuccess
-            }
-            lastStatus = status
-            if status != errSecMissingEntitlement {
-                break
-            }
-        }
-        onDiagnostic("keychain_save_error", ["status": "\(lastStatus)"])
-        return lastStatus
+        return errSecItemNotFound
     }
 
     @discardableResult
-    func delete(for computerID: UUID) -> Bool {
-        var deleted = false
+    func delete(for computerID: UUID) -> BiometricDeleteResult {
+        let legacyAccount = computerID.uuidString
+        let boundPrefix = boundAccountPrefix(for: computerID)
+        var matchingBoundAccounts: Set<String> = []
+        var failedStatuses: [OSStatus] = []
+
+        // Enumerate all matching v2 bound accounts BEFORE deleting so tombstones persist fail-closed.
         for service in allServices {
             for dataProtection in searchDataProtectionModes {
-                let status = backend.delete(baseQuery(for: computerID, service: service, dataProtection: dataProtection))
-                if status == errSecSuccess {
-                    deleted = true
+                let (accounts, status) = enumerateAccounts(service: service, dataProtection: dataProtection)
+                if !isIgnoredStatus(status) {
+                    failedStatuses.append(status)
+                }
+                for account in accounts where account.hasPrefix(boundPrefix) {
+                    matchingBoundAccounts.insert(account)
                 }
             }
         }
-        return deleted
+
+        // Persist tombstones + per-computer bound epoch FIRST so surviving/unenumerable locked slots can never resurrect.
+        revocationStore.update { state in
+            state.revokedLegacyComputerIDs.insert(legacyAccount)
+            state.revokedBoundAccounts.formUnion(matchingBoundAccounts)
+            let nextEpoch = max(state.revokedAllBoundEpoch, state.revokedComputerBoundEpochs[legacyAccount] ?? 0) + 1
+            state.revokedComputerBoundEpochs[legacyAccount] = nextEpoch
+            state.activeBoundAccountEpochs = state.activeBoundAccountEpochs.filter { !$0.key.hasPrefix(boundPrefix) }
+        }
+
+        var deletedAny = false
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                let legacyStatus = backend.delete(baseQuery(account: legacyAccount, service: service, dataProtection: dataProtection))
+                if legacyStatus == errSecSuccess {
+                    deletedAny = true
+                } else if !isIgnoredStatus(legacyStatus) {
+                    failedStatuses.append(legacyStatus)
+                }
+
+                for boundAccount in matchingBoundAccounts {
+                    let boundStatus = backend.delete(baseQuery(account: boundAccount, service: service, dataProtection: dataProtection))
+                    if boundStatus == errSecSuccess {
+                        deletedAny = true
+                    } else if !isIgnoredStatus(boundStatus) {
+                        failedStatuses.append(boundStatus)
+                    }
+                }
+            }
+        }
+
+        return BiometricDeleteResult(
+            deletedAny: deletedAny,
+            allSlotsCleared: failedStatuses.isEmpty,
+            failedStatuses: failedStatuses
+        )
     }
 
     func count() -> Int {
+        let revocation = revocationStore.load()
         var accounts: Set<String> = []
         var anonymousCount = 0
         for service in allServices {
@@ -300,8 +625,9 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
                 if let items = result as? [[String: Any]] {
                     for item in items {
                         if let account = item[kSecAttrAccount as String] as? String, !account.isEmpty {
+                            guard !isRevoked(account: account, in: revocation) else { continue }
                             accounts.insert(account)
-                        } else {
+                        } else if !revocation.legacyAllRevoked {
                             anonymousCount += 1
                         }
                     }
@@ -309,8 +635,10 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
                           let account = item[kSecAttrAccount as String] as? String,
                           !account.isEmpty
                 {
-                    accounts.insert(account)
-                } else if result != nil {
+                    if !isRevoked(account: account, in: revocation) {
+                        accounts.insert(account)
+                    }
+                } else if result != nil, !revocation.legacyAllRevoked {
                     anonymousCount += 1
                 }
             }
@@ -319,17 +647,53 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
     }
 
     @discardableResult
-    func deleteAll() -> Bool {
-        var deleted = false
+    func deleteAll() -> BiometricDeleteResult {
+        var boundAccounts: Set<String> = []
+        var legacyIDs: Set<String> = []
+        var failedStatuses: [OSStatus] = []
+
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                let (accounts, status) = enumerateAccounts(service: service, dataProtection: dataProtection)
+                if !isIgnoredStatus(status) {
+                    failedStatuses.append(status)
+                }
+                for account in accounts {
+                    if account.hasPrefix("v2:") {
+                        boundAccounts.insert(account)
+                    } else {
+                        legacyIDs.insert(normalizedLegacyID(account))
+                    }
+                }
+            }
+        }
+
+        // Persist global legacy revocation + global bound epoch + all enumerable account tombstones FIRST.
+        revocationStore.update { state in
+            state.legacyAllRevoked = true
+            state.revokedAllBoundEpoch += 1
+            state.activeBoundAccountEpochs.removeAll()
+            state.revokedBoundAccounts.formUnion(boundAccounts)
+            state.revokedLegacyComputerIDs.formUnion(legacyIDs)
+        }
+
+        var deletedAny = false
         for service in allServices {
             for dataProtection in searchDataProtectionModes {
                 let status = backend.delete(serviceQuery(service: service, dataProtection: dataProtection))
                 if status == errSecSuccess {
-                    deleted = true
+                    deletedAny = true
+                } else if !isIgnoredStatus(status) {
+                    failedStatuses.append(status)
                 }
             }
         }
-        return deleted
+
+        return BiometricDeleteResult(
+            deletedAny: deletedAny,
+            allSlotsCleared: failedStatuses.isEmpty,
+            failedStatuses: failedStatuses
+        )
     }
 }
 
@@ -639,41 +1003,57 @@ nonisolated enum BiometricUnlock {
         return .cancelled
     }
 
-    static func hasSavedUnlockPassword(for computerID: UUID) -> Bool {
-        vault.hasPassword(for: computerID)
+    static func hasSavedUnlockPassword(for binding: BiometricCredentialBinding) -> Bool {
+        vault.hasBoundPassword(for: binding)
     }
 
-    static func savedUnlockPassword(for computerID: UUID) -> String? {
-        vault.password(for: computerID)
+    static func savedUnlockPassword(for binding: BiometricCredentialBinding) -> String? {
+        vault.boundPassword(for: binding)
     }
 
-    static func saveUnlockPassword(_ password: String, for computerID: UUID) throws {
+    static func saveUnlockPassword(_ password: String, for binding: BiometricCredentialBinding) throws {
         guard !password.isEmpty else {
-            deleteUnlockPassword(for: computerID)
             return
         }
-        let status = vault.save(password, for: computerID)
+        let status = vault.save(password, for: binding)
         if status != errSecSuccess {
             throw MessageError("Keychain save", status: status)
         }
         postCredentialsDidChange()
     }
 
-    static func deleteUnlockPassword(for computerID: UUID) {
-        if vault.delete(for: computerID) {
+    static func hasMigratableLegacyUnlockPassword(for computerID: UUID) -> Bool {
+        vault.hasMigratableLegacyPassword(for: computerID)
+    }
+
+    static func migrateLegacyUnlockPassword(for binding: BiometricCredentialBinding) throws {
+        let status = vault.migrateLegacyPassword(for: binding)
+        if status != errSecSuccess {
+            throw MessageError("Keychain migrate", status: status)
+        }
+        postCredentialsDidChange()
+    }
+
+    @discardableResult
+    static func deleteUnlockPassword(for computerID: UUID) -> BiometricDeleteResult {
+        let result = vault.delete(for: computerID)
+        if result.deletedAny || !result.allSlotsCleared {
             postCredentialsDidChange()
         }
+        return result
     }
 
     static func savedUnlockPasswordCount() -> Int {
         vault.count()
     }
 
-    static func deleteAllSavedUnlockPasswords() {
-        let deleted = vault.deleteAll()
-        recordDiagnostic(event: "clear_all_saved", fields: [:])
-        if deleted {
-            postCredentialsDidChange()
-        }
+    @discardableResult
+    static func deleteAllSavedUnlockPasswords() -> BiometricDeleteResult {
+        let result = vault.deleteAll()
+        recordDiagnostic(event: "clear_all_saved", fields: [
+            "allCleared": result.allSlotsCleared ? "true" : "false",
+        ])
+        postCredentialsDidChange()
+        return result
     }
 }
