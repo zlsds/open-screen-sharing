@@ -1284,7 +1284,7 @@ final class SessionController: Identifiable {
             cancelRemoteSwitcherChordIfActive()
             releaseAllKeys()
         case .reconnecting:
-            stopHUDFPSSampling()
+            stopHUDFPSSampling(requireFreshNetworkSample: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
             cancelRemoteSwitcherChordIfActive()

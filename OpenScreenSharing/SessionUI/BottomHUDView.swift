@@ -34,16 +34,14 @@ enum BottomHUDFormatter {
         let fpsText = PresentedFPSWindow.formatFPSText(roundedFPS)
         let fpsAccessibilityText = roundedFPS.map { "\($0) fps" } ?? "--"
 
-        let resolvedDelay = realtimeDelayMilliseconds ?? DebugInfoView.estimatedLatency(from: figures)
+        let resolvedDelay = realtimeDelayMilliseconds
         let latencyText = PresentedFPSWindow.formatDelayText(resolvedDelay)
 
         let hasRecentUpdates: Bool
         if let isStatic {
             hasRecentUpdates = !isStatic
-        } else if let roundedFPS {
-            hasRecentUpdates = roundedFPS > 0
         } else {
-            hasRecentUpdates = figures?.hasRecentFrameUpdates ?? false
+            hasRecentUpdates = (roundedFPS ?? 0) > 0
         }
         let noRecentUpdatesObserved = isStatic ?? (figures?.isPictureStatic ?? false)
 
@@ -122,7 +120,7 @@ struct BottomHUDView: View {
                 realtimeFPS: realtimeFPS,
                 realtimeDelayMilliseconds: realtimeDelay
             )
-            let latency = realtimeDelay ?? DebugInfoView.estimatedLatency(from: figures)
+            let latency = realtimeDelay
             let statusColor = healthColor(
                 figures: figures,
                 latency: latency,

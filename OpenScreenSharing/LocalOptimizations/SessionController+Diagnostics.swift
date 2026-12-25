@@ -58,6 +58,7 @@ extension SessionController {
             local.diagnosticsSamplingTask?.cancel()
             local.diagnosticsSamplingInterval = interval
             if !debugInfo.isRunning.load(ordering: .relaxed) {
+                local.hudNetworkSequenceFloor = 0
                 debugInfo.start()
             }
             local.diagnosticsSamplingTask = Task { [weak self] in
@@ -73,7 +74,7 @@ extension SessionController {
     }
 
     func stopDebugSampling(finalizeSession: Bool = false) {
-        stopHUDFPSSampling()
+        stopHUDFPSSampling(requireFreshNetworkSample: true)
         local.diagnosticsSamplingTask?.cancel()
         local.diagnosticsSamplingTask = nil
         local.diagnosticsSamplingInterval = 0
@@ -107,11 +108,14 @@ extension SessionController {
         }
     }
 
-    func stopHUDFPSSampling() {
+    func stopHUDFPSSampling(requireFreshNetworkSample: Bool = false) {
         local.hudFPSSamplingTask?.cancel()
         local.hudFPSSamplingTask = nil
         local.hudFPSWindow.reset()
         local.lastHUDDelayBucket = nil
+        if requireFreshNetworkSample {
+            local.hudNetworkSequenceFloor = debugInfo.latestNetworkSampleSequence
+        }
         if local.realtimeHUDFPSInteger != nil {
             local.realtimeHUDFPSInteger = nil
         }
@@ -151,7 +155,15 @@ extension SessionController {
         if local.realtimeHUDFPSInteger != roundedFPS {
             local.realtimeHUDFPSInteger = roundedFPS
         }
-        let freshDelays = local.hudFPSWindow.recordDelayTotals(
+        if debugInfo.latestNetworkSampleSequence < local.hudNetworkSequenceFloor {
+            local.hudNetworkSequenceFloor = 0
+        }
+        let networkMs = PresentedFPSWindow.resolvedNetworkMilliseconds(
+            latestNetworkMs: debugInfo.latestNetworkMilliseconds,
+            sampleSequence: debugInfo.latestNetworkSampleSequence,
+            requiredSequenceExclusive: local.hudNetworkSequenceFloor
+        )
+        let delays = local.hudFPSWindow.recordDelayTotals(
             run: snapshot.run,
             deviceSeconds: snapshot.cumulativeDeviceDelaySeconds,
             deviceCount: snapshot.cumulativeDeviceDelayCount,
@@ -159,13 +171,9 @@ extension SessionController {
             remoteCount: snapshot.cumulativeRemoteDelayCount
         )
         let delayMs = PresentedFPSWindow.estimatedDelayMilliseconds(
-            networkMs: debugInfo.latestNetworkMilliseconds,
-            remoteMs: freshDelays.remoteMs
-                ?? snapshot.latestWindowRemoteMilliseconds
-                ?? debugInfo.latestRemoteMilliseconds,
-            deviceMs: freshDelays.deviceMs
-                ?? snapshot.latestWindowDeviceMilliseconds
-                ?? debugInfo.latestDeviceMilliseconds
+            networkMs: networkMs,
+            remoteMs: delays.remoteMs,
+            deviceMs: delays.deviceMs
         )
         let delayBucket = PresentedFPSWindow.delayDisplayBucket(delayMs)
         if local.lastHUDDelayBucket != delayBucket {

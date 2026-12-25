@@ -109,6 +109,7 @@ final class LocalSessionState {
     @PerceptionIgnored var hudFPSSamplingTask: Task<Void, Never>?
     @PerceptionIgnored var hudFPSWindow = PresentedFPSWindow()
     @PerceptionIgnored var lastHUDDelayBucket: Int?
+    @PerceptionIgnored var hudNetworkSequenceFloor: UInt64 = 0
     var realtimeHUDFPSInteger: Int?
     var realtimeHUDDelayMilliseconds: Double?
 

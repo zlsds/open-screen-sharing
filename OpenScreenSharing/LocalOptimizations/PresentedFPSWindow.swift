@@ -26,6 +26,8 @@ nonisolated struct PresentedFPSWindow: Sendable {
     private var count: Int = 0
     private var currentRun: Int?
     private var lastDelayTotals: DelayTotals?
+    private var lastValidRemoteMs: Double?
+    private var lastValidDeviceMs: Double?
     private(set) var currentFPS: Double?
 
     init(
@@ -46,6 +48,8 @@ nonisolated struct PresentedFPSWindow: Sendable {
         count = 0
         currentRun = nil
         lastDelayTotals = nil
+        lastValidRemoteMs = nil
+        lastValidDeviceMs = nil
         currentFPS = nil
     }
 
@@ -126,7 +130,8 @@ nonisolated struct PresentedFPSWindow: Sendable {
 
     /// Computes the freshest sub-window mean remote/device delay (in ms) from monotonic
     /// cumulative delay counters since the previous 200ms HUD sample in the same run.
-    /// Returns `nil` for a component when no new frames arrived in this tick (never fabricates).
+    /// Retains the latest valid same-run values across static ticks (zero new frames),
+    /// and clears/returns `nil` on baseline, run change, or counter reset (never crosses runs).
     mutating func recordDelayTotals(
         run: Int,
         deviceSeconds: Double,
@@ -147,27 +152,36 @@ nonisolated struct PresentedFPSWindow: Sendable {
               deviceCount >= previous.deviceCount,
               remoteCount >= previous.remoteCount
         else {
+            lastValidRemoteMs = nil
+            lastValidDeviceMs = nil
             return (nil, nil)
         }
-        let deviceMs: Double?
         let deltaDeviceCount = deviceCount - previous.deviceCount
         if deltaDeviceCount > 0 {
             let deltaDeviceSeconds = deviceSeconds - previous.deviceSeconds
             let meanMs = (deltaDeviceSeconds / Double(deltaDeviceCount)) * 1000.0
-            deviceMs = (meanMs.isFinite && meanMs >= 0) ? meanMs : nil
-        } else {
-            deviceMs = nil
+            lastValidDeviceMs = (meanMs.isFinite && meanMs >= 0) ? meanMs : nil
         }
-        let remoteMs: Double?
         let deltaRemoteCount = remoteCount - previous.remoteCount
         if deltaRemoteCount > 0 {
             let deltaRemoteSeconds = remoteSeconds - previous.remoteSeconds
             let meanMs = (deltaRemoteSeconds / Double(deltaRemoteCount)) * 1000.0
-            remoteMs = (meanMs.isFinite && meanMs >= 0) ? meanMs : nil
-        } else {
-            remoteMs = nil
+            lastValidRemoteMs = (meanMs.isFinite && meanMs >= 0) ? meanMs : nil
         }
-        return (remoteMs, deviceMs)
+        return (lastValidRemoteMs, lastValidDeviceMs)
+    }
+
+    static func resolvedNetworkMilliseconds(
+        latestNetworkMs: Double?,
+        sampleSequence: UInt64,
+        requiredSequenceExclusive: UInt64
+    ) -> Double? {
+        guard sampleSequence > requiredSequenceExclusive,
+              let latestNetworkMs,
+              latestNetworkMs.isFinite,
+              latestNetworkMs >= 0
+        else { return nil }
+        return latestNetworkMs
     }
 
     static func formattedIntegerFPS(_ fps: Double?) -> Int? {

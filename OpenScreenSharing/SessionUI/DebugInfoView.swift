@@ -88,9 +88,8 @@ struct DebugInfoView: View {
         realtimeDelayMilliseconds: Double? = nil
     ) -> String {
         let resolvedFPS = PresentedFPSWindow.formattedIntegerFPS(realtimeFPS).map(Double.init)
-            ?? figures?.shownPerSecond
         let fpsText = resolvedFPS.map { String(format: "%.0f fps", $0) } ?? "—"
-        let resolvedDelay = realtimeDelayMilliseconds ?? estimatedLatency(from: figures)
+        let resolvedDelay = realtimeDelayMilliseconds
         let latencyText = resolvedDelay.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }.map {
             $0 < 1.0 ? "~<1 ms" : String(format: "~%.0f ms", $0)
         } ?? "—"
@@ -179,7 +178,7 @@ struct DebugInfoView: View {
             realtimeFPS: realtimeFPS,
             realtimeDelayMilliseconds: realtimeDelay
         )
-        let resolvedDelay = realtimeDelay ?? Self.estimatedLatency(from: figures)
+        let resolvedDelay = realtimeDelay
         let compactDotColor = healthColor(
             figures: figures,
             latency: resolvedDelay,

@@ -177,6 +177,7 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var lastTimelinePublish: CFTimeInterval = -.infinity
     @PerceptionIgnored private var remoteMilliseconds: Double?
     @PerceptionIgnored private var deviceMilliseconds: Double?
+    @PerceptionIgnored private var networkSampleSequence: UInt64 = 0
     @PerceptionIgnored private var activeStallHistory: [(at: CFTimeInterval, stallSeconds: TimeInterval)] = []
     @PerceptionIgnored private var windowStart: CFTimeInterval = 0
     @PerceptionIgnored private var previous: SessionStatistics?
@@ -197,6 +198,7 @@ final class DebugInfoMonitor {
     var latestLoss: Double? { latestFigures?.loss }
     var latestActiveMaxStallMilliseconds: Double? { latestFigures?.activeMaxStallMilliseconds }
     var latestNetworkMilliseconds: Double? { latestFigures?.networkMilliseconds }
+    var latestNetworkSampleSequence: UInt64 { networkSampleSequence }
     var latestRemoteMilliseconds: Double? { remoteMilliseconds }
     var latestDeviceMilliseconds: Double? { deviceMilliseconds }
 
@@ -289,6 +291,7 @@ final class DebugInfoMonitor {
         lastTimelinePublish = -.infinity
         remoteMilliseconds = nil
         deviceMilliseconds = nil
+        networkSampleSequence = 0
         activeStallHistory.removeAll(keepingCapacity: false)
         previous = nil
         let run = timingState.withLock { state -> Int in
@@ -375,6 +378,9 @@ final class DebugInfoMonitor {
         runningStutters = 0
         timelineDirty = false
         latestFigures = nil
+        remoteMilliseconds = nil
+        deviceMilliseconds = nil
+        networkSampleSequence = 0
         activeStallHistory.removeAll(keepingCapacity: false)
         sessionStartedAt = nil
         previous = nil
@@ -668,6 +674,9 @@ final class DebugInfoMonitor {
         let isPictureStatic = counters.hasEverReceivedOrPresentedPicture
             && counters.waitingCount == 0
             && !hasRecentFrameUpdates
+        if let rtt = statistics.roundTripMilliseconds, rtt.isFinite, rtt >= 0 {
+            networkSampleSequence &+= 1
+        }
         let nextFigures = Figures(
             readyPerSecond: measured ? Double(counters.ready) / elapsed : nil,
             shownPerSecond: measured ? Double(counters.shown) / elapsed : nil,
