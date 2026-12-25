@@ -267,6 +267,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
                 cappedBandwidth = min(bandwidthMbps, Self.constrainedMaximumBitrateMbps)
             } else if expensiveOrConstrained {
                 cappedBandwidth = min(bandwidthMbps, Self.expensiveInternetMaximumBitrateMbps)
+            } else if viaProxyTunnel {
+                cappedBandwidth = min(bandwidthMbps, Self.proxyTunnelMaximumBitrateMbps)
             } else {
                 cappedBandwidth = internetBandwidthMbps
             }
@@ -288,18 +290,39 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
             switch mode {
             case .singleBand:
                 resolved.lowLatencyGamingMode = true
+                if constrained {
+                    resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
+                } else if expensiveOrConstrained {
+                    resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
+                } else if viaProxyTunnel {
+                    resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
+                }
             case .multiBand:
                 resolved.lowLatencyGamingMode = false
+                if constrained {
+                    resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
+                } else if expensiveOrConstrained {
+                    resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
+                } else if viaProxyTunnel {
+                    resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
+                }
             case .automatic:
                 if resolved.lowLatencyGamingMode {
                     resolved.streamBandMode = .singleBand
+                    if constrained {
+                        resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
+                    } else if expensiveOrConstrained {
+                        resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
+                    } else if viaProxyTunnel {
+                        resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
+                    }
                 } else if constrained {
                     resolved.streamBandMode = .singleBand
                     resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
                 } else if viaProxyTunnel || address.kind == .tailscale || expensiveOrConstrained {
                     resolved.streamBandMode = .singleBand
                     let baseCap =
-                        (address.kind == .tailscale && expensiveOrConstrained)
+                        expensiveOrConstrained
                         ? Self.expensiveInternetMaximumBitrateMbps
                         : Self.proxyTunnelMaximumBitrateMbps
                     resolved.adaptiveBitrateCapMbps = min(baseCap, resolved.bandwidthMbps)
@@ -310,6 +333,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
                 resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.constrainedMaximumBitrateMbps)
             } else if expensiveOrConstrained {
                 resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.expensiveInternetMaximumBitrateMbps)
+            } else if viaProxyTunnel {
+                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.proxyTunnelMaximumBitrateMbps)
             }
         }
         return resolved
@@ -341,13 +366,16 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     func singleBandMaximumBitrate(isConstrained: Bool) -> Int64 {
         if let adaptiveBitrateCapMbps {
-            return Int64(min(adaptiveBitrateCapMbps, bandwidthMbps)) * 1_000_000
+            let cap = isConstrained ? min(adaptiveBitrateCapMbps, Self.constrainedMaximumBitrateMbps) : adaptiveBitrateCapMbps
+            return Int64(min(cap, bandwidthMbps)) * 1_000_000
+        }
+        if isConstrained {
+            return Int64(min(Self.constrainedMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
         }
         if isSingleBandLocal || isLocalGaming {
             return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
         }
-        let baseCap = isConstrained ? Self.constrainedMaximumBitrateMbps : Self.proxyTunnelMaximumBitrateMbps
-        return Int64(min(baseCap, bandwidthMbps)) * 1_000_000
+        return Int64(min(Self.proxyTunnelMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
     }
 
     var maximumBitrate: Int64 {
