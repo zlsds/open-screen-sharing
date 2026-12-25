@@ -1,6 +1,168 @@
 import ImageIO
 import SwiftUI
 
+nonisolated enum ComputerCardLayout {
+    static let defaultAspectRatio: CGFloat = 16.0 / 10.0
+    static let minAspectRatio: CGFloat = 0.75
+    static let multiColumnMixedMinAspectRatio: CGFloat = 1.0
+    static let maxAspectRatio: CGFloat = 16.0 / 9.0
+    static let cornerRadius: CGFloat = 18
+
+    static func containerAspectRatio(
+        imageWidth: CGFloat?,
+        imageHeight: CGFloat?,
+        constrainForMixedGrid: Bool = false
+    ) -> CGFloat {
+        guard let width = imageWidth, let height = imageHeight, width > 0, height > 0 else {
+            return defaultAspectRatio
+        }
+        let natural = width / height
+        guard natural.isFinite, natural > 0 else { return defaultAspectRatio }
+        let lowerBound = constrainForMixedGrid
+            ? max(minAspectRatio, multiColumnMixedMinAspectRatio)
+            : minAspectRatio
+        return min(max(natural, lowerBound), maxAspectRatio)
+    }
+
+    static func hasMixedOrientations(_ aspectRatios: [CGFloat?]) -> Bool {
+        var hasPortrait = false
+        var hasLandscape = false
+        for ratio in aspectRatios {
+            guard let ratio, ratio.isFinite, ratio > 0 else { continue }
+            if ratio < 1 {
+                hasPortrait = true
+            } else if ratio > 1 {
+                hasLandscape = true
+            }
+            if hasPortrait && hasLandscape { return true }
+        }
+        return false
+    }
+
+    static func fittedImageSize(
+        imageWidth: CGFloat,
+        imageHeight: CGFloat,
+        in containerSize: CGSize
+    ) -> CGSize {
+        guard imageWidth > 0, imageHeight > 0, containerSize.width > 0, containerSize.height > 0 else {
+            return .zero
+        }
+        let scale = min(containerSize.width / imageWidth, containerSize.height / imageHeight)
+        return CGSize(width: imageWidth * scale, height: imageHeight * scale)
+    }
+
+    static func whitespaceRatio(
+        imageWidth: CGFloat,
+        imageHeight: CGFloat,
+        containerAspectRatio: CGFloat
+    ) -> (horizontal: CGFloat, vertical: CGFloat, areaFraction: CGFloat) {
+        guard imageWidth > 0, imageHeight > 0, containerAspectRatio > 0 else {
+            return (0, 0, 0)
+        }
+        let containerSize = CGSize(width: containerAspectRatio, height: 1)
+        let fitted = fittedImageSize(imageWidth: imageWidth, imageHeight: imageHeight, in: containerSize)
+        let horizontal = max(0, (containerSize.width - fitted.width) / containerSize.width)
+        let vertical = max(0, (containerSize.height - fitted.height) / containerSize.height)
+        let areaFraction = max(0, 1 - (fitted.width * fitted.height) / (containerSize.width * containerSize.height))
+        return (horizontal, vertical, areaFraction)
+    }
+
+    static func needsAmbientBackdrop(
+        imageWidth: CGFloat,
+        imageHeight: CGFloat,
+        containerAspectRatio: CGFloat
+    ) -> Bool {
+        let waste = whitespaceRatio(
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            containerAspectRatio: containerAspectRatio
+        )
+        return waste.areaFraction > 0.01
+    }
+}
+
+nonisolated enum ComputerMetadataFormatter {
+    static func joinedMetadata(_ parts: [String?]) -> String? {
+        let nonEmpty = parts.compactMap { raw -> String? in
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+        guard !nonEmpty.isEmpty else { return nil }
+        return nonEmpty.joined(separator: " · ")
+    }
+
+    static func cardLines(
+        detail: String?,
+        secondaryDetail: String?,
+        linkBadge: String?,
+        groupBadge: String?,
+        isResolving: Bool
+    ) -> (primary: String?, status: String?) {
+        if isResolving {
+            return (primary: nil, status: joinedMetadata([linkBadge, groupBadge]))
+        }
+        let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDetail = !(cleanDetail?.isEmpty ?? true)
+        let cleanSecondary = secondaryDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSecondary = !(cleanSecondary?.isEmpty ?? true)
+
+        if hasDetail, hasSecondary {
+            return (
+                primary: joinedMetadata([cleanDetail, linkBadge, groupBadge]),
+                status: cleanSecondary
+            )
+        } else if hasDetail {
+            return (primary: nil, status: joinedMetadata([cleanDetail, linkBadge, groupBadge]))
+        } else if hasSecondary {
+            return (primary: nil, status: joinedMetadata([cleanSecondary, linkBadge, groupBadge]))
+        } else {
+            return (primary: nil, status: joinedMetadata([linkBadge, groupBadge]))
+        }
+    }
+}
+
+nonisolated enum LatencyBadgeTone: Equatable, Sendable {
+    case good
+    case fair
+    case poor
+    case secondary
+}
+
+nonisolated struct LatencyBadgePresentation: Equatable, Sendable {
+    let text: String
+    let tone: LatencyBadgeTone
+    let showsFastestSampledLabel: Bool
+
+    static func make(for display: LatencyDisplay) -> LatencyBadgePresentation {
+        switch display {
+        case let .measured(milliseconds, _, _, isFastestSampled, isPathUnverified):
+            let tone: LatencyBadgeTone
+            if isPathUnverified {
+                tone = .secondary
+            } else if milliseconds < 40 {
+                tone = .good
+            } else if milliseconds < 120 {
+                tone = .fair
+            } else {
+                tone = .poor
+            }
+            return LatencyBadgePresentation(
+                text: isPathUnverified ? "~\(milliseconds) ms" : "\(milliseconds) ms",
+                tone: tone,
+                showsFastestSampledLabel: isFastestSampled
+            )
+        case .expired, .unmeasured:
+            return LatencyBadgePresentation(
+                text: "—",
+                tone: .secondary,
+                showsFastestSampledLabel: false
+            )
+        }
+    }
+}
+
 struct ComputerCard: View {
     let name: String
     let detail: String?
@@ -16,9 +178,25 @@ struct ComputerCard: View {
     var isLiveSession = false
     var isResolving = false
     var isSelected = false
+    var constrainForMixedGrid = false
 
-    static let aspectRatio: CGFloat = 16 / 10
-    private static let cornerRadius: CGFloat = 18
+    static let aspectRatio: CGFloat = ComputerCardLayout.defaultAspectRatio
+    private static let cornerRadius: CGFloat = ComputerCardLayout.cornerRadius
+
+    static func previewAspectRatio(for thumbnail: Data?, constrainForMixedGrid: Bool = false) -> CGFloat {
+        guard let thumbnail, let natural = ThumbnailCache.aspectRatio(for: thumbnail) else {
+            return aspectRatio
+        }
+        return ComputerCardLayout.containerAspectRatio(
+            imageWidth: natural,
+            imageHeight: 1,
+            constrainForMixedGrid: constrainForMixedGrid
+        )
+    }
+
+    private var previewAspectRatio: CGFloat {
+        Self.previewAspectRatio(for: thumbnail, constrainForMixedGrid: constrainForMixedGrid)
+    }
 
     @ScaledMetric(relativeTo: .headline) private var dotSize: CGFloat = 12
     @State private var isHovered = false
@@ -48,12 +226,18 @@ struct ComputerCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            let resolvedAspectRatio = previewAspectRatio
             RoundedRectangle(cornerRadius: Self.cornerRadius)
                 .fill(Self.fill)
-                .aspectRatio(Self.aspectRatio, contentMode: .fit)
-                .overlay(alignment: .top) {
+                .aspectRatio(resolvedAspectRatio, contentMode: .fit)
+                .overlay {
                     if let thumbnail {
-                        ComputerThumbnail(data: thumbnail, device: device, dimmed: availability == .unavailable)
+                        ComputerThumbnail(
+                            data: thumbnail,
+                            device: device,
+                            containerAspectRatio: resolvedAspectRatio,
+                            dimmed: availability == .unavailable
+                        )
                     } else {
                         GeometryReader { proxy in
                             DeviceIcon(
@@ -95,6 +279,7 @@ struct ComputerCard: View {
                             }
                         }
                         .padding(8)
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     }
                 }
                 .overlay {
@@ -103,7 +288,7 @@ struct ComputerCard: View {
                         .allowsHitTesting(false)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
-                .availabilityDot(availability, size: dotSize, inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
+                .availabilityDot(availability, size: min(dotSize, 16), inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
             ComputerLabel(
                 name: name,
                 detail: detail,
@@ -111,7 +296,8 @@ struct ComputerCard: View {
                 linkBadge: linkBadge,
                 latencyDisplay: availability == .unavailable ? nil : latencyDisplay,
                 groupBadge: groupBadge,
-                isResolving: isResolving
+                isResolving: isResolving,
+                usesCardLayout: true
             )
             .font(.headline)
         }
@@ -155,7 +341,12 @@ struct ComputerRow: View {
         HStack(spacing: 14) {
             Group {
                 if let thumbnail {
-                    ComputerThumbnail(data: thumbnail, device: device, dimmed: availability == .unavailable)
+                    ComputerThumbnail(
+                        data: thumbnail,
+                        device: device,
+                        containerAspectRatio: ComputerCard.aspectRatio,
+                        dimmed: availability == .unavailable
+                    )
                         .frame(width: thumbWidth, height: thumbHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .overlay {
@@ -193,6 +384,9 @@ struct ComputerRow: View {
 
 struct LatencyBadge: View {
     let display: LatencyDisplay
+    var inline = false
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -201,30 +395,16 @@ struct LatencyBadge: View {
         return formatter
     }()
 
-    private var color: Color {
-        switch display {
-        case let .measured(milliseconds, _, _, _, isPathUnverified):
-            if isPathUnverified {
-                return .secondary
-            }
-            if milliseconds < 40 {
-                return .green
-            } else if milliseconds < 120 {
-                return .orange
-            } else {
-                return .red
-            }
-        case .expired, .unmeasured:
-            return .secondary
-        }
+    private var presentation: LatencyBadgePresentation {
+        LatencyBadgePresentation.make(for: display)
     }
 
-    private var text: String {
-        switch display {
-        case let .measured(milliseconds, _, _, _, isPathUnverified):
-            return isPathUnverified ? "~\(milliseconds) ms" : "\(milliseconds) ms"
-        case .expired, .unmeasured:
-            return "—"
+    private var color: Color {
+        switch presentation.tone {
+        case .good: .green
+        case .fair: .orange
+        case .poor: .red
+        case .secondary: .secondary
         }
     }
 
@@ -256,20 +436,53 @@ struct LatencyBadge: View {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 1) {
-            if case .measured(_, _, _, true, _) = display {
-                Text("Fastest sampled")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        Group {
+            if inline {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if presentation.showsFastestSampledLabel {
+                            Text("Fastest sampled")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(verbatim: presentation.text)
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(color)
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if presentation.showsFastestSampledLabel {
+                            Text("Fastest sampled")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Text(verbatim: presentation.text)
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                VStack(alignment: .trailing, spacing: 1) {
+                    if presentation.showsFastestSampledLabel {
+                        Text("Fastest sampled")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(verbatim: presentation.text)
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            Text(verbatim: text)
-                .font(.caption.weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(color)
-                .lineLimit(1)
         }
-        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: accessibilityText))
         .help(Text(verbatim: accessibilityText))
@@ -333,9 +546,12 @@ private struct ComputerLabel: View {
     var isFavorite = false
     var isLiveSession = false
     var isResolving = false
+    var usesCardLayout = false
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: usesCardLayout ? 3 : 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if isFavorite {
                     Image(systemName: "star.fill")
@@ -346,61 +562,161 @@ private struct ComputerLabel: View {
                 }
                 Text(name)
                     .font(.headline.weight(.semibold))
-                    .lineLimit(2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .layoutPriority(1)
                 Spacer(minLength: 0)
                 if isLiveSession {
                     LiveBadge()
                 }
             }
-            if isResolving || detail != nil || latencyDisplay != nil {
-                HStack(alignment: .top, spacing: 8) {
-                    if isResolving {
-                        HStack(spacing: 4) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Resolving…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } else if let detail {
-                        Text(detail)
+            if usesCardLayout {
+                cardMetadataBody
+            } else {
+                rowMetadataBody
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cardMetadataBody: some View {
+        let lines = ComputerMetadataFormatter.cardLines(
+            detail: detail,
+            secondaryDetail: secondaryDetail,
+            linkBadge: linkBadge,
+            groupBadge: groupBadge,
+            isResolving: isResolving
+        )
+        if let primary = lines.primary {
+            Text(verbatim: primary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.middle)
+        }
+        if isResolving || lines.status != nil || latencyDisplay != nil {
+            cardStatusAndLatencyRow(status: lines.status)
+        }
+    }
+
+    @ViewBuilder
+    private func cardStatusText(status: String?, fixedHorizontal: Bool) -> some View {
+        if isResolving {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(verbatim: status.map { "\(String(localized: "Resolving…")) · \($0)" } ?? String(localized: "Resolving…"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
+            }
+        } else if let status {
+            Text(verbatim: status)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .fixedSize(horizontal: fixedHorizontal, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private func cardStatusAndLatencyRow(status: String?) -> some View {
+        let hasStatus = isResolving || status != nil
+        if let latencyDisplay {
+            cardLatencyJoinedRow(status: status, hasStatus: hasStatus, latencyDisplay: latencyDisplay)
+        } else if hasStatus {
+            cardStatusText(status: status, fixedHorizontal: false)
+        }
+    }
+
+    @ViewBuilder
+    private func cardLatencyJoinedRow(status: String?, hasStatus: Bool, latencyDisplay: LatencyDisplay) -> some View {
+        if !hasStatus {
+            LatencyBadge(display: latencyDisplay, inline: true)
+        } else if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                cardStatusText(status: status, fixedHorizontal: false)
+                LatencyBadge(display: latencyDisplay, inline: true)
+            }
+        } else {
+            cardAdaptiveStatusAndLatency(status: status, latencyDisplay: latencyDisplay)
+        }
+    }
+
+    @ViewBuilder
+    private func cardAdaptiveStatusAndLatency(status: String?, latencyDisplay: LatencyDisplay) -> some View {
+        #if os(iOS)
+        if #available(iOS 16, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    cardStatusText(status: status, fixedHorizontal: true)
+                    Spacer(minLength: 4)
+                    LatencyBadge(display: latencyDisplay, inline: true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    cardStatusText(status: status, fixedHorizontal: false)
+                    LatencyBadge(display: latencyDisplay, inline: true)
+                }
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                cardStatusText(status: status, fixedHorizontal: false)
+                Spacer(minLength: 4)
+                LatencyBadge(display: latencyDisplay, inline: true)
+                    .layoutPriority(1)
+            }
+        }
+        #else
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                cardStatusText(status: status, fixedHorizontal: true)
+                Spacer(minLength: 4)
+                LatencyBadge(display: latencyDisplay, inline: true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                cardStatusText(status: status, fixedHorizontal: false)
+                LatencyBadge(display: latencyDisplay, inline: true)
+            }
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var rowMetadataBody: some View {
+        if isResolving || detail != nil || latencyDisplay != nil {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if isResolving {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Resolving…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     }
-                    Spacer(minLength: 0)
-                    if let latencyDisplay {
-                        LatencyBadge(display: latencyDisplay)
-                    }
+                } else if let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                }
+                Spacer(minLength: 0)
+                if let latencyDisplay {
+                    LatencyBadge(display: latencyDisplay, inline: true)
                 }
             }
-            if let secondaryDetail, !isResolving {
-                Text(secondaryDetail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if protocolBadge != nil || linkBadge != nil || groupBadge != nil {
-                HStack(spacing: 5) {
-                    if let protocolBadge {
-                        Text(verbatim: protocolBadge)
-                            .lineLimit(1)
-                    }
-                    if let linkBadge {
-                        Text(verbatim: linkBadge)
-                            .lineLimit(1)
-                    }
-                    if let groupBadge {
-                        Text(verbatim: groupBadge)
-                            .lineLimit(1)
-                            .layoutPriority(-1)
-                    }
-                }
+        }
+        if let secondaryDetail, !isResolving {
+            Text(secondaryDetail)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            }
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+        }
+        if let metadata = ComputerMetadataFormatter.joinedMetadata([protocolBadge, linkBadge, groupBadge]) {
+            Text(verbatim: metadata)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
         }
     }
 }
@@ -459,27 +775,67 @@ enum ThumbnailCache {
         cache.countLimit = maxEntries
         return cache
     }()
+    private static let aspectRatioCache: NSCache<NSData, NSNumber> = {
+        let cache = NSCache<NSData, NSNumber>()
+        cache.countLimit = 128
+        return cache
+    }()
     private(set) static var generation: UInt64 = 0
 
     static func image(for data: Data) -> CGImage? {
         cache.object(forKey: data as NSData)
     }
 
+    static func aspectRatio(for data: Data) -> CGFloat? {
+        let key = data as NSData
+        if let image = cache.object(forKey: key), image.width > 0, image.height > 0 {
+            return CGFloat(image.width) / CGFloat(image.height)
+        }
+        if let cached = aspectRatioCache.object(forKey: key) {
+            let value = cached.doubleValue
+            return value > 0 ? CGFloat(value) : nil
+        }
+        guard let ratio = readAspectRatio(from: data) else {
+            aspectRatioCache.setObject(NSNumber(value: 0), forKey: key)
+            return nil
+        }
+        aspectRatioCache.setObject(NSNumber(value: Double(ratio)), forKey: key)
+        return ratio
+    }
+
     static func insert(_ image: CGImage, for data: Data, generation capturedGeneration: UInt64) {
         guard capturedGeneration == generation else { return }
+        let key = data as NSData
         let cost = max(1, image.bytesPerRow * image.height)
-        cache.setObject(image, forKey: data as NSData, cost: cost)
+        cache.setObject(image, forKey: key, cost: cost)
+        if image.width > 0, image.height > 0 {
+            aspectRatioCache.setObject(NSNumber(value: Double(image.width) / Double(image.height)), forKey: key)
+        }
     }
 
     static func clear() {
         generation &+= 1
         cache.removeAllObjects()
+        aspectRatioCache.removeAllObjects()
+    }
+
+    private static func readAspectRatio(from data: Data) -> CGFloat? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else {
+            return nil
+        }
+        let ratio = width / height
+        return ratio.isFinite && ratio > 0 ? CGFloat(ratio) : nil
     }
 }
 
 private struct ComputerThumbnail: View {
     let data: Data
     let device: DeviceAppearance
+    let containerAspectRatio: CGFloat
     var dimmed = false
 
     @State private var decodedImage: CGImage?
@@ -489,11 +845,31 @@ private struct ComputerThumbnail: View {
         ZStack {
             Color.clear
             if let decodedImage {
-                Image(decorative: decodedImage, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: decodedImage.height > decodedImage.width ? .fit : .fill)
-                    .saturation(dimmed ? 0 : 1)
-                    .opacity(dimmed ? 0.5 : 1)
+                let showBackdrop = ComputerCardLayout.needsAmbientBackdrop(
+                    imageWidth: CGFloat(decodedImage.width),
+                    imageHeight: CGFloat(decodedImage.height),
+                    containerAspectRatio: containerAspectRatio
+                )
+                Color.clear
+                    .overlay {
+                        if showBackdrop {
+                            Image(decorative: decodedImage, scale: 1)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .blur(radius: 22)
+                                .saturation(dimmed ? 0 : 0.9)
+                                .opacity(dimmed ? 0.18 : 0.35)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .clipped()
+                    .overlay {
+                        Image(decorative: decodedImage, scale: 1)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .saturation(dimmed ? 0 : 1)
+                            .opacity(dimmed ? 0.5 : 1)
+                    }
             } else if decodeFailed {
                 GeometryReader { proxy in
                     DeviceIcon(

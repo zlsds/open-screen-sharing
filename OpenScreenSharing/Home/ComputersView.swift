@@ -390,14 +390,16 @@ struct ComputersView: View {
             .onDeleteCommand(perform: deleteSelection)
             #endif
         } else if #available(iOS 27, macOS 27, *), canReorder {
+            let constrainUnpinned = constrainForMixedGrid(in: unpinned)
             cardGrid(pinned: [], unpinned: unpinned, nearby: discovered) {
-                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer) } }
+                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainUnpinned) } }
                     .reorderable()
             }
             .reorderContainer(for: Computer.self) { move($0) }
         } else {
+            let constrainUnpinned = constrainForMixedGrid(in: unpinned)
             cardGrid(pinned: pinned, unpinned: unpinned, nearby: discovered) {
-                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer) } }
+                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainUnpinned) } }
             }
         }
     }
@@ -567,12 +569,13 @@ struct ComputersView: View {
                 }
                 VStack(alignment: .leading, spacing: Self.rowSpacing) {
                     if !pinned.isEmpty {
+                        let constrainPinned = constrainForMixedGrid(in: pinned)
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Pinned")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                             LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
-                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
+                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainPinned) } }
                             }
                         }
                     }
@@ -602,12 +605,13 @@ struct ComputersView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Self.rowSpacing) {
                     if !pinned.isEmpty {
+                        let constrainPinned = constrainForMixedGrid(in: pinned)
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Pinned")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                             LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
-                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
+                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainPinned) } }
                             }
                         }
                     }
@@ -686,20 +690,52 @@ struct ComputersView: View {
             count: layout.columns)
     }
 
+    private func previewAspectRatios(for computers: [Computer]) -> [CGFloat?] {
+        computers.map { $0.thumbnail.flatMap(ThumbnailCache.aspectRatio(for:)) }
+    }
+
+    private func constrainForMixedGrid(in computers: [Computer]) -> Bool {
+        #if os(iOS)
+        if sizeClass == .compact { return false }
+        #endif
+        guard gridLayout.columns > 1 else { return false }
+        return ComputerCardLayout.hasMixedOrientations(previewAspectRatios(for: computers))
+    }
+
+    private var gridCardAspectRatio: CGFloat {
+        let sections = [pinnedComputers, unpinnedComputers].filter { !$0.isEmpty }
+        var effectiveRatios: [CGFloat] = []
+        for section in sections {
+            let ratios = previewAspectRatios(for: section)
+            let constrain = ComputerCardLayout.hasMixedOrientations(ratios)
+            for raw in ratios {
+                effectiveRatios.append(
+                    ComputerCardLayout.containerAspectRatio(
+                        imageWidth: raw,
+                        imageHeight: raw.map { _ in 1 },
+                        constrainForMixedGrid: constrain
+                    )
+                )
+            }
+        }
+        return effectiveRatios.min() ?? ComputerCard.aspectRatio
+    }
+
     private var gridLayout: (columns: Int, cardWidth: CGFloat?) {
         let count = max(1, max(pinnedComputers.count, max(unpinnedComputers.count, visibleNearby.count)))
         let width = visibleSize.width - margin * 2
         let height = visibleSize.height - Self.gridPadding * 2
         let maxColumns = max(1, Int((width + Self.cardSpacing) / (Self.cardWidth + Self.cardSpacing)))
+        let cardAspect = gridCardAspectRatio
         for columns in 1...max(1, min(count, maxColumns)) {
             let rows = (count + columns - 1) / columns
             let cardWidth = (width - Self.cardSpacing * CGFloat(columns - 1)) / CGFloat(columns)
-            let cardHeight = cardWidth / ComputerCard.aspectRatio + cardLabelHeight
+            let cardHeight = cardWidth / cardAspect + cardLabelHeight
             if CGFloat(rows) * cardHeight + Self.rowSpacing * CGFloat(rows - 1) <= height {
                 return (max(1, columns), nil)
             }
         }
-        let cardWidth = ((height - cardLabelHeight) * ComputerCard.aspectRatio).rounded(.down)
+        let cardWidth = ((height - cardLabelHeight) * cardAspect).rounded(.down)
         if count <= maxColumns, cardWidth >= Self.cardWidth {
             return (max(1, count), cardWidth)
         }
@@ -707,8 +743,12 @@ struct ComputersView: View {
     }
 
     #if os(iOS)
-    private func card(_ computer: Computer) -> some View {
-        Button {
+    private func card(_ computer: Computer, constrainForMixedGrid: Bool = false) -> some View {
+        let aspectRatio = ComputerCard.previewAspectRatio(
+            for: computer.thumbnail,
+            constrainForMixedGrid: constrainForMixedGrid
+        )
+        return Button {
             connect(SessionRoute(computer: computer))
         } label: {
             ComputerCard(
@@ -723,12 +763,13 @@ struct ComputersView: View {
                 linkBadge: computer.linkBadge,
                 groupBadge: settings.group(for: computer.id),
                 isFavorite: settings.isFavorite(computer.id),
-                isLiveSession: activity.activeComputerIDs.contains(computer.id)
+                isLiveSession: activity.activeComputerIDs.contains(computer.id),
+                constrainForMixedGrid: constrainForMixedGrid
             )
         }
         .buttonStyle(.plain)
         .hoverEffectDisabledCompat()
-        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) {
+        .onGeometryChangeCompat(for: CGFloat.self, of: { max(0, $0.size.height - $0.size.width / aspectRatio) }) {
             recordCardLabelHeight($0, for: computer.id)
         }
         .contextMenu { menu(computer) }
@@ -781,8 +822,12 @@ struct ComputersView: View {
         }
     }
     #else
-    private func card(_ computer: Computer) -> some View {
-        ComputerCard(
+    private func card(_ computer: Computer, constrainForMixedGrid: Bool = false) -> some View {
+        let aspectRatio = ComputerCard.previewAspectRatio(
+            for: computer.thumbnail,
+            constrainForMixedGrid: constrainForMixedGrid
+        )
+        return ComputerCard(
             name: computer.displayName,
             detail: computer.secondaryAddressDetail,
             device: computer.device,
@@ -795,9 +840,10 @@ struct ComputersView: View {
             groupBadge: settings.group(for: computer.id),
             isFavorite: settings.isFavorite(computer.id),
             isLiveSession: activity.activeComputerIDs.contains(computer.id),
-            isSelected: selection.contains(computer.id)
+            isSelected: selection.contains(computer.id),
+            constrainForMixedGrid: constrainForMixedGrid
         )
-        .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height - $0.size.width / ComputerCard.aspectRatio }) {
+        .onGeometryChangeCompat(for: CGFloat.self, of: { max(0, $0.size.height - $0.size.width / aspectRatio) }) {
             recordCardLabelHeight($0, for: computer.id)
         }
         .onTapGesture(count: 2) { connect(SessionRoute(computer: computer)) }
