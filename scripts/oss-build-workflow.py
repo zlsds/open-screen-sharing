@@ -320,6 +320,8 @@ def build_commands(
         "-destination", destination,
         "-derivedDataPath", str(dd_path),
         "-clonedSourcePackagesDirPath", str(sp_path),
+        "-disableAutomaticPackageResolution",
+        "-onlyUsePackageVersionsFromResolvedFile",
         "-archivePath", str(archive_path),
         "-skipMacroValidation", "-skipPackagePluginValidation",
         "CODE_SIGNING_ALLOWED=NO",
@@ -423,9 +425,32 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             env.update({
                 "GOCACHE": str(gocache_path),
                 "TMPDIR": str(tmp_path),
+                "GIT_TERMINAL_PROMPT": "0",
                 "SIDELOAD_GLOBAL_BUILD_LOCK": str(lock_file),
                 "SIDELOAD_GLOBAL_LOCK_HELD": str(lock_file),
             })
+
+            # Fail fast if copied SourcePackages checkouts have broken git alternates or stale Libsharing path.
+            checkouts_dir = sp_path / "checkouts"
+            if checkouts_dir.is_dir():
+                for pkg_dir in sorted(checkouts_dir.iterdir()):
+                    alt_file = pkg_dir / ".git/objects/info/alternates"
+                    if alt_file.is_file():
+                        for line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                            target = line.strip()
+                            if target and not Path(target).is_dir():
+                                raise GuardError(
+                                    f"Broken git alternate in {alt_file} -> {target}. "
+                                    f"Repair alternates to point inside {sp_path / 'repositories'}."
+                                )
+            ws_state = sp_path / "workspace-state.json"
+            if ws_state.is_file():
+                expected_lib = str(canonical_path(wt) / "Frameworks/Libsharing")
+                ws_text = ws_state.read_text(encoding="utf-8", errors="replace")
+                if "libsharing" in ws_text.lower() and expected_lib not in ws_text and expected_lib.replace("/private/tmp/", "/tmp/") not in ws_text:
+                    raise GuardError(
+                        f"Stale Libsharing path in {ws_state}; expected {expected_lib}."
+                    )
 
             if not args.skip_libsharing:
                 actual_mode = detect_libsharing_build_mode(wt)
