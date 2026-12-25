@@ -108,8 +108,20 @@ struct RemoteAppsView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: LiveAppsCompanionClientRegistry.didInvalidateNotification)) { notification in
-                if let ownerID = notification.userInfo?["ownerID"] as? ObjectIdentifier,
-                   ownerID == ObjectIdentifier(controller) {
+                if let invalidatedComputerID = notification.userInfo?["computerID"] as? UUID,
+                   invalidatedComputerID == controller.computerID {
+                    let priorClientID = liveAppsPairedSummary?.clientID
+                    let isForget = (notification.userInfo?["reason"] as? String) == "forget"
+                    let message: String? = (isForget && priorClientID != nil)
+                        ? LiveAppsPairingCopy.forgetDisclosure(clientID: priorClientID)
+                        : nil
+                    clearLiveAppsUIState(status: message ?? liveAppsStatusMessage, reason: isForget ? "forgotten_elsewhere" : "epoch_changed")
+                    if isForget {
+                        liveAppsPairedSummary = nil
+                        liveAppsHasFetchedOnce = false
+                    }
+                } else if let ownerID = notification.userInfo?["ownerID"] as? ObjectIdentifier,
+                          ownerID == ObjectIdentifier(controller) {
                     let message: String? = liveAppsPairedSummary == nil
                         ? nil
                         : (controller.local.isRemoteScreenLocked
@@ -865,6 +877,7 @@ struct RemoteAppsView: View {
         liveAppsTask?.cancel()
         liveAppsExpiryTask?.cancel()
         liveAppsExpiryTask = nil
+        liveAppsActivatingBundleID = nil
         let fetchGen = liveAppsDisplayState.beginFetch()
         let client = liveAppsClient
         liveAppsIsLoading = true

@@ -58,6 +58,9 @@ nonisolated struct LiveAppsViewDisplayState: Equatable, Sendable {
 
     mutating func beginFetch() -> UInt64 {
         generation &+= 1
+        apps = []
+        validUntilNs = nil
+        lastClearReason = "refresh"
         return generation
     }
 
@@ -904,8 +907,18 @@ nonisolated struct LiveAppsKeychainState: Codable, Equatable, Sendable {
 }
 
 nonisolated protocol LiveAppsKeychainStateStore: Sendable {
+    var coordinatorKey: String { get }
     func loadState() -> LiveAppsKeychainState
     func saveState(_ state: LiveAppsKeychainState) -> Bool
+}
+
+extension LiveAppsKeychainStateStore {
+    var coordinatorKey: String {
+        if type(of: self) is AnyClass {
+            return "obj:\(ObjectIdentifier(self as AnyObject))"
+        }
+        return "val:\(String(reflecting: Self.self))"
+    }
 }
 
 nonisolated struct UserDefaultsLiveAppsKeychainStateStore: LiveAppsKeychainStateStore, @unchecked Sendable {
@@ -920,6 +933,10 @@ nonisolated struct UserDefaultsLiveAppsKeychainStateStore: LiveAppsKeychainState
     ) {
         self.userDefaults = userDefaults
         self.key = key
+    }
+
+    var coordinatorKey: String {
+        "ud:\(ObjectIdentifier(userDefaults)):\(key)"
     }
 
     func loadState() -> LiveAppsKeychainState {
@@ -955,6 +972,86 @@ nonisolated struct LiveAppsForgetResult: Equatable, Sendable {
     let failedStatuses: [OSStatus]
 }
 
+nonisolated final class LiveAppsKeychainCoordinator: @unchecked Sendable {
+    typealias InvalidationObserver = @Sendable (_ computerID: UUID, _ newEpoch: UInt64, _ isForget: Bool) -> Void
+
+    private final class Registry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var coordinators: [String: LiveAppsKeychainCoordinator] = [:]
+
+        func coordinator(for key: String) -> LiveAppsKeychainCoordinator {
+            lock.withLock {
+                if let existing = coordinators[key] {
+                    return existing
+                }
+                let created = LiveAppsKeychainCoordinator()
+                coordinators[key] = created
+                return created
+            }
+        }
+    }
+
+    private static let registry = Registry()
+
+    static func shared(stateStoreKey: String, service: String) -> LiveAppsKeychainCoordinator {
+        registry.coordinator(for: "\(service)|\(stateStoreKey)")
+    }
+
+    private let lock = NSLock()
+    private var credentialEpochs: [String: UInt64] = [:]
+    private var revokedEpochs: [String: UInt64] = [:]
+    private var observers: [UUID: InvalidationObserver] = [:]
+
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    func currentEpochLocked(for uuid: String, state: LiveAppsKeychainState) -> UInt64 {
+        let persisted = state.failClosedCorrupted
+            ? 0
+            : max(state.revokedComputerEpochs[uuid] ?? 0, state.activeSlots[uuid]?.epoch ?? 0)
+        return max(persisted, credentialEpochs[uuid] ?? 0, revokedEpochs[uuid] ?? 0)
+    }
+
+    func revokedEpochLocked(for uuid: String, state: LiveAppsKeychainState) -> UInt64 {
+        let persisted = state.failClosedCorrupted ? 0 : (state.revokedComputerEpochs[uuid] ?? 0)
+        return max(persisted, revokedEpochs[uuid] ?? 0)
+    }
+
+    func recordSavedEpochLocked(for uuid: String, epoch: UInt64) {
+        if epoch > (credentialEpochs[uuid] ?? 0) {
+            credentialEpochs[uuid] = epoch
+        }
+    }
+
+    func recordForgottenEpochLocked(for uuid: String, epoch: UInt64) {
+        if epoch > (credentialEpochs[uuid] ?? 0) {
+            credentialEpochs[uuid] = epoch
+        }
+        if epoch > (revokedEpochs[uuid] ?? 0) {
+            revokedEpochs[uuid] = epoch
+        }
+    }
+
+    func registerObserver(token: UUID, _ observer: @escaping InvalidationObserver) {
+        lock.withLock {
+            observers[token] = observer
+        }
+    }
+
+    func unregisterObserver(token: UUID) {
+        lock.withLock {
+            _ = observers.removeValue(forKey: token)
+        }
+    }
+
+    func snapshotObserversLocked() -> [InvalidationObserver] {
+        Array(observers.values)
+    }
+}
+
 nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
     static let shared = LiveAppsCompanionKeychainStore()
 
@@ -962,6 +1059,7 @@ nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
     let stateStore: any LiveAppsKeychainStateStore
     let service: String
     let searchDataProtectionModes: [Bool]
+    private let coordinator: LiveAppsKeychainCoordinator
 
     init(
         backend: any LiveAppsKeychainBackend = SystemLiveAppsKeychainBackend(),
@@ -973,6 +1071,38 @@ nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
         self.stateStore = stateStore
         self.service = service
         self.searchDataProtectionModes = searchDataProtectionModes.isEmpty ? [true] : searchDataProtectionModes
+        self.coordinator = LiveAppsKeychainCoordinator.shared(
+            stateStoreKey: stateStore.coordinatorKey,
+            service: service
+        )
+    }
+
+    func registerObserver(
+        token: UUID,
+        _ observer: @escaping LiveAppsKeychainCoordinator.InvalidationObserver
+    ) {
+        coordinator.registerObserver(token: token, observer)
+    }
+
+    func unregisterObserver(token: UUID) {
+        coordinator.unregisterObserver(token: token)
+    }
+
+    func currentEpoch(for computerID: UUID) -> UInt64 {
+        coordinator.withLock {
+            let state = stateStore.loadState()
+            return coordinator.currentEpochLocked(for: computerID.uuidString, state: state)
+        }
+    }
+
+    func isEpochCurrent(_ expectedEpoch: UInt64, for computerID: UUID) -> Bool {
+        coordinator.withLock {
+            let state = stateStore.loadState()
+            guard !state.failClosedCorrupted else {
+                return false
+            }
+            return coordinator.currentEpochLocked(for: computerID.uuidString, state: state) == expectedEpoch
+        }
     }
 
     static func defaultDataProtectionModes() -> [Bool] {
@@ -1013,23 +1143,35 @@ nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
         return query
     }
 
-    func save(_ record: LiveAppsPairedHostRecord) throws {
+    @discardableResult
+    func save(_ record: LiveAppsPairedHostRecord, expectedEpoch: UInt64? = nil) throws -> UInt64 {
         guard record.isValid else {
             throw LiveAppsClientError.invalidJSON
         }
+        let (savedEpoch, observers) = try coordinator.withLock { () -> (UInt64, [LiveAppsKeychainCoordinator.InvalidationObserver]) in
+            let epoch = try saveLocked(record, expectedEpoch: expectedEpoch)
+            return (epoch, coordinator.snapshotObserversLocked())
+        }
+        for observer in observers {
+            observer(record.computerID, savedEpoch, false)
+        }
+        return savedEpoch
+    }
+
+    private func saveLocked(_ record: LiveAppsPairedHostRecord, expectedEpoch: UInt64?) throws -> UInt64 {
         var state = stateStore.loadState()
         guard !state.failClosedCorrupted else {
             throw LiveAppsClientError.keychainStateCorrupted
         }
         let uuid = record.computerID.uuidString
+        let currentMaxEpoch = coordinator.currentEpochLocked(for: uuid, state: state)
+        if let expectedEpoch, currentMaxEpoch != expectedEpoch {
+            throw LiveAppsClientError.staleOrExpiredLease
+        }
         guard state.nextRevision < UInt64.max else {
             throw LiveAppsClientError.keychainFailure(errSecIO)
         }
         let revision = max(state.nextRevision, 1)
-        let currentMaxEpoch = max(
-            state.revokedComputerEpochs[uuid] ?? 0,
-            state.activeSlots[uuid]?.epoch ?? 0
-        )
         guard currentMaxEpoch < UInt64.max else {
             throw LiveAppsClientError.keychainFailure(errSecIO)
         }
@@ -1087,6 +1229,7 @@ nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
             _ = backend.delete(baseQuery(account: newAccount, dataProtection: writtenDataProtection))
             throw LiveAppsClientError.keychainFailure(errSecIO)
         }
+        coordinator.recordSavedEpochLocked(for: uuid, epoch: nextEpoch)
 
         // Best-effort cleanup of the previous active slot; it can never resurrect because activeSlots points to `revision`.
         if let previousSlot, previousSlot.revision != revision {
@@ -1107,136 +1250,161 @@ nonisolated struct LiveAppsCompanionKeychainStore: Sendable {
                 }
             }
         }
+        return nextEpoch
     }
 
     /// Loads and strictly validates ONLY the single authoritative versioned pairing slot for `computerID`.
     /// Never falls back to another store or older revision. Fails closed on corrupted state or payload.
     func load(for computerID: UUID) throws -> LiveAppsPairedHostRecord? {
-        let state = stateStore.loadState()
-        guard !state.failClosedCorrupted else {
-            throw LiveAppsClientError.keychainStateCorrupted
-        }
-        let uuid = computerID.uuidString
-        guard let activeSlot = state.activeSlots[uuid] else {
-            return nil
-        }
-        let revokedEpoch = state.revokedComputerEpochs[uuid] ?? 0
-        guard activeSlot.epoch > revokedEpoch else {
-            return nil
-        }
+        try loadWithEpoch(for: computerID)?.record
+    }
 
-        let account = Self.account(for: computerID, revision: activeSlot.revision)
-        var query = baseQuery(account: account, dataProtection: activeSlot.dataProtection)
-        query[kSecReturnData] = true
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        let result = backend.copyMatching(query)
-        if result.status == errSecItemNotFound {
-            return nil
+    /// Atomically loads the authoritative pairing record together with its current shared credential epoch.
+    func loadWithEpoch(for computerID: UUID) throws -> (record: LiveAppsPairedHostRecord, epoch: UInt64)? {
+        let outcome = try coordinator.withLock { () -> (result: (record: LiveAppsPairedHostRecord, epoch: UInt64)?, observers: [LiveAppsKeychainCoordinator.InvalidationObserver], upgradedEpoch: UInt64?) in
+            let state = stateStore.loadState()
+            guard !state.failClosedCorrupted else {
+                throw LiveAppsClientError.keychainStateCorrupted
+            }
+            let uuid = computerID.uuidString
+            guard let activeSlot = state.activeSlots[uuid] else {
+                return (nil, [], nil)
+            }
+            let revokedEpoch = coordinator.revokedEpochLocked(for: uuid, state: state)
+            guard activeSlot.epoch > revokedEpoch else {
+                return (nil, [], nil)
+            }
+
+            let account = Self.account(for: computerID, revision: activeSlot.revision)
+            var query = baseQuery(account: account, dataProtection: activeSlot.dataProtection)
+            query[kSecReturnData] = true
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            let result = backend.copyMatching(query)
+            if result.status == errSecItemNotFound {
+                return (nil, [], nil)
+            }
+            guard result.status == errSecSuccess, let data = result.data else {
+                throw LiveAppsClientError.keychainFailure(result.status)
+            }
+            let decoded: LiveAppsPairedHostRecord
+            do {
+                decoded = try JSONDecoder().decode(LiveAppsPairedHostRecord.self, from: data)
+            } catch {
+                throw LiveAppsClientError.invalidJSON
+            }
+            guard decoded.computerID == computerID, decoded.isValid else {
+                throw LiveAppsClientError.invalidJSON
+            }
+            if decoded.schemaVersion == 0 {
+                let upgraded = LiveAppsPairedHostRecord(
+                    schemaVersion: LiveAppsPairedHostRecord.currentSchemaVersion,
+                    computerID: decoded.computerID,
+                    hostID: decoded.hostID,
+                    endpointHost: decoded.endpointHost,
+                    port: decoded.port,
+                    serverSPKISHA256: decoded.serverSPKISHA256,
+                    clientID: decoded.clientID,
+                    privateKeyRawRepresentation: decoded.privateKeyRawRepresentation
+                )
+                if let newEpoch = try? saveLocked(upgraded, expectedEpoch: nil) {
+                    return ((upgraded, newEpoch), coordinator.snapshotObserversLocked(), newEpoch)
+                }
+                return ((upgraded, coordinator.currentEpochLocked(for: uuid, state: state)), [], nil)
+            }
+            let epoch = coordinator.currentEpochLocked(for: uuid, state: state)
+            return ((decoded, epoch), [], nil)
         }
-        guard result.status == errSecSuccess, let data = result.data else {
-            throw LiveAppsClientError.keychainFailure(result.status)
+        if let upgradedEpoch = outcome.upgradedEpoch {
+            for observer in outcome.observers {
+                observer(computerID, upgradedEpoch, false)
+            }
         }
-        let decoded: LiveAppsPairedHostRecord
-        do {
-            decoded = try JSONDecoder().decode(LiveAppsPairedHostRecord.self, from: data)
-        } catch {
-            throw LiveAppsClientError.invalidJSON
-        }
-        guard decoded.computerID == computerID, decoded.isValid else {
-            throw LiveAppsClientError.invalidJSON
-        }
-        if decoded.schemaVersion == 0 {
-            let upgraded = LiveAppsPairedHostRecord(
-                schemaVersion: LiveAppsPairedHostRecord.currentSchemaVersion,
-                computerID: decoded.computerID,
-                hostID: decoded.hostID,
-                endpointHost: decoded.endpointHost,
-                port: decoded.port,
-                serverSPKISHA256: decoded.serverSPKISHA256,
-                clientID: decoded.clientID,
-                privateKeyRawRepresentation: decoded.privateKeyRawRepresentation
-            )
-            try? save(upgraded)
-            return upgraded
-        }
-        return decoded
+        return outcome.result
     }
 
     /// Tombstones `computerID` first (preventing resurrection even if delete fails),
-    /// then deletes all matching `binding:<uuid>*` slots across both DP and legacy stores.
+    /// then deletes all matching `binding:<uuid>*` slots across both DP and legacy stores,
+    /// all inside the shared cross-instance transaction lock before notifying all observers.
     @discardableResult
     func forget(for computerID: UUID) -> LiveAppsForgetResult {
-        let uuid = computerID.uuidString
-        var state = stateStore.loadState()
-        var failedStatuses: [OSStatus] = []
-        var deletedAny = false
+        let (result, nextEpoch, observers) = coordinator.withLock { () -> (LiveAppsForgetResult, UInt64, [LiveAppsKeychainCoordinator.InvalidationObserver]) in
+            let uuid = computerID.uuidString
+            var state = stateStore.loadState()
+            var failedStatuses: [OSStatus] = []
+            var deletedAny = false
 
-        let previousActiveSlot = state.activeSlots[uuid]
-        let trackedRevs = state.knownRevisions[uuid] ?? []
+            let previousActiveSlot = state.activeSlots[uuid]
+            let trackedRevs = state.knownRevisions[uuid] ?? []
+            let currentMaxEpoch = coordinator.currentEpochLocked(for: uuid, state: state)
+            let bumpedEpoch = currentMaxEpoch < UInt64.max ? currentMaxEpoch + 1 : UInt64.max
+            coordinator.recordForgottenEpochLocked(for: uuid, epoch: bumpedEpoch)
 
-        if state.failClosedCorrupted {
-            failedStatuses.append(errSecDecode)
-        } else {
-            let currentMaxEpoch = max(
-                state.revokedComputerEpochs[uuid] ?? 0,
-                previousActiveSlot?.epoch ?? 0
-            )
-            if currentMaxEpoch < UInt64.max {
-                state.revokedComputerEpochs[uuid] = currentMaxEpoch + 1
-            }
-            state.activeSlots.removeValue(forKey: uuid)
-            if !stateStore.saveState(state) {
-                failedStatuses.append(errSecIO)
-            }
-        }
-
-        var accountsToDelete = Set<String>()
-        accountsToDelete.insert(Self.legacyAccount(for: computerID))
-        if let activeRev = previousActiveSlot?.revision {
-            accountsToDelete.insert(Self.account(for: computerID, revision: activeRev))
-        }
-        for rev in trackedRevs {
-            accountsToDelete.insert(Self.account(for: computerID, revision: rev))
-        }
-
-        var survivingRevs = Set(trackedRevs)
-        if let activeRev = previousActiveSlot?.revision {
-            survivingRevs.insert(activeRev)
-        }
-
-        for account in accountsToDelete.sorted() {
-            var accountHadError = false
-            for dataProtection in searchDataProtectionModes {
-                let status = backend.delete(baseQuery(account: account, dataProtection: dataProtection))
-                if status == errSecSuccess {
-                    deletedAny = true
-                } else if status != errSecItemNotFound && status != errSecMissingEntitlement {
-                    failedStatuses.append(status)
-                    accountHadError = true
+            if state.failClosedCorrupted {
+                failedStatuses.append(errSecDecode)
+            } else {
+                if currentMaxEpoch < UInt64.max {
+                    state.revokedComputerEpochs[uuid] = bumpedEpoch
+                }
+                state.activeSlots.removeValue(forKey: uuid)
+                if !stateStore.saveState(state) {
+                    failedStatuses.append(errSecIO)
                 }
             }
-            if !accountHadError, let rev = Self.parseRevision(from: account, for: computerID) {
-                survivingRevs.remove(rev)
+
+            var accountsToDelete = Set<String>()
+            accountsToDelete.insert(Self.legacyAccount(for: computerID))
+            if let activeRev = previousActiveSlot?.revision {
+                accountsToDelete.insert(Self.account(for: computerID, revision: activeRev))
             }
+            for rev in trackedRevs {
+                accountsToDelete.insert(Self.account(for: computerID, revision: rev))
+            }
+
+            var survivingRevs = Set(trackedRevs)
+            if let activeRev = previousActiveSlot?.revision {
+                survivingRevs.insert(activeRev)
+            }
+
+            for account in accountsToDelete.sorted() {
+                var accountHadError = false
+                for dataProtection in searchDataProtectionModes {
+                    let status = backend.delete(baseQuery(account: account, dataProtection: dataProtection))
+                    if status == errSecSuccess {
+                        deletedAny = true
+                    } else if status != errSecItemNotFound && status != errSecMissingEntitlement {
+                        failedStatuses.append(status)
+                        accountHadError = true
+                    }
+                }
+                if !accountHadError, let rev = Self.parseRevision(from: account, for: computerID) {
+                    survivingRevs.remove(rev)
+                }
+            }
+
+            if !state.failClosedCorrupted {
+                let nextTracked = Array(survivingRevs).sorted()
+                if nextTracked.isEmpty {
+                    state.knownRevisions.removeValue(forKey: uuid)
+                } else {
+                    state.knownRevisions[uuid] = nextTracked
+                }
+                if !stateStore.saveState(state) && !failedStatuses.contains(errSecIO) {
+                    failedStatuses.append(errSecIO)
+                }
+            }
+
+            let forgetResult = LiveAppsForgetResult(
+                deletedAny: deletedAny,
+                allSlotsCleared: failedStatuses.isEmpty,
+                failedStatuses: failedStatuses
+            )
+            return (forgetResult, bumpedEpoch, coordinator.snapshotObserversLocked())
         }
 
-        if !state.failClosedCorrupted {
-            let nextTracked = Array(survivingRevs).sorted()
-            if nextTracked.isEmpty {
-                state.knownRevisions.removeValue(forKey: uuid)
-            } else {
-                state.knownRevisions[uuid] = nextTracked
-            }
-            if !stateStore.saveState(state) && !failedStatuses.contains(errSecIO) {
-                failedStatuses.append(errSecIO)
-            }
+        for observer in observers {
+            observer(computerID, nextEpoch, true)
         }
-
-        return LiveAppsForgetResult(
-            deletedAny: deletedAny,
-            allSlotsCleared: failedStatuses.isEmpty,
-            failedStatuses: failedStatuses
-        )
+        return result
     }
 
     func isPaired(for computerID: UUID) -> Bool {
@@ -1772,6 +1940,7 @@ nonisolated struct LiveAppsForgetPairingOutcome: Equatable, Sendable {
 actor LiveAppsCompanionClient {
     private struct ActiveLeaseContext: Sendable {
         let computerID: UUID
+        let credentialEpoch: UInt64
         let hostID: String
         let endpointHost: String
         let port: UInt16
@@ -1784,6 +1953,56 @@ actor LiveAppsCompanionClient {
         let binding: LiveAppsCacheBinding
     }
 
+    private nonisolated final class InFlightCancellationHub: @unchecked Sendable {
+        private struct Entry {
+            let computerID: UUID?
+            let cancel: @Sendable () -> Void
+        }
+
+        private let lock = NSLock()
+        private var nextID: UInt64 = 0
+        private var entries: [UInt64: Entry] = [:]
+
+        func register(computerID: UUID?, cancel: @escaping @Sendable () -> Void) -> UInt64 {
+            lock.withLock {
+                nextID &+= 1
+                entries[nextID] = Entry(computerID: computerID, cancel: cancel)
+                return nextID
+            }
+        }
+
+        func remove(id: UInt64) {
+            lock.withLock {
+                _ = entries.removeValue(forKey: id)
+            }
+        }
+
+        func cancelAll() {
+            let cancellers = lock.withLock { () -> [@Sendable () -> Void] in
+                let list = entries.values.map(\.cancel)
+                entries.removeAll()
+                return list
+            }
+            for cancel in cancellers {
+                cancel()
+            }
+        }
+
+        func cancel(for computerID: UUID) {
+            let cancellers = lock.withLock { () -> [@Sendable () -> Void] in
+                var matched: [@Sendable () -> Void] = []
+                for (id, entry) in entries where entry.computerID == computerID {
+                    matched.append(entry.cancel)
+                    entries.removeValue(forKey: id)
+                }
+                return matched
+            }
+            for cancel in cancellers {
+                cancel()
+            }
+        }
+    }
+
     let keychainStore: LiveAppsCompanionKeychainStore
     let transport: any LiveAppsHTTPTransport
     let clock: any LiveAppsMonotonicClock
@@ -1791,11 +2010,12 @@ actor LiveAppsCompanionClient {
     let requestTimeoutSeconds: TimeInterval
     let revokeTimeoutSeconds: TimeInterval
     private let nowProvider: @Sendable () -> Date
+    private let invalidationToken: UUID
+    private let inFlightHub: InFlightCancellationHub
 
     private var lifecycleGeneration: UInt64 = 0
     private var activeLease: ActiveLeaseContext?
-    private var nextTaskID: UInt64 = 0
-    private var inFlightCancellers: [UInt64: @Sendable () -> Void] = [:]
+    private var sessionEpochs: [UUID: UInt64] = [:]
     private var leaseRevocationTasks: [Task<Void, Never>] = []
 
     init(
@@ -1814,6 +2034,21 @@ actor LiveAppsCompanionClient {
         self.requestTimeoutSeconds = requestTimeoutSeconds
         self.revokeTimeoutSeconds = revokeTimeoutSeconds
         self.nowProvider = nowProvider
+        let token = UUID()
+        self.invalidationToken = token
+        let hub = InFlightCancellationHub()
+        self.inFlightHub = hub
+        keychainStore.registerObserver(token: token) { [weak self, hub] computerID, newEpoch, isForget in
+            hub.cancel(for: computerID)
+            guard let self else { return }
+            Task {
+                await self.handleExternalInvalidation(for: computerID, newEpoch: newEpoch, isForget: isForget)
+            }
+        }
+    }
+
+    deinit {
+        keychainStore.unregisterObserver(token: invalidationToken)
     }
 
     func pairedSummary(for computerID: UUID) throws -> LiveAppsPairedHostSummary? {
@@ -1828,7 +2063,20 @@ actor LiveAppsCompanionClient {
         guard let activeLease, activeLease.computerID == computerID else {
             return nil
         }
-        return await cache.apps(for: activeLease.binding)
+        let opGen = lifecycleGeneration
+        let opEpoch = activeLease.credentialEpoch
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
+            await invalidateSession(sendRemoteRevoke: false)
+            return nil
+        }
+        let apps = await cache.apps(for: activeLease.binding)
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
+            if opGen == lifecycleGeneration {
+                await invalidateSession(sendRemoteRevoke: false)
+            }
+            return nil
+        }
+        return apps
     }
 
     /// Explicit opt-in pairing over TLS 1.3 with strict leaf SPKI-SHA256 verification.
@@ -1860,6 +2108,8 @@ actor LiveAppsCompanionClient {
         }
 
         let opGen = lifecycleGeneration
+        let capturedEpoch = keychainStore.currentEpoch(for: computerID)
+        sessionEpochs[computerID] = capturedEpoch
         let privateKey = Curve25519.Signing.PrivateKey()
         let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
         let reqBody = try JSONEncoder().encode(LiveAppsPairRequest(
@@ -1868,10 +2118,10 @@ actor LiveAppsCompanionClient {
             label: deviceLabel
         ))
 
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: capturedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        let response = try await runTracked { [transport, requestTimeoutSeconds] in
+        let response = try await runTracked(for: computerID) { [transport, requestTimeoutSeconds] in
             try await transport.send(
                 endpointHost: host,
                 port: port,
@@ -1883,7 +2133,7 @@ actor LiveAppsCompanionClient {
                 timeoutSeconds: requestTimeoutSeconds
             )
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: capturedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
 
@@ -1911,7 +2161,7 @@ actor LiveAppsCompanionClient {
             throw LiveAppsClientError.hostIDMismatch
         }
 
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: capturedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         let record = LiveAppsPairedHostRecord(
@@ -1923,7 +2173,8 @@ actor LiveAppsCompanionClient {
             clientID: pairResponse.clientID,
             privateKeyRawRepresentation: privateKey.rawRepresentation
         )
-        try keychainStore.save(record)
+        let savedEpoch = try keychainStore.save(record, expectedEpoch: capturedEpoch)
+        sessionEpochs[computerID] = savedEpoch
         await invalidateSession(sendRemoteRevoke: false)
         return record.summary
     }
@@ -1936,34 +2187,38 @@ actor LiveAppsCompanionClient {
 
     /// Fetches live `.regular` running apps along with the conservative monotonic validity deadline.
     func fetchAppsWithMetadata(for computerID: UUID) async throws -> LiveAppsFetchResult {
-        guard let record = try keychainStore.load(for: computerID) else {
-            await invalidateSession(sendRemoteRevoke: true)
+        guard let (record, opEpoch) = try keychainStore.loadWithEpoch(for: computerID) else {
+            await invalidateSession(sendRemoteRevoke: false)
             throw LiveAppsClientError.notPaired
         }
 
-        // If switching hosts/computers, invalidate prior session & end its lease first.
+        // If switching hosts/computers or credential epoch changed, invalidate prior session first.
         if let current = activeLease,
            (current.computerID != record.computerID
+               || current.credentialEpoch != opEpoch
                || current.hostID != record.hostID
                || current.serverSPKISHA256 != record.serverSPKISHA256
                || current.endpointHost != record.endpointHost
                || current.port != record.port) {
-            await invalidateSession(sendRemoteRevoke: true)
+            let canRevokeOld = current.computerID != record.computerID
+                || current.credentialEpoch == opEpoch
+            await invalidateSession(sendRemoteRevoke: canRevokeOld)
         }
 
         let opGen = lifecycleGeneration
-        guard isOperationCurrent(opGen) else {
+        sessionEpochs[computerID] = opEpoch
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
 
-        let leaseContext = try await ensureActiveLease(for: record, opGen: opGen)
-        guard isOperationCurrent(opGen) else {
+        let leaseContext = try await ensureActiveLease(for: record, opGen: opGen, expectedEpoch: opEpoch)
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         guard let fetchLease = await cache.beginFetchLease() else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         let correlationID = LiveAppsCrypto.randomHex(byteCount: 16)
@@ -1982,10 +2237,10 @@ actor LiveAppsCompanionClient {
             correlationID: correlationID
         )
 
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        let raw = try await runTracked { [transport, requestTimeoutSeconds] in
+        let raw = try await runTracked(for: computerID) { [transport, requestTimeoutSeconds] in
             try await transport.send(
                 endpointHost: record.endpointHost,
                 port: record.port,
@@ -1997,7 +2252,7 @@ actor LiveAppsCompanionClient {
                 timeoutSeconds: requestTimeoutSeconds
             )
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
 
@@ -2016,14 +2271,14 @@ actor LiveAppsCompanionClient {
             expectedCorrelationID: correlationID,
             lease: fetchLease
         )
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         let storeOutcome = await cache.storeWithMetadata(decoded, lease: fetchLease)
         guard storeOutcome.stored else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             await cache.purgeAll()
             throw LiveAppsClientError.staleOrExpiredLease
         }
@@ -2043,24 +2298,34 @@ actor LiveAppsCompanionClient {
               let leaseContext = activeLease,
               leaseContext.computerID == computerID,
               clock.nowNanoseconds() < leaseContext.expiresAtNs,
+              keychainStore.isEpochCurrent(leaseContext.credentialEpoch, for: computerID),
               await cache.containsAllowlistedBundleID(bundleID, for: leaseContext.binding)
         else {
+            if let leaseContext = activeLease,
+               leaseContext.computerID == computerID,
+               !keychainStore.isEpochCurrent(leaseContext.credentialEpoch, for: computerID) {
+                await invalidateSession(sendRemoteRevoke: false)
+                throw LiveAppsClientError.staleOrExpiredLease
+            }
             throw LiveAppsClientError.bundleNotAllowlisted
         }
-        guard isOperationCurrent(opGen),
+        let opEpoch = leaseContext.credentialEpoch
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch),
               let currentLease = activeLease,
               currentLease.binding == leaseContext.binding,
+              currentLease.credentialEpoch == opEpoch,
               clock.nowNanoseconds() < currentLease.expiresAtNs
         else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
 
-        guard let record = try keychainStore.load(for: computerID),
+        guard let (record, recordEpoch) = try keychainStore.loadWithEpoch(for: computerID),
               record.hostID == leaseContext.hostID,
-              record.serverSPKISHA256 == leaseContext.serverSPKISHA256
+              record.serverSPKISHA256 == leaseContext.serverSPKISHA256,
+              recordEpoch == opEpoch
         else {
             if opGen == lifecycleGeneration {
-                await invalidateSession(sendRemoteRevoke: true)
+                await invalidateSession(sendRemoteRevoke: false)
             }
             throw LiveAppsClientError.notPaired
         }
@@ -2082,10 +2347,10 @@ actor LiveAppsCompanionClient {
         headers["Content-Type"] = "application/json"
         let requestHeaders = headers
 
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        let raw = try await runTracked { [transport, requestTimeoutSeconds] in
+        let raw = try await runTracked(for: computerID) { [transport, requestTimeoutSeconds] in
             try await transport.send(
                 endpointHost: record.endpointHost,
                 port: record.port,
@@ -2097,7 +2362,7 @@ actor LiveAppsCompanionClient {
                 timeoutSeconds: requestTimeoutSeconds
             )
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: computerID, expectedEpoch: opEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
 
@@ -2131,16 +2396,40 @@ actor LiveAppsCompanionClient {
         lifecycleGeneration &+= 1
         let leaseToRevoke = activeLease
         activeLease = nil
-        cancelInFlightTasks()
+        sessionEpochs.removeAll()
+        inFlightHub.cancelAll()
         await cache.purgeAll()
 
-        if sendRemoteRevoke, let leaseToRevoke {
+        if sendRemoteRevoke, let leaseToRevoke,
+           keychainStore.isEpochCurrent(leaseToRevoke.credentialEpoch, for: leaseToRevoke.computerID) {
             scheduleBestEffortLeaseRevoke(leaseToRevoke)
         }
     }
 
-    /// Forgets this device's local pairing record (tombstoning before deleting), cancels in-flight work,
-    /// purges cache, and sends best-effort `DELETE /v1/session/lease` to end the active session lease.
+    private func handleExternalInvalidation(for computerID: UUID, newEpoch: UInt64, isForget: Bool) async {
+        if let activeLease, activeLease.computerID == computerID, activeLease.credentialEpoch < newEpoch {
+            lifecycleGeneration &+= 1
+            self.activeLease = nil
+            sessionEpochs.removeValue(forKey: computerID)
+            inFlightHub.cancel(for: computerID)
+            await cache.purgeAll()
+        } else if let trackedEpoch = sessionEpochs[computerID], trackedEpoch < newEpoch {
+            lifecycleGeneration &+= 1
+            sessionEpochs.removeValue(forKey: computerID)
+            inFlightHub.cancel(for: computerID)
+            await cache.purgeAll()
+        } else if isForget, activeLease?.computerID == computerID {
+            lifecycleGeneration &+= 1
+            self.activeLease = nil
+            sessionEpochs.removeValue(forKey: computerID)
+            inFlightHub.cancel(for: computerID)
+            await cache.purgeAll()
+        }
+    }
+
+    /// Atomically bumps the shared per-computer credential epoch, removes/tombstones local pairing state,
+    /// cancels all in-flight work and invalidates all sibling client instances for `computerID`
+    /// BEFORE any `await` or network call, purges local cache, and sends best-effort `DELETE /v1/session/lease`.
     /// Note: This does NOT revoke this device from the Mac host's pairing registry.
     func forgetPairing(for computerID: UUID) async -> LiveAppsForgetPairingOutcome {
         lifecycleGeneration &+= 1
@@ -2148,7 +2437,9 @@ actor LiveAppsCompanionClient {
         if leaseToRevoke != nil {
             activeLease = nil
         }
-        cancelInFlightTasks()
+        sessionEpochs.removeValue(forKey: computerID)
+        inFlightHub.cancelAll()
+        let localResult = keychainStore.forget(for: computerID)
         await cache.purgeAll()
 
         var remoteLeaseEnded = false
@@ -2161,12 +2452,13 @@ actor LiveAppsCompanionClient {
             )
         }
 
-        let localResult = keychainStore.forget(for: computerID)
         return LiveAppsForgetPairingOutcome(localResult: localResult, remoteLeaseEnded: remoteLeaseEnded)
     }
 
-    private func isOperationCurrent(_ opGen: UInt64) -> Bool {
-        opGen == lifecycleGeneration && !Task.isCancelled
+    private func isOperationCurrent(_ opGen: UInt64, computerID: UUID, expectedEpoch: UInt64) -> Bool {
+        opGen == lifecycleGeneration
+            && !Task.isCancelled
+            && keychainStore.isEpochCurrent(expectedEpoch, for: computerID)
     }
 
     private func scheduleBestEffortLeaseRevoke(_ lease: ActiveLeaseContext) {
@@ -2184,13 +2476,18 @@ actor LiveAppsCompanionClient {
         }
     }
 
-    private func ensureActiveLease(for record: LiveAppsPairedHostRecord, opGen: UInt64) async throws -> ActiveLeaseContext {
-        guard isOperationCurrent(opGen) else {
+    private func ensureActiveLease(
+        for record: LiveAppsPairedHostRecord,
+        opGen: UInt64,
+        expectedEpoch: UInt64
+    ) async throws -> ActiveLeaseContext {
+        guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         let nowNs = clock.nowNanoseconds()
         if let activeLease,
            activeLease.computerID == record.computerID,
+           activeLease.credentialEpoch == expectedEpoch,
            activeLease.hostID == record.hostID,
            activeLease.serverSPKISHA256 == record.serverSPKISHA256,
            nowNs < activeLease.expiresAtNs {
@@ -2212,10 +2509,10 @@ actor LiveAppsCompanionClient {
             nonce: LiveAppsCrypto.randomBase64URL(byteCount: 16),
             body: Data()
         )
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
-        let challengeRaw = try await runTracked { [transport, requestTimeoutSeconds] in
+        let challengeRaw = try await runTracked(for: record.computerID) { [transport, requestTimeoutSeconds] in
             try await transport.send(
                 endpointHost: record.endpointHost,
                 port: record.port,
@@ -2227,7 +2524,7 @@ actor LiveAppsCompanionClient {
                 timeoutSeconds: requestTimeoutSeconds
             )
         }
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         if challengeRaw.statusCode == 401 {
@@ -2249,7 +2546,7 @@ actor LiveAppsCompanionClient {
         }
 
         // 2. POST /v1/session/lease
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         let leaseHeaders = try LiveAppsCrypto.signedHeaders(
@@ -2266,7 +2563,7 @@ actor LiveAppsCompanionClient {
         )
         // Capture monotonic start time BEFORE sending so network RTT shrinks the client window conservatively.
         let leaseRequestStartedAtNs = clock.nowNanoseconds()
-        let leaseRaw = try await runTracked { [transport, requestTimeoutSeconds] in
+        let leaseRaw = try await runTracked(for: record.computerID) { [transport, requestTimeoutSeconds] in
             try await transport.send(
                 endpointHost: record.endpointHost,
                 port: record.port,
@@ -2283,7 +2580,7 @@ actor LiveAppsCompanionClient {
             do {
                 leaseResp = try JSONDecoder().decode(LiveAppsSessionLeaseResponse.self, from: leaseRaw.body)
             } catch {
-                guard isOperationCurrent(opGen) else {
+                guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
                     throw LiveAppsClientError.staleOrExpiredLease
                 }
                 throw LiveAppsClientError.invalidJSON
@@ -2293,7 +2590,7 @@ actor LiveAppsCompanionClient {
                   LiveAppsCrypto.constantTimeEqual(leaseResp.bootChallenge, challengeResp.bootChallenge),
                   leaseResp.expiresInSeconds > 0
             else {
-                guard isOperationCurrent(opGen) else {
+                guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
                     throw LiveAppsClientError.staleOrExpiredLease
                 }
                 throw LiveAppsClientError.protocolMismatch
@@ -2310,6 +2607,7 @@ actor LiveAppsCompanionClient {
             )
             let context = ActiveLeaseContext(
                 computerID: record.computerID,
+                credentialEpoch: expectedEpoch,
                 hostID: record.hostID,
                 endpointHost: record.endpointHost,
                 port: record.port,
@@ -2322,21 +2620,29 @@ actor LiveAppsCompanionClient {
                 binding: binding
             )
 
-            guard isOperationCurrent(opGen), clock.nowNanoseconds() < effectiveLeaseExpiresAtNs else {
-                scheduleBestEffortLeaseRevoke(context)
+            guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch),
+                  clock.nowNanoseconds() < effectiveLeaseExpiresAtNs
+            else {
+                if keychainStore.isEpochCurrent(expectedEpoch, for: record.computerID) {
+                    scheduleBestEffortLeaseRevoke(context)
+                }
                 throw LiveAppsClientError.staleOrExpiredLease
             }
             await cache.beginSession(scope: binding, leaseExpiresAtNs: effectiveLeaseExpiresAtNs)
-            guard isOperationCurrent(opGen), clock.nowNanoseconds() < effectiveLeaseExpiresAtNs else {
+            guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch),
+                  clock.nowNanoseconds() < effectiveLeaseExpiresAtNs
+            else {
                 await cache.purgeAll()
-                scheduleBestEffortLeaseRevoke(context)
+                if keychainStore.isEpochCurrent(expectedEpoch, for: record.computerID) {
+                    scheduleBestEffortLeaseRevoke(context)
+                }
                 throw LiveAppsClientError.staleOrExpiredLease
             }
             activeLease = context
             return context
         }
 
-        guard isOperationCurrent(opGen) else {
+        guard isOperationCurrent(opGen, computerID: record.computerID, expectedEpoch: expectedEpoch) else {
             throw LiveAppsClientError.staleOrExpiredLease
         }
         if leaseRaw.statusCode == 401 {
@@ -2346,27 +2652,20 @@ actor LiveAppsCompanionClient {
     }
 
     private func runTracked<T: Sendable>(
+        for computerID: UUID? = nil,
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        nextTaskID &+= 1
-        let taskID = nextTaskID
         let inner = Task { try await operation() }
-        inFlightCancellers[taskID] = { inner.cancel() }
+        let taskID = inFlightHub.register(computerID: computerID) {
+            inner.cancel()
+        }
         defer {
-            inFlightCancellers.removeValue(forKey: taskID)
+            inFlightHub.remove(id: taskID)
         }
         return try await withTaskCancellationHandler {
             try await inner.value
         } onCancel: {
             inner.cancel()
-        }
-    }
-
-    private func cancelInFlightTasks() {
-        let cancellers = Array(inFlightCancellers.values)
-        inFlightCancellers.removeAll()
-        for cancel in cancellers {
-            cancel()
         }
     }
 
@@ -2431,8 +2730,20 @@ final class LiveAppsCompanionClientRegistry {
     }
 
     private var entries: [ObjectIdentifier: Entry] = [:]
+    private let observerToken = UUID()
 
-    private init() {}
+    private init() {
+        LiveAppsCompanionKeychainStore.shared.registerObserver(token: observerToken) { computerID, _, isForget in
+            guard isForget else { return }
+            Task { @MainActor in
+                NotificationCenter.default.post(
+                    name: Self.didInvalidateNotification,
+                    object: nil,
+                    userInfo: ["computerID": computerID, "reason": "forget"]
+                )
+            }
+        }
+    }
 
     func client(for owner: AnyObject) -> LiveAppsCompanionClient {
         pruneDeadEntries()
