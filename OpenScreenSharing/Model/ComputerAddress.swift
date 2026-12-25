@@ -273,23 +273,23 @@ nonisolated struct RemoteLink: Hashable, Sendable {
         if rest.hasPrefix("?") { return true }
         // Never scan generic authority passwords or normal ?query strings for arbitrary "=".
         let beforeQueryOrPath = rest[..<(rest.firstIndex(where: { $0 == "?" || $0 == "/" || $0 == "#" }) ?? rest.endIndex)]
-        for segment in beforeQueryOrPath.split(separator: "&", omittingEmptySubsequences: true) {
-            guard let equals = segment.firstIndex(of: "=") else { continue }
-            let rawKey = segment[..<equals]
-            // Generic URL `user:pass@host` contains ":" before "="; RDP attribute keys do not.
-            if rawKey.contains(":") { continue }
-            if let key = rawKey.removingPercentEncoding?.lowercased(), Self.knownRDPAttributeKeys.contains(key) {
-                return true
-            }
-            let afterEquals = segment[segment.index(after: equals)...]
-            if let first = afterEquals.first, first.isASCII, first.isLetter,
-                afterEquals.dropFirst().first == ":",
-                let decodedKey = rawKey.removingPercentEncoding,
-                !decodedKey.isEmpty,
-                !decodedKey.contains("@")
-            {
-                return true
-            }
+        // Only inspect the first meaningful segment so `user:pass&foo=s:x@host` stays a generic authority.
+        guard let firstSegment = beforeQueryOrPath.split(separator: "&", omittingEmptySubsequences: true).first,
+            let equals = firstSegment.firstIndex(of: "=")
+        else { return false }
+        let rawKey = firstSegment[..<equals]
+        // Generic URL `user:pass@host` contains ":" or "@" before "="; RDP attribute keys do not.
+        guard !rawKey.contains(":"), !rawKey.contains("@"),
+            let decodedKey = rawKey.removingPercentEncoding, !decodedKey.isEmpty, !decodedKey.contains("@")
+        else { return false }
+        if Self.knownRDPAttributeKeys.contains(decodedKey.lowercased()) {
+            return true
+        }
+        let afterEquals = firstSegment[firstSegment.index(after: equals)...]
+        if let first = afterEquals.first, first.isASCII, first.isLetter,
+            afterEquals.dropFirst().first == ":"
+        {
+            return true
         }
         return false
     }
