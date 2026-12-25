@@ -39,6 +39,12 @@ struct SessionView: View {
     @State private var isEditingPortraitDeck = false
     @State private var editingDeckSlot: Int? = nil
     @State private var isHUDExpanded = false
+    @AppStorage("diagnosticPanelLandscapeX") private var diagnosticLandscapeX: Double = -1
+    @AppStorage("diagnosticPanelLandscapeY") private var diagnosticLandscapeY: Double = -1
+    @AppStorage("diagnosticPanelPortraitX") private var diagnosticPortraitX: Double = -1
+    @AppStorage("diagnosticPanelPortraitY") private var diagnosticPortraitY: Double = -1
+    @State private var diagnosticDragStart: CGPoint? = nil
+    @State private var diagnosticDragOffset: CGSize = .zero
     private let quickInputs = QuickInputs.shared
 
     private var usesPortraitDock: Bool {
@@ -68,9 +74,47 @@ struct SessionView: View {
         !usesPortraitDock && isSelectedTab == nil && !showsInputToolbar && dock == nil
     }
 
-    private var usesLandscapeDiagnosticOverlay: Bool {
+    private var usesFloatingDiagnosticOverlay: Bool {
         let size = controller.sessionGeometry.size
-        return !usesPortraitDock && size.width > 0 && size.height > 0 && size.width > size.height
+        return !usesPortraitDock && size.width > 0 && size.height > 0
+            && (size.width > size.height || UIDevice.current.userInterfaceIdiom == .pad)
+    }
+
+    private func diagnosticPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
+        let x = isPortrait ? diagnosticPortraitX : diagnosticLandscapeX
+        let y = isPortrait ? diagnosticPortraitY : diagnosticLandscapeY
+        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
+        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private func floatingDiagnosticFrame(input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool) -> CGRect {
+        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: placement.frame.size)
+        guard let start = diagnosticDragStart ?? diagnosticPreference(isPortrait: isPortrait).map({ DiagnosticPanelLayout.dragOrigin($0, travel: travel) }) else {
+            return placement.frame
+        }
+        return DiagnosticPanelLayout.dragFrame(
+            origin: CGPoint(x: start.x + diagnosticDragOffset.width, y: start.y + diagnosticDragOffset.height),
+            input: input, defaultFrame: placement.frame
+        )
+    }
+
+    private func moveDiagnosticPanel(translation: CGSize, ended: Bool, input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool) {
+        let start = diagnosticDragStart ?? floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait).origin
+        diagnosticDragStart = start
+        diagnosticDragOffset = translation
+        if ended {
+            let frame = floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait)
+            let preference = DiagnosticPanelLayout.dragPreference(frame.origin, travel: DiagnosticPanelLayout.dragTravel(input: input, panelSize: frame.size))
+            if isPortrait {
+                diagnosticPortraitX = Double(preference.x)
+                diagnosticPortraitY = Double(preference.y)
+            } else {
+                diagnosticLandscapeX = Double(preference.x)
+                diagnosticLandscapeY = Double(preference.y)
+            }
+            diagnosticDragStart = nil
+            diagnosticDragOffset = .zero
+        }
     }
 
     private func unifiedToolbarPlan(slots: Int, excluding: Set<SessionCommand>) -> ToolbarPlan {
@@ -230,30 +274,29 @@ struct SessionView: View {
         let plan = unifiedToolbarPlan(slots: toolbarSlots, excluding: controller.inputBarCommands)
         let screenHeight: CGFloat? = portraitLayout?.screenHeight ?? split?.screenHeight
         let stableVirtualArea: CGSize? = portraitLayout != nil ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize : nil
-        let landscapeDiagnostics = usesLandscapeDiagnosticOverlay
-        let containerSize = controller.sessionGeometry.size
-        let landscapeDiagnosticPlacement = landscapeDiagnostics
-            ? DiagnosticPanelLayout.resolve(
-                DiagnosticPanelPlacementInput(
-                    containerSize: containerSize,
-                    safeAreaInsets: safeAreaInsets,
-                    panelSize: CGSize(
-                        width: containerSize.width < 700
-                            ? DiagnosticPanelLayout.defaultPanelWidthCompact
-                            : DiagnosticPanelLayout.defaultPanelWidthLandscape,
-                        height: min(390, max(DiagnosticPanelLayout.minimumPanelHeight, containerSize.height - 64))
-                    ),
-                    isPortrait: false,
-                    isRemoteMac: controller.info.platform == .mac,
-                    topRightCornerRadius: controller.screenObstructions.topRight,
-                    bottomRightCornerRadius: controller.screenObstructions.bottomRight,
-                    occlusions: controller.screenObstructions.occlusions,
-                    toolbarHandleFrame: controller.toolbarHandleFrame,
-                    toolbarBarFrame: controller.isToolbarVisible ? controller.toolbarBarFrame : nil,
-                    bottomInset: 0
-                )
-            )
-            : nil
+        let floatingDiagnostics = usesFloatingDiagnosticOverlay
+        let fullSize = controller.sessionGeometry.size
+        let containerSize = CGSize(width: fullSize.width, height: min(fullSize.height, screenHeight ?? fullSize.height))
+        let diagnosticPortrait = fullSize.width <= fullSize.height
+        let diagnosticInput = DiagnosticPanelPlacementInput(
+            containerSize: containerSize,
+            safeAreaInsets: safeAreaInsets,
+            panelSize: CGSize(
+                width: containerSize.width < 700
+                    ? DiagnosticPanelLayout.defaultPanelWidthCompact
+                    : DiagnosticPanelLayout.defaultPanelWidthLandscape,
+                height: min(390, max(DiagnosticPanelLayout.minimumPanelHeight, containerSize.height - 64))
+            ),
+            isPortrait: false,
+            isRemoteMac: controller.info.platform == .mac,
+            topRightCornerRadius: controller.screenObstructions.topRight,
+            bottomRightCornerRadius: controller.screenObstructions.bottomRight,
+            occlusions: controller.screenObstructions.occlusions,
+            toolbarHandleFrame: controller.toolbarHandleFrame,
+            toolbarBarFrame: controller.isToolbarVisible ? controller.toolbarBarFrame : nil,
+            bottomInset: 0
+        )
+        let diagnosticPlacement = floatingDiagnostics ? DiagnosticPanelLayout.resolve(diagnosticInput) : nil
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
@@ -295,7 +338,7 @@ struct SessionView: View {
                     .overlay(alignment: .bottomTrailing) {
                         if portraitLayout == nil, showsDebugHUD {
                             let width = controller.sessionGeometry.size.width
-                            let rightOffset: CGFloat = (landscapeDiagnostics && settings.floatingToolbarAnchor.edge == .right)
+                            let rightOffset: CGFloat = (floatingDiagnostics && settings.floatingToolbarAnchor.edge == .right)
                                 ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
                                 : 0
                             BottomHUDView(
@@ -303,14 +346,17 @@ struct SessionView: View {
                                 isExpanded: $isHUDExpanded,
                                 isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
                                 availableWidth: width,
-                                presentsPopover: !landscapeDiagnostics
+                                presentsPopover: !floatingDiagnostics
                             )
                             .padding(.trailing, 12 + rightOffset)
                             .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
                         }
                     }
                     .overlay(alignment: .topLeading) {
-                        if let placement = landscapeDiagnosticPlacement, showsDebugHUD, isHUDExpanded {
+                        if let placement = diagnosticPlacement, showsDebugHUD, isHUDExpanded,
+                           placement.frame.width >= DiagnosticPanelLayout.minimumPanelWidth,
+                           placement.frame.height >= 200 {
+                            let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait)
                             let transition: AnyTransition = reduceMotion
                                 ? .opacity
                                 : .scale(scale: 0.92, anchor: UnitPoint(x: placement.anchorUnitPoint.x, y: placement.anchorUnitPoint.y))
@@ -320,11 +366,22 @@ struct SessionView: View {
                                 externalExpanded: $isHUDExpanded,
                                 managesVisibility: false,
                                 showsCompactPill: false,
-                                maxWidth: placement.frame.width,
-                                maxHeight: placement.frame.height
+                                maxWidth: max(1, placement.frame.width - 20),
+                                maxHeight: placement.frame.height - 12,
+                                onHeaderDrag: { translation, ended in
+                                    moveDiagnosticPanel(translation: translation, ended: ended, input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait)
+                                }
                             )
-                            .offset(x: placement.frame.minX, y: placement.frame.minY)
+                            .offset(x: frame.minX, y: frame.minY)
                             .transition(transition)
+                            .onDisappear {
+                                diagnosticDragStart = nil
+                                diagnosticDragOffset = .zero
+                            }
+                            .onChangeCompat(of: containerSize) { _ in
+                                diagnosticDragStart = nil
+                                diagnosticDragOffset = .zero
+                            }
                         }
                     }
                     .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22), value: isHUDExpanded)

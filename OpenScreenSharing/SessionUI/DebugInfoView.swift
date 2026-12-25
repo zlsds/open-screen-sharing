@@ -12,6 +12,7 @@ struct DebugInfoView: View {
     var usesCardChrome = true
     var maxWidth: CGFloat? = nil
     var maxHeight: CGFloat? = nil
+    var onHeaderDrag: ((CGSize, Bool) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var localExpanded = false
@@ -385,6 +386,7 @@ struct DebugInfoView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                .modifier(DiagnosticHeaderDragModifier(onDrag: onHeaderDrag))
                 Spacer(minLength: 4)
                 Button {
                     withAnimation(.smoothCompat(duration: 0.2)) {
@@ -706,6 +708,26 @@ private struct StutterTimeline: View {
                 context.fill(smooth, with: .color(.blue))
                 context.fill(stuttered, with: .color(.red))
             }
+        }
+    }
+}
+
+
+private struct DiagnosticHeaderDragModifier: ViewModifier {
+    let onDrag: ((CGSize, Bool) -> Void)?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let onDrag {
+            content
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                    .onChanged { onDrag($0.translation, false) }
+                    .onEnded { onDrag($0.translation, true) })
+                .accessibilityHint(Text("Drag to move the diagnostics panel"))
+        } else {
+            content
         }
     }
 }

@@ -75,6 +75,49 @@ nonisolated enum DiagnosticPanelLayout {
     static let minimumPanelHeight: CGFloat = 120
     static let defaultRemoteMenuBarReserve: CGFloat = 28
 
+    /// Legal top-left coordinates for a fixed-size floating card. Positions are
+    /// normalized against this travel rectangle so resizing never stores off-screen points.
+    static func dragTravel(input: DiagnosticPanelPlacementInput, panelSize: CGSize) -> CGRect {
+        let margin = max(0, input.margin)
+        let left = max(0, input.safeAreaInsets.leading + margin)
+        let top = max(input.safeAreaInsets.top + margin, input.isRemoteMac ? input.remoteMenuBarHeight + input.avoidanceGap : 0)
+        let right = input.containerSize.width - input.safeAreaInsets.trailing - margin - panelSize.width
+        let bottom = input.containerSize.height - input.safeAreaInsets.bottom - margin - input.bottomInset - panelSize.height
+        return CGRect(x: left, y: top, width: max(0, right - left), height: max(0, bottom - top))
+    }
+
+    static func dragOrigin(_ preference: DiagnosticUnitPoint, travel: CGRect) -> CGPoint {
+        CGPoint(x: travel.minX + min(max(preference.x, 0), 1) * travel.width,
+                y: travel.minY + min(max(preference.y, 0), 1) * travel.height)
+    }
+
+    static func dragPreference(_ origin: CGPoint, travel: CGRect) -> DiagnosticUnitPoint {
+        DiagnosticUnitPoint(x: travel.width > 0 ? min(max((origin.x - travel.minX) / travel.width, 0), 1) : 0,
+                            y: travel.height > 0 ? min(max((origin.y - travel.minY) / travel.height, 0), 1) : 0)
+    }
+
+    /// Keep toolbar and hardware occlusions operable without changing card size.
+    static func dragFrame(origin: CGPoint, input: DiagnosticPanelPlacementInput, defaultFrame: CGRect) -> CGRect {
+        let travel = dragTravel(input: input, panelSize: defaultFrame.size)
+        let desired = dragOrigin(dragPreference(origin, travel: travel), travel: travel)
+        let gap = max(0, input.avoidanceGap)
+        let obstacles = (input.occlusions + [input.toolbarHandleFrame, input.toolbarBarFrame].compactMap { $0 })
+            .filter { isValid($0) && $0.width > 0 && $0.height > 0 }
+            .map { $0.insetBy(dx: -gap, dy: -gap) }
+        var xs = [desired.x, travel.minX, travel.maxX]
+        var ys = [desired.y, travel.minY, travel.maxY]
+        for obstacle in obstacles {
+            xs += [obstacle.minX - defaultFrame.width - 0.5, obstacle.maxX + 0.5]
+            ys += [obstacle.minY - defaultFrame.height - 0.5, obstacle.maxY + 0.5]
+        }
+        let candidates = xs.flatMap { x in ys.map { y in
+            CGRect(origin: dragOrigin(dragPreference(CGPoint(x: x, y: y), travel: travel), travel: travel), size: defaultFrame.size)
+        } }.filter { candidate in obstacles.allSatisfy { !$0.intersects(candidate) } }
+        return candidates.min { lhs, rhs in
+            hypot(lhs.minX - desired.x, lhs.minY - desired.y) < hypot(rhs.minX - desired.x, rhs.minY - desired.y)
+        } ?? defaultFrame
+    }
+
     /// Computes a safe, unobstructed placement rect for the expanded diagnostic panel.
     /// - Landscape (iPad & iPhone landscape): top-right inside safe area, avoiding the remote macOS
     ///   menu bar, Dynamic Island/camera occlusions, rounded screen corners, and the right-edge toolbar.
