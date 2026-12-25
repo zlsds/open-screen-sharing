@@ -60,18 +60,292 @@ nonisolated enum BiometricAuthResult: Equatable, Sendable {
     case failed(code: Int, message: String)
 }
 
+nonisolated protocol BiometricKeychainBackend: Sendable {
+    func copyMatching(_ query: [CFString: Any]) -> (status: OSStatus, result: CFTypeRef?)
+    func add(_ query: [CFString: Any]) -> OSStatus
+    func update(_ query: [CFString: Any], attributes: [CFString: Any]) -> OSStatus
+    func delete(_ query: [CFString: Any]) -> OSStatus
+}
+
+nonisolated struct SystemBiometricKeychainBackend: BiometricKeychainBackend {
+    func copyMatching(_ query: [CFString: Any]) -> (status: OSStatus, result: CFTypeRef?) {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result)
+    }
+
+    func add(_ query: [CFString: Any]) -> OSStatus {
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    func update(_ query: [CFString: Any], attributes: [CFString: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    func delete(_ query: [CFString: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+nonisolated struct BiometricUnlockKeychainVault: Sendable {
+    static let canonicalService = "io.nekohasekai.screensharing.unlock-password"
+
+    let backend: any BiometricKeychainBackend
+    let canonicalService: String
+    let legacyServices: [String]
+    let searchDataProtectionModes: [Bool]
+    let onDiagnostic: @Sendable (_ event: String, _ fields: [String: String]) -> Void
+
+    init(
+        backend: any BiometricKeychainBackend = SystemBiometricKeychainBackend(),
+        canonicalService: String = Self.canonicalService,
+        legacyServices: [String] = Self.defaultLegacyServices(bundleIdentifier: Bundle.main.bundleIdentifier),
+        searchDataProtectionModes: [Bool] = Self.defaultSearchDataProtectionModes(),
+        onDiagnostic: @escaping @Sendable (_ event: String, _ fields: [String: String]) -> Void = { _, _ in }
+    ) {
+        self.backend = backend
+        self.canonicalService = canonicalService
+        var seen: Set<String> = [canonicalService]
+        var deduped: [String] = []
+        for service in legacyServices where !service.isEmpty && seen.insert(service).inserted {
+            deduped.append(service)
+        }
+        self.legacyServices = deduped
+        self.searchDataProtectionModes = searchDataProtectionModes.isEmpty ? [true] : searchDataProtectionModes
+        self.onDiagnostic = onDiagnostic
+    }
+
+    static func defaultLegacyServices(bundleIdentifier: String?) -> [String] {
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return [] }
+        let candidate = "\(bundleIdentifier).unlock-password"
+        return candidate == canonicalService ? [] : [candidate]
+    }
+
+    static func defaultSearchDataProtectionModes() -> [Bool] {
+        #if os(macOS)
+        return [true, false]
+        #else
+        return [true]
+        #endif
+    }
+
+    private var allServices: [String] {
+        [canonicalService] + legacyServices
+    }
+
+    private func serviceQuery(service: String, dataProtection: Bool) -> [CFString: Any] {
+        var query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+        ]
+        #if os(macOS)
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain] = true
+        }
+        #else
+        _ = dataProtection
+        #endif
+        return query
+    }
+
+    private func baseQuery(for computerID: UUID, service: String, dataProtection: Bool) -> [CFString: Any] {
+        var query = serviceQuery(service: service, dataProtection: dataProtection)
+        query[kSecAttrAccount] = computerID.uuidString
+        return query
+    }
+
+    private func upsert(_ data: Data, for computerID: UUID, service: String, dataProtection: Bool) -> OSStatus {
+        let matchQuery = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+        let attributes: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let updateStatus = backend.update(matchQuery, attributes: attributes)
+        if updateStatus == errSecSuccess {
+            return errSecSuccess
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecValueData] = data
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            return backend.add(addQuery)
+        }
+        return updateStatus
+    }
+
+    /// Non-destructive copy-migration into the canonical service / preferred Keychain store.
+    /// NEVER deletes the source/legacy entry, even on success or failure.
+    private func migrateCopyIfNeeded(data: Data, for computerID: UUID, fromService: String, fromDataProtection: Bool) {
+        let targetDP = searchDataProtectionModes[0]
+        if fromService == canonicalService && fromDataProtection == targetDP {
+            return
+        }
+        var status = upsert(data, for: computerID, service: canonicalService, dataProtection: targetDP)
+        var targetSlot = targetDP ? "dp" : "legacy"
+        if status == errSecMissingEntitlement,
+           searchDataProtectionModes.count > 1,
+           fromService != canonicalService
+        {
+            let fallbackDP = searchDataProtectionModes[1]
+            status = upsert(data, for: computerID, service: canonicalService, dataProtection: fallbackDP)
+            targetSlot = fallbackDP ? "dp" : "legacy"
+        }
+        onDiagnostic("keychain_migrate_copy", [
+            "source": fromService == canonicalService ? "canonical" : "legacy_service",
+            "sourceStore": fromDataProtection ? "dp" : "legacy",
+            "targetStore": targetSlot,
+            "status": "\(status)",
+        ])
+    }
+
+    func hasPassword(for computerID: UUID) -> Bool {
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                var query = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+                query[kSecMatchLimit] = kSecMatchLimitOne
+                query[kSecReturnAttributes] = true
+                let (status, _) = backend.copyMatching(query)
+                if status == errSecSuccess {
+                    return true
+                }
+                if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                    continue
+                }
+                onDiagnostic("keychain_lookup_error", [
+                    "store": dataProtection ? "dp" : "legacy",
+                    "status": "\(status)",
+                ])
+                return false
+            }
+        }
+        return false
+    }
+
+    func password(for computerID: UUID) -> String? {
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                var query = baseQuery(for: computerID, service: service, dataProtection: dataProtection)
+                query[kSecMatchLimit] = kSecMatchLimitOne
+                query[kSecReturnData] = true
+                let (status, result) = backend.copyMatching(query)
+                if status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8), !value.isEmpty {
+                    migrateCopyIfNeeded(data: data, for: computerID, fromService: service, fromDataProtection: dataProtection)
+                    return value
+                }
+                if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                    continue
+                }
+                onDiagnostic("keychain_read_error", [
+                    "store": dataProtection ? "dp" : "legacy",
+                    "status": "\(status)",
+                ])
+                return nil
+            }
+        }
+        return nil
+    }
+
+    func save(_ password: String, for computerID: UUID) -> OSStatus {
+        let data = Data(password.utf8)
+        var lastStatus: OSStatus = errSecMissingEntitlement
+        for (index, dataProtection) in searchDataProtectionModes.enumerated() {
+            let status = upsert(data, for: computerID, service: canonicalService, dataProtection: dataProtection)
+            if status == errSecSuccess {
+                if index > 0 {
+                    onDiagnostic("keychain_save_fallback", [
+                        "store": dataProtection ? "dp" : "legacy",
+                        "prevStatus": "\(lastStatus)",
+                    ])
+                }
+                return errSecSuccess
+            }
+            lastStatus = status
+            if status != errSecMissingEntitlement {
+                break
+            }
+        }
+        onDiagnostic("keychain_save_error", ["status": "\(lastStatus)"])
+        return lastStatus
+    }
+
+    @discardableResult
+    func delete(for computerID: UUID) -> Bool {
+        var deleted = false
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                let status = backend.delete(baseQuery(for: computerID, service: service, dataProtection: dataProtection))
+                if status == errSecSuccess {
+                    deleted = true
+                }
+            }
+        }
+        return deleted
+    }
+
+    func count() -> Int {
+        var accounts: Set<String> = []
+        var anonymousCount = 0
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                var query = serviceQuery(service: service, dataProtection: dataProtection)
+                query[kSecMatchLimit] = kSecMatchLimitAll
+                query[kSecReturnAttributes] = true
+                let (status, result) = backend.copyMatching(query)
+                if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                    continue
+                }
+                guard status == errSecSuccess else {
+                    continue
+                }
+                if let items = result as? [[String: Any]] {
+                    for item in items {
+                        if let account = item[kSecAttrAccount as String] as? String, !account.isEmpty {
+                            accounts.insert(account)
+                        } else {
+                            anonymousCount += 1
+                        }
+                    }
+                } else if let item = result as? [String: Any],
+                          let account = item[kSecAttrAccount as String] as? String,
+                          !account.isEmpty
+                {
+                    accounts.insert(account)
+                } else if result != nil {
+                    anonymousCount += 1
+                }
+            }
+        }
+        return accounts.count + anonymousCount
+    }
+
+    @discardableResult
+    func deleteAll() -> Bool {
+        var deleted = false
+        for service in allServices {
+            for dataProtection in searchDataProtectionModes {
+                let status = backend.delete(serviceQuery(service: service, dataProtection: dataProtection))
+                if status == errSecSuccess {
+                    deleted = true
+                }
+            }
+        }
+        return deleted
+    }
+}
+
 nonisolated enum BiometricUnlock {
     /// Posted whenever saved unlock password entries in Keychain are added, updated, or deleted.
     /// Never contains any password or secret material in `userInfo`.
     static let credentialsDidChangeNotification = Notification.Name("BiometricUnlock.credentialsDidChange")
 
+    private static let vault = BiometricUnlockKeychainVault(
+        onDiagnostic: { event, fields in
+            Diagnostics.record(category: "biometric", event: event, fields: fields)
+        }
+    )
+
     private static func postCredentialsDidChange() {
         NotificationCenter.default.post(name: credentialsDidChangeNotification, object: nil)
-    }
-
-    private static var keychainService: String {
-        let base = Bundle.main.bundleIdentifier ?? "io.nekohasekai.screensharing"
-        return "\(base).unlock-password"
     }
 
     private struct CapabilityCache: Sendable {
@@ -365,66 +639,12 @@ nonisolated enum BiometricUnlock {
         return .cancelled
     }
 
-    private static func serviceQuery(dataProtection: Bool) -> [CFString: Any] {
-        var query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: keychainService,
-        ]
-        #if os(macOS)
-        if dataProtection {
-            query[kSecUseDataProtectionKeychain] = true
-        }
-        #endif
-        return query
-    }
-
-    private static func baseQuery(for computerID: UUID, dataProtection: Bool) -> [CFString: Any] {
-        var query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: keychainService,
-            kSecAttrAccount: computerID.uuidString,
-        ]
-        #if os(macOS)
-        if dataProtection {
-            query[kSecUseDataProtectionKeychain] = true
-        }
-        #endif
-        return query
-    }
-
     static func hasSavedUnlockPassword(for computerID: UUID) -> Bool {
-        var query = baseQuery(for: computerID, dataProtection: true)
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        query[kSecReturnAttributes] = true
-        var status = SecItemCopyMatching(query as CFDictionary, nil)
-        #if os(macOS)
-        if status == errSecMissingEntitlement {
-            var legacy = baseQuery(for: computerID, dataProtection: false)
-            legacy[kSecMatchLimit] = kSecMatchLimitOne
-            legacy[kSecReturnAttributes] = true
-            status = SecItemCopyMatching(legacy as CFDictionary, nil)
-        }
-        #endif
-        return status == errSecSuccess
+        vault.hasPassword(for: computerID)
     }
 
     static func savedUnlockPassword(for computerID: UUID) -> String? {
-        var query = baseQuery(for: computerID, dataProtection: true)
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        query[kSecReturnData] = true
-        var result: CFTypeRef?
-        var status = SecItemCopyMatching(query as CFDictionary, &result)
-        #if os(macOS)
-        if status == errSecMissingEntitlement {
-            var legacy = baseQuery(for: computerID, dataProtection: false)
-            legacy[kSecMatchLimit] = kSecMatchLimitOne
-            legacy[kSecReturnData] = true
-            result = nil
-            status = SecItemCopyMatching(legacy as CFDictionary, &result)
-        }
-        #endif
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        vault.password(for: computerID)
     }
 
     static func saveUnlockPassword(_ password: String, for computerID: UUID) throws {
@@ -432,31 +652,7 @@ nonisolated enum BiometricUnlock {
             deleteUnlockPassword(for: computerID)
             return
         }
-        let data = Data(password.utf8)
-        let attributes: [CFString: Any] = [
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        ]
-        func save(dataProtection: Bool) -> OSStatus {
-            let matchQuery = baseQuery(for: computerID, dataProtection: dataProtection)
-            let updateStatus = SecItemUpdate(matchQuery as CFDictionary, attributes as CFDictionary)
-            if updateStatus == errSecSuccess {
-                return errSecSuccess
-            }
-            if updateStatus == errSecItemNotFound {
-                var addQuery = matchQuery
-                addQuery[kSecValueData] = data
-                addQuery[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-                return SecItemAdd(addQuery as CFDictionary, nil)
-            }
-            return updateStatus
-        }
-        var status = save(dataProtection: true)
-        #if os(macOS)
-        if status == errSecMissingEntitlement {
-            status = save(dataProtection: false)
-        }
-        #endif
+        let status = vault.save(password, for: computerID)
         if status != errSecSuccess {
             throw MessageError("Keychain save", status: status)
         }
@@ -464,67 +660,17 @@ nonisolated enum BiometricUnlock {
     }
 
     static func deleteUnlockPassword(for computerID: UUID) {
-        var deleted = false
-        let status = SecItemDelete(baseQuery(for: computerID, dataProtection: true) as CFDictionary)
-        if status == errSecSuccess {
-            deleted = true
-        }
-        #if os(macOS)
-        if status == errSecMissingEntitlement || status == errSecItemNotFound {
-            let legacyStatus = SecItemDelete(baseQuery(for: computerID, dataProtection: false) as CFDictionary)
-            if legacyStatus == errSecSuccess {
-                deleted = true
-            }
-        }
-        #endif
-        if deleted {
+        if vault.delete(for: computerID) {
             postCredentialsDidChange()
         }
     }
 
     static func savedUnlockPasswordCount() -> Int {
-        func count(dataProtection: Bool) -> (OSStatus, Int) {
-            var query = serviceQuery(dataProtection: dataProtection)
-            query[kSecMatchLimit] = kSecMatchLimitAll
-            query[kSecReturnAttributes] = true
-            var result: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &result)
-            if status == errSecItemNotFound {
-                return (errSecSuccess, 0)
-            }
-            guard status == errSecSuccess else {
-                return (status, 0)
-            }
-            if let items = result as? [[String: Any]] {
-                return (errSecSuccess, items.count)
-            }
-            return (errSecSuccess, result != nil ? 1 : 0)
-        }
-        let (status, total) = count(dataProtection: true)
-        #if os(macOS)
-        if status == errSecMissingEntitlement {
-            return count(dataProtection: false).1
-        }
-        #else
-        _ = status
-        #endif
-        return total
+        vault.count()
     }
 
     static func deleteAllSavedUnlockPasswords() {
-        var deleted = false
-        let status = SecItemDelete(serviceQuery(dataProtection: true) as CFDictionary)
-        if status == errSecSuccess {
-            deleted = true
-        }
-        #if os(macOS)
-        if status == errSecMissingEntitlement || status == errSecItemNotFound {
-            let legacyStatus = SecItemDelete(serviceQuery(dataProtection: false) as CFDictionary)
-            if legacyStatus == errSecSuccess {
-                deleted = true
-            }
-        }
-        #endif
+        let deleted = vault.deleteAll()
         recordDiagnostic(event: "clear_all_saved", fields: [:])
         if deleted {
             postCredentialsDidChange()

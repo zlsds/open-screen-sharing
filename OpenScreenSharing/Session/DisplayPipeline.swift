@@ -338,6 +338,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isRealFrameNotificationArmed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return armedFrameNotification != nil
+    }
+
     var screenSize: (width: Int, height: Int) {
         lock.lock()
         defer { lock.unlock() }
@@ -1032,12 +1038,19 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     func setExpectsVideo(_ expects: Bool) {
-        update {
-            expectsVideo = expects
-            guard !expects, !isVideo, framebufferUpdated, !framebufferHasPicture else { return }
+        lock.lock()
+        expectsVideo = expects
+        let advanced = !expects && !isVideo && framebufferUpdated && !framebufferHasPicture
+        if advanced {
             pictureGeneration &+= 1
+            realFrameGeneration &+= 1
             framebufferHasPicture = true
         }
+        let callbacks = finishUpdateLocked(frameAdvanced: advanced)
+        lock.unlock()
+        callbacks.wake?()
+        callbacks.shown?()
+        callbacks.framePresented?()
     }
 
     func setHoldsVideo(_ holds: Bool) {

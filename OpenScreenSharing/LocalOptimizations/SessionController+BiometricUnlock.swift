@@ -408,9 +408,35 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
+    private func rearmPostLockFrameNotificationIfNeeded(forEpoch epoch: UInt64, force: Bool = false) {
+        guard wakeUnlockCoordinator.lockKnowledge == .locked(epoch: epoch),
+              wakeUnlockCoordinator.displayedFrameConfirmedEpoch != epoch
+        else { return }
+        if !force && pipeline.isRealFrameNotificationArmed {
+            return
+        }
+        let baseline = pipeline.currentRealFrameGeneration
+        let expectedBiometricGen = local.biometricSessionGeneration
+        let expectedPipelineGen = baseline.sessionGeneration
+        pipeline.setFramePresentedHandler { [weak self] pipelineGen, _ in
+            DispatchQueue.main.async {
+                self?.handleBiometricPostLockFramePresented(
+                    pipelineSessionGeneration: pipelineGen,
+                    expectedPipelineSessionGeneration: expectedPipelineGen,
+                    expectedBiometricSessionGeneration: expectedBiometricGen,
+                    expectedLockEpoch: epoch
+                )
+            }
+        }
+        pipeline.armNextRealFrameNotification(after: baseline)
+    }
+
     func handleBiometricDisplayLayout(clientInitiated: Bool) {
         if !clientInitiated {
             local.lastDisplayLayoutTime = CACurrentMediaTime()
+            if let epoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch {
+                rearmPostLockFrameNotificationIfNeeded(forEpoch: epoch)
+            }
         }
         let effects = wakeUnlockCoordinator.handle(
             .displayedStateReceived(clientInitiated: clientInitiated, context: currentWakeUnlockContext())
@@ -447,25 +473,13 @@ extension SessionController {
                 "secureInput": secureInput ? "true" : "false",
             ])
         }
-        let baseline = pipeline.currentRealFrameGeneration
         let previousEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch
         let effects = wakeUnlockCoordinator.handle(
             .screenLockChanged(locked: locked, context: currentWakeUnlockContext())
         )
-        if locked, let newEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch, newEpoch != previousEpoch {
-            let expectedBiometricGen = local.biometricSessionGeneration
-            let expectedPipelineGen = baseline.sessionGeneration
-            pipeline.setFramePresentedHandler { [weak self] pipelineGen, _ in
-                DispatchQueue.main.async {
-                    self?.handleBiometricPostLockFramePresented(
-                        pipelineSessionGeneration: pipelineGen,
-                        expectedPipelineSessionGeneration: expectedPipelineGen,
-                        expectedBiometricSessionGeneration: expectedBiometricGen,
-                        expectedLockEpoch: newEpoch
-                    )
-                }
-            }
-            pipeline.armNextRealFrameNotification(after: baseline)
+        if locked, let currentEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch {
+            // Always re-arm if a prior `holdPicture()` cleared the armed notification during the same lock epoch.
+            rearmPostLockFrameNotificationIfNeeded(forEpoch: currentEpoch, force: currentEpoch != previousEpoch)
         } else if !locked {
             pipeline.disarmRealFrameNotification()
             pipeline.setFramePresentedHandler(nil)
@@ -605,8 +619,14 @@ extension SessionController {
             return
         }
         guard context.secureInput else {
-            Diagnostics.record(category: "biometric", event: "sheet_send_aborted_no_secure_input", fields: [:])
-            setBiometricStatus(String(localized: "Lock screen not detected."))
+            Diagnostics.record(category: "biometric", event: "sheet_send_aborted_no_secure_input", fields: [
+                "lockKnown": context.lockKnowledge.isLocked ? "true" : "false",
+            ])
+            if context.lockKnowledge.isLocked {
+                setBiometricStatus(String(localized: "Password field is not ready. Click the password field and try again."))
+            } else {
+                setBiometricStatus(String(localized: "Lock screen not detected."))
+            }
             return
         }
         sendUnlockPasswordDirect(
@@ -679,7 +699,15 @@ extension SessionController {
                 Diagnostics.record(category: "biometric", event: "wake_shift_sent", fields: [
                     "epoch": "\(epoch)",
                 ])
+                rearmPostLockFrameNotificationIfNeeded(forEpoch: epoch)
                 tap(.shift, modifiers: [])
+                // A static awake lock screen may not emit a new video frame from Shift alone;
+                // request a fresh keyframe/refresh so the post-lock frame gate receives genuine server output.
+                if isVideo {
+                    session?.requestKeyframe()
+                } else {
+                    session?.requestRefresh()
+                }
 
             case .startWakeWaitTimer(let epoch, let timeout):
                 local.wakeDisplayWaitTask?.cancel()

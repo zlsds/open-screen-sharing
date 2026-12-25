@@ -524,6 +524,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     private(set) var lockKnowledge: RemoteLockKnowledge = .unknown
     private(set) var secureInputConfirmedEpoch: UInt64?
     private(set) var displayedFrameConfirmedEpoch: UInt64?
+    private var unknownSessionSecureInputGeneration: UInt64?
     private(set) var phase: WakeUnlockPhase = .idle
     private(set) var activeLease: AuthLease?
     private(set) var statusMessage: String?
@@ -649,10 +650,18 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                     wasSameLocked = false
                 }
                 if !wasSameLocked {
+                    let wasUnknown = lockKnowledge == .unknown
+                    let hadUnknownSecureInput = wasUnknown
+                        && rawContext.sessionGeneration > 0
+                        && unknownSessionSecureInputGeneration == rawContext.sessionGeneration
+                        && rawContext.secureInput
                     lockEpoch &+= 1
                     lockKnowledge = .locked(epoch: lockEpoch)
-                    // Require a fresh secure-input callback and a fresh post-lock frame arriving during THIS lock epoch.
-                    secureInputConfirmedEpoch = nil
+                    // Transitions from `.unlocked -> .locked` require a brand-new post-lock secure-input callback.
+                    // On initial connect directly to an already-locked Mac (`.unknown -> .locked`), accept a
+                    // `secureInput == true` callback already delivered during this exact session generation.
+                    secureInputConfirmedEpoch = hadUnknownSecureInput ? lockEpoch : nil
+                    unknownSessionSecureInputGeneration = nil
                     displayedFrameConfirmedEpoch = nil
                     isBannerDismissed = false
                     pendingWakeForEpoch = lockEpoch
@@ -675,6 +684,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 let wasLockedOrSubmitted = lockKnowledge.isLocked || isPasswordSubmitted || isWaitingForWake || isAuthenticating
                 lockKnowledge = .unlocked
                 secureInputConfirmedEpoch = nil
+                unknownSessionSecureInputGeneration = nil
                 displayedFrameConfirmedEpoch = nil
                 pendingWakeForEpoch = nil
                 isBannerDismissed = false
@@ -746,6 +756,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 }
                 if case .locked(let epoch) = lockKnowledge {
                     secureInputConfirmedEpoch = epoch
+                    unknownSessionSecureInputGeneration = nil
+                } else if lockKnowledge == .unknown, rawContext.sessionGeneration > 0 {
+                    unknownSessionSecureInputGeneration = rawContext.sessionGeneration
                 }
                 if !wasFlicker, !isPasswordSubmitted {
                     isBannerDismissed = false
@@ -785,6 +798,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 }
                 evaluateAutoFlow(context: context, effects: &effects)
             } else {
+                unknownSessionSecureInputGeneration = nil
                 cancelAutoDebounce(effects: &effects)
                 if activeLease != nil {
                     if !pendingSecureExit {
@@ -1326,6 +1340,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         lockEpoch &+= 1
         lockKnowledge = .unknown
         secureInputConfirmedEpoch = nil
+        unknownSessionSecureInputGeneration = nil
         displayedFrameConfirmedEpoch = nil
         phase = .idle
         statusMessage = nil
