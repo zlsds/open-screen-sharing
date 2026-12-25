@@ -387,10 +387,12 @@ struct SessionView: View {
                 .transition(.move(edge: edge).combined(with: .opacity))
         } else if let status = controller.biometricUnlockStatusMessage {
             let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+            let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted && !controller.isKeyboardVisible
             BiometricUnlockBottomStatusPill(
                 message: status,
                 isWorking: working,
-                onCancel: working ? { controller.cancelBiometricAuth() } : nil
+                onCancel: working ? { controller.cancelBiometricAuth() } : nil,
+                onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
             )
             .transition(.move(edge: edge).combined(with: .opacity))
         }
@@ -1054,6 +1056,9 @@ struct SessionView: View {
                         legacyMigrationConsent: controller.pendingLegacyMigrationConsent,
                         onConfirmLegacyMigration: { token in
                             controller.confirmLegacyUnlockPasswordMigration(token: token)
+                        },
+                        onUseNormalKeyboard: {
+                            controller.openNormalRemoteKeyboardForManualUnlock(afterSheetDismiss: true)
                         }
                     ) { password, remember in
                         controller.submitUnlockPassword(password, remember: remember)
@@ -1198,10 +1203,12 @@ struct SessionView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     } else if let status = controller.biometricUnlockStatusMessage {
                         let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+                        let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted
                         BiometricUnlockBottomStatusPill(
                             message: status,
                             isWorking: working,
-                            onCancel: working ? { controller.cancelBiometricAuth() } : nil
+                            onCancel: working ? { controller.cancelBiometricAuth() } : nil,
+                            onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
                         )
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
@@ -1260,6 +1267,9 @@ struct SessionView: View {
                     legacyMigrationConsent: controller.pendingLegacyMigrationConsent,
                     onConfirmLegacyMigration: { token in
                         controller.confirmLegacyUnlockPasswordMigration(token: token)
+                    },
+                    onUseNormalKeyboard: {
+                        controller.openNormalRemoteKeyboardForManualUnlock(afterSheetDismiss: true)
                     }
                 ) { password, remember in
                     controller.submitUnlockPassword(password, remember: remember)
@@ -1326,6 +1336,7 @@ private struct UnlockPasswordSheet: View {
     let computerName: String
     let canSave: Bool
     var onConfirmLegacyMigration: ((LegacyMigrationConsentToken) -> Void)?
+    var onUseNormalKeyboard: (() -> Void)?
     let onSubmit: (String, Bool) -> Void
     let onCancel: () -> Void
 
@@ -1339,6 +1350,7 @@ private struct UnlockPasswordSheet: View {
         canSave: Bool,
         legacyMigrationConsent: LegacyMigrationConsentToken? = nil,
         onConfirmLegacyMigration: ((LegacyMigrationConsentToken) -> Void)? = nil,
+        onUseNormalKeyboard: (() -> Void)? = nil,
         onSubmit: @escaping (String, Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -1346,6 +1358,7 @@ private struct UnlockPasswordSheet: View {
         self.canSave = canSave
         self._frozenLegacyMigrationConsent = State(initialValue: legacyMigrationConsent)
         self.onConfirmLegacyMigration = onConfirmLegacyMigration
+        self.onUseNormalKeyboard = onUseNormalKeyboard
         self.onSubmit = onSubmit
         self.onCancel = onCancel
     }
@@ -1372,6 +1385,20 @@ private struct UnlockPasswordSheet: View {
                     }
                 } footer: {
                     Text("Used to unlock the Mac lock screen after biometric authentication.")
+                }
+                if let onUseNormalKeyboard {
+                    Section {
+                        Button {
+                            onUseNormalKeyboard()
+                        } label: {
+                            Label(
+                                String(localized: "Type with Keyboard", table: "LocalOptimizations"),
+                                systemImage: "keyboard"
+                            )
+                        }
+                    } footer: {
+                        Text(String(localized: "Opens the normal remote keyboard so you can tap the password field and type directly.", table: "LocalOptimizations"))
+                    }
                 }
             }
             .toolbar {

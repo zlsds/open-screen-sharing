@@ -209,6 +209,22 @@
         }
       }
     },
+    "Opens the normal remote keyboard so you can tap the password field and type directly." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opens the normal remote keyboard so you can tap the password field and type directly."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开普通远程键盘，可直接点击密码框并手动输入。"
+          }
+        }
+      }
+    },
     "Single-Band (Low Latency)" : {
       "localizations" : {
         "en" : {
@@ -237,6 +253,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "推流模式"
+          }
+        }
+      }
+    },
+    "Type with Keyboard" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Type with Keyboard"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手动输入"
           }
         }
       }

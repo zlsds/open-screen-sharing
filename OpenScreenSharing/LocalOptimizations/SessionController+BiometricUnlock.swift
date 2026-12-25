@@ -2,6 +2,9 @@ import CryptoKit
 import Darwin
 import Foundation
 import QuartzCore
+#if os(macOS)
+import AppKit
+#endif
 
 private nonisolated struct ActiveOnLinkIPv4Subnet {
     let address: UInt32
@@ -858,6 +861,7 @@ extension SessionController {
     }
 
     func submitUnlockPassword(_ password: String, remember: Bool) {
+        let wasPromptingSheet = local.isPromptingUnlockPassword
         local.pendingLegacyMigrationConsent = nil
         local.isPromptingUnlockPassword = false
         guard !password.isEmpty else { return }
@@ -892,7 +896,10 @@ extension SessionController {
                 fields: wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
             )
             let message = (missing.first ?? .passwordFieldNotReady).userMessage
-            setBiometricStatus(message, autoClear: false)
+            openNormalRemoteKeyboardForManualUnlock(
+                statusMessage: message,
+                afterSheetDismiss: wasPromptingSheet
+            )
             return
         }
         sendUnlockPasswordDirect(
@@ -902,6 +909,105 @@ extension SessionController {
             expectedHostIdentity: context.hostIdentity,
             source: "unlock_sheet"
         )
+    }
+
+    /// Opens the existing normal remote keyboard / input control so the user can focus
+    /// the remote password field and type directly. Never reads Keychain, never sends
+    /// credentials, and never synthesizes keystrokes.
+    func openNormalRemoteKeyboardForManualUnlock(
+        statusMessage: String? = nil,
+        afterSheetDismiss: Bool = false
+    ) {
+        guard !isHeadlessFileTransfer,
+              phase == .connected,
+              isControlling,
+              screenVisible,
+              !sceneInBackground
+        else { return }
+
+        local.pendingLegacyMigrationConsent = nil
+        if local.isPromptingUnlockPassword {
+            local.isPromptingUnlockPassword = false
+        }
+        if local.isConfirmingUnverifiedBiometricUnlock {
+            local.isConfirmingUnverifiedBiometricUnlock = false
+        }
+
+        if wakeUnlockCoordinator.isAuthenticating || wakeUnlockCoordinator.isWaitingForWake {
+            let cancelEffects = wakeUnlockCoordinator.handle(.userCancelled)
+            applyWakeUnlockEffects(cancelEffects)
+        } else {
+            local.biometricAuthGeneration &+= 1
+            local.biometricAuthTask?.cancel()
+            local.biometricAuthTask = nil
+            local.biometricAuthAllowsUnverified = false
+            local.wakeDisplayWaitTask?.cancel()
+            local.wakeDisplayWaitTask = nil
+            local.autoBiometricUnlockTask?.cancel()
+            local.autoBiometricUnlockTask = nil
+        }
+
+        Diagnostics.record(
+            category: "biometric",
+            event: "manual_keyboard_opened",
+            fields: wakeUnlockCoordinator.sanitizedDiagnosticFields(context: currentWakeUnlockContext())
+        )
+
+        if let statusMessage {
+            setBiometricStatus(statusMessage, autoClear: true)
+        }
+
+        let expectedSessionGeneration = local.biometricSessionGeneration
+
+        #if os(iOS)
+        setKeyboardVisible(true)
+        if afterSheetDismiss {
+            Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(seconds: 0.4)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.local.biometricSessionGeneration == expectedSessionGeneration,
+                      !self.isHeadlessFileTransfer,
+                      self.phase == .connected,
+                      self.isControlling,
+                      self.screenVisible,
+                      !self.sceneInBackground,
+                      !self.local.isPromptingUnlockPassword,
+                      !self.isKeyboardVisible
+                else { return }
+                self.setKeyboardVisible(true)
+            }
+        }
+        #elseif os(macOS)
+        if afterSheetDismiss {
+            Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(seconds: 0.25)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.local.biometricSessionGeneration == expectedSessionGeneration,
+                      !self.isHeadlessFileTransfer,
+                      self.phase == .connected,
+                      self.isControlling,
+                      self.screenVisible,
+                      !self.sceneInBackground,
+                      !self.local.isPromptingUnlockPassword,
+                      let screen = self.screen,
+                      screen.window?.attachedSheet == nil
+                else { return }
+                screen.window?.makeFirstResponder(screen)
+            }
+        } else if let screen {
+            screen.window?.makeFirstResponder(screen)
+        }
+        #endif
     }
 
     // MARK: - Context & Effect Execution
@@ -1089,6 +1195,9 @@ extension SessionController {
                 if canUnlockWithBiometrics && !sceneInBackground && screenVisible {
                     isPromptingUnlockPassword = true
                 }
+
+            case .openNormalRemoteKeyboard:
+                openNormalRemoteKeyboardForManualUnlock()
             }
         }
         syncLocalBiometricMirror()

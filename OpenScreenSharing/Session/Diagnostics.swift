@@ -243,6 +243,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         "secure_input_exited",
         "manual_unlock_requested",
         "manual_unlock_blocked",
+        "manual_keyboard_opened",
         "sheet_send_aborted_no_secure_input",
         "wake_shift_sent",
         "unlock_begin",

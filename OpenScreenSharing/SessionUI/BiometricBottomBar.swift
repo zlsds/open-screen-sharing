@@ -125,8 +125,10 @@ struct BiometricUnlockBottomStatusPill: View {
     let message: String
     let isWorking: Bool
     var onCancel: (() -> Void)? = nil
+    var onUseNormalKeyboard: (() -> Void)? = nil
 
     var body: some View {
+        let hasAction = onCancel != nil || onUseNormalKeyboard != nil
         HStack(spacing: 8) {
             if isWorking {
                 ProgressView()
@@ -153,11 +155,23 @@ struct BiometricUnlockBottomStatusPill: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Cancel"))
+            } else if let onUseNormalKeyboard {
+                Button(action: onUseNormalKeyboard) {
+                    Text(String(localized: "Type with Keyboard", table: "LocalOptimizations"))
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(String(localized: "Type with Keyboard", table: "LocalOptimizations")))
             }
         }
         .padding(.leading, 16)
-        .padding(.trailing, onCancel == nil ? 16 : 6)
-        .padding(.vertical, onCancel == nil ? 10 : 0)
+        .padding(.trailing, hasAction ? 6 : 16)
+        .padding(.vertical, hasAction ? 0 : 10)
         .frame(minHeight: 44)
         .glassEffectCompat(in: Capsule())
         .overlay {
@@ -166,6 +180,6 @@ struct BiometricUnlockBottomStatusPill: View {
                 .allowsHitTesting(false)
         }
         .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
-        .allowsHitTesting(onCancel != nil)
+        .allowsHitTesting(hasAction)
     }
 }

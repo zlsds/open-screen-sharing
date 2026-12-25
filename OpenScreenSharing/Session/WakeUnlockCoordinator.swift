@@ -478,6 +478,7 @@ nonisolated enum WakeUnlockEffect: Equatable, Sendable {
     case cancelUnlockConfirmTimer
     case setStatus(String?, autoClear: Bool)
     case openManualUnlockPasswordSheet
+    case openNormalRemoteKeyboard
 }
 
 nonisolated enum WakeUnlockEvent: Equatable, Sendable {
@@ -640,6 +641,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     static let statusUnlockNotConfirmed = "Password submitted (unlock not confirmed)"
     static let statusWakeTimedOut = "Display did not show login prompt."
     static let statusLockScreenClosed = "Lock screen closed before unlock completed."
+    static let statusManualKeyboardOpened = "Lock state is not confirmed. Remote keyboard opened — tap the password field and type directly."
 
     private(set) var lockEpoch: UInt64 = 0
     private(set) var lockKnowledge: RemoteLockKnowledge = .unknown
@@ -1112,13 +1114,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         case .manualUnlockRequested(let fromMenu, let rawContext):
             let context = aligned(rawContext)
             guard activeLease == nil, !isPasswordSubmitted else { return [] }
-            guard context.isTrustedAppleSession,
-                  context.isConnected,
+            guard context.isConnected,
                   context.isControlling,
                   context.isVisible,
-                  context.biometricUnlockEnabled,
-                  context.biometricHardwareAvailable,
-                  context.hasUnlockPassword,
                   !context.hasCompetingPrompt
             else {
                 if let gate = primaryMissingGate(context: context) {
@@ -1128,14 +1126,27 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
             cancelAutoDebounce(effects: &effects)
             isBannerDismissed = false
-            setStatus(nil, autoClear: false, effects: &effects)
 
             guard case .locked(let epoch) = lockKnowledge else {
-                // Lock screen is not positively verified: never read/send saved Keychain secrets or blind Return.
-                setStatus(WakeUnlockMissingGate.lockStateUnconfirmed.userMessage, autoClear: false, effects: &effects)
-                effects.append(.openManualUnlockPasswordSheet)
+                // Lock screen is not positively verified: never read/send saved Keychain secrets,
+                // never create an AuthLease, and never send wake Shift or Return.
+                // Open the normal remote keyboard so the user can type directly.
+                setStatus(Self.statusManualKeyboardOpened, autoClear: true, effects: &effects)
+                effects.append(.openNormalRemoteKeyboard)
                 return effects
             }
+
+            guard context.isTrustedAppleSession,
+                  context.biometricUnlockEnabled,
+                  context.biometricHardwareAvailable,
+                  context.hasUnlockPassword
+            else {
+                if let gate = primaryMissingGate(context: context) {
+                    setStatus(gate.userMessage, autoClear: true, effects: &effects)
+                }
+                return effects
+            }
+            setStatus(nil, autoClear: false, effects: &effects)
 
             if displayedFrameConfirmedEpoch == epoch
                 && context.hasFreshDisplayedFrame
