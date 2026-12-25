@@ -227,6 +227,67 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         category: "diagnostics"
     )
 
+    static let protocolLogSubsystem = Bundle.main.bundleIdentifier ?? "io.nekohasekai.screensharing"
+    static let protocolLogCategory = "biometric-protocol"
+    private static let protocolLogger = Logger(
+        subsystem: protocolLogSubsystem,
+        category: protocolLogCategory
+    )
+
+    private static let unifiedProtocolEvents: Set<String> = [
+        "display_lock_state_report",
+        "keyboard_source_state_report",
+        "apple_status_report",
+        "screen_lock_changed",
+        "secure_input_entered",
+        "secure_input_exited",
+        "manual_unlock_requested",
+        "manual_unlock_blocked",
+        "sheet_send_aborted_no_secure_input",
+        "wake_shift_sent",
+        "unlock_begin",
+        "unlock_sent",
+        "prompt_legacy_migration",
+        "prompt_unlock_setup",
+    ]
+
+    private static let unifiedProtocolAllowedKeys: Set<String> = [
+        "source",
+        "version",
+        "sessionStateHex",
+        "onConsole",
+        "screenLockedBitmask",
+        "knownness",
+        "displayCount",
+        "hasVirtual",
+        "clientInitiated",
+        "changed",
+        "secureInput",
+        "flagsHex",
+        "screenLocked",
+        "code",
+        "name",
+        "lockState",
+        "lockEpoch",
+        "freshFrame",
+        "secureEpochMatch",
+        "hasBoundCredential",
+        "legacyNeedsLink",
+        "trusted",
+        "connected",
+        "controlling",
+        "visible",
+        "competingPrompt",
+        "bioEnabled",
+        "bioAvailable",
+        "missingGates",
+        "fromMenu",
+        "locked",
+        "epoch",
+        "hasSavedUnlock",
+        "atomicDisplaysPacket",
+    ]
+
     private static let defaultDirectoryURL = AppDirectory.caches.appendingPathComponent("Diagnostics", isDirectory: true)
 
     private nonisolated struct RingBuffer<Element> {
@@ -779,6 +840,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     func recordEvent(category: String, event: String, fields: [String: String] = [:]) {
+        if let unifiedLine = Self.formatUnifiedProtocolLogLine(category: category, event: event, fields: fields) {
+            Self.protocolLogger.notice("\(unifiedLine, privacy: .public)")
+        }
         guard isEnabled else { return }
         let safeCategory = Self.truncate(category, maxLength: 128)
         let safeEvent = Self.truncate(event, maxLength: 128)
@@ -1373,6 +1437,44 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             || lowered.contains("error")
             || lowered.contains("crash")
             || lowered.contains("terminated")
+    }
+
+    static func formatUnifiedProtocolLogLine(
+        category: String,
+        event: String,
+        fields: [String: String]
+    ) -> String? {
+        guard category == "biometric", unifiedProtocolEvents.contains(event) else {
+            return nil
+        }
+        var parts: [String] = []
+        parts.reserveCapacity(fields.count)
+        for key in fields.keys.sorted() {
+            guard unifiedProtocolAllowedKeys.contains(key), let rawValue = fields[key] else {
+                continue
+            }
+            let safeValue = sanitizeUnifiedProtocolValue(rawValue)
+            parts.append("\(key)=\(safeValue)")
+        }
+        if parts.isEmpty {
+            return event
+        }
+        return "\(event) \(parts.joined(separator: " "))"
+    }
+
+    private static func sanitizeUnifiedProtocolValue(_ value: String) -> String {
+        guard !value.isEmpty, value.count <= 128 else {
+            return "<dropped>"
+        }
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            let isSafePunct = v == 0x5F || v == 0x2D || v == 0x2C || v == 0x28 || v == 0x29 // _ - , ( )
+            if !(isAlphaNum || isSafePunct) {
+                return "<dropped>"
+            }
+        }
+        return value
     }
 
     private static func sanitizeFields(_ fields: [String: String]) -> [String: String] {
