@@ -302,7 +302,7 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.maximumBitrate = network.maximumBitrate
         options.immediatePlayout = network.schedulesPresentation
         options.autoSingleBandOnProxyTunnel = network.usesAutoProxyTunnelSingleBand(for: configuration.address)
-        options.singleBandMaximumBitrate = Int64(NetworkConfiguration.gamingMaximumBitrateMbps) * 1_000_000
+        options.singleBandMaximumBitrate = network.singleBandMaximumBitrate
         options.singleBandSupportedCodecs = allSupportedCodecs
         return options
     }

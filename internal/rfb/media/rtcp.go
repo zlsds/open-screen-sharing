@@ -8,23 +8,18 @@ import (
 )
 
 const (
-	rtcpFullIntraRequest       = 192
-	rtcpSenderReport           = 200
-	rtcpReceiverReport         = 201
-	rtcpApplication            = 204
-	rtcpPayloadFeedback        = 206
-	rtcpPSFBFormatFIR          = 4
-	rtcpPSFBFormatAFB          = 15
-	rtcpAppleAFBFrameLoss      = 6
-	maxReportBlocks            = 8
-	senderClockWindow          = 30 * time.Second
-	maxRateLossGaps            = 64
-	maxRateLossExtraGaps       = 512
+	rtcpFullIntraRequest    = 192
+	rtcpSenderReport        = 200
+	rtcpReceiverReport      = 201
+	rtcpApplication         = 204
+	maxReportBlocks         = 8
+	senderClockWindow       = 30 * time.Second
+	maxRateLossGaps         = 64
+	maxRateLossExtraGaps    = 512
 	rateLossReorderGrace       = 35 * time.Millisecond
 	maxRateLossReorderGrace    = 95 * time.Millisecond
 	rateFeedbackStaleWindow    = 250 * time.Millisecond
 	singleIntervalBurstLossCap = 3
-	defaultRTPPacketBytes      = 1200
 )
 
 type receptionStats struct {
@@ -150,37 +145,6 @@ func appendReferenceAcknowledgment(out []byte, sender uint32, order uint16) []by
 	return binary.BigEndian.AppendUint32(out, uint32(order))
 }
 
-// appendPSFBFIR appends an RFC 5104 §4.3.1.1 Payload-Specific Feedback Full
-// Intra Request (PT=206, FMT=4) with a single FCI entry (20 bytes, 0-alloc).
-// Per RFC 5104 §4.3.1.1, the common header media source SSRC MUST be 0 and the
-// target media SSRC is encoded in the FCI entry.
-func appendPSFBFIR(out []byte, senderSSRC uint32, targetSSRC uint32, seq uint8) []byte {
-	out = append(out, 0x80|rtcpPSFBFormatFIR, rtcpPayloadFeedback, 0, 4)
-	out = binary.BigEndian.AppendUint32(out, senderSSRC)
-	out = binary.BigEndian.AppendUint32(out, 0)
-	out = binary.BigEndian.AppendUint32(out, targetSSRC)
-	return append(out, seq, 0, 0, 0)
-}
-
-// appendPSFBFIRCompound appends a compound RTCP Receiver Report followed by an
-// RFC 5104 PSFB FIR packet so receivers that reject non-compound leading PSFB
-// packets accept the datagram.
-func appendPSFBFIRCompound(out []byte, senderSSRC uint32, sources map[uint32]*receptionStats, now time.Time, targetSSRC uint32, seq uint8) []byte {
-	out = appendReceiverReport(out, senderSSRC, sources, now)
-	return appendPSFBFIR(out, senderSSRC, targetSSRC, seq)
-}
-
-// appendPSFBAFB6 appends an RFC 4585 §6.4 Application Layer Feedback packet
-// (PT=206, FMT=15) carrying the Apple AFB-6 frame-loss FCI payload (20 bytes,
-// 0-alloc).
-func appendPSFBAFB6(out []byte, senderSSRC uint32, mediaSSRC uint32, frameID uint32) []byte {
-	out = append(out, 0x80|rtcpPSFBFormatAFB, rtcpPayloadFeedback, 0, 4)
-	out = binary.BigEndian.AppendUint32(out, senderSSRC)
-	out = binary.BigEndian.AppendUint32(out, mediaSSRC)
-	out = binary.BigEndian.AppendUint32(out, rtcpAppleAFBFrameLoss)
-	return binary.BigEndian.AppendUint32(out, frameID)
-}
-
 func rtcpPackets(compound []byte, fn func(packet []byte)) {
 	for len(compound) >= 8 {
 		length := 4 * (int(binary.BigEndian.Uint16(compound[2:])) + 1)
@@ -243,9 +207,7 @@ type rateFeedback struct {
 	sampleArrival   time.Time
 	sampleReceived  uint32
 	received        uint32
-	receivedBytes   uint64
 	delay           owrdEstimator
-	bandwidth       bandwidthEstimator
 	sequences       map[uint32]*rateLossWindow
 	seqCache        [4]rateWindowSlot
 	videoArrived    bool
@@ -340,11 +302,7 @@ func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) {
 }
 
 func (w *rateLossWindow) takeBurst(now time.Duration, grace time.Duration) uint32 {
-	burst, _ := w.takeLoss(now, grace)
-	return burst
-}
-
-func (w *rateLossWindow) takeLoss(now time.Duration, grace time.Duration) (burst uint32, totalLost uint32) {
+	var burst uint32
 	kept := 0
 	for i := 0; i < w.gapLen; i++ {
 		gap := w.gaps[i]
@@ -354,7 +312,6 @@ func (w *rateLossWindow) takeLoss(now time.Duration, grace time.Duration) (burst
 			continue
 		}
 		burst = max(burst, gap.count)
-		totalLost += gap.count
 	}
 	w.gapLen = kept
 	keptExtra := 0
@@ -371,32 +328,19 @@ func (w *rateLossWindow) takeLoss(now time.Duration, grace time.Duration) (burst
 			continue
 		}
 		burst = max(burst, gap.count)
-		totalLost += gap.count
 	}
 	w.extra = w.extra[:keptExtra]
 	if len(w.extra) == 0 && cap(w.extra) > maxRateLossGaps {
 		w.extra = nil
 	}
-	return burst, totalLost
+	return burst
 }
 
 func newRateFeedback(now time.Time) rateFeedback {
-	return rateFeedback{
-		epoch:     now,
-		bandwidth: newBandwidthEstimator(minimumVideoBitrate, maximumVideoBitrate),
-		sequences: make(map[uint32]*rateLossWindow),
-	}
-}
-
-func (f *rateFeedback) configureBitrate(minBps, maxBps int64) {
-	f.bandwidth.configure(minBps, maxBps)
+	return rateFeedback{epoch: now, sequences: make(map[uint32]*rateLossWindow)}
 }
 
 func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, arrival time.Time) {
-	f.recordWithBytes(ssrc, sequence, timestamp, defaultRTPPacketBytes, arrival)
-}
-
-func (f *rateFeedback) recordWithBytes(ssrc uint32, sequence uint16, timestamp uint32, bytes int, arrival time.Time) {
 	elapsed := arrival.Sub(f.epoch)
 	slot := &f.seqCache[ssrc&3]
 	window := slot.window
@@ -417,10 +361,6 @@ func (f *rateFeedback) recordWithBytes(ssrc uint32, sequence uint16, timestamp u
 		slot.window = window
 	}
 	f.received++
-	if bytes > 0 {
-		f.receivedBytes += uint64(bytes)
-	}
-	f.bandwidth.observePacket(bytes, elapsed)
 	if !f.haveSample || f.sampleTimestamp-timestamp > 0x7ffffffe {
 		f.haveSample = true
 		f.sampleTimestamp = timestamp
@@ -431,11 +371,7 @@ func (f *rateFeedback) recordWithBytes(ssrc uint32, sequence uint16, timestamp u
 }
 
 func (f *rateFeedback) restart() {
-	minKbps, maxKbps := f.bandwidth.minKbps, f.bandwidth.maxKbps
 	*f = newRateFeedback(f.epoch)
-	if minKbps > 0 && maxKbps >= minKbps {
-		f.bandwidth.configureKbps(minKbps, maxKbps)
-	}
 }
 
 func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([]byte, bool) {
@@ -444,7 +380,6 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	}
 	if now.Sub(f.sampleArrival) > rateFeedbackStaleWindow {
 		f.lossStreak = 0
-		f.bandwidth.onStale()
 		for _, window := range f.sequences {
 			window.gapLen = 0
 			window.extra = nil
@@ -464,7 +399,19 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	// EDFB99EF-2F5E-35DD-8E63-089CBD102EFE,
 	// -[VCVideoStreamRateAdaptationFeedbackOnly sendRateControlFeedback] 0x1c0806670..0x1c0806a48,
 	// _VCMediaControlInfoSerializeWithData 0x1c0a795a0..0x1c0a798bc).
-	elapsed := now.Sub(f.epoch)
+	start := len(out)
+	out = append(out, make([]byte, 32)...)
+	report := out[start:]
+	copy(report, []byte{0x80, rtcpApplication, 0, 7})
+	binary.BigEndian.PutUint32(report[4:], sender)
+	copy(report[8:], "RCTL")
+	copy(report[12:], []byte{0x85, 0, 0, 4})
+	binary.BigEndian.PutUint16(report[16:], uint16(f.sampleTimestamp>>8))
+	sinceArrival := min(max(now.Sub(f.sampleArrival)/time.Millisecond, 0), math.MaxUint16)
+	binary.BigEndian.PutUint16(report[22:], uint16(sinceArrival))
+	clock := int64(now.Sub(f.epoch).Seconds() * 1024)
+	binary.BigEndian.PutUint16(report[24:], uint16(clock))
+	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
 	grace := rateLossReorderGrace
 	if f.delay.value > 0 {
 		maxExtra := (maxRateLossReorderGrace - rateLossReorderGrace).Seconds()
@@ -472,11 +419,8 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 		grace = min(rateLossReorderGrace+extra, maxRateLossReorderGrace)
 	}
 	var burstLoss uint32
-	var totalLost uint32
 	for _, window := range f.sequences {
-		b, lost := window.takeLoss(elapsed, grace)
-		burstLoss = max(burstLoss, b)
-		totalLost += lost
+		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch), grace))
 	}
 	if burstLoss > 0 {
 		f.lossStreak++
@@ -486,25 +430,6 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	} else {
 		f.lossStreak = 0
 	}
-	bwKbps := f.bandwidth.update(elapsed, burstLoss, totalLost, f.delay.value)
-	queueTarget := receiveQueueTarget(f.delay.value, burstLoss)
-
-	var zero [32]byte
-	start := len(out)
-	out = append(out, zero[:]...)
-	report := out[start:]
-	report[0], report[1], report[2], report[3] = 0x80, rtcpApplication, 0, 7
-	binary.BigEndian.PutUint32(report[4:], sender)
-	report[8], report[9], report[10], report[11] = 'R', 'C', 'T', 'L'
-	report[12], report[13], report[14], report[15] = 0x85, queueTarget, 0, 4
-	binary.BigEndian.PutUint16(report[16:], uint16(f.sampleTimestamp>>8))
-	binary.BigEndian.PutUint16(report[18:], uint16(f.receivedBytes>>10))
-	sinceArrival := min(max(now.Sub(f.sampleArrival)/time.Millisecond, 0), math.MaxUint16)
-	binary.BigEndian.PutUint16(report[22:], uint16(sinceArrival))
-	clock := int64(elapsed.Seconds() * 1024)
-	binary.BigEndian.PutUint16(report[24:], uint16(clock))
-	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
 	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))
-	binary.BigEndian.PutUint16(report[30:], bwKbps)
 	return out, true
 }

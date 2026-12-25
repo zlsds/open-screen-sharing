@@ -470,9 +470,6 @@ func discoverTailnetSuffix(ctx context.Context) string {
 }
 
 func queryQuad100SelfIP(ctx context.Context) netip.Addr {
-	if !hasLocalTailscaleInterface() {
-		return netip.Addr{}
-	}
 	if conn, err := net.Dial("udp4", net.JoinHostPort(quad100Address, "53")); err == nil {
 		localAddr, _ := conn.LocalAddr().(*net.UDPAddr)
 		_ = conn.Close()

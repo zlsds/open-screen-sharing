@@ -68,7 +68,7 @@ extension SessionController {
             effectiveNetwork.quality == .localNetwork
         {
             return networkConfiguration.effectiveConfiguration(
-                for: activeAddress, viaProxyTunnel: false, isExpensiveOrConstrained: false)
+                for: activeAddress, viaProxyTunnel: false, isExpensiveOrConstrained: false, isConstrained: false)
         }
         return effectiveNetwork
     }
@@ -511,6 +511,19 @@ extension SessionController {
                 return
             }
 
+            await NetworkConfiguration.ensureFreshLocalSubnets()
+            guard !Task.isCancelled,
+                self.local.steppedDownToCoreDevice,
+                self.phase == .connected,
+                self.isVideo,
+                self.picture == .current,
+                !self.sceneInBackground,
+                !self.isClosing,
+                self.local.pathGeneration == targetPathGeneration,
+                self.local.mode5RecoveryProbesThisPath < Self.maxMode5RecoveryProbesPerPath,
+                let stillCurrent = self.session,
+                (stillCurrent as AnyObject) === (targetSession as AnyObject)
+            else { return }
             let effectiveNetwork = self.networkConfiguration.effectiveConfiguration(
                 for: self.activeAddress,
                 viaProxyTunnel: self.local.isProxyTunnel,
@@ -527,13 +540,13 @@ extension SessionController {
             let newHDR = self.hdrPreference && DecoderCapabilities.current.supportsHDR && self.networkSupportsHDR
             if newHDR != self.hdrEnabled {
                 self.setHDREnabledState(newHDR)
-                current.setHDR(newHDR)
+                stillCurrent.setHDR(newHDR)
             }
             let offerNetwork = self.offerNetworkConfiguration(for: effectiveNetwork)
             self.local.offeredVideoBands = offerNetwork.bands
             self.local.serverNegotiatedSingleBand = false
             self.local.activeVideoBands = nil
-            current.updateNetworkConfiguration(offerNetwork, restart: true)
+            stillCurrent.updateNetworkConfiguration(offerNetwork, restart: true)
             Diagnostics.record(
                 category: "session", event: "mode5_recovery_probe",
                 fields: [
@@ -567,8 +580,8 @@ extension SessionController {
 
     func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot, previous: NetworkPathSnapshot?) {
         guard !isClosing else { return }
-        NetworkConfiguration.refreshActiveLocalSubnetsAsync()
         if !snapshot.isSatisfied {
+            NetworkConfiguration.refreshActiveLocalSubnetsAsync(invalidate: true)
             local.pathBandAdaptTask?.cancel()
             local.pathBandAdaptTask = nil
             local.pathRoamTask?.cancel()
@@ -584,8 +597,11 @@ extension SessionController {
             return
         }
         let interfaceChanged = previous != nil && previous?.interfaceSignature != snapshot.interfaceSignature
+        NetworkConfiguration.refreshActiveLocalSubnetsAsync(invalidate: interfaceChanged)
         if interfaceChanged {
             local.pathGeneration &+= 1
+            local.mode5RecoveryTask?.cancel()
+            local.mode5RecoveryTask = nil
             local.mode5RecoveryProbesThisPath = 0
             local.silentEndpoints.removeAll()
             local.lastSilentEndpointKey = nil
@@ -614,6 +630,8 @@ extension SessionController {
                     return
                 }
                 guard let self, !Task.isCancelled else { return }
+                await NetworkConfiguration.ensureFreshLocalSubnets()
+                guard !Task.isCancelled else { return }
                 self.local.pathBandAdaptTask = nil
                 self.applyAutomaticStreamBandModeForNetworkPath()
             }
@@ -628,6 +646,8 @@ extension SessionController {
 
     private func scheduleActivePathRoamCheck(snapshot: NetworkPathSnapshot) {
         let targetSession = session
+        let targetPathGeneration = local.pathGeneration
+        let targetSessionGeneration = local.clipboardWriteGuard.withLock { $0.sessionGeneration }
         local.pathRoamTask?.cancel()
         local.pathRoamTask = Task { [weak self] in
             do {
@@ -635,11 +655,14 @@ extension SessionController {
             } catch {
                 return
             }
+            await NetworkConfiguration.ensureFreshLocalSubnets()
             guard let self, !Task.isCancelled else { return }
             self.local.pathRoamTask = nil
             guard self.phase == .connected,
                 !self.sceneInBackground,
                 !self.isClosing,
+                self.local.pathGeneration == targetPathGeneration,
+                self.local.clipboardWriteGuard.withLock({ $0.sessionGeneration }) == targetSessionGeneration,
                 let current = self.session,
                 let targetSession,
                 (current as AnyObject) === (targetSession as AnyObject)
@@ -667,6 +690,9 @@ extension SessionController {
                         self.phase == .connected,
                         !self.sceneInBackground,
                         !self.isClosing,
+                        self.local.pathGeneration == targetPathGeneration,
+                        self.local.clipboardWriteGuard.withLock({ $0.sessionGeneration }) == targetSessionGeneration,
+                        !self.local.fileTransfers.contains(where: \.isActive),
                         let stillCurrent = self.session,
                         (stillCurrent as AnyObject) === (targetSession as AnyObject)
                     else { return }

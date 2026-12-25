@@ -207,15 +207,21 @@ struct ComputersView: View {
     }
 
     private var monitoredServers: [ComputerAddress: RemoteProtocol] {
-        // Unadded nearby LAN Macs are already tracked live via Bonjour; skip periodic TCP+RFB probes for them.
-        Dictionary(
+        var result = Dictionary(
             store.computers.flatMap { computer in computer.endpoints.map { ($0.address, computer.remoteProtocol) } },
             uniquingKeysWith: { first, _ in first }
         )
+        for found in nearbyUnadded where found.remoteProtocol == .vnc {
+            guard let address = found.address, result[address] == nil else { continue }
+            result[address] = .vnc
+        }
+        return result
     }
 
     private func nearbyLatencyDisplay(for computer: NearbyComputer) -> LatencyDisplay? {
-        computer.remoteProtocol == .vnc ? nil : .unmeasured
+        guard computer.remoteProtocol == .vnc else { return .unmeasured }
+        guard let address = computer.address else { return nil }
+        return availabilityMonitor.latencyDisplay(of: address, remoteProtocol: .vnc)
     }
 
     private func refreshDiscovery() {

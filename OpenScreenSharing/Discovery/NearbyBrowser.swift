@@ -621,7 +621,7 @@ final class ServiceResolver {
         }
 
         func startOnQueue() {
-            guard !cancelled, reference == nil, lastResolvedHost == nil else { return }
+            guard !cancelled, reference == nil else { return }
             activeKeepAlive = self
             let context = Unmanaged.passUnretained(self).toOpaque()
             var serviceReference: DNSServiceRef?
@@ -646,9 +646,6 @@ final class ServiceResolver {
                         core.lastResolvedPort = hostPort
                         core.onResolved(hostName, hostPort)
                     }
-                    // DNSServiceResolve is intended as a short-lived lookup; release the handle once resolved
-                    // while keeping address and browse monitoring intact.
-                    core.cancelResolveOnQueue()
                 }, context)
             guard error == kDNSServiceErr_NoError, let serviceReference else {
                 failOnQueue(error == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_BadReference) : error)
@@ -716,14 +713,6 @@ final class ServiceResolver {
             ServiceResolver.queue.asyncAfter(deadline: .now() + 5, execute: timeout)
         }
 
-        private func cancelResolveOnQueue() {
-            if let reference {
-                DNSServiceRefDeallocate(reference)
-            }
-            reference = nil
-            releaseKeepAliveIfIdleOnQueue()
-        }
-
         private func cancelModelLookupOnQueue() {
             modelTimeoutWork?.cancel()
             modelTimeoutWork = nil
@@ -731,13 +720,6 @@ final class ServiceResolver {
                 DNSServiceRefDeallocate(reference)
             }
             modelReference = nil
-            releaseKeepAliveIfIdleOnQueue()
-        }
-
-        private func releaseKeepAliveIfIdleOnQueue() {
-            if reference == nil && addressReference == nil && modelReference == nil {
-                activeKeepAlive = nil
-            }
         }
 
         private func lookUpAddressesOnQueue(of host: String) {
@@ -769,7 +751,6 @@ final class ServiceResolver {
                         core.addressHost = nil
                         core.addresses = []
                         core.onAddresses?([])
-                        core.releaseKeepAliveIfIdleOnQueue()
                         return
                     }
                     let moreComing = flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) != 0
@@ -797,7 +778,6 @@ final class ServiceResolver {
                 ServiceResolver.logger.error("Address query dispatch failed: \(dispatchError)")
                 DNSServiceRefDeallocate(serviceReference)
                 addressReference = nil
-                releaseKeepAliveIfIdleOnQueue()
             }
         }
 

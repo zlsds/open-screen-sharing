@@ -11,15 +11,15 @@ package h264
 #include <VideoToolbox/VideoToolbox.h>
 
 #define VT_MAX_PARAMETER_SETS 64
-#define VT_MAX_SLOTS 2
+#define VT_MAX_RETAINED_STAGING_BYTES (2u << 20)
 
 typedef struct {
 	VTDecompressionSessionRef session;
 	CMVideoFormatDescriptionRef format;
-	CVPixelBufferRef output[VT_MAX_SLOTS];
-	OSStatus outputStatus[VT_MAX_SLOTS];
-	uint8_t *staging[VT_MAX_SLOTS];
-	size_t stagingCap[VT_MAX_SLOTS];
+	CVPixelBufferRef output;
+	OSStatus outputStatus;
+	uint8_t *staging;
+	size_t stagingCap;
 } vt_decoder;
 
 typedef struct {
@@ -35,26 +35,12 @@ typedef struct {
 
 static void vt_output(void *refcon, void *frameRefcon, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts, CMTime duration) {
 	vt_decoder *d = refcon;
-	uintptr_t slot = (uintptr_t)frameRefcon;
-	if (slot >= VT_MAX_SLOTS) {
-		slot = 0;
-	}
-	d->outputStatus[slot] = status;
+	d->outputStatus = status;
 	if (status == noErr && image != NULL) {
-		if (d->output[slot] != NULL) {
-			CVPixelBufferRelease(d->output[slot]);
+		if (d->output != NULL) {
+			CVPixelBufferRelease(d->output);
 		}
-		d->output[slot] = CVPixelBufferRetain(image);
-	}
-}
-
-static void vt_discard_outputs(vt_decoder *d) {
-	for (size_t i = 0; i < VT_MAX_SLOTS; i++) {
-		if (d->output[i] != NULL) {
-			CVPixelBufferRelease(d->output[i]);
-			d->output[i] = NULL;
-		}
-		d->outputStatus[i] = noErr;
+		d->output = CVPixelBufferRetain(image);
 	}
 }
 
@@ -68,17 +54,19 @@ static void vt_invalidate(vt_decoder *d) {
 		CFRelease(d->format);
 		d->format = NULL;
 	}
-	vt_discard_outputs(d);
+	if (d->output != NULL) {
+		CVPixelBufferRelease(d->output);
+		d->output = NULL;
+	}
+	d->outputStatus = noErr;
 }
 
 static void vt_destroy(vt_decoder *d) {
 	vt_invalidate(d);
-	for (size_t i = 0; i < VT_MAX_SLOTS; i++) {
-		if (d->staging[i] != NULL) {
-			free(d->staging[i]);
-			d->staging[i] = NULL;
-			d->stagingCap[i] = 0;
-		}
+	if (d->staging != NULL) {
+		free(d->staging);
+		d->staging = NULL;
+		d->stagingCap = 0;
 	}
 }
 
@@ -132,27 +120,38 @@ static OSStatus vt_configure(vt_decoder *d, const uint8_t *data, const size_t *s
 	return noErr;
 }
 
-static uint8_t *vt_staging(vt_decoder *d, size_t slot, size_t size) {
-	if (slot >= VT_MAX_SLOTS || size == 0) {
+static uint8_t *vt_acquire_staging(vt_decoder *d, size_t size, int *owned) {
+	*owned = 0;
+	if (size == 0) {
 		return NULL;
 	}
-	if (d->stagingCap[slot] < size) {
-		size_t newCap = d->stagingCap[slot] ? d->stagingCap[slot] : 4096;
+	if (size > VT_MAX_RETAINED_STAGING_BYTES) {
+		uint8_t *temp = malloc(size);
+		if (temp != NULL) {
+			*owned = 1;
+		}
+		return temp;
+	}
+	if (d->stagingCap < size) {
+		size_t newCap = d->stagingCap ? d->stagingCap : 4096;
 		while (newCap < size) {
-			if (newCap > SIZE_MAX / 2) {
-				newCap = size;
+			if (newCap > VT_MAX_RETAINED_STAGING_BYTES / 2) {
+				newCap = VT_MAX_RETAINED_STAGING_BYTES;
 				break;
 			}
 			newCap *= 2;
 		}
-		uint8_t *grown = realloc(d->staging[slot], newCap);
+		if (newCap > VT_MAX_RETAINED_STAGING_BYTES) {
+			newCap = VT_MAX_RETAINED_STAGING_BYTES;
+		}
+		uint8_t *grown = realloc(d->staging, newCap);
 		if (grown == NULL) {
 			return NULL;
 		}
-		d->staging[slot] = grown;
-		d->stagingCap[slot] = newCap;
+		d->staging = grown;
+		d->stagingCap = newCap;
 	}
-	return d->staging[slot];
+	return d->staging;
 }
 
 typedef struct {
@@ -160,11 +159,11 @@ typedef struct {
 	OSStatus status;
 } vt_picture;
 
-static vt_picture vt_decode(vt_decoder *d, size_t size) {
+static vt_picture vt_decode(vt_decoder *d, uint8_t *buf, size_t size) {
 	vt_picture picture = {NULL, noErr};
 	CMBlockBufferRef block = NULL;
 	picture.status = CMBlockBufferCreateWithMemoryBlock(
-		kCFAllocatorDefault, d->staging[0], size, kCFAllocatorNull, NULL, 0, size, 0, &block);
+		kCFAllocatorDefault, buf, size, kCFAllocatorNull, NULL, 0, size, 0, &block);
 	if (picture.status != noErr) {
 		return picture;
 	}
@@ -174,70 +173,22 @@ static vt_picture vt_decode(vt_decoder *d, size_t size) {
 	if (picture.status != noErr) {
 		return picture;
 	}
-	if (d->output[0] != NULL) {
-		CVPixelBufferRelease(d->output[0]);
-		d->output[0] = NULL;
+	if (d->output != NULL) {
+		CVPixelBufferRelease(d->output);
+		d->output = NULL;
 	}
-	d->outputStatus[0] = noErr;
+	d->outputStatus = noErr;
 	VTDecodeInfoFlags info = 0;
-	picture.status = VTDecompressionSessionDecodeFrame(d->session, sample, 0, (void *)0, &info);
+	picture.status = VTDecompressionSessionDecodeFrame(d->session, sample, 0, NULL, &info);
 	if (picture.status == noErr) {
 		picture.status = VTDecompressionSessionWaitForAsynchronousFrames(d->session);
 	}
 	CFRelease(sample);
 	if (picture.status == noErr) {
-		picture.status = d->outputStatus[0];
+		picture.status = d->outputStatus;
 	}
-	picture.image = d->output[0];
-	d->output[0] = NULL;
-	return picture;
-}
-
-static OSStatus vt_submit_async(vt_decoder *d, size_t slot, size_t size) {
-	if (slot >= VT_MAX_SLOTS) {
-		return kVTParameterErr;
-	}
-	CMBlockBufferRef block = NULL;
-	OSStatus status = CMBlockBufferCreateWithMemoryBlock(
-		kCFAllocatorDefault, d->staging[slot], size, kCFAllocatorNull, NULL, 0, size, 0, &block);
-	if (status != noErr) {
-		return status;
-	}
-	CMSampleBufferRef sample = NULL;
-	status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, d->format, 1, 0, NULL, 1, &size, &sample);
-	CFRelease(block);
-	if (status != noErr) {
-		return status;
-	}
-	if (d->output[slot] != NULL) {
-		CVPixelBufferRelease(d->output[slot]);
-		d->output[slot] = NULL;
-	}
-	d->outputStatus[slot] = noErr;
-	VTDecodeInfoFlags info = 0;
-	status = VTDecompressionSessionDecodeFrame(
-		d->session, sample, kVTDecodeFrame_EnableAsynchronousDecompression, (void *)(uintptr_t)slot, &info);
-	CFRelease(sample);
-	return status;
-}
-
-static OSStatus vt_wait(vt_decoder *d) {
-	if (d->session == NULL) {
-		return noErr;
-	}
-	return VTDecompressionSessionWaitForAsynchronousFrames(d->session);
-}
-
-static vt_picture vt_take_output(vt_decoder *d, size_t slot) {
-	vt_picture picture = {NULL, noErr};
-	if (slot >= VT_MAX_SLOTS) {
-		picture.status = kVTParameterErr;
-		return picture;
-	}
-	picture.status = d->outputStatus[slot];
-	picture.image = d->output[slot];
-	d->output[slot] = NULL;
-	d->outputStatus[slot] = noErr;
+	picture.image = d->output;
+	d->output = NULL;
 	return picture;
 }
 
@@ -284,7 +235,10 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const lengthPrefixSize = 4
+const (
+	lengthPrefixSize        = 4
+	maxRetainedStagingBytes = 2 << 20
+)
 
 type videoSession struct {
 	decoder      *C.vt_decoder
@@ -350,11 +304,16 @@ func (s *videoSession) configureIfNeeded(hasIDR bool) error {
 	return nil
 }
 
-func (s *videoSession) stageSample(slot int, sampleSize int) error {
-	staging := C.vt_staging(s.decoder, C.size_t(slot), C.size_t(sampleSize))
+func (s *videoSession) stageSample(sampleSize int) (*C.uint8_t, bool, error) {
+	if sampleSize <= 0 {
+		clear(s.sample)
+		return nil, false, E.New("h264: invalid VideoToolbox sample size ", sampleSize)
+	}
+	var owned C.int
+	staging := C.vt_acquire_staging(s.decoder, C.size_t(sampleSize), &owned)
 	if staging == nil {
 		clear(s.sample)
-		return E.New("h264: allocate VideoToolbox staging buffer: out of memory")
+		return nil, false, E.New("h264: allocate VideoToolbox staging buffer: out of memory")
 	}
 	data := unsafe.Slice((*byte)(unsafe.Pointer(staging)), sampleSize)
 	for _, unit := range s.sample {
@@ -362,7 +321,15 @@ func (s *videoSession) stageSample(slot int, sampleSize int) error {
 		data = data[lengthPrefixSize+copy(data[lengthPrefixSize:], unit):]
 	}
 	clear(s.sample)
-	return nil
+	return staging, owned != 0, nil
+}
+
+// StagingCapacity returns the retained C staging buffer capacity in bytes.
+func (d *Decoder) StagingCapacity() int {
+	if d == nil || d.session.decoder == nil {
+		return 0
+	}
+	return int(d.session.decoder.stagingCap)
 }
 
 func (s *videoSession) lockPicture(decoded C.vt_picture) (picture, bool, error) {
@@ -434,127 +401,15 @@ func (s *videoSession) decode(units [][]byte, width, height int) (picture, bool,
 		clear(s.sample)
 		return picture{}, false, err
 	}
-	if err := s.stageSample(0, sampleSize); err != nil {
+	staging, owned, err := s.stageSample(sampleSize)
+	if err != nil {
 		return picture{}, false, err
 	}
-	return s.lockPicture(C.vt_decode(s.decoder, C.size_t(sampleSize)))
-}
-
-// decodePair pipelines AVC444 main and auxiliary frames asynchronously through
-// VideoToolbox using disjoint persistent staging buffers and a single
-// VTDecompressionSessionWaitForAsynchronousFrames barrier so AppleAVD decodes
-// both frames back-to-back without a serial CPU round-trip stall.
-func (s *videoSession) decodePair(mainUnits [][]byte, splitAux func() ([][]byte, error), width, height int) (mainPic picture, hasMain bool, auxPic picture, hasAux bool, err error) {
-	mainSPS, mainPPS, mainSize, mainHasSlice, mainHasIDR := s.collectUnits(mainUnits)
-	if err = s.ensureDecoder(); err != nil {
-		clear(s.sample)
-		return
+	decoded := C.vt_decode(s.decoder, staging, C.size_t(sampleSize))
+	if owned {
+		C.free(unsafe.Pointer(staging))
 	}
-	if len(mainSPS) > 0 && !slices.EqualFunc(mainSPS, s.sequenceSets, bytes.Equal) {
-		s.sequenceSets = common.Map(mainSPS, bytes.Clone)
-		C.vt_invalidate(s.decoder)
-	}
-	if len(mainPPS) > 0 && !slices.EqualFunc(mainPPS, s.pictureSets, bytes.Equal) {
-		s.pictureSets = common.Map(mainPPS, bytes.Clone)
-		C.vt_invalidate(s.decoder)
-	}
-	if err = validateSequenceSets(s.sequenceSets, width, height); err != nil {
-		clear(s.sample)
-		return
-	}
-	if !mainHasSlice {
-		clear(s.sample)
-		var auxUnits [][]byte
-		auxUnits, err = splitAux()
-		if err != nil {
-			return
-		}
-		auxPic, hasAux, err = s.decode(auxUnits, width, height)
-		return
-	}
-	if err = s.configureIfNeeded(mainHasIDR); err != nil {
-		clear(s.sample)
-		return
-	}
-	if err = s.stageSample(0, mainSize); err != nil {
-		return
-	}
-	if status := C.vt_submit_async(s.decoder, 0, C.size_t(mainSize)); status != 0 {
-		if status != C.kVTVideoDecoderBadDataErr {
-			C.vt_invalidate(s.decoder)
-		}
-		err = E.New("h264: VideoToolbox decode: OSStatus ", int32(status))
-		return
-	}
-	// Main is now decoding asynchronously in AppleAVD; parse and stage aux concurrently.
-	auxUnits, splitErr := splitAux()
-	if splitErr != nil {
-		_ = C.vt_wait(s.decoder)
-		C.vt_discard_outputs(s.decoder)
-		err = splitErr
-		return
-	}
-	auxSPS, auxPPS, auxSize, auxHasSlice, _ := s.collectUnits(auxUnits)
-	paramsChanged := (len(auxSPS) > 0 && !slices.EqualFunc(auxSPS, s.sequenceSets, bytes.Equal)) ||
-		(len(auxPPS) > 0 && !slices.EqualFunc(auxPPS, s.pictureSets, bytes.Equal))
-	if paramsChanged || !auxHasSlice {
-		clear(s.sample)
-		waitStatus := C.vt_wait(s.decoder)
-		out0 := C.vt_take_output(s.decoder, 0)
-		if waitStatus != 0 {
-			if out0.image != nil {
-				C.CVPixelBufferRelease((*C.struct___CVBuffer)(out0.image))
-			}
-			C.vt_invalidate(s.decoder)
-			err = E.New("h264: VideoToolbox decode: OSStatus ", int32(waitStatus))
-			return
-		}
-		mainPic, hasMain, err = s.lockPicture(out0)
-		if err != nil {
-			return
-		}
-		if paramsChanged {
-			auxPic, hasAux, err = s.decode(auxUnits, width, height)
-		}
-		return
-	}
-	if err = s.stageSample(1, auxSize); err != nil {
-		_ = C.vt_wait(s.decoder)
-		C.vt_discard_outputs(s.decoder)
-		return
-	}
-	if status := C.vt_submit_async(s.decoder, 1, C.size_t(auxSize)); status != 0 {
-		_ = C.vt_wait(s.decoder)
-		C.vt_discard_outputs(s.decoder)
-		if status != C.kVTVideoDecoderBadDataErr {
-			C.vt_invalidate(s.decoder)
-		}
-		err = E.New("h264: VideoToolbox decode: OSStatus ", int32(status))
-		return
-	}
-	waitStatus := C.vt_wait(s.decoder)
-	out0 := C.vt_take_output(s.decoder, 0)
-	out1 := C.vt_take_output(s.decoder, 1)
-	if waitStatus != 0 {
-		if out0.image != nil {
-			C.CVPixelBufferRelease((*C.struct___CVBuffer)(out0.image))
-		}
-		if out1.image != nil {
-			C.CVPixelBufferRelease((*C.struct___CVBuffer)(out1.image))
-		}
-		C.vt_invalidate(s.decoder)
-		err = E.New("h264: VideoToolbox decode: OSStatus ", int32(waitStatus))
-		return
-	}
-	mainPic, hasMain, err = s.lockPicture(out0)
-	if err != nil {
-		if out1.image != nil {
-			C.CVPixelBufferRelease((*C.struct___CVBuffer)(out1.image))
-		}
-		return
-	}
-	auxPic, hasAux, err = s.lockPicture(out1)
-	return
+	return s.lockPicture(decoded)
 }
 
 func (s *videoSession) release() {
