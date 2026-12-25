@@ -175,16 +175,58 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var lastCursorShownBySystem = false
+    private var lastDrawnCursor: (shape: CursorShape, scale: CGFloat)?
+
+    private var needsLoupeRedrawForCurrentPointer: Bool {
+        guard windowTracker.fillsScreen else { return false }
+        let obstructions = windowTracker.obstructions
+        let hasObstruction =
+            !obstructions.occlusions.isEmpty
+            || obstructions.topLeft > 0 || obstructions.topRight > 0
+            || obstructions.bottomLeft > 0 || obstructions.bottomRight > 0
+        guard hasObstruction else { return false }
+        guard controller.phase == .connected else { return false }
+        let scale = displayScale
+        guard let lastDrawnCursor, scale > 0 else { return true }
+        let resolutionScale = controller.pictureMatchesWindow ? controller.resolutionScale : 1
+        let expectedCursorScale = max(
+            scale * controller.info.framebufferPixelsPerCursorPixel,
+            1 / (controller.info.cursorPixelsPerPoint * resolutionScale)
+        )
+        guard abs(lastDrawnCursor.scale - expectedCursorScale) < 0.01 else { return true }
+        let rect = imageRect
+        let cursor = lastDrawnCursor.shape
+        let cursorScale = lastDrawnCursor.scale
+        let position = controller.pointerPosition
+        let origin = CGPoint(
+            x: rect.minX + position.x * scale - cursor.hotspot.x * cursorScale,
+            y: rect.minY + position.y * scale - cursor.hotspot.y * cursorScale
+        )
+        let cursorRect = CGRect(
+            origin: origin,
+            size: CGSize(
+                width: CGFloat(cursor.image.width) / cursor.scale * cursorScale,
+                height: CGFloat(cursor.image.height) / cursor.scale * cursorScale
+            )
+        )
+        guard bounds.intersects(cursorRect) else { return false }
+        return obstructions.loupe(for: cursorRect, in: bounds) != nil
+    }
 
     var canSkipCursorPositionRedraw: Bool {
-        lastCursorShownBySystem && input.canSkipCursorPositionRedraw && !windowTracker.fillsScreen
+        lastCursorShownBySystem && input.canSkipCursorPositionRedraw
+            && loupe.isHidden && !needsLoupeRedrawForCurrentPointer
             && pressIndicator.layer.opacity == 0 && pressIndicator.layer.animation(forKey: "opacity") == nil
     }
 
     func drawnCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) -> (shape: CursorShape, shownBySystem: Bool)? {
         let shownBySystem = input.showsCursorAsPointer(shape, visible: visible, scale: scale)
         lastCursorShownBySystem = shownBySystem
-        guard let cursor = input.localPointer(for: shape, scale: scale) ?? shape else { return nil }
+        guard let cursor = input.localPointer(for: shape, scale: scale) ?? shape else {
+            lastDrawnCursor = nil
+            return nil
+        }
+        lastDrawnCursor = (cursor, scale)
         return (cursor, shownBySystem)
     }
 

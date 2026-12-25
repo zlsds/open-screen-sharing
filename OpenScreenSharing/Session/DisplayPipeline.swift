@@ -1092,6 +1092,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 }
                 return needsRender ? .renderCurrent : .idle
             }
+            guard dirty || !scheduled.isEmpty else {
+                lock.unlock()
+                return .idle
+            }
             let nextDue: CFTimeInterval? = dirty ? now : scheduled.first?.due
             lock.unlock()
             if let nextDue, nextDue > target {

@@ -1024,8 +1024,51 @@ final class RemoteScreenNSView: NSView, RemoteScreen {
         return imageRect.contains(systemPointerLocation)
     }
 
+    private var needsLoupeRedrawForCurrentPointer: Bool {
+        guard let window, let cameraHousing, !isPresentingSheet, window.attachedSheet == nil else {
+            return false
+        }
+        let occlusion = convert(window.convertFromScreen(cameraHousing), from: nil)
+        let (rect, scale) = imageMetrics()
+        guard rect.intersects(occlusion) else {
+            return false
+        }
+        guard controller.phase == .connected else {
+            return false
+        }
+        guard let remoteCursor, scale > 0 else {
+            return true
+        }
+        let resolutionScale = controller.pictureMatchesWindow ? controller.resolutionScale : 1
+        let expectedCursorScale = max(
+            scale * controller.info.framebufferPixelsPerCursorPixel,
+            1 / (controller.info.cursorPixelsPerPoint * resolutionScale)
+        )
+        guard abs(remoteCursor.scale - expectedCursorScale) < 0.01 else {
+            return true
+        }
+        let cursor = remoteCursor.drawn
+        let cursorScale = remoteCursor.scale
+        let position = controller.pointerPosition
+        let origin = CGPoint(
+            x: rect.minX + position.x * scale - cursor.hotspot.x * cursorScale,
+            y: rect.minY + position.y * scale - cursor.hotspot.y * cursorScale
+        )
+        let cursorRect = CGRect(
+            origin: origin,
+            size: CGSize(
+                width: CGFloat(cursor.image.width) / cursor.scale * cursorScale,
+                height: CGFloat(cursor.image.height) / cursor.scale * cursorScale
+            )
+        )
+        guard bounds.intersects(cursorRect) else {
+            return false
+        }
+        return ScreenObstructions.loupe(for: cursorRect, occlusion: occlusion, in: bounds) != nil
+    }
+
     var canSkipCursorPositionRedraw: Bool {
-        drawsCursorLocally && showsRemoteCursorLocally && cameraHousing == nil && loupeLayer.isHidden
+        drawsCursorLocally && showsRemoteCursorLocally && loupeLayer.isHidden && !needsLoupeRedrawForCurrentPointer
     }
 
     func drawnCursor(_ shape: CursorShape?, visible: Bool, scale: CGFloat) -> (shape: CursorShape, shownBySystem: Bool)? {

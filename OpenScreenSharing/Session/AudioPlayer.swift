@@ -36,7 +36,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         var lostPackets: Int
     }
 
+    private nonisolated struct QueuedUnit: Sendable {
+        var unit: AudioAccessUnit
+        var arrival: CFTimeInterval
+    }
+
+    private nonisolated struct InputQueueState {
+        var units: [QueuedUnit] = []
+        var drainScheduled = false
+    }
+
     private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio", qos: .userInteractive)
+    private let inputQueue = LockedState(initialState: InputQueueState())
+    private var inputBatch: [QueuedUnit] = []
     #if os(iOS)
     private let sessionToken = UUID()
     #endif
@@ -101,7 +113,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private static let minimumPause = 0.05
     private static let maximumPause = 600.0
     private static let restartJump = 1.0
-    private static let quietLimit = 60.0
+    private static let quietLimit = 15.0
     private static let audibleLevel: Float = 1 / 32768
     private static let int16ToFloatScale: Float = 1 / 32768
 
@@ -258,9 +270,13 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     func stop() {
-        stoppedAtomic.store(true, ordering: .relaxed)
+        stoppedAtomic.store(true, ordering: .releasing)
         playingAtomic.store(false, ordering: .relaxed)
+        inputQueue.withLock { state in
+            state.units.removeAll(keepingCapacity: false)
+        }
         queue.async { [self] in
+            inputBatch.removeAll(keepingCapacity: false)
             foreground = false
             cancelPendingRetry()
             halt()
@@ -535,47 +551,139 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     func enqueue(_ unit: AudioAccessUnit) {
-        guard !stoppedAtomic.load(ordering: .relaxed) else { return }
+        guard !stoppedAtomic.load(ordering: .acquiring) else { return }
         let arrival = CACurrentMediaTime()
-        queue.async { [self] in
-            guard !stoppedAtomic.load(ordering: .relaxed) else { return }
-            measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
-            hasReceivedAudio = true
-            hasReceivedAudioAtomic.store(true, ordering: .relaxed)
-            if unit.lost > 0 {
-                lostPacketsAtomic.wrappingIncrement(by: unit.lost, ordering: .relaxed)
+        let shouldSchedule = inputQueue.withLock { state -> Bool in
+            guard !stoppedAtomic.load(ordering: .acquiring) else { return false }
+            state.units.append(QueuedUnit(unit: unit, arrival: arrival))
+            guard !state.drainScheduled else { return false }
+            state.drainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            queue.async { [weak self] in
+                self?.drainPendingUnits()
             }
-            if !started && (!foreground || blocked || interrupted) {
-                hasPrevious = false
-                undecoded = 0
-                needsConverterReset = true
-                return
-            }
-            let lost = unit.lost + undecoded
-            if lost > 0, !shouldFillLoss(lost) {
-                needsConverterReset = true
-            }
-            guard let pcm = decode(unit.data) else {
-                undecoded = lost + 1
-                needsConverterReset = true
-                return
-            }
-            undecoded = 0
-            defer {
-                decodeIndex = 1 - decodeIndex
-                hasPrevious = true
-            }
-            if isAudible(pcm) {
-                lastSound = arrival
-                if foreground, !blocked, !interrupted, retryWork == nil {
-                    play()
+        }
+    }
+
+    private func drainPendingUnits() {
+        while true {
+            if stoppedAtomic.load(ordering: .acquiring) {
+                inputQueue.withLock { state in
+                    state.units.removeAll(keepingCapacity: false)
+                    state.drainScheduled = false
                 }
+                inputBatch.removeAll(keepingCapacity: false)
+                return
             }
-            guard started else { return }
-            if lost > 0 {
-                conceal(lost, before: pcm)
+            let hasWork = inputQueue.withLock { state -> Bool in
+                guard !state.units.isEmpty else {
+                    state.drainScheduled = false
+                    return false
+                }
+                swap(&state.units, &inputBatch)
+                return true
             }
-            write(pcm, frames: Int(pcm.frameLength))
+            guard hasWork else { return }
+            for queued in inputBatch {
+                if stoppedAtomic.load(ordering: .acquiring) {
+                    inputBatch.removeAll(keepingCapacity: false)
+                    inputQueue.withLock { state in
+                        state.units.removeAll(keepingCapacity: false)
+                        state.drainScheduled = false
+                    }
+                    return
+                }
+                process(queued.unit, arrival: queued.arrival)
+            }
+            inputBatch.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func process(_ unit: AudioAccessUnit, arrival: CFTimeInterval) {
+        measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
+        hasReceivedAudio = true
+        hasReceivedAudioAtomic.store(true, ordering: .relaxed)
+        if unit.lost > 0 {
+            lostPacketsAtomic.wrappingIncrement(by: unit.lost, ordering: .relaxed)
+        }
+        if !started && (!foreground || blocked || interrupted) {
+            hasPrevious = false
+            undecoded = 0
+            needsConverterReset = true
+            return
+        }
+        if isPCM && !started {
+            let frames = unit.data.count / bytesPerFrame
+            if frames == 0 {
+                undecoded += unit.lost + 1
+                return
+            }
+            if !Self.isInt16PCMAudible(unit.data, bytesPerFrame: bytesPerFrame, channelCount: channelCount) {
+                undecoded = 0
+                hasPrevious = false
+                return
+            }
+        }
+        let lost = unit.lost + undecoded
+        if lost > 0, !shouldFillLoss(lost) {
+            needsConverterReset = true
+        }
+        guard let pcm = decode(unit.data) else {
+            undecoded = lost + 1
+            needsConverterReset = true
+            return
+        }
+        undecoded = 0
+        defer {
+            decodeIndex = 1 - decodeIndex
+            hasPrevious = true
+        }
+        if isAudible(pcm) {
+            lastSound = arrival
+            if foreground, !blocked, !interrupted, retryWork == nil {
+                play()
+            }
+        }
+        guard started else { return }
+        if lost > 0 {
+            conceal(lost, before: pcm)
+        }
+        write(pcm, frames: Int(pcm.frameLength))
+    }
+
+    static func isInt16PCMAudible(_ data: Data, bytesPerFrame: Int, channelCount: Int) -> Bool {
+        guard bytesPerFrame > 0, channelCount > 0 else { return false }
+        let frames = data.count / bytesPerFrame
+        let sampleCount = frames * channelCount
+        let byteCount = sampleCount * MemoryLayout<Int16>.size
+        guard byteCount > 0, byteCount <= data.count else { return false }
+        return data.withUnsafeBytes { raw in
+            guard raw.baseAddress != nil else { return false }
+            var offset = 0
+            let wordEnd = byteCount & ~7
+            while offset < wordEnd {
+                let word = raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                if word != 0 {
+                    let s0 = UInt16(truncatingIfNeeded: word) &+ 1
+                    let s1 = UInt16(truncatingIfNeeded: word >> 16) &+ 1
+                    let s2 = UInt16(truncatingIfNeeded: word >> 32) &+ 1
+                    let s3 = UInt16(truncatingIfNeeded: word >> 48) &+ 1
+                    if s0 > 2 || s1 > 2 || s2 > 2 || s3 > 2 {
+                        return true
+                    }
+                }
+                offset += 8
+            }
+            while offset < byteCount {
+                let sample = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self) &+ 1
+                if sample > 2 {
+                    return true
+                }
+                offset += 2
+            }
+            return false
         }
     }
 

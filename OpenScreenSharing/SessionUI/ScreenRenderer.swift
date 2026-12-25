@@ -7,8 +7,358 @@ import QuartzCore
 import UIKit
 #endif
 
+private nonisolated final class ScreenMetalContext: @unchecked Sendable {
+    nonisolated struct Pipelines: @unchecked Sendable {
+        var screen1Tap: MTLRenderPipelineState
+        var screen1TapSharpen: MTLRenderPipelineState
+        var screen4Tap: MTLRenderPipelineState
+        var screen4TapSharpen: MTLRenderPipelineState
+        var defaultScreenYCbCr: MTLRenderPipelineState
+        var black: MTLRenderPipelineState
+        var cursor: MTLRenderPipelineState
+        var maskedCursor: MTLRenderPipelineState?
+        var cursorInversion: MTLRenderPipelineState?
+        var pointer: MTLRenderPipelineState
+        var pointerReadsBackdrop: Bool
+    }
+
+    nonisolated struct YCbCrPipelineKey: Hashable, Sendable {
+        var isHDR: Bool
+        var is4Tap: Bool
+        var is4TapChroma: Bool
+        var isSubsampledChroma: Bool
+        var transferMode: UInt32
+        var isSharpened: Bool
+    }
+
+    private struct PipelineCache {
+        var hdrPipelines: Pipelines?
+        var ycbcrPipelines: [YCbCrPipelineKey: MTLRenderPipelineState] = [:]
+    }
+
+    private static let sharedState = LockedState<ScreenMetalContext?>(initialState: nil)
+    private static let prewarmQueue = DispatchQueue(label: "io.nekohasekai.screensharing.metal-prewarm", qos: .utility)
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let library: MTLLibrary
+    let pointerLibrary: MTLLibrary?
+    let quadVertexFunction: MTLFunction
+    let standardPipelines: Pipelines
+    let linearSampler: MTLSamplerState
+    let nearestSampler: MTLSamplerState
+    let mipmappedSampler: MTLSamplerState
+
+    private let screen1TapFunction: MTLFunction
+    private let screen1TapSharpenFunction: MTLFunction
+    private let screen4TapFunction: MTLFunction
+    private let screen4TapSharpenFunction: MTLFunction
+    private let defaultYCbCrFunction: MTLFunction
+    private let pipelineCache: LockedState<PipelineCache>
+    private let hdrPrewarmed = ManagedAtomic<Bool>(false)
+
+    static func shared() throws -> ScreenMetalContext {
+        try sharedState.withLock { state in
+            if let existing = state {
+                return existing
+            }
+            let created = try ScreenMetalContext()
+            state = created
+            created.prewarmCommonSDRPipelines()
+            return created
+        }
+    }
+
+    private init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw MessageError("MTLCreateSystemDefaultDevice returned no device") }
+        guard let commandQueue = device.makeCommandQueue() else { throw MessageError("MTLDevice returned no command queue") }
+        let library = try device.makeLibrary(source: ScreenRenderer.shaderSource, options: nil)
+        guard let quadVertexFunction = library.makeFunction(name: "quadVertex") else {
+            throw MessageError("Metal shader missing quadVertex")
+        }
+        let pointerLibrary = try? device.makeLibrary(source: ScreenRenderer.pointerShaderSource, options: nil)
+
+        func makeScreenFunction(is4Tap: Bool, isSharpened: Bool) throws -> MTLFunction {
+            let constants = MTLFunctionConstantValues()
+            var is4TapValue = is4Tap
+            var isSharpenedValue = isSharpened
+            constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
+            return try library.makeFunction(name: "screenFragment", constantValues: constants)
+        }
+
+        func makeDefaultYCbCrFunction() throws -> MTLFunction {
+            let constants = MTLFunctionConstantValues()
+            var is4TapValue = false
+            var isSubsampledValue = false
+            var transferModeValue: UInt32 = 0
+            var isSharpenedValue = false
+            var is4TapChromaValue = false
+            constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+            constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
+            constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
+            constants.setConstantValue(&is4TapChromaValue, type: .bool, index: 4)
+            return try library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants)
+        }
+
+        let screen1TapFunction = try makeScreenFunction(is4Tap: false, isSharpened: false)
+        let screen1TapSharpenFunction = try makeScreenFunction(is4Tap: false, isSharpened: true)
+        let screen4TapFunction = try makeScreenFunction(is4Tap: true, isSharpened: false)
+        let screen4TapSharpenFunction = try makeScreenFunction(is4Tap: true, isSharpened: true)
+        let defaultYCbCrFunction = try makeDefaultYCbCrFunction()
+
+        self.device = device
+        self.commandQueue = commandQueue
+        self.library = library
+        self.pointerLibrary = pointerLibrary
+        self.quadVertexFunction = quadVertexFunction
+        self.screen1TapFunction = screen1TapFunction
+        self.screen1TapSharpenFunction = screen1TapSharpenFunction
+        self.screen4TapFunction = screen4TapFunction
+        self.screen4TapSharpenFunction = screen4TapSharpenFunction
+        self.defaultYCbCrFunction = defaultYCbCrFunction
+
+        let standardPipelines = try Self.makePipelines(
+            device: device,
+            library: library,
+            pointerLibrary: pointerLibrary,
+            quadVertexFunction: quadVertexFunction,
+            screen1TapFunction: screen1TapFunction,
+            screen1TapSharpenFunction: screen1TapSharpenFunction,
+            screen4TapFunction: screen4TapFunction,
+            screen4TapSharpenFunction: screen4TapSharpenFunction,
+            defaultYCbCrFunction: defaultYCbCrFunction,
+            pixelFormat: .bgra8Unorm,
+            cursorFunction: "cursorFragment",
+            pointerFunction: "pointerFragment",
+            invertsCursor: true
+        )
+        self.standardPipelines = standardPipelines
+
+        var initialCache = PipelineCache()
+        initialCache.ycbcrPipelines[
+            YCbCrPipelineKey(
+                isHDR: false,
+                is4Tap: false,
+                is4TapChroma: false,
+                isSubsampledChroma: false,
+                transferMode: 0,
+                isSharpened: false
+            )
+        ] = standardPipelines.defaultScreenYCbCr
+        self.pipelineCache = LockedState(initialState: initialCache)
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        linearSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
+        samplerDescriptor.magFilter = .nearest
+        nearestSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.mipFilter = .linear
+        mipmappedSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
+    }
+
+    private static func makePipelines(
+        device: MTLDevice,
+        library: MTLLibrary,
+        pointerLibrary: MTLLibrary?,
+        quadVertexFunction: MTLFunction,
+        screen1TapFunction: MTLFunction,
+        screen1TapSharpenFunction: MTLFunction,
+        screen4TapFunction: MTLFunction,
+        screen4TapSharpenFunction: MTLFunction,
+        defaultYCbCrFunction: MTLFunction,
+        pixelFormat: MTLPixelFormat,
+        cursorFunction: String,
+        pointerFunction: String,
+        invertsCursor: Bool
+    ) throws -> Pipelines {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = quadVertexFunction
+        descriptor.fragmentFunction = screen1TapFunction
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        let screen1Tap = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = screen1TapSharpenFunction
+        let screen1TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = screen4TapFunction
+        let screen4Tap = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = screen4TapSharpenFunction
+        let screen4TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = defaultYCbCrFunction
+        let defaultScreenYCbCr = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "blackFragment")
+        let black = try device.makeRenderPipelineState(descriptor: descriptor)
+        var backdropPointer: MTLRenderPipelineState?
+        if let function = pointerLibrary?.makeFunction(name: pointerFunction) {
+            descriptor.fragmentFunction = function
+            backdropPointer = try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        descriptor.fragmentFunction = library.makeFunction(name: cursorFunction)
+        let attachment = descriptor.colorAttachments[0]!
+        attachment.isBlendingEnabled = true
+        attachment.sourceRGBBlendFactor = .one
+        attachment.sourceAlphaBlendFactor = .one
+        attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let cursor = try device.makeRenderPipelineState(descriptor: descriptor)
+        let pointer: MTLRenderPipelineState
+        if let backdropPointer {
+            pointer = backdropPointer
+        } else {
+            descriptor.fragmentFunction = library.makeFunction(name: "pointerFallbackFragment")
+            pointer = try device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        var pipelines = Pipelines(
+            screen1Tap: screen1Tap,
+            screen1TapSharpen: screen1TapSharpen,
+            screen4Tap: screen4Tap,
+            screen4TapSharpen: screen4TapSharpen,
+            defaultScreenYCbCr: defaultScreenYCbCr,
+            black: black,
+            cursor: cursor,
+            pointer: pointer,
+            pointerReadsBackdrop: backdropPointer != nil
+        )
+        guard invertsCursor else { return pipelines }
+        descriptor.fragmentFunction = library.makeFunction(name: "maskedCursorFragment")
+        pipelines.maskedCursor = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "cursorInversionFragment")
+        attachment.sourceRGBBlendFactor = .oneMinusDestinationColor
+        attachment.destinationRGBBlendFactor = .oneMinusSourceColor
+        attachment.sourceAlphaBlendFactor = .zero
+        attachment.destinationAlphaBlendFactor = .one
+        pipelines.cursorInversion = try device.makeRenderPipelineState(descriptor: descriptor)
+        return pipelines
+    }
+
+    func hdrPipelines() -> Pipelines? {
+        if let cached = pipelineCache.withLock({ $0.hdrPipelines }) {
+            return cached
+        }
+        guard
+            let built = try? Self.makePipelines(
+                device: device,
+                library: library,
+                pointerLibrary: pointerLibrary,
+                quadVertexFunction: quadVertexFunction,
+                screen1TapFunction: screen1TapFunction,
+                screen1TapSharpenFunction: screen1TapSharpenFunction,
+                screen4TapFunction: screen4TapFunction,
+                screen4TapSharpenFunction: screen4TapSharpenFunction,
+                defaultYCbCrFunction: defaultYCbCrFunction,
+                pixelFormat: .rgba16Float,
+                cursorFunction: "cursorFragmentPQ",
+                pointerFunction: "pointerFragmentPQ",
+                invertsCursor: false
+            )
+        else { return nil }
+        return pipelineCache.withLock { cache in
+            if let existing = cache.hdrPipelines {
+                return existing
+            }
+            cache.hdrPipelines = built
+            let defaultKey = YCbCrPipelineKey(
+                isHDR: true,
+                is4Tap: false,
+                is4TapChroma: false,
+                isSubsampledChroma: false,
+                transferMode: 0,
+                isSharpened: false
+            )
+            if cache.ycbcrPipelines[defaultKey] == nil {
+                cache.ycbcrPipelines[defaultKey] = built.defaultScreenYCbCr
+            }
+            return built
+        }
+    }
+
+    func prewarmHDRIfNeeded() {
+        guard !hdrPrewarmed.load(ordering: .relaxed) else { return }
+        guard hdrPrewarmed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
+        Self.prewarmQueue.async { [self] in
+            _ = self.hdrPipelines()
+        }
+    }
+
+    private func prewarmCommonSDRPipelines() {
+        let keys: [YCbCrPipelineKey] = [
+            YCbCrPipelineKey(isHDR: false, is4Tap: false, is4TapChroma: false, isSubsampledChroma: false, transferMode: 0, isSharpened: true),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: false, isSubsampledChroma: true, transferMode: 0, isSharpened: false),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: false, isSubsampledChroma: true, transferMode: 0, isSharpened: true),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: true, isSubsampledChroma: true, transferMode: 0, isSharpened: false),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: true, isSubsampledChroma: true, transferMode: 0, isSharpened: true),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: true, isSubsampledChroma: false, transferMode: 0, isSharpened: false),
+            YCbCrPipelineKey(isHDR: false, is4Tap: true, is4TapChroma: true, isSubsampledChroma: false, transferMode: 0, isSharpened: true),
+        ]
+        Self.prewarmQueue.async { [self] in
+            for key in keys {
+                _ = self.ycbcrPipeline(for: key)
+            }
+        }
+    }
+
+    func ycbcrPipeline(
+        isHDR: Bool,
+        is4Tap: Bool,
+        is4TapChroma: Bool,
+        isSubsampledChroma: Bool,
+        transferMode: UInt32,
+        isSharpened: Bool
+    ) -> MTLRenderPipelineState {
+        let key = YCbCrPipelineKey(
+            isHDR: isHDR,
+            is4Tap: is4Tap,
+            is4TapChroma: is4Tap ? is4TapChroma : false,
+            isSubsampledChroma: is4Tap ? isSubsampledChroma : false,
+            transferMode: transferMode,
+            isSharpened: isSharpened
+        )
+        return ycbcrPipeline(for: key)
+    }
+
+    private func ycbcrPipeline(for key: YCbCrPipelineKey) -> MTLRenderPipelineState {
+        if let cached = pipelineCache.withLock({ $0.ycbcrPipelines[key] }) {
+            return cached
+        }
+        let constants = MTLFunctionConstantValues()
+        var is4TapValue = key.is4Tap
+        var isSubsampledValue = key.isSubsampledChroma
+        var transferModeValue = key.transferMode
+        var isSharpenedValue = key.isSharpened
+        var is4TapChromaValue = key.is4TapChroma
+        constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+        constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
+        constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+        constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
+        constants.setConstantValue(&is4TapChromaValue, type: .bool, index: 4)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = quadVertexFunction
+        descriptor.colorAttachments[0].pixelFormat = key.isHDR ? .rgba16Float : .bgra8Unorm
+        if let function = try? library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants) {
+            descriptor.fragmentFunction = function
+            if let state = try? device.makeRenderPipelineState(descriptor: descriptor) {
+                return pipelineCache.withLock { cache in
+                    if let existing = cache.ycbcrPipelines[key] {
+                        return existing
+                    }
+                    cache.ycbcrPipelines[key] = state
+                    return state
+                }
+            }
+        }
+        if key.isHDR, let hdr = hdrPipelines() {
+            return hdr.defaultScreenYCbCr
+        }
+        return standardPipelines.defaultScreenYCbCr
+    }
+}
+
 final class ScreenRenderer {
-    private static let commonShaderSource = """
+    fileprivate nonisolated static let commonShaderSource = """
         #include <metal_stdlib>
         using namespace metal;
 
@@ -47,13 +397,14 @@ final class ScreenRenderer {
 
         """
 
-    private static let shaderSource =
+    fileprivate nonisolated static let shaderSource =
         commonShaderSource + """
 
         constant bool kIs4Tap [[function_constant(0)]];
         constant bool kIsSubsampledChroma [[function_constant(1)]];
         constant uint kTransferMode [[function_constant(2)]];
         constant bool kSharpen [[function_constant(3)]];
+        constant bool kIs4TapChroma [[function_constant(4)]];
 
         struct QuadUniforms {
             float4 rect;
@@ -86,9 +437,6 @@ final class ScreenRenderer {
             float2 uv,
             constant ScreenSharpenUniforms &sharpen
         ) {
-            if (sharpen.texelStep.w > 0.5f) {
-                return center;
-            }
             float2 ox = float2(sharpen.texelStep.x, 0.0f);
             float2 oy = float2(0.0f, sharpen.texelStep.y);
             float2 lo = sharpen.uvBounds.xy;
@@ -231,18 +579,6 @@ final class ScreenRenderer {
                 float2 luv1 = clamp(in.textureCoordinate + ox - oy, lLo, lHi);
                 float2 luv2 = clamp(in.textureCoordinate - ox + oy, lLo, lHi);
                 float2 luv3 = clamp(in.textureCoordinate + ox + oy, lLo, lHi);
-                float2 cuv0 = luv0;
-                float2 cuv1 = luv1;
-                float2 cuv2 = luv2;
-                float2 cuv3 = luv3;
-                if (kIsSubsampledChroma) {
-                    float2 cLo = params.chromaBounds.xy;
-                    float2 cHi = params.chromaBounds.zw;
-                    cuv0 = clamp(in.textureCoordinate - ox - oy, cLo, cHi);
-                    cuv1 = clamp(in.textureCoordinate + ox - oy, cLo, cHi);
-                    cuv2 = clamp(in.textureCoordinate - ox + oy, cLo, cHi);
-                    cuv3 = clamp(in.textureCoordinate + ox + oy, cLo, cHi);
-                }
                 float2 chromaOffset = float2(params.col1.w, params.col2.w);
                 if (kTransferMode != 0u) {
                     float l0 = lumaTexture.sample(lumaSampler, luv0).r;
@@ -258,10 +594,41 @@ final class ScreenRenderer {
                         l2 = clamp(l2 + yDelta, params.col0.w, yMax);
                         l3 = clamp(l3 + yDelta, params.col0.w, yMax);
                     }
-                    float3 p3_0 = linearSourceToDisplayP3(ycbcrToLinearSource(l0 - params.col0.w, chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset, params));
-                    float3 p3_1 = linearSourceToDisplayP3(ycbcrToLinearSource(l1 - params.col0.w, chromaTexture.sample(chromaSampler, cuv1).rg - chromaOffset, params));
-                    float3 p3_2 = linearSourceToDisplayP3(ycbcrToLinearSource(l2 - params.col0.w, chromaTexture.sample(chromaSampler, cuv2).rg - chromaOffset, params));
-                    float3 p3_3 = linearSourceToDisplayP3(ycbcrToLinearSource(l3 - params.col0.w, chromaTexture.sample(chromaSampler, cuv3).rg - chromaOffset, params));
+                    float2 cbcr0;
+                    float2 cbcr1;
+                    float2 cbcr2;
+                    float2 cbcr3;
+                    if (kIs4TapChroma) {
+                        float2 cuv0 = luv0;
+                        float2 cuv1 = luv1;
+                        float2 cuv2 = luv2;
+                        float2 cuv3 = luv3;
+                        if (kIsSubsampledChroma) {
+                            float2 cLo = params.chromaBounds.xy;
+                            float2 cHi = params.chromaBounds.zw;
+                            cuv0 = clamp(in.textureCoordinate - ox - oy, cLo, cHi);
+                            cuv1 = clamp(in.textureCoordinate + ox - oy, cLo, cHi);
+                            cuv2 = clamp(in.textureCoordinate - ox + oy, cLo, cHi);
+                            cuv3 = clamp(in.textureCoordinate + ox + oy, cLo, cHi);
+                        }
+                        cbcr0 = chromaTexture.sample(chromaSampler, cuv0).rg - chromaOffset;
+                        cbcr1 = chromaTexture.sample(chromaSampler, cuv1).rg - chromaOffset;
+                        cbcr2 = chromaTexture.sample(chromaSampler, cuv2).rg - chromaOffset;
+                        cbcr3 = chromaTexture.sample(chromaSampler, cuv3).rg - chromaOffset;
+                    } else {
+                        float2 cuv = kIsSubsampledChroma
+                            ? clamp(in.textureCoordinate, params.chromaBounds.xy, params.chromaBounds.zw)
+                            : in.textureCoordinate;
+                        float2 cbcr = chromaTexture.sample(chromaSampler, cuv).rg - chromaOffset;
+                        cbcr0 = cbcr;
+                        cbcr1 = cbcr;
+                        cbcr2 = cbcr;
+                        cbcr3 = cbcr;
+                    }
+                    float3 p3_0 = linearSourceToDisplayP3(ycbcrToLinearSource(l0 - params.col0.w, cbcr0, params));
+                    float3 p3_1 = linearSourceToDisplayP3(ycbcrToLinearSource(l1 - params.col0.w, cbcr1, params));
+                    float3 p3_2 = linearSourceToDisplayP3(ycbcrToLinearSource(l2 - params.col0.w, cbcr2, params));
+                    float3 p3_3 = linearSourceToDisplayP3(ycbcrToLinearSource(l3 - params.col0.w, cbcr3, params));
                     return float4(linearToPQ(0.25f * (p3_0 + p3_1 + p3_2 + p3_3)), 1.0f);
                 }
                 float yRaw = 0.25f * (
@@ -274,12 +641,32 @@ final class ScreenRenderer {
                     yRaw = applyRCASLuma(yRaw, lumaTexture, lumaSampler, in.textureCoordinate, sharpen, params.col0.w, params.col0.x);
                 }
                 float y = yRaw - params.col0.w;
-                float2 cbcr = 0.25f * (
-                    chromaTexture.sample(chromaSampler, cuv0).rg +
-                    chromaTexture.sample(chromaSampler, cuv1).rg +
-                    chromaTexture.sample(chromaSampler, cuv2).rg +
-                    chromaTexture.sample(chromaSampler, cuv3).rg
-                ) - chromaOffset;
+                float2 cbcr;
+                if (kIs4TapChroma) {
+                    float2 cuv0 = luv0;
+                    float2 cuv1 = luv1;
+                    float2 cuv2 = luv2;
+                    float2 cuv3 = luv3;
+                    if (kIsSubsampledChroma) {
+                        float2 cLo = params.chromaBounds.xy;
+                        float2 cHi = params.chromaBounds.zw;
+                        cuv0 = clamp(in.textureCoordinate - ox - oy, cLo, cHi);
+                        cuv1 = clamp(in.textureCoordinate + ox - oy, cLo, cHi);
+                        cuv2 = clamp(in.textureCoordinate - ox + oy, cLo, cHi);
+                        cuv3 = clamp(in.textureCoordinate + ox + oy, cLo, cHi);
+                    }
+                    cbcr = 0.25f * (
+                        chromaTexture.sample(chromaSampler, cuv0).rg +
+                        chromaTexture.sample(chromaSampler, cuv1).rg +
+                        chromaTexture.sample(chromaSampler, cuv2).rg +
+                        chromaTexture.sample(chromaSampler, cuv3).rg
+                    ) - chromaOffset;
+                } else {
+                    float2 cuv = kIsSubsampledChroma
+                        ? clamp(in.textureCoordinate, params.chromaBounds.xy, params.chromaBounds.zw)
+                        : in.textureCoordinate;
+                    cbcr = chromaTexture.sample(chromaSampler, cuv).rg - chromaOffset;
+                }
                 float3 rgb = saturate(params.col0.xyz * y + params.col1.xyz * cbcr.x + params.col2.xyz * cbcr.y);
                 return float4(rgb, 1.0f);
             }
@@ -334,7 +721,7 @@ final class ScreenRenderer {
         }
         """
 
-    private static let pointerShaderSource =
+    fileprivate nonisolated static let pointerShaderSource =
         commonShaderSource + """
         struct PointerMaterial {
             float4 body[4];
@@ -372,28 +759,6 @@ final class ScreenRenderer {
             return float4(sRGBToPQ(pointerBackdrop(color, coverage.r, material.body)), 1);
         }
         """
-
-    private struct Pipelines {
-        var screen1Tap: MTLRenderPipelineState
-        var screen1TapSharpen: MTLRenderPipelineState
-        var screen4Tap: MTLRenderPipelineState
-        var screen4TapSharpen: MTLRenderPipelineState
-        var defaultScreenYCbCr: MTLRenderPipelineState
-        var black: MTLRenderPipelineState
-        var cursor: MTLRenderPipelineState
-        var maskedCursor: MTLRenderPipelineState?
-        var cursorInversion: MTLRenderPipelineState?
-        var pointer: MTLRenderPipelineState
-        var pointerReadsBackdrop: Bool
-    }
-
-    private struct YCbCrPipelineKey: Hashable {
-        var isHDR: Bool
-        var is4Tap: Bool
-        var isSubsampledChroma: Bool
-        var transferMode: UInt32
-        var isSharpened: Bool
-    }
 
     private struct QuadUniforms {
         var rect: SIMD4<Float>
@@ -465,13 +830,10 @@ final class ScreenRenderer {
     private static let fullTexture = SIMD4<Float>(0, 0, 1, 1)
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let displayP3PQ = CGColorSpace(name: CGColorSpace.displayP3_PQ)
+    private let context: ScreenMetalContext
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let library: MTLLibrary
-    private let quadVertexFunction: MTLFunction
-    private let standardPipelines: Pipelines
-    private let hdrPipelines: Pipelines
-    private var ycbcrPipelines: [YCbCrPipelineKey: MTLRenderPipelineState] = [:]
+    private let inFlightSemaphore = DispatchSemaphore(value: 2)
     private var isHDR = false
     private var colorSpaceName: CFString?
     private var colorSpaceBuffer: CVPixelBuffer?
@@ -500,16 +862,13 @@ final class ScreenRenderer {
     private var cursorTextures: [(image: CGImage, texture: MTLTexture, mipmapsGenerated: Bool)] = []
 
     init(layer: CAMetalLayer) throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw MessageError("MTLCreateSystemDefaultDevice returned no device") }
-        guard let commandQueue = device.makeCommandQueue() else { throw MessageError("MTLDevice returned no command queue") }
-        let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
-        guard let quadVertexFunction = library.makeFunction(name: "quadVertex") else {
-            throw MessageError("Metal shader missing quadVertex")
-        }
-        self.device = device
-        self.commandQueue = commandQueue
-        self.library = library
-        self.quadVertexFunction = quadVertexFunction
+        let context = try ScreenMetalContext.shared()
+        self.context = context
+        self.device = context.device
+        self.commandQueue = context.commandQueue
+        self.linearSampler = context.linearSampler
+        self.nearestSampler = context.nearestSampler
+        self.mipmappedSampler = context.mipmappedSampler
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
@@ -519,120 +878,15 @@ final class ScreenRenderer {
         #elseif os(macOS)
         layer.displaySyncEnabled = true
         #endif
-
-        let pointerLibrary = try? device.makeLibrary(source: Self.pointerShaderSource, options: nil)
-
-        func makeScreenFunction(is4Tap: Bool, isSharpened: Bool) throws -> MTLFunction {
-            let constants = MTLFunctionConstantValues()
-            var is4TapValue = is4Tap
-            var isSharpenedValue = isSharpened
-            constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
-            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
-            return try library.makeFunction(name: "screenFragment", constantValues: constants)
-        }
-
-        func makeDefaultYCbCrFunction() throws -> MTLFunction {
-            let constants = MTLFunctionConstantValues()
-            var is4TapValue = false
-            var isSubsampledValue = false
-            var transferModeValue: UInt32 = 0
-            var isSharpenedValue = false
-            constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
-            constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
-            constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
-            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
-            return try library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants)
-        }
-
-        let screen1TapFunction = try makeScreenFunction(is4Tap: false, isSharpened: false)
-        let screen1TapSharpenFunction = try makeScreenFunction(is4Tap: false, isSharpened: true)
-        let screen4TapFunction = try makeScreenFunction(is4Tap: true, isSharpened: false)
-        let screen4TapSharpenFunction = try makeScreenFunction(is4Tap: true, isSharpened: true)
-        let defaultYCbCrFunction = try makeDefaultYCbCrFunction()
-
-        func makePipelines(pixelFormat: MTLPixelFormat, cursorFunction: String, pointerFunction: String, invertsCursor: Bool) throws -> Pipelines {
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = quadVertexFunction
-            descriptor.fragmentFunction = screen1TapFunction
-            descriptor.colorAttachments[0].pixelFormat = pixelFormat
-            let screen1Tap = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = screen1TapSharpenFunction
-            let screen1TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = screen4TapFunction
-            let screen4Tap = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = screen4TapSharpenFunction
-            let screen4TapSharpen = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = defaultYCbCrFunction
-            let defaultScreenYCbCr = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = library.makeFunction(name: "blackFragment")
-            let black = try device.makeRenderPipelineState(descriptor: descriptor)
-            var backdropPointer: MTLRenderPipelineState?
-            if let function = pointerLibrary?.makeFunction(name: pointerFunction) {
-                descriptor.fragmentFunction = function
-                backdropPointer = try? device.makeRenderPipelineState(descriptor: descriptor)
-            }
-            descriptor.fragmentFunction = library.makeFunction(name: cursorFunction)
-            let attachment = descriptor.colorAttachments[0]!
-            attachment.isBlendingEnabled = true
-            attachment.sourceRGBBlendFactor = .one
-            attachment.sourceAlphaBlendFactor = .one
-            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            let cursor = try device.makeRenderPipelineState(descriptor: descriptor)
-            let pointer: MTLRenderPipelineState
-            if let backdropPointer {
-                pointer = backdropPointer
-            } else {
-                descriptor.fragmentFunction = library.makeFunction(name: "pointerFallbackFragment")
-                pointer = try device.makeRenderPipelineState(descriptor: descriptor)
-            }
-            var pipelines = Pipelines(
-                screen1Tap: screen1Tap,
-                screen1TapSharpen: screen1TapSharpen,
-                screen4Tap: screen4Tap,
-                screen4TapSharpen: screen4TapSharpen,
-                defaultScreenYCbCr: defaultScreenYCbCr,
-                black: black,
-                cursor: cursor,
-                pointer: pointer,
-                pointerReadsBackdrop: backdropPointer != nil
-            )
-            guard invertsCursor else { return pipelines }
-            descriptor.fragmentFunction = library.makeFunction(name: "maskedCursorFragment")
-            pipelines.maskedCursor = try device.makeRenderPipelineState(descriptor: descriptor)
-            descriptor.fragmentFunction = library.makeFunction(name: "cursorInversionFragment")
-            attachment.sourceRGBBlendFactor = .oneMinusDestinationColor
-            attachment.destinationRGBBlendFactor = .oneMinusSourceColor
-            attachment.sourceAlphaBlendFactor = .zero
-            attachment.destinationAlphaBlendFactor = .one
-            pipelines.cursorInversion = try device.makeRenderPipelineState(descriptor: descriptor)
-            return pipelines
-        }
-        standardPipelines = try makePipelines(
-            pixelFormat: .bgra8Unorm, cursorFunction: "cursorFragment", pointerFunction: "pointerFragment", invertsCursor: true)
-        hdrPipelines = try makePipelines(
-            pixelFormat: .rgba16Float, cursorFunction: "cursorFragmentPQ", pointerFunction: "pointerFragmentPQ", invertsCursor: false)
-        ycbcrPipelines[YCbCrPipelineKey(isHDR: false, is4Tap: false, isSubsampledChroma: false, transferMode: 0, isSharpened: false)] =
-            standardPipelines.defaultScreenYCbCr
-        ycbcrPipelines[YCbCrPipelineKey(isHDR: true, is4Tap: false, isSubsampledChroma: false, transferMode: 0, isSharpened: false)] =
-            hdrPipelines.defaultScreenYCbCr
-
-        let samplerDescriptor = MTLSamplerDescriptor()
-        samplerDescriptor.minFilter = .linear
-        samplerDescriptor.magFilter = .linear
-        samplerDescriptor.sAddressMode = .clampToEdge
-        samplerDescriptor.tAddressMode = .clampToEdge
-        linearSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
-        samplerDescriptor.magFilter = .nearest
-        nearestSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
-        samplerDescriptor.magFilter = .linear
-        samplerDescriptor.mipFilter = .linear
-        mipmappedSampler = device.makeSamplerState(descriptor: samplerDescriptor)!
         renderPass.colorAttachments[0].loadAction = .clear
         renderPass.colorAttachments[0].storeAction = .store
         renderPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         let status = CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
         guard status == kCVReturnSuccess else { throw MessageError("CVMetalTextureCacheCreate", status: status) }
+    }
+
+    func prewarmHDRIfNeeded() {
+        context.prewarmHDRIfNeeded()
     }
 
     struct Frame {
@@ -674,37 +928,22 @@ final class ScreenRenderer {
         }
     }
 
-    private func ycbcrPipeline(isHDR: Bool, is4Tap: Bool, isSubsampledChroma: Bool, transferMode: UInt32, isSharpened: Bool) -> MTLRenderPipelineState {
-        let key = YCbCrPipelineKey(
+    private func ycbcrPipeline(
+        isHDR: Bool,
+        is4Tap: Bool,
+        is4TapChroma: Bool,
+        isSubsampledChroma: Bool,
+        transferMode: UInt32,
+        isSharpened: Bool
+    ) -> MTLRenderPipelineState {
+        context.ycbcrPipeline(
             isHDR: isHDR,
             is4Tap: is4Tap,
-            isSubsampledChroma: is4Tap ? isSubsampledChroma : false,
+            is4TapChroma: is4TapChroma,
+            isSubsampledChroma: isSubsampledChroma,
             transferMode: transferMode,
             isSharpened: isSharpened
         )
-        if let cached = ycbcrPipelines[key] {
-            return cached
-        }
-        let constants = MTLFunctionConstantValues()
-        var is4TapValue = key.is4Tap
-        var isSubsampledValue = key.isSubsampledChroma
-        var transferModeValue = key.transferMode
-        var isSharpenedValue = key.isSharpened
-        constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
-        constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
-        constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
-        constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = quadVertexFunction
-        descriptor.colorAttachments[0].pixelFormat = isHDR ? .rgba16Float : .bgra8Unorm
-        if let function = try? library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants) {
-            descriptor.fragmentFunction = function
-            if let state = try? device.makeRenderPipelineState(descriptor: descriptor) {
-                ycbcrPipelines[key] = state
-                return state
-            }
-        }
-        return isHDR ? hdrPipelines.defaultScreenYCbCr : standardPipelines.defaultScreenYCbCr
     }
 
     private static func clampedUVBounds(textureRect: SIMD4<Float>, width: Int, height: Int) -> SIMD4<Float> {
@@ -779,7 +1018,7 @@ final class ScreenRenderer {
         } else if let primaryBuffer {
             colorSpaceBuffer = primaryBuffer
         }
-        let pipelines = isHDR ? hdrPipelines : standardPipelines
+        let pipelines = (isHDR ? context.hdrPipelines() : nil) ?? context.standardPipelines
         var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: CursorMaterial?)?
         var pendingMipmapTexture: MTLTexture?
         if let cursor = frame.cursor, let cursorRect = frame.cursorRect, !frame.cursorShownBySystem || frame.loupe != nil {
@@ -798,6 +1037,13 @@ final class ScreenRenderer {
             )
         }
         guard !Self.isPresentationProhibited(for: layer) else { return false }
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else { return false }
+        var semaphoreOwnedByCommandBuffer = false
+        defer {
+            if !semaphoreOwnedByCommandBuffer {
+                inFlightSemaphore.signal()
+            }
+        }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         let drawableStart = CACurrentMediaTime()
         let drawable = layer.nextDrawable()
@@ -857,9 +1103,13 @@ final class ScreenRenderer {
             }
             if let chromaTexture = image.chromaTexture, let ycbcrParams = image.ycbcr {
                 let shouldSharpenYCbCr = shouldSharpen && !isHDR
+                let chromaFootprintX = du * CGFloat(chromaTexture.width) / quadPixelWidth
+                let chromaFootprintY = dv * CGFloat(chromaTexture.height) / quadPixelHeight
+                let is4TapChroma = is4Tap && max(chromaFootprintX, chromaFootprintY) > 1.25
                 let pso = ycbcrPipeline(
                     isHDR: isHDR,
                     is4Tap: is4Tap,
+                    is4TapChroma: is4TapChroma,
                     isSubsampledChroma: image.isSubsampledChroma,
                     transferMode: ycbcrParams.transferMode,
                     isSharpened: shouldSharpenYCbCr
@@ -904,12 +1154,16 @@ final class ScreenRenderer {
                     boundYCbCr = uniforms
                 }
                 if shouldSharpenYCbCr {
+                    let invLumaWidth = 1.0 / Float(max(image.lumaTexture.width, 1))
+                    let invLumaHeight = 1.0 / Float(max(image.lumaTexture.height, 1))
+                    let sharpenStepX = is4Tap ? max(Float(du / quadPixelWidth), invLumaWidth) : invLumaWidth
+                    let sharpenStepY = is4Tap ? max(Float(dv / quadPixelHeight), invLumaHeight) : invLumaHeight
                     var sharpenUniforms = ScreenSharpenUniforms(
                         uvBounds: Self.clampedUVBounds(
                             textureRect: textureRect, width: image.lumaTexture.width, height: image.lumaTexture.height),
                         texelStep: SIMD4<Float>(
-                            1.0 / Float(max(image.lumaTexture.width, 1)),
-                            1.0 / Float(max(image.lumaTexture.height, 1)),
+                            sharpenStepX,
+                            sharpenStepY,
                             is4Tap ? 0.30 : 0.38,
                             0.0
                         )
@@ -953,12 +1207,16 @@ final class ScreenRenderer {
                     }
                 }
                 if shouldSharpenRGB {
+                    let invLumaWidth = 1.0 / Float(max(image.lumaTexture.width, 1))
+                    let invLumaHeight = 1.0 / Float(max(image.lumaTexture.height, 1))
+                    let sharpenStepX = is4Tap ? max(Float(du / quadPixelWidth), invLumaWidth) : invLumaWidth
+                    let sharpenStepY = is4Tap ? max(Float(dv / quadPixelHeight), invLumaHeight) : invLumaHeight
                     var sharpenUniforms = ScreenSharpenUniforms(
                         uvBounds: Self.clampedUVBounds(
                             textureRect: textureRect, width: image.lumaTexture.width, height: image.lumaTexture.height),
                         texelStep: SIMD4<Float>(
-                            1.0 / Float(max(image.lumaTexture.width, 1)),
-                            1.0 / Float(max(image.lumaTexture.height, 1)),
+                            sharpenStepX,
+                            sharpenStepY,
                             is4Tap ? 0.30 : 0.38,
                             0.0
                         )
@@ -1053,7 +1311,9 @@ final class ScreenRenderer {
         }
         encoder.endEncoding()
         let containsImage = screenTexture != nil || !stripTextures.isEmpty
-        commandBuffer.addCompletedHandler { [screenTexture, stripTextures, framebuffer = frame.framebuffer] buffer in
+        let semaphore = inFlightSemaphore
+        commandBuffer.addCompletedHandler { [screenTexture, stripTextures, framebuffer = frame.framebuffer, semaphore] buffer in
+            semaphore.signal()
             // CoreVideo textures and the framebuffer pool's read lease must survive GPU completion.
             withExtendedLifetime((screenTexture, stripTextures, framebuffer)) {}
             if buffer.status == .error {
@@ -1102,6 +1362,7 @@ final class ScreenRenderer {
             cursorTextures[index].mipmapsGenerated = true
         }
         commandBuffer.present(drawable)
+        semaphoreOwnedByCommandBuffer = true
         commandBuffer.commit()
         return true
     }
@@ -1583,6 +1844,14 @@ final class ScreenPresenter {
         case deferUntilChanged
     }
 
+    private enum FrameRateTier: Equatable {
+        case high
+        case low
+    }
+
+    private static let lowCadenceInterval: CFTimeInterval = 1.0 / 15.0
+    private static let lowCadenceStepDownStreak = 3
+
     private unowned let screen: any RemoteScreen
     private unowned let controller: SessionController
     private let pipeline: DisplayPipeline
@@ -1609,6 +1878,9 @@ final class ScreenPresenter {
     private var idleFrames = 0
     private var lastSnapshot: DisplayPipeline.Snapshot?
     private var refreshRate = 0
+    private var frameRateTier: FrameRateTier = .high
+    private var lastRenderTime: CFTimeInterval = 0
+    private var lowCadenceStreak = 0
     private var cursorOverDarkBackdrop: Bool?
     private nonisolated(unsafe) var sharpenTextObserver: (any NSObjectProtocol)?
     #if os(iOS)
@@ -1632,6 +1904,9 @@ final class ScreenPresenter {
         self.layer = layer
         do {
             renderer = try ScreenRenderer(layer: layer)
+            if controller.displaySupportsHDR {
+                renderer?.prewarmHDRIfNeeded()
+            }
         } catch {
             DispatchQueue.main.async { [controller] in controller.drawingFailed(error) }
         }
@@ -1681,6 +1956,12 @@ final class ScreenPresenter {
         gpuErrorPendingReset.store(false, ordering: .releasing)
         commitsSinceWake = 0
         refreshRate = 0
+        frameRateTier = .high
+        lastRenderTime = 0
+        lowCadenceStreak = 0
+        if controller.displaySupportsHDR {
+            renderer?.prewarmHDRIfNeeded()
+        }
     }
 
     func stop() {
@@ -1696,6 +1977,9 @@ final class ScreenPresenter {
         presentationTimer?.cancel()
         presentationTimer = nil
         lastSnapshot = nil
+        frameRateTier = .high
+        lastRenderTime = 0
+        lowCadenceStreak = 0
         consecutiveCommandBufferErrors = 0
         lastGPUErrorEpoch = -1
         gpuErrorPendingReset.store(false, ordering: .releasing)
@@ -1705,10 +1989,51 @@ final class ScreenPresenter {
     func setRefreshRate(_ rate: Int) {
         guard rate > 0, rate != refreshRate else { return }
         refreshRate = rate
-        let maximum = Float(rate)
-        let minimum: Float = min(60, maximum)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: maximum, preferred: maximum)
+        applyFrameRateRange()
         controller.screenRefreshRateDidChange(rate)
+    }
+
+    private func applyFrameRateRange() {
+        guard refreshRate > 0 else { return }
+        let maximum = Float(refreshRate)
+        switch frameRateTier {
+        case .high:
+            let minimum = min(Float(60), maximum)
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: maximum, preferred: maximum)
+        case .low:
+            let cap = min(Float(60), maximum)
+            let minimum = min(Float(10), cap)
+            let preferred = min(Float(30), cap)
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: cap, preferred: preferred)
+        }
+    }
+
+    private func setFrameRateTier(_ tier: FrameRateTier) {
+        guard tier != frameRateTier else { return }
+        frameRateTier = tier
+        applyFrameRateRange()
+    }
+
+    private func updateCadence(at time: CFTimeInterval) {
+        if pipeline.isSmoothPursuitActive {
+            lowCadenceStreak = 0
+            setFrameRateTier(.high)
+            lastRenderTime = time
+            return
+        }
+        if lastRenderTime > 0 {
+            let interval = time - lastRenderTime
+            if interval <= Self.lowCadenceInterval {
+                lowCadenceStreak = 0
+                setFrameRateTier(.high)
+            } else {
+                lowCadenceStreak += 1
+                if lowCadenceStreak >= Self.lowCadenceStepDownStreak {
+                    setFrameRateTier(.low)
+                }
+            }
+        }
+        lastRenderTime = time
     }
 
     func pause() {
@@ -1728,7 +2053,10 @@ final class ScreenPresenter {
     }
 
     private var idleThreshold: Int {
-        max(refreshRate / 4, 10)
+        if !pipeline.hasPendingWork {
+            return max(refreshRate / 12, 4)
+        }
+        return max(refreshRate / 4, 10)
     }
 
     private func performRender() {
@@ -1879,15 +2207,18 @@ final class ScreenPresenter {
         {
             wake()
         }
-        guard !pipeline.isSchedulingPresentation else { return }
         guard !renderedThisFrame, !screen.isOccluded else { return }
         let now = CACurrentMediaTime()
+        if pipeline.isSchedulingPresentation {
+            guard pipeline.hasDueFrame(through: now) else { return }
+        }
         let linkDuration: CFTimeInterval
         if let displayLink {
             let interval = displayLink.targetTimestamp - displayLink.timestamp
-            linkDuration = interval > 0 ? interval : displayLink.duration
+            let duration = interval > 0 ? interval : displayLink.duration
+            linkDuration = duration > 0 ? duration : (refreshRate > 0 ? 1.0 / Double(refreshRate) : 0)
         } else {
-            linkDuration = 0
+            linkDuration = refreshRate > 0 ? 1.0 / Double(refreshRate) : 0
         }
         if lastCommitTime > 0, linkDuration > 0, now - lastCommitTime < linkDuration * 0.75 {
             return
@@ -1913,6 +2244,10 @@ final class ScreenPresenter {
         }
         pausedForOcclusion.store(false, ordering: .releasing)
         idleFrames = 0
+        if pipeline.isSmoothPursuitActive {
+            lowCadenceStreak = 0
+            setFrameRateTier(.high)
+        }
         if let displayLink {
             if displayLink.isPaused {
                 commitsSinceWake = 0
@@ -1980,6 +2315,9 @@ final class ScreenPresenter {
         }
         let viewSize = screen.bounds.size
         guard let renderer, viewSize.width > 0, viewSize.height > 0 else { return .deferUntilChanged }
+        if controller.displaySupportsHDR {
+            renderer.prewarmHDRIfNeeded()
+        }
         let snapshot: DisplayPipeline.Snapshot
         if let cached = lastSnapshot, pipeline.isCurrentPresentation(epoch: cached.presentationEpoch) {
             snapshot = cached
@@ -2199,6 +2537,7 @@ final class ScreenPresenter {
             commits = commit
             commitsSinceWake &+= 1
             lastCommitTime = committed
+            updateCadence(at: committed)
             return .rendered
         }
         return .retry
