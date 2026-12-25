@@ -487,6 +487,7 @@ nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case screenLockChanged(locked: Bool, context: WakeUnlockContext)
     case displayedFrameReceived(sessionGeneration: UInt64, lockEpoch: UInt64, context: WakeUnlockContext)
     case displayedStateReceived(clientInitiated: Bool, context: WakeUnlockContext)
+    case displayedStateAndScreenLockReceived(clientInitiated: Bool, locked: Bool, context: WakeUnlockContext)
     case secureInputChanged(Bool, context: WakeUnlockContext)
     case secureExitDebounceExpired(context: WakeUnlockContext)
     case visibilityChanged(visible: Bool, context: WakeUnlockContext)
@@ -506,6 +507,126 @@ nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case passwordSendFailed(leaseID: UInt64, message: String)
     case unlockConfirmTimeoutExpired(epoch: UInt64)
     case disconnectOrTeardown
+}
+
+nonisolated enum WakeUnlockMissingGate: String, Equatable, CaseIterable, Sendable {
+    case disconnected
+    case observeOnly
+    case biometricUnlockDisabled
+    case biometricHardwareUnavailable
+    case notVisible
+    case competingPrompt
+    case untrustedPeer
+    case alreadySubmitted
+    case lockStateUnconfirmed
+    case awaitingFreshPostLockFrame
+    case passwordFieldNotReady
+    case legacyPasswordNeedsLink
+    case noBoundPassword
+
+    var userMessage: String {
+        switch self {
+        case .disconnected:
+            return String(localized: "Not connected to Mac. Reconnect and try again.")
+        case .observeOnly:
+            return String(localized: "Switch from Observe to Control mode to unlock this Mac.")
+        case .biometricUnlockDisabled:
+            return String(localized: "Biometric Unlock is turned off in Settings.")
+        case .biometricHardwareUnavailable:
+            return String(localized: "Biometric authentication is unavailable on this device.")
+        case .notVisible:
+            return String(localized: "Bring the session window to the front to unlock this Mac.")
+        case .competingPrompt:
+            return String(localized: "Dismiss the active prompt and try Unlock again.")
+        case .untrustedPeer:
+            return String(localized: "Host identity is not verified and pinned. Use the keyboard to unlock.")
+        case .alreadySubmitted:
+            return String(localized: "Password already submitted — waiting for unlock…")
+        case .lockStateUnconfirmed:
+            return String(localized: "Mac did not report a locked screen. Wake the Mac, focus the password field, or type directly with the keyboard.")
+        case .awaitingFreshPostLockFrame:
+            return String(localized: "Waiting for a fresh lock screen image from the Mac. Try waking the display or type with the keyboard.")
+        case .passwordFieldNotReady:
+            return String(localized: "Password field is not active on the Mac yet. Click the password field or type directly with the keyboard.")
+        case .legacyPasswordNeedsLink:
+            return String(localized: "An older saved password needs one-time confirmation for this host and account.")
+        case .noBoundPassword:
+            return String(localized: "No saved unlock password for this host and account.")
+        }
+    }
+
+    /// Evaluates all currently unsatisfied biometric unlock prerequisites in deterministic order.
+    /// Pure read-only check: never touches Keychain secrets or grants authorization.
+    static func missingGates(
+        context: WakeUnlockContext,
+        lockKnowledge: RemoteLockKnowledge,
+        displayedFrameConfirmedEpoch: UInt64?,
+        secureInputConfirmedEpoch: UInt64?,
+        isPasswordSubmitted: Bool = false,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> [WakeUnlockMissingGate] {
+        var missing: [WakeUnlockMissingGate] = []
+        if !context.isConnected {
+            missing.append(.disconnected)
+        }
+        if !context.isControlling {
+            missing.append(.observeOnly)
+        }
+        if !context.biometricUnlockEnabled {
+            missing.append(.biometricUnlockDisabled)
+        }
+        if !context.biometricHardwareAvailable {
+            missing.append(.biometricHardwareUnavailable)
+        }
+        if !context.isVisible {
+            missing.append(.notVisible)
+        }
+        if context.hasCompetingPrompt {
+            missing.append(.competingPrompt)
+        }
+        if !context.isTrustedAppleSession {
+            missing.append(.untrustedPeer)
+        }
+        if isPasswordSubmitted {
+            missing.append(.alreadySubmitted)
+        }
+        if case .locked(let epoch) = lockKnowledge {
+            if displayedFrameConfirmedEpoch != epoch || !context.hasFreshDisplayedFrame {
+                missing.append(.awaitingFreshPostLockFrame)
+            }
+            if !context.secureInput || secureInputConfirmedEpoch != epoch {
+                missing.append(.passwordFieldNotReady)
+            }
+        } else {
+            missing.append(.lockStateUnconfirmed)
+        }
+        if !context.hasUnlockPassword {
+            if hasMigratableLegacyPassword {
+                missing.append(.legacyPasswordNeedsLink)
+            } else {
+                missing.append(.noBoundPassword)
+            }
+        }
+        return missing
+    }
+
+    static func primary(
+        context: WakeUnlockContext,
+        lockKnowledge: RemoteLockKnowledge,
+        displayedFrameConfirmedEpoch: UInt64?,
+        secureInputConfirmedEpoch: UInt64?,
+        isPasswordSubmitted: Bool = false,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> WakeUnlockMissingGate? {
+        missingGates(
+            context: context,
+            lockKnowledge: lockKnowledge,
+            displayedFrameConfirmedEpoch: displayedFrameConfirmedEpoch,
+            secureInputConfirmedEpoch: secureInputConfirmedEpoch,
+            isPasswordSubmitted: isPasswordSubmitted,
+            hasMigratableLegacyPassword: hasMigratableLegacyPassword
+        ).first
+    }
 }
 
 nonisolated struct WakeUnlockStateMachine: Sendable {
@@ -538,6 +659,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     private var scheduledAutoEpoch: UInt64?
     private var pendingSecureExit = false
     private var isManualWakeWait = false
+    private(set) var manualWakeRetryCountByEpoch: [UInt64: Int] = [:]
 
     init() {}
 
@@ -562,6 +684,88 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     }
 
     // MARK: - Pre-Prompt, Pre-Read & Pre-Send Re-validation Gates
+
+    func missingGates(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> [WakeUnlockMissingGate] {
+        WakeUnlockMissingGate.missingGates(
+            context: context,
+            lockKnowledge: lockKnowledge,
+            displayedFrameConfirmedEpoch: displayedFrameConfirmedEpoch,
+            secureInputConfirmedEpoch: secureInputConfirmedEpoch,
+            isPasswordSubmitted: isPasswordSubmitted,
+            hasMigratableLegacyPassword: hasMigratableLegacyPassword
+        )
+    }
+
+    func primaryMissingGate(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> WakeUnlockMissingGate? {
+        missingGates(
+            context: context,
+            hasMigratableLegacyPassword: hasMigratableLegacyPassword
+        ).first
+    }
+
+    func sanitizedDiagnosticFields(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> [String: String] {
+        let missing = missingGates(
+            context: context,
+            hasMigratableLegacyPassword: hasMigratableLegacyPassword
+        )
+        let lockStateLabel: String
+        switch lockKnowledge {
+        case .unknown: lockStateLabel = "unknown"
+        case .unlocked: lockStateLabel = "unlocked"
+        case .locked: lockStateLabel = "locked"
+        }
+        let lockedEpoch = lockKnowledge.lockedEpoch
+        let freshFrameConfirmed = lockedEpoch != nil
+            && displayedFrameConfirmedEpoch == lockedEpoch
+            && context.hasFreshDisplayedFrame
+        let secureEpochConfirmed = lockedEpoch != nil
+            && secureInputConfirmedEpoch == lockedEpoch
+        return [
+            "trusted": context.isTrustedAppleSession ? "true" : "false",
+            "connected": context.isConnected ? "true" : "false",
+            "controlling": context.isControlling ? "true" : "false",
+            "visible": context.isVisible ? "true" : "false",
+            "competingPrompt": context.hasCompetingPrompt ? "true" : "false",
+            "lockState": lockStateLabel,
+            "lockEpoch": lockedEpoch.map(String.init) ?? "none",
+            "freshFrame": freshFrameConfirmed ? "true" : "false",
+            "secureInput": context.secureInput ? "true" : "false",
+            "secureEpochMatch": secureEpochConfirmed ? "true" : "false",
+            "hasBoundPassword": context.hasUnlockPassword ? "true" : "false",
+            "legacyNeedsLink": hasMigratableLegacyPassword ? "true" : "false",
+            "bioEnabled": context.biometricUnlockEnabled ? "true" : "false",
+            "bioAvailable": context.biometricHardwareAvailable ? "true" : "false",
+            "missingGates": missing.map(\.rawValue).joined(separator: ","),
+        ]
+    }
+
+    private func wakeTimeoutMessage(for context: WakeUnlockContext) -> String {
+        let missing = missingGates(context: context)
+        let missingFrame = missing.contains(.awaitingFreshPostLockFrame)
+        let missingSecure = missing.contains(.passwordFieldNotReady)
+        if missingFrame && missingSecure {
+            return String(localized: "Timed out waiting for a fresh lock screen image and password field. Wake the Mac, click the password field, or type directly with the keyboard.")
+        }
+        if missingFrame {
+            return WakeUnlockMissingGate.awaitingFreshPostLockFrame.userMessage
+        }
+        if missingSecure {
+            return WakeUnlockMissingGate.passwordFieldNotReady.userMessage
+        }
+        if missing.contains(.lockStateUnconfirmed) {
+            return WakeUnlockMissingGate.lockStateUnconfirmed.userMessage
+        }
+        return Self.statusWakeTimedOut
+    }
 
     func validationFailureReason(for lease: AuthLease, context: WakeUnlockContext) -> String? {
         guard activeLease == lease else { return "lease_mismatch" }
@@ -643,65 +847,12 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
 
         case .screenLockChanged(let locked, let rawContext):
-            if locked {
-                let wasSameLocked: Bool
-                if case .locked = lockKnowledge {
-                    wasSameLocked = true
-                } else {
-                    wasSameLocked = false
-                }
-                if !wasSameLocked {
-                    let wasUnknown = lockKnowledge == .unknown
-                    let hadUnknownSecureInput = wasUnknown
-                        && !hasObservedDisplayedStateInSession
-                        && rawContext.sessionGeneration > 0
-                        && unknownSessionSecureInputGeneration == rawContext.sessionGeneration
-                        && rawContext.secureInput
-                    lockEpoch &+= 1
-                    lockKnowledge = .locked(epoch: lockEpoch)
-                    // Transitions from `.unlocked -> .locked` require a brand-new post-lock secure-input callback.
-                    // On initial connect directly to an already-locked Mac (`.unknown -> .locked`), accept a
-                    // `secureInput == true` callback already delivered during this exact session generation.
-                    secureInputConfirmedEpoch = hadUnknownSecureInput ? lockEpoch : nil
-                    unknownSessionSecureInputGeneration = nil
-                    displayedFrameConfirmedEpoch = nil
-                    isBannerDismissed = false
-                    pendingWakeForEpoch = lockEpoch
-                    pendingSecureExit = false
-                    isManualWakeWait = false
-                    if case .unlockedConfirmed = phase {
-                        phase = .idle
-                    }
-                    if case .failed = phase {
-                        phase = .idle
-                    }
-                    setStatus(nil, autoClear: false, effects: &effects)
-                }
-                let context = aligned(rawContext)
-                if !invalidateIfNeeded(context: context, effects: &effects) {
-                    evaluateAutoFlow(context: context, effects: &effects)
-                }
-            } else {
-                let previousEpoch = lockKnowledge.lockedEpoch ?? lockEpoch
-                let wasLockedOrSubmitted = lockKnowledge.isLocked || isPasswordSubmitted || isWaitingForWake || isAuthenticating
-                lockKnowledge = .unlocked
-                secureInputConfirmedEpoch = nil
-                unknownSessionSecureInputGeneration = nil
-                hasObservedDisplayedStateInSession = true
-                displayedFrameConfirmedEpoch = nil
-                pendingWakeForEpoch = nil
-                isBannerDismissed = false
-                pendingSecureExit = false
-                isManualWakeWait = false
-                cancelAllTimers(effects: &effects)
-                invalidateActiveLease(effects: &effects)
-                if wasLockedOrSubmitted {
-                    phase = .unlockedConfirmed(epoch: previousEpoch)
-                } else if case .failed = phase {
-                    phase = .idle
-                }
-                setStatus(nil, autoClear: false, effects: &effects)
-            }
+            applyScreenLockChanged(
+                locked: locked,
+                markDisplayStateObserved: false,
+                rawContext: rawContext,
+                effects: &effects
+            )
 
         case .displayedFrameReceived(let sessionGeneration, let lockEpoch, let rawContext):
             guard sessionGeneration > 0,
@@ -749,6 +900,20 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 return effects
             }
             evaluateAutoFlow(context: context, effects: &effects)
+
+        case .displayedStateAndScreenLockReceived(let clientInitiated, let locked, let rawContext):
+            // Same `Displays` packet carries layout + screenLocked atomically.
+            // Evaluate lock state BEFORE marking displayed state observed so an initial-connect
+            // `.unknown -> .locked` handshake is not prematurely wiped by its own layout field,
+            // while any prior separate display-state packet or `.unlocked -> .locked` transition
+            // still strictly rejects stale pre-lock `secureInput`.
+            // Display layout alone NEVER establishes a fresh displayed frame.
+            applyScreenLockChanged(
+                locked: locked,
+                markDisplayStateObserved: !clientInitiated,
+                rawContext: rawContext,
+                effects: &effects
+            )
 
         case .secureInputChanged(let secureInput, let rawContext):
             var context = aligned(rawContext)
@@ -940,11 +1105,13 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 return effects
             }
             autoAttemptedEpochs.insert(epoch)
-            phase = .failed(reason: Self.statusWakeTimedOut, epoch: epoch)
-            setStatus(Self.statusWakeTimedOut, autoClear: false, effects: &effects)
+            let timeoutMessage = wakeTimeoutMessage(for: context)
+            phase = .failed(reason: timeoutMessage, epoch: epoch)
+            setStatus(timeoutMessage, autoClear: false, effects: &effects)
 
         case .manualUnlockRequested(let fromMenu, let rawContext):
             let context = aligned(rawContext)
+            guard activeLease == nil, !isPasswordSubmitted else { return [] }
             guard context.isTrustedAppleSession,
                   context.isConnected,
                   context.isControlling,
@@ -952,16 +1119,20 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                   context.biometricUnlockEnabled,
                   context.biometricHardwareAvailable,
                   context.hasUnlockPassword,
-                  !context.hasCompetingPrompt,
-                  activeLease == nil,
-                  !isPasswordSubmitted
-            else { return [] }
+                  !context.hasCompetingPrompt
+            else {
+                if let gate = primaryMissingGate(context: context) {
+                    setStatus(gate.userMessage, autoClear: true, effects: &effects)
+                }
+                return effects
+            }
             cancelAutoDebounce(effects: &effects)
             isBannerDismissed = false
             setStatus(nil, autoClear: false, effects: &effects)
 
             guard case .locked(let epoch) = lockKnowledge else {
                 // Lock screen is not positively verified: never read/send saved Keychain secrets or blind Return.
+                setStatus(WakeUnlockMissingGate.lockStateUnconfirmed.userMessage, autoClear: false, effects: &effects)
                 effects.append(.openManualUnlockPasswordSheet)
                 return effects
             }
@@ -983,20 +1154,30 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 return effects
             }
 
-            if !wakeSentEpochs.contains(epoch) {
-                wakeSentEpochs.insert(epoch)
-                pendingWakeForEpoch = nil
-                isManualWakeWait = true
-                phase = .waitingForSecureLoginReady(epoch: epoch, wakeSent: true)
+            if case .waitingForSecureLoginReady(let waitingEpoch, _) = phase,
+               waitingEpoch == epoch,
+               isManualWakeWait
+            {
+                // Already performing an explicit bounded wake/refresh wait for this epoch.
                 setStatus(Self.statusWakingDisplay, autoClear: false, effects: &effects)
-                effects.append(.sendDisplayWakeShift(epoch: epoch))
-                effects.append(.startWakeWaitTimer(epoch: epoch, timeout: Self.displayWakeWaitTimeout))
                 return effects
             }
 
-            // Positively locked and wake was already sent, but fresh frame/secure input is still missing.
-            // Open the explicit manual entry sheet rather than sending any saved Keychain password blindly.
-            effects.append(.openManualUnlockPasswordSheet)
+            // Explicit manual unlock on a positively locked, trusted peer may perform a bounded
+            // wake/refresh retry even if connect-time auto-wake already fired once for this epoch.
+            // Automatic unlock remains strictly single-attempt per epoch.
+            if case .waitingForSecureLoginReady(let waitingEpoch, _) = phase, waitingEpoch == epoch {
+                effects.append(.cancelWakeWaitTimer)
+            }
+            wakeSentEpochs.insert(epoch)
+            manualWakeRetryCountByEpoch[epoch, default: 0] &+= 1
+            pendingWakeForEpoch = nil
+            isManualWakeWait = true
+            phase = .waitingForSecureLoginReady(epoch: epoch, wakeSent: true)
+            setStatus(Self.statusWakingDisplay, autoClear: false, effects: &effects)
+            effects.append(.sendDisplayWakeShift(epoch: epoch))
+            effects.append(.startWakeWaitTimer(epoch: epoch, timeout: Self.displayWakeWaitTimeout))
+            return effects
 
         case .userCancelled:
             cancelAllNonConfirmTimers(effects: &effects)
@@ -1102,6 +1283,78 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     }
 
     // MARK: - Helpers
+
+    private mutating func applyScreenLockChanged(
+        locked: Bool,
+        markDisplayStateObserved: Bool,
+        rawContext: WakeUnlockContext,
+        effects: inout [WakeUnlockEffect]
+    ) {
+        if locked {
+            let wasSameLocked: Bool
+            if case .locked = lockKnowledge {
+                wasSameLocked = true
+            } else {
+                wasSameLocked = false
+            }
+            if !wasSameLocked {
+                let wasUnknown = lockKnowledge == .unknown
+                let hadUnknownSecureInput = wasUnknown
+                    && !hasObservedDisplayedStateInSession
+                    && rawContext.sessionGeneration > 0
+                    && unknownSessionSecureInputGeneration == rawContext.sessionGeneration
+                    && rawContext.secureInput
+                lockEpoch &+= 1
+                lockKnowledge = .locked(epoch: lockEpoch)
+                // Transitions from `.unlocked -> .locked` or after any prior non-client `Displays` packet
+                // require a brand-new post-lock secure-input callback.
+                // On initial connect directly to an already-locked Mac (`.unknown -> .locked`), accept a
+                // `secureInput == true` callback already delivered during this exact session generation.
+                secureInputConfirmedEpoch = hadUnknownSecureInput ? lockEpoch : nil
+                unknownSessionSecureInputGeneration = nil
+                displayedFrameConfirmedEpoch = nil
+                isBannerDismissed = false
+                pendingWakeForEpoch = lockEpoch
+                pendingSecureExit = false
+                isManualWakeWait = false
+                if case .unlockedConfirmed = phase {
+                    phase = .idle
+                }
+                if case .failed = phase {
+                    phase = .idle
+                }
+                setStatus(nil, autoClear: false, effects: &effects)
+            }
+            if markDisplayStateObserved {
+                hasObservedDisplayedStateInSession = true
+                unknownSessionSecureInputGeneration = nil
+            }
+            let context = aligned(rawContext)
+            if !invalidateIfNeeded(context: context, effects: &effects) {
+                evaluateAutoFlow(context: context, effects: &effects)
+            }
+        } else {
+            let previousEpoch = lockKnowledge.lockedEpoch ?? lockEpoch
+            let wasLockedOrSubmitted = lockKnowledge.isLocked || isPasswordSubmitted || isWaitingForWake || isAuthenticating
+            lockKnowledge = .unlocked
+            secureInputConfirmedEpoch = nil
+            unknownSessionSecureInputGeneration = nil
+            hasObservedDisplayedStateInSession = true
+            displayedFrameConfirmedEpoch = nil
+            pendingWakeForEpoch = nil
+            isBannerDismissed = false
+            pendingSecureExit = false
+            isManualWakeWait = false
+            cancelAllTimers(effects: &effects)
+            invalidateActiveLease(effects: &effects)
+            if wasLockedOrSubmitted {
+                phase = .unlockedConfirmed(epoch: previousEpoch)
+            } else if case .failed = phase {
+                phase = .idle
+            }
+            setStatus(nil, autoClear: false, effects: &effects)
+        }
+    }
 
     private func aligned(_ context: WakeUnlockContext) -> WakeUnlockContext {
         var copy = context
@@ -1356,6 +1609,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         isBannerDismissed = false
         pendingWakeForEpoch = nil
         wakeSentEpochs.removeAll()
+        manualWakeRetryCountByEpoch.removeAll()
         authAttemptedEpochs.removeAll()
         autoAttemptedEpochs.removeAll()
         isManualWakeWait = false
@@ -1406,6 +1660,33 @@ nonisolated final class WakeUnlockCoordinator: @unchecked Sendable {
 
     func shouldShowBanner(context: WakeUnlockContext) -> Bool {
         withLock { $0.shouldShowBanner(context: context) }
+    }
+
+    func missingGates(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> [WakeUnlockMissingGate] {
+        withLock {
+            $0.missingGates(context: context, hasMigratableLegacyPassword: hasMigratableLegacyPassword)
+        }
+    }
+
+    func primaryMissingGate(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> WakeUnlockMissingGate? {
+        withLock {
+            $0.primaryMissingGate(context: context, hasMigratableLegacyPassword: hasMigratableLegacyPassword)
+        }
+    }
+
+    func sanitizedDiagnosticFields(
+        context: WakeUnlockContext,
+        hasMigratableLegacyPassword: Bool = false
+    ) -> [String: String] {
+        withLock {
+            $0.sanitizedDiagnosticFields(context: context, hasMigratableLegacyPassword: hasMigratableLegacyPassword)
+        }
     }
 
     private func withLock<R>(_ body: (inout WakeUnlockStateMachine) -> R) -> R {

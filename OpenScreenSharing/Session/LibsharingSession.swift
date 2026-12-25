@@ -703,8 +703,7 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         }
         result.sort { lhs, rhs in lhs.isMain && !rhs.isMain }
         let selection: DisplaySelection = displays.current == AllDisplays ? .all : .display(displays.current)
-        delegate?.sessionDisplaysChanged(result, selection: selection)
-        delegate?.sessionScreenLockChanged(displays.screenLocked)
+        delegate?.sessionDisplaysAndScreenLockChanged(result, selection: selection, screenLocked: displays.screenLocked)
     }
 
     func setCursorAssets(_ assets: MacCursorAssets?) {

@@ -1373,13 +1373,17 @@ final class SessionController: Identifiable {
         screen?.imageSizeDidChange()
     }
 
-    fileprivate func handle(displays: [RemoteDisplay], selection: DisplaySelection) {
+    fileprivate func handle(displays: [RemoteDisplay], selection: DisplaySelection, screenLocked: Bool? = nil) {
         let clientInitiated = awaitsResolutionChange || !virtualDisplayRequests.isIdle
         self.displays = displays
         displaySelection = selection
         let screen = pipeline.screenSize
         virtualDisplayRequests.displaysDidChange(displays, framebufferWidth: screen.width, framebufferHeight: screen.height)
-        handleBiometricDisplayLayout(clientInitiated: clientInitiated)
+        if let screenLocked {
+            handleBiometricDisplayLayoutAndScreenLock(clientInitiated: clientInitiated, locked: screenLocked)
+        } else {
+            handleBiometricDisplayLayout(clientInitiated: clientInitiated)
+        }
         guard restoresDisplay, let chosen = chosenDisplay else { return }
         restoresDisplay = false
         let available =
@@ -4205,6 +4209,17 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     func sessionDisplaysChanged(_ displays: [RemoteDisplay], selection: DisplaySelection) {
         guard !isDetached else { return }
         onMain { $0.handle(displays: displays, selection: selection) }
+    }
+
+    func sessionDisplaysAndScreenLockChanged(_ displays: [RemoteDisplay], selection: DisplaySelection, screenLocked: Bool) {
+        guard !isDetached else { return }
+        onMain {
+            if screenLocked {
+                $0.invalidatePendingAppSearch()
+                $0.cancelRemoteSwitcherChordIfActive()
+            }
+            $0.handle(displays: displays, selection: selection, screenLocked: screenLocked)
+        }
     }
 
     func sessionScreenLockChanged(_ locked: Bool) {

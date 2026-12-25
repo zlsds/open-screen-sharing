@@ -457,6 +457,38 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
+    func handleBiometricDisplayLayoutAndScreenLock(clientInitiated: Bool, locked: Bool) {
+        if !clientInitiated {
+            local.lastDisplayLayoutTime = CACurrentMediaTime()
+        }
+        let wasLocked = local.isRemoteScreenLocked
+        local.hasKnownScreenLockState = true
+        local.isRemoteScreenLocked = locked
+        if locked != wasLocked {
+            Diagnostics.record(category: "biometric", event: "screen_lock_changed", fields: [
+                "locked": locked ? "true" : "false",
+                "secureInput": secureInput ? "true" : "false",
+                "atomicDisplaysPacket": "true",
+            ])
+        }
+        let previousEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch
+        let effects = wakeUnlockCoordinator.handle(
+            .displayedStateAndScreenLockReceived(
+                clientInitiated: clientInitiated,
+                locked: locked,
+                context: currentWakeUnlockContext()
+            )
+        )
+        if locked, let currentEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch {
+            // Always re-arm if a prior `holdPicture()` cleared the armed notification during the same lock epoch.
+            rearmPostLockFrameNotificationIfNeeded(forEpoch: currentEpoch, force: currentEpoch != previousEpoch)
+        } else if !locked {
+            pipeline.disarmRealFrameNotification()
+            pipeline.setFramePresentedHandler(nil)
+        }
+        applyWakeUnlockEffects(effects)
+    }
+
     func handleBiometricKeyboardSourceChange(wasSecureInput: Bool, secureInput: Bool) {
         if secureInput != wasSecureInput {
             if secureInput {
@@ -694,25 +726,76 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
+    private func hasMigratableLegacyPasswordForCurrentBinding() -> Bool {
+        guard let binding = currentBiometricCredentialBinding() else { return false }
+        return BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
+    }
+
+    private func formatMissingGateStatus(
+        _ primary: WakeUnlockMissingGate,
+        all: [WakeUnlockMissingGate]
+    ) -> String {
+        if primary != .legacyPasswordNeedsLink && all.contains(.legacyPasswordNeedsLink) {
+            return "\(primary.userMessage) \(WakeUnlockMissingGate.legacyPasswordNeedsLink.userMessage)"
+        }
+        return primary.userMessage
+    }
+
     func unlockMacWithBiometrics(fromMenu: Bool = false) {
-        guard canUnlockWithBiometrics,
-              !local.isUnlockingWithBiometrics,
+        guard !local.isUnlockingWithBiometrics,
               !local.biometricPasswordSubmitted,
               !sceneInBackground,
               screenVisible
         else { return }
 
+        let context = currentWakeUnlockContext()
+        guard canUnlockWithBiometrics else {
+            let missing = wakeUnlockCoordinator.missingGates(context: context)
+            var fields = wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
+            fields["fromMenu"] = fromMenu ? "true" : "false"
+            Diagnostics.record(category: "biometric", event: "manual_unlock_blocked", fields: fields)
+            if let primary = missing.first {
+                setBiometricStatus(primary.userMessage, autoClear: true)
+            }
+            return
+        }
+
         guard hasUnlockPassword else {
-            Diagnostics.record(category: "biometric", event: "prompt_unlock_setup", fields: [
-                "fromMenu": fromMenu ? "true" : "false",
-                "secureInput": secureInput ? "true" : "false",
-            ])
+            let hasLegacy = hasMigratableLegacyPasswordForCurrentBinding()
+            let missing = wakeUnlockCoordinator.missingGates(
+                context: context,
+                hasMigratableLegacyPassword: hasLegacy
+            )
+            var fields = wakeUnlockCoordinator.sanitizedDiagnosticFields(
+                context: context,
+                hasMigratableLegacyPassword: hasLegacy
+            )
+            fields["fromMenu"] = fromMenu ? "true" : "false"
+            if hasLegacy {
+                Diagnostics.record(category: "biometric", event: "prompt_legacy_migration", fields: fields)
+                if missing.contains(.competingPrompt) {
+                    setBiometricStatus(WakeUnlockMissingGate.competingPrompt.userMessage, autoClear: true)
+                    return
+                }
+                if let lockBlocker = missing.first(where: { $0 != .legacyPasswordNeedsLink }) {
+                    setBiometricStatus(formatMissingGateStatus(lockBlocker, all: missing), autoClear: false)
+                } else {
+                    setBiometricStatus(WakeUnlockMissingGate.legacyPasswordNeedsLink.userMessage, autoClear: false)
+                }
+                isPromptingUnlockPassword = true
+                return
+            }
+            Diagnostics.record(category: "biometric", event: "prompt_unlock_setup", fields: fields)
             isPromptingUnlockPassword = true
             return
         }
 
+        var fields = wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
+        fields["fromMenu"] = fromMenu ? "true" : "false"
+        Diagnostics.record(category: "biometric", event: "manual_unlock_requested", fields: fields)
+
         let effects = wakeUnlockCoordinator.handle(
-            .manualUnlockRequested(fromMenu: fromMenu, context: currentWakeUnlockContext())
+            .manualUnlockRequested(fromMenu: fromMenu, context: context)
         )
         applyWakeUnlockEffects(effects)
     }
@@ -764,14 +847,14 @@ extension SessionController {
             return
         }
         guard context.secureInput else {
-            Diagnostics.record(category: "biometric", event: "sheet_send_aborted_no_secure_input", fields: [
-                "lockKnown": context.lockKnowledge.isLocked ? "true" : "false",
-            ])
-            if context.lockKnowledge.isLocked {
-                setBiometricStatus(String(localized: "Password field is not ready. Click the password field and try again."))
-            } else {
-                setBiometricStatus(String(localized: "Lock screen not detected."))
-            }
+            let missing = wakeUnlockCoordinator.missingGates(context: context)
+            Diagnostics.record(
+                category: "biometric",
+                event: "sheet_send_aborted_no_secure_input",
+                fields: wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
+            )
+            let message = (missing.first ?? .passwordFieldNotReady).userMessage
+            setBiometricStatus(message, autoClear: false)
             return
         }
         sendUnlockPasswordDirect(
@@ -858,11 +941,20 @@ extension SessionController {
 
             case .startWakeWaitTimer(let epoch, let timeout):
                 local.wakeDisplayWaitTask?.cancel()
+                let clampedTimeout = max(0, timeout)
+                let deadlineNsec = clock_gettime_nsec_np(CLOCK_MONOTONIC) &+ UInt64(clampedTimeout * 1_000_000_000)
                 local.wakeDisplayWaitTask = Task { [weak self] in
-                    do {
-                        try await Task.sleep(seconds: timeout)
-                    } catch {
-                        return
+                    while !Task.isCancelled {
+                        let nowNsec = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+                        if nowNsec >= deadlineNsec {
+                            break
+                        }
+                        let remainingSeconds = Double(deadlineNsec - nowNsec) / 1_000_000_000.0
+                        do {
+                            try await Task.sleep(seconds: remainingSeconds)
+                        } catch {
+                            return
+                        }
                     }
                     guard !Task.isCancelled, let self else { return }
                     self.local.wakeDisplayWaitTask = nil
