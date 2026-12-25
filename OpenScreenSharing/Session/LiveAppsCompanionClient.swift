@@ -949,6 +949,7 @@ actor LiveAppsClientSessionCache {
 
     private var sessionGeneration: UInt64 = 0
     private var activeScope: LiveAppsCacheBinding?
+    private var activeLeaseExpiresAtNs: UInt64?
     private var cachedResponse: LiveAppsAppsResponse?
     private var cachedAtNs: UInt64?
     private let maxEntryAgeNs: UInt64
@@ -966,11 +967,17 @@ actor LiveAppsClientSessionCache {
     var currentScope: LiveAppsCacheBinding? { activeScope }
 
     @discardableResult
-    func beginSession(scope: LiveAppsCacheBinding) -> UInt64 {
+    func beginSession(scope: LiveAppsCacheBinding, leaseExpiresAtNs: UInt64? = nil) -> UInt64 {
         sessionGeneration &+= 1
         cachedResponse = nil
         cachedAtNs = nil
-        activeScope = scope.isValid ? scope : nil
+        if scope.isValid {
+            activeScope = scope
+            activeLeaseExpiresAtNs = leaseExpiresAtNs
+        } else {
+            activeScope = nil
+            activeLeaseExpiresAtNs = nil
+        }
         return sessionGeneration
     }
 
@@ -980,11 +987,16 @@ actor LiveAppsClientSessionCache {
         }
         let clampedSeconds = UInt64(min(max(1, ttlSeconds), LiveAppsProtocol.maxLeaseTTLSeconds))
         let nowNs = clock.nowNanoseconds()
-        let (expiresAtNs, overflow) = nowNs.addingReportingOverflow(clampedSeconds * 1_000_000_000)
+        if let activeLeaseExpiresAtNs, nowNs >= activeLeaseExpiresAtNs {
+            return nil
+        }
+        let (candidateExpiresAtNs, overflow) = nowNs.addingReportingOverflow(clampedSeconds * 1_000_000_000)
+        let boundedByTTL = overflow ? UInt64.max : candidateExpiresAtNs
+        let effectiveExpiresAtNs = activeLeaseExpiresAtNs.map { min(boundedByTTL, $0) } ?? boundedByTTL
         return LiveAppsFetchLease(
             generation: sessionGeneration,
             scope: activeScope,
-            expiresAtNs: overflow ? UInt64.max : expiresAtNs
+            expiresAtNs: effectiveExpiresAtNs
         )
     }
 
@@ -1060,14 +1072,16 @@ actor LiveAppsClientSessionCache {
 
     func handleDisconnect() { purgeAll() }
 
-    func handleHostSwitch(to newBinding: LiveAppsCacheBinding?) {
+    func handleHostSwitch(to newBinding: LiveAppsCacheBinding?, leaseExpiresAtNs: UInt64? = nil) {
         sessionGeneration &+= 1
         cachedResponse = nil
         cachedAtNs = nil
         if let newBinding, newBinding.isValid {
             activeScope = newBinding
+            activeLeaseExpiresAtNs = leaseExpiresAtNs
         } else {
             activeScope = nil
+            activeLeaseExpiresAtNs = nil
         }
     }
 
@@ -1078,6 +1092,7 @@ actor LiveAppsClientSessionCache {
     func purgeAll() {
         sessionGeneration &+= 1
         activeScope = nil
+        activeLeaseExpiresAtNs = nil
         cachedResponse = nil
         cachedAtNs = nil
     }
@@ -1091,7 +1106,9 @@ actor LiveAppsClientSessionCache {
             return
         }
         let nowNs = clock.nowNanoseconds()
-        guard nowNs >= cachedAt, (nowNs - cachedAt) < maxEntryAgeNs else {
+        let withinAge = nowNs >= cachedAt && (nowNs - cachedAt) < maxEntryAgeNs
+        let withinLease = activeLeaseExpiresAtNs.map { nowNs < $0 } ?? true
+        guard withinAge && withinLease else {
             cachedResponse = nil
             cachedAtNs = nil
             sessionGeneration &+= 1
@@ -1107,7 +1124,11 @@ actor LiveAppsClientSessionCache {
         else {
             return false
         }
-        if let expiresAtNs = lease.expiresAtNs, clock.nowNanoseconds() >= expiresAtNs {
+        let nowNs = clock.nowNanoseconds()
+        if let activeLeaseExpiresAtNs, nowNs >= activeLeaseExpiresAtNs {
+            return false
+        }
+        if let expiresAtNs = lease.expiresAtNs, nowNs >= expiresAtNs {
             return false
         }
         return true
@@ -1851,13 +1872,14 @@ actor LiveAppsCompanionClient {
         let issuedAtNs = clock.nowNanoseconds()
         let (expiresAtNs, overflow) = issuedAtNs.addingReportingOverflow(clampedSeconds * 1_000_000_000)
 
+        let effectiveLeaseExpiresAtNs = overflow ? UInt64.max : expiresAtNs
         let binding = LiveAppsCacheBinding(
             computerID: record.computerID,
             hostID: record.hostID,
             peerSPKISHA256: record.serverSPKISHA256,
             sessionScope: leaseResp.leaseID
         )
-        await cache.beginSession(scope: binding)
+        await cache.beginSession(scope: binding, leaseExpiresAtNs: effectiveLeaseExpiresAtNs)
 
         let context = ActiveLeaseContext(
             computerID: record.computerID,
@@ -1869,7 +1891,7 @@ actor LiveAppsCompanionClient {
             privateKeyRaw: record.privateKeyRawRepresentation,
             bootChallenge: challengeResp.bootChallenge,
             leaseID: leaseResp.leaseID,
-            expiresAtNs: overflow ? UInt64.max : expiresAtNs,
+            expiresAtNs: effectiveLeaseExpiresAtNs,
             binding: binding
         )
         activeLease = context
