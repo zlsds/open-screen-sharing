@@ -775,8 +775,10 @@ enum ThumbnailCache {
         cache.countLimit = maxEntries
         return cache
     }()
+    private static let maxAspectRatioCacheBytes = 8 * 1024 * 1024
     private static let aspectRatioCache: NSCache<NSData, NSNumber> = {
         let cache = NSCache<NSData, NSNumber>()
+        cache.totalCostLimit = maxAspectRatioCacheBytes
         cache.countLimit = 128
         return cache
     }()
@@ -788,6 +790,7 @@ enum ThumbnailCache {
 
     static func aspectRatio(for data: Data) -> CGFloat? {
         let key = data as NSData
+        let keyCost = max(1, data.count)
         if let image = cache.object(forKey: key), image.width > 0, image.height > 0 {
             return CGFloat(image.width) / CGFloat(image.height)
         }
@@ -796,10 +799,10 @@ enum ThumbnailCache {
             return value > 0 ? CGFloat(value) : nil
         }
         guard let ratio = readAspectRatio(from: data) else {
-            aspectRatioCache.setObject(NSNumber(value: 0), forKey: key)
+            aspectRatioCache.setObject(NSNumber(value: 0), forKey: key, cost: keyCost)
             return nil
         }
-        aspectRatioCache.setObject(NSNumber(value: Double(ratio)), forKey: key)
+        aspectRatioCache.setObject(NSNumber(value: Double(ratio)), forKey: key, cost: keyCost)
         return ratio
     }
 
@@ -809,7 +812,11 @@ enum ThumbnailCache {
         let cost = max(1, image.bytesPerRow * image.height)
         cache.setObject(image, forKey: key, cost: cost)
         if image.width > 0, image.height > 0 {
-            aspectRatioCache.setObject(NSNumber(value: Double(image.width) / Double(image.height)), forKey: key)
+            aspectRatioCache.setObject(
+                NSNumber(value: Double(image.width) / Double(image.height)),
+                forKey: key,
+                cost: max(1, data.count)
+            )
         }
     }
 

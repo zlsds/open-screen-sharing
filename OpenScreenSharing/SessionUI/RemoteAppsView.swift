@@ -277,58 +277,31 @@ struct RemoteAppsView: View {
     private func presetSearchRow(isControlling: Bool) -> some View {
         let enabled = isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(PortraitDeckTile.appPresets) { preset in
-                    Button {
+            GlassEffectContainerCompat(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(PortraitDeckTile.appPresets) { preset in
+                        stripButton(
+                            title: preset.label,
+                            systemImage: preset.sfSymbol,
+                            accessibilityLabel: String(localized: "Search \(preset.name)"),
+                            disabled: !enabled,
+                            tint: nil
+                        ) {
+                            triggerHaptic()
+                            controller.beginRemoteAppSearch(named: preset.name)
+                        }
+                    }
+                    stripButton(
+                        title: String(localized: "Edit"),
+                        systemImage: "plus",
+                        accessibilityLabel: String(localized: "Edit App Shortcuts"),
+                        disabled: false,
+                        tint: nil
+                    ) {
                         triggerHaptic()
-                        controller.beginRemoteAppSearch(named: preset.name)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: preset.sfSymbol)
-                                .font(.system(size: 15, weight: .medium))
-                            Text(verbatim: preset.label)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white.opacity(enabled ? 0.92 : 0.35))
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .background(Color.white.opacity(0.08), in: actionShape)
-                        .overlay {
-                            actionShape
-                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-                                .allowsHitTesting(false)
-                        }
-                        .contentShape(actionShape)
+                        onEditDeck()
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!enabled)
-                    .accessibilityLabel(Text("Search \(preset.name)"))
                 }
-                Button {
-                    triggerHaptic()
-                    onEditDeck()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Edit")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white.opacity(0.82))
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.white.opacity(0.06), in: actionShape)
-                    .overlay {
-                        actionShape
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                    .contentShape(actionShape)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Edit App Shortcuts"))
             }
         }
     }
