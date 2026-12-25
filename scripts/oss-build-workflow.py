@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Fixed-path build workflow & cache guard for Open Screen Sharing.
+"""Fixed-path unsigned build workflow & /private/tmp cache guard for Open Screen Sharing.
 
-Does NOT touch app business code, OSS228 candidates, or credentials.
-Provides:
-- Single fixed absolute release worktree path (default: /private/tmp/oss-release-build)
-  or explicit reuse of an existing clean main repo checkout.
-- Exact 40-char approved SHA + fast-forward ancestry check.
-- Shared cross-project global flock lock coordinating OSS & Cilicili heavy builds.
-- Stable DerivedData & SourcePackages paths with deterministic cache-key manifest.
-- Disk low-water mark checks (warn 50 GiB / block 25 GiB).
-- Strict --dry-run default; real heavy rebuilds require --execute AND
-  --i-am-in-approved-window (quiet window 23:00-08:30 CST blocked by default).
+Clarification on entry points:
+- `~/Scripts/sideload-resign.py --app oss` only re-signs an existing staged IPA.
+- `~/Scripts/oss-resign.py` performs source build + archive + sign + install.
+- This script (`scripts/oss-build-workflow.py`) is the isolated fixed-path
+  unsigned build entry point whose rebuildable intermediates ALL live under
+  `/private/tmp/oss-build-cache/` and `/private/tmp/oss-release-build`.
+  It does NOT touch app business code, OSS228 candidates, signing credentials,
+  or device installs.
 """
 
 from __future__ import annotations
@@ -32,8 +30,8 @@ from zoneinfo import ZoneInfo
 
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 DEFAULT_RELEASE_WORKTREE = Path("/private/tmp/oss-release-build")
+DEFAULT_CACHE_ROOT = Path("/private/tmp/oss-build-cache")
 DEFAULT_GLOBAL_LOCK_PATH = Path.home() / "Library/Application Support/SideloadBuildLocks/global-heavy-build.lock"
-DEFAULT_SOURCE_PACKAGES_CACHE = Path.home() / "Library/Caches/oss/SourcePackages"
 PER_VERSION_PATH_RE = re.compile(r"(?:^|/)oss[-_]\d+[-_]wt|(?:^|/)(?:wt-)?release[-_]?build[-_]?\d+", re.IGNORECASE)
 SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 LOCAL_TZ = ZoneInfo("Asia/Shanghai")
@@ -54,6 +52,17 @@ def canonical_path(path: Path) -> Path:
 def global_lock_path() -> Path:
     override = os.environ.get("SIDELOAD_GLOBAL_BUILD_LOCK", "").strip()
     return Path(override).expanduser() if override else DEFAULT_GLOBAL_LOCK_PATH
+
+
+def cache_root_path(override: Path | None = None) -> Path:
+    if override is not None:
+        return canonical_path(override)
+    env = os.environ.get("OSS_BUILD_CACHE_ROOT", "").strip()
+    return canonical_path(Path(env)) if env else DEFAULT_CACHE_ROOT
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -158,8 +167,7 @@ class GlobalHeavyBuildLock:
             self.fd = None
             raise GuardError(f"Global heavy-build lock busy ({self.path}): {owner}") from exc
         os.ftruncate(self.fd, 0)
-        payload = json.dumps({"pid": os.getpid(), "app": "oss", "ts": time.time()})
-        os.write(self.fd, payload.encode("utf-8"))
+        os.write(self.fd, json.dumps({"pid": os.getpid(), "app": "oss", "ts": time.time()}).encode("utf-8"))
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -195,9 +203,7 @@ def verify_sha_and_ancestry(dev_repo: Path, exact_sha: str, base_ref: str) -> di
     resolved_base = run_git(dev_repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").stdout.strip()
     anc = run_git(dev_repo, "merge-base", "--is-ancestor", resolved_base, exact_sha, check=False)
     if anc.returncode != 0:
-        raise GuardError(
-            f"SHA {exact_sha[:12]} is NOT a fast-forward descendant of {base_ref} ({resolved_base[:12]})."
-        )
+        raise GuardError(f"SHA {exact_sha[:12]} is NOT a fast-forward descendant of {base_ref} ({resolved_base[:12]}).")
     ahead = int(run_git(dev_repo, "rev-list", "--count", f"{resolved_base}..{exact_sha}").stdout.strip())
     return {"exact_sha": exact_sha, "base_ref": base_ref, "base_sha": resolved_base, "commits_ahead": ahead}
 
@@ -223,26 +229,35 @@ def toolchain_info(sdk: str) -> tuple[str, str]:
     return _run("xcodebuild", "-version"), _run("xcrun", "--sdk", sdk, "--show-sdk-version")
 
 
-def resolve_source_packages(dev_repo: Path, override: Path | None) -> Path:
-    if override is not None:
-        return override
-    existing = dev_repo / "build/SourcePackages"
-    if existing.is_dir():
-        return existing
-    return DEFAULT_SOURCE_PACKAGES_CACHE
+def target_go_sum_sha(dev_repo: Path, exact_sha: str) -> str:
+    blob = subprocess.run(
+        ["git", "-C", str(dev_repo), "show", f"{exact_sha}:go.sum"],
+        capture_output=True,
+        timeout=15,
+    )
+    if blob.returncode == 0:
+        return sha256_bytes(blob.stdout)
+    disk = dev_repo / "go.sum"
+    return sha256_file(disk) if disk.is_file() else "missing"
+
+
+def detect_libsharing_build_mode(worktree: Path) -> str | None:
+    if (worktree / "ffi.json").exists():
+        return "sing-ffi"
+    if (worktree / "cmd/internal/build_libsharing").exists():
+        return "legacy"
+    return None
 
 
 def compute_cache_key(
     *,
-    dev_repo: Path,
+    go_sum_sha: str,
     worktree: Path,
     platform: str,
     configuration: str,
     xcode_ver: str,
     sdk_ver: str,
 ) -> dict[str, Any]:
-    go_sum = dev_repo / "go.sum"
-    go_sum_sha = sha256_file(go_sum) if go_sum.is_file() else "missing"
     payload = {
         "go_sum_sha256": go_sum_sha,
         "xcode_version": xcode_ver,
@@ -270,18 +285,62 @@ def check_cache_key(dd_path: Path, platform: str, key: dict[str, Any]) -> dict[s
     return {"cache_hit": False, "reason": "key_mismatch", "changed_fields": changed, "digest": key["digest"], "manifest_path": str(mpath)}
 
 
+def write_cache_key(dd_path: Path, platform: str, key: dict[str, Any]) -> Path:
+    dd_path.mkdir(parents=True, exist_ok=True)
+    mpath = dd_path / f".oss-cache-key-{platform}.json"
+    tmp = mpath.with_suffix(".json.new")
+    tmp.write_text(json.dumps(key, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(mpath)
+    return mpath
+
+
+def build_commands(
+    *,
+    worktree: Path,
+    platform: str,
+    configuration: str,
+    dd_path: Path,
+    sp_path: Path,
+    staging_dir: Path,
+    libsharing_mode: str,
+) -> tuple[list[str], list[str], Path]:
+    if libsharing_mode == "sing-ffi":
+        go_cmd = ["go", "tool", "sing-ffi", "build", "--platform", "apple"]
+    else:
+        go_cmd = ["go", "run", "./cmd/internal/build_libsharing"]
+
+    destination = "generic/platform=iOS" if platform == "ios" else "generic/platform=macOS"
+    archive_name = "OpenScreenSharing-Sideload.xcarchive" if platform == "ios" else "OpenScreenSharing-macOS.xcarchive"
+    archive_path = staging_dir / archive_name
+    xcode_cmd = [
+        "xcodebuild", "archive",
+        "-project", str(worktree / "OpenScreenSharing.xcodeproj"),
+        "-scheme", "OpenScreenSharing",
+        "-configuration", configuration,
+        "-destination", destination,
+        "-derivedDataPath", str(dd_path),
+        "-clonedSourcePackagesDirPath", str(sp_path),
+        "-archivePath", str(archive_path),
+        "-skipMacroValidation", "-skipPackagePluginValidation",
+        "CODE_SIGNING_ALLOWED=NO",
+        "CODE_SIGNING_REQUIRED=NO",
+    ]
+    return go_cmd, xcode_cmd, archive_path
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dev-repo", type=Path, default=REPO_ROOT_DEFAULT)
     p.add_argument("--worktree", type=Path, default=DEFAULT_RELEASE_WORKTREE)
+    p.add_argument("--cache-root", type=Path, default=None, help="Rebuildable cache root (default: /private/tmp/oss-build-cache)")
     p.add_argument("--sha", required=True, help="Exact 40-char approved commit SHA")
-    p.add_argument("--base-ref", default="main")
+    p.add_argument("--base-ref", default="fork/main")
     p.add_argument("--platform", choices=("ios", "macos"), default="ios")
     p.add_argument("--configuration", choices=("Release", "Debug"), default="Release")
-    p.add_argument("--source-packages", type=Path, default=None)
+    p.add_argument("--skip-libsharing", action="store_true", help="Skip Go libsharing rebuild if already built")
     p.add_argument("--lock-file", type=Path, default=None)
     p.add_argument("--min-free-gb", type=float, default=MIN_FREE_GB)
-    p.add_argument("--execute", action="store_true")
+    p.add_argument("--execute", action="store_true", help="Run real unsigned build using fixed /private/tmp caches")
     p.add_argument("--i-am-in-approved-window", action="store_true")
     p.add_argument("--override-night-window", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -290,17 +349,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
     dry_run = not args.execute
+    t0 = time.monotonic()
+    stages: dict[str, float] = {}
+
+    def mark(name: str, start: float) -> None:
+        stages[name] = round(time.monotonic() - start, 4)
+
     window = check_time_window(
         approved_window=args.i_am_in_approved_window,
         override_night=args.override_night_window,
         dry_run=dry_run,
     )
+    croot = cache_root_path(args.cache_root)
     dd_name = "DerivedData-iOS" if args.platform == "ios" else "DerivedData-macOS"
-    dd_path = args.dev_repo / "build" / dd_name
-    sp_path = resolve_source_packages(args.dev_repo, args.source_packages)
+    dd_path = croot / dd_name
+    sp_path = croot / "SourcePackages"
+    gocache_path = croot / "gocache"
+    tmp_path = croot / "tmp"
+    staging_path = croot / "staging"
     lock_file = args.lock_file or global_lock_path()
 
-    disk = disk_space_info(dd_path, min_free_gb=args.min_free_gb)
+    disk = disk_space_info(croot, min_free_gb=args.min_free_gb)
     if disk["status"] == "blocked":
         raise GuardError(f"Disk free space too low ({disk['free_gb']} GiB < {args.min_free_gb} GiB floor).")
 
@@ -308,11 +377,20 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
     check_worktree_clean(wt)
     git_guard = verify_sha_and_ancestry(args.dev_repo, args.sha, args.base_ref)
 
-    with GlobalHeavyBuildLock(lock_file, read_only=dry_run):
+    held_global = os.environ.get("SIDELOAD_GLOBAL_LOCK_HELD", "")
+    already_holds_global = bool(held_global) and canonical_path(Path(held_global)) == canonical_path(lock_file)
+
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        if not already_holds_global:
+            stack.enter_context(GlobalHeavyBuildLock(lock_file, read_only=dry_run))
+
         sdk = "iphoneos" if args.platform == "ios" else "macosx"
         xcode_ver, sdk_ver = toolchain_info(sdk)
+        go_sum_sha = target_go_sum_sha(args.dev_repo, args.sha)
         key = compute_cache_key(
-            dev_repo=args.dev_repo,
+            go_sum_sha=go_sum_sha,
             worktree=wt,
             platform=args.platform,
             configuration=args.configuration,
@@ -320,22 +398,97 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             sdk_ver=sdk_ver,
         )
         cache_status = check_cache_key(dd_path, args.platform, key)
-        if not dry_run:
-            raise GuardError("Real OSS heavy build delegates to /Users/zeng/Scripts/oss-resign.py inside an approved window.")
 
+        lib_mode = detect_libsharing_build_mode(wt) or detect_libsharing_build_mode(args.dev_repo) or "sing-ffi"
+        go_cmd, xcode_cmd, archive_path = build_commands(
+            worktree=wt,
+            platform=args.platform,
+            configuration=args.configuration,
+            dd_path=dd_path,
+            sp_path=sp_path,
+            staging_dir=staging_path,
+            libsharing_mode=lib_mode,
+        )
+
+        if not dry_run:
+            if not wt.exists():
+                run_git(args.dev_repo, "worktree", "add", "--detach", str(wt), args.sha)
+            else:
+                run_git(wt, "checkout", "--detach", args.sha)
+
+            for d in (dd_path, sp_path, gocache_path, tmp_path, staging_path):
+                d.mkdir(parents=True, exist_ok=True)
+
+            env = os.environ.copy()
+            env.update({
+                "GOCACHE": str(gocache_path),
+                "TMPDIR": str(tmp_path),
+                "SIDELOAD_GLOBAL_BUILD_LOCK": str(lock_file),
+                "SIDELOAD_GLOBAL_LOCK_HELD": str(lock_file),
+            })
+
+            if not args.skip_libsharing:
+                actual_mode = detect_libsharing_build_mode(wt)
+                if not actual_mode:
+                    raise GuardError(f"Cannot detect libsharing build mode in {wt} (no ffi.json or build_libsharing)")
+                go_cmd, xcode_cmd, archive_path = build_commands(
+                    worktree=wt,
+                    platform=args.platform,
+                    configuration=args.configuration,
+                    dd_path=dd_path,
+                    sp_path=sp_path,
+                    staging_dir=staging_path,
+                    libsharing_mode=actual_mode,
+                )
+                tg = time.monotonic()
+                p_go = subprocess.run(go_cmd, cwd=str(wt), env=env, capture_output=True, text=True)
+                mark("libsharing_go", tg)
+                if p_go.returncode != 0:
+                    tail = (p_go.stdout + "\n" + p_go.stderr).strip()[-1000:]
+                    raise GuardError(f"libsharing build failed (rc={p_go.returncode}): {tail}")
+
+            tx = time.monotonic()
+            p_xcode = subprocess.run(xcode_cmd, cwd=str(wt), env=env, capture_output=True, text=True)
+            mark("xcodebuild_archive", tx)
+            if p_xcode.returncode != 0:
+                tail = (p_xcode.stdout + "\n" + p_xcode.stderr).strip()[-1500:]
+                raise GuardError(f"xcodebuild archive failed (rc={p_xcode.returncode}): {tail}")
+
+            write_cache_key(dd_path, args.platform, key)
+            metrics_path = staging_path / f"oss-build-metrics-{args.platform}.json"
+            stages["total"] = round(time.monotonic() - t0, 4)
+            metrics_path.write_text(
+                json.dumps({
+                    "sha": args.sha,
+                    "platform": args.platform,
+                    "configuration": args.configuration,
+                    "cache_key": key["digest"],
+                    "archive_path": str(archive_path),
+                    "stages_sec": stages,
+                }, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+    stages["total"] = round(time.monotonic() - t0, 4)
     return {
-        "mode": "dry-run",
+        "mode": "dry-run" if dry_run else "execute",
         "status": "ok",
         "window": window,
         "disk": disk,
         "worktree": {"path": str(wt), "exists": wt.exists()},
         "git_guard": git_guard,
         "cache": {
+            "cache_root": str(croot),
             "derived_data": str(dd_path),
             "source_packages": str(sp_path),
+            "gocache": str(gocache_path),
+            "tmpdir": str(tmp_path),
+            "staging": str(staging_path),
             "reuse": cache_status,
         },
+        "planned_commands": {"libsharing": go_cmd, "archive": xcode_cmd, "archive_path": str(archive_path)},
         "global_lock": str(lock_file),
+        "stages_sec": stages,
     }
 
 
@@ -349,10 +502,13 @@ def main() -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(f"[DRY-RUN OK] sha={args.sha[:12]} platform={args.platform} wt={report['worktree']['path']}")
+        print(f"[{report['mode'].upper()} OK] sha={args.sha[:12]} platform={args.platform} wt={report['worktree']['path']}")
         print(f"  disk: {report['disk']['free_gb']} GiB free ({report['disk']['used_pct']}% used) [{report['disk']['status']}]")
+        print(f"  cacheRoot: {report['cache']['cache_root']}")
         print(f"  derivedData: {report['cache']['derived_data']}")
         print(f"  sourcePackages: {report['cache']['source_packages']}")
+        print(f"  gocache: {report['cache']['gocache']}")
+        print(f"  staging: {report['cache']['staging']}")
         print(f"  globalLock: {report['global_lock']}")
     return 0
 

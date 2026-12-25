@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight unit tests for scripts/oss-build-workflow.py."""
+"""Lightweight unit & stubbed-subprocess --execute tests for oss-build-workflow.py."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +34,11 @@ def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(cwd), *args], text=True, capture_output=True, check=True).stdout.strip()
 
 
+def _write_stub(path: Path, body: str) -> None:
+    path.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
 class OSSBuildWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="oss-wf-test-"))
@@ -42,6 +48,7 @@ class OSSBuildWorkflowTests(unittest.TestCase):
         git(self.repo, "config", "user.email", "test@example.com")
         git(self.repo, "config", "user.name", "Test")
         (self.repo / "go.sum").write_text("sum-v1\n", encoding="utf-8")
+        (self.repo / "ffi.json").write_text("{}\n", encoding="utf-8")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "base")
         self.base_sha = git(self.repo, "rev-parse", "HEAD")
@@ -52,6 +59,7 @@ class OSSBuildWorkflowTests(unittest.TestCase):
         self.approved_sha = git(self.repo, "rev-parse", "HEAD")
 
         self.wt = self.tmp / "oss-release-build"
+        self.cache_root = self.tmp / "oss-build-cache"
         self.lock = self.tmp / "global.lock"
 
     def tearDown(self) -> None:
@@ -61,6 +69,7 @@ class OSSBuildWorkflowTests(unittest.TestCase):
         ns = ow.build_arg_parser().parse_args([
             "--dev-repo", str(self.repo),
             "--worktree", str(self.wt),
+            "--cache-root", str(self.cache_root),
             "--sha", self.approved_sha,
             "--base-ref", "main",
             "--lock-file", str(self.lock),
@@ -70,10 +79,17 @@ class OSSBuildWorkflowTests(unittest.TestCase):
             setattr(ns, k, v)
         return ns
 
+    def test_defaults_point_to_private_tmp(self) -> None:
+        self.assertEqual(str(ow.DEFAULT_RELEASE_WORKTREE), "/private/tmp/oss-release-build")
+        self.assertEqual(str(ow.DEFAULT_CACHE_ROOT), "/private/tmp/oss-build-cache")
+
     def test_dry_run_ok_and_rejects_bad_paths(self) -> None:
         rep = ow.run_workflow(self._args())
         self.assertEqual(rep["status"], "ok")
         self.assertFalse(self.wt.exists())
+        self.assertEqual(rep["cache"]["derived_data"], str((self.cache_root / "DerivedData-iOS").resolve()))
+        self.assertEqual(rep["cache"]["source_packages"], str((self.cache_root / "SourcePackages").resolve()))
+        self.assertEqual(rep["cache"]["gocache"], str((self.cache_root / "gocache").resolve()))
 
         with self.assertRaisesRegex(ow.GuardError, "dev repo"):
             ow.run_workflow(self._args(worktree=self.repo))
@@ -96,20 +112,59 @@ class OSSBuildWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ow.GuardError, "quiet window"):
             ow.check_time_window(now=night, approved_window=True, override_night=False, dry_run=False)
 
-        dd = self.repo / "build/DerivedData-iOS"
-        dd.mkdir(parents=True)
+        dd = self.cache_root / "DerivedData-iOS"
         k1 = ow.compute_cache_key(
-            dev_repo=self.repo, worktree=self.wt, platform="ios",
+            go_sum_sha="aaa", worktree=self.wt, platform="ios",
             configuration="Release", xcode_ver="Xcode 27.3", sdk_ver="27.3",
         )
-        (dd / ".oss-cache-key-ios.json").write_text(json.dumps(k1), encoding="utf-8")
+        ow.write_cache_key(dd, "ios", k1)
         self.assertTrue(ow.check_cache_key(dd, "ios", k1)["cache_hit"])
-        (self.repo / "go.sum").write_text("sum-v2\n", encoding="utf-8")
         k2 = ow.compute_cache_key(
-            dev_repo=self.repo, worktree=self.wt, platform="ios",
+            go_sum_sha="bbb", worktree=self.wt, platform="ios",
             configuration="Release", xcode_ver="Xcode 27.3", sdk_ver="27.3",
         )
         self.assertFalse(ow.check_cache_key(dd, "ios", k2)["cache_hit"])
+
+    def test_execute_with_stubbed_go_and_xcodebuild(self) -> None:
+        bin_dir = self.tmp / "stub-bin"
+        bin_dir.mkdir()
+        record = self.tmp / "calls.jsonl"
+        _write_stub(
+            bin_dir / "go",
+            f"import json, os, sys\nwith open({str(record)!r}, 'a') as f:\n"
+            "  f.write(json.dumps({'tool':'go','argv':sys.argv[1:],'gocache':os.environ.get('GOCACHE'),'tmpdir':os.environ.get('TMPDIR'),'global_held':os.environ.get('SIDELOAD_GLOBAL_LOCK_HELD')}) + '\\n')\n",
+        )
+        _write_stub(
+            bin_dir / "xcodebuild",
+            f"import json, os, sys\nif '-version' in sys.argv:\n  print('Xcode 27.3\\nBuild version 27C47')\n  sys.exit(0)\n"
+            f"with open({str(record)!r}, 'a') as f:\n"
+            "  f.write(json.dumps({'tool':'xcodebuild','argv':sys.argv[1:],'global_held':os.environ.get('SIDELOAD_GLOBAL_LOCK_HELD')}) + '\\n')\n",
+        )
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{old_path}"
+        try:
+            rep = ow.run_workflow(self._args(
+                execute=True,
+                i_am_in_approved_window=True,
+                override_night_window=True,
+            ))
+        finally:
+            os.environ["PATH"] = old_path
+
+        self.assertEqual(rep["mode"], "execute")
+        self.assertTrue(self.wt.exists())
+        calls = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([c["tool"] for c in calls], ["go", "xcodebuild"])
+        self.assertEqual(calls[0]["argv"], ["tool", "sing-ffi", "build", "--platform", "apple"])
+        self.assertEqual(calls[0]["gocache"], str((self.cache_root / "gocache").resolve()))
+        self.assertEqual(calls[0]["tmpdir"], str((self.cache_root / "tmp").resolve()))
+        self.assertEqual(calls[0]["global_held"], str(self.lock))
+        self.assertIn("-derivedDataPath", calls[1]["argv"])
+        self.assertIn(str((self.cache_root / "DerivedData-iOS").resolve()), calls[1]["argv"])
+        self.assertIn("-clonedSourcePackagesDirPath", calls[1]["argv"])
+        self.assertIn(str((self.cache_root / "SourcePackages").resolve()), calls[1]["argv"])
+        self.assertTrue((self.cache_root / "DerivedData-iOS/.oss-cache-key-ios.json").is_file())
+        self.assertTrue((self.cache_root / "staging/oss-build-metrics-ios.json").is_file())
 
 
 if __name__ == "__main__":
