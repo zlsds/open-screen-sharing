@@ -110,6 +110,16 @@ const (
 	StatusPointerShown   int32 = 12
 )
 
+const (
+	RDPPerfDisableWallpaper         int32 = 0x00000001
+	RDPPerfDisableFullWindowDrag    int32 = 0x00000002
+	RDPPerfDisableMenuAnimations    int32 = 0x00000004
+	RDPPerfDisableTheming           int32 = 0x00000008
+	RDPPerfDisableCursorShadow      int32 = 0x00000020
+	RDPPerfEnableFontSmoothing      int32 = 0x00000080
+	RDPPerfEnableDesktopComposition int32 = 0x00000100
+)
+
 const AllDisplays int64 = 0
 
 type SessionOptions struct {
@@ -157,6 +167,11 @@ type SessionOptions struct {
 	CacheName string
 
 	CacheDirectory string
+
+	// Local fork extensions (RDP experience / weak-network performance flags).
+	// Zero values preserve the default (font smoothing + desktop composition).
+	RDPPerformanceFlags int32
+	ReduceVisualEffects bool
 }
 
 func NewSessionOptions() *SessionOptions {

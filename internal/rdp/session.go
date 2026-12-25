@@ -67,8 +67,13 @@ const (
 	addressFamilyINET      = 2
 	timeZoneInformationLen = 172
 
-	perfEnableFontSmoothing      = 0x00000080
-	perfEnableDesktopComposition = 0x00000100
+	perfDisableWallpaper         = PerfDisableWallpaper
+	perfDisableFullWindowDrag    = PerfDisableFullWindowDrag
+	perfDisableMenuAnimations    = PerfDisableMenuAnimations
+	perfDisableTheming           = PerfDisableTheming
+	perfDisableCursorShadow      = PerfDisableCursorShadow
+	perfEnableFontSmoothing      = PerfEnableFontSmoothing
+	perfEnableDesktopComposition = PerfEnableDesktopComposition
 
 	sessionInfoLogon         = 0
 	sessionInfoLogonLong     = 1
@@ -136,8 +141,31 @@ func clientInfo(opts Options) []byte {
 	}
 	b = zeros(b, timeZoneInformationLen)
 	b = binary.LittleEndian.AppendUint32(b, 0)
-	b = binary.LittleEndian.AppendUint32(b, perfEnableFontSmoothing|perfEnableDesktopComposition)
+	b = binary.LittleEndian.AppendUint32(b, effectivePerformanceFlags(opts))
 	return binary.LittleEndian.AppendUint16(b, 0)
+}
+
+func effectivePerformanceFlags(opts Options) uint32 {
+	var flags uint32
+	switch {
+	case opts.PerformanceFlags != 0:
+		flags = opts.PerformanceFlags
+		if opts.ReduceVisualEffects {
+			flags = (flags &^ perfEnableDesktopComposition) |
+				perfDisableWallpaper |
+				perfDisableFullWindowDrag |
+				perfDisableMenuAnimations |
+				perfDisableTheming
+		}
+	case opts.ReduceVisualEffects:
+		flags = perfDisableWallpaper |
+			perfDisableFullWindowDrag |
+			perfDisableMenuAnimations |
+			perfDisableTheming
+	default:
+		flags = perfEnableDesktopComposition
+	}
+	return flags | perfEnableFontSmoothing
 }
 
 func (s *session) sharePacket(kind uint16, payload []byte) ([]byte, error) {

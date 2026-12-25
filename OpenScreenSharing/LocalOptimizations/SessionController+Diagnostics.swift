@@ -5,20 +5,33 @@ extension SessionController {
     func setDebugOverlayVisible(_ visible: Bool) {
         guard local.isDebugOverlayVisible != visible else { return }
         local.isDebugOverlayVisible = visible
+        debugInfo.setPublishesUIState(visible)
         updateDebugSampling()
     }
 
     func updateDebugSampling() {
-        let shouldRun = phase == .connected && !sceneInBackground && (local.isDebugOverlayVisible || AppSettings.shared.collectDiagnostics)
+        debugInfo.setPublishesUIState(local.isDebugOverlayVisible)
+        let shouldRun =
+            phase == .connected
+            && !sceneInBackground
+            && screenVisible
+            && (local.isDebugOverlayVisible || AppSettings.shared.collectDiagnostics)
         if shouldRun {
-            guard local.diagnosticsSamplingTask == nil else { return }
+            let interval: TimeInterval =
+                (local.isDebugOverlayVisible || AppSettings.shared.liveDiagnosticsServer || Diagnostics.shared.isLiveServerRunning)
+                ? 1 : 5
+            if local.diagnosticsSamplingTask != nil && local.diagnosticsSamplingInterval == interval {
+                return
+            }
+            local.diagnosticsSamplingTask?.cancel()
+            local.diagnosticsSamplingInterval = interval
             if !debugInfo.isRunning.load(ordering: .relaxed) {
                 debugInfo.start()
             }
             local.diagnosticsSamplingTask = Task { [weak self] in
                 while !Task.isCancelled, let self {
                     await self.sampleDebugInfoAsync()
-                    try? await Task.sleep(seconds: 1)
+                    try? await Task.sleep(seconds: interval)
                 }
             }
         } else {
@@ -29,6 +42,7 @@ extension SessionController {
     func stopDebugSampling() {
         local.diagnosticsSamplingTask?.cancel()
         local.diagnosticsSamplingTask = nil
+        local.diagnosticsSamplingInterval = 0
         if debugInfo.isRunning.load(ordering: .relaxed) {
             debugInfo.stop()
         }

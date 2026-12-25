@@ -1106,6 +1106,7 @@ private struct FullScreenReader: UIViewRepresentable {
 
     final class ReaderView: UIView {
         var onChange: ((Bool) -> Void)?
+        private var lastReportedValue: Bool?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1136,6 +1137,8 @@ private struct FullScreenReader: UIViewRepresentable {
             let value =
                 traitCollection.userInterfaceIdiom == .phone || fills(screenSize.width, screenSize.height)
                 || fills(screenSize.height, screenSize.width)
+            guard value != lastReportedValue else { return }
+            lastReportedValue = value
             DispatchQueue.main.async { [weak self] in
                 self?.onChange?(value)
             }
@@ -1195,6 +1198,8 @@ private struct WindowToolbarVisibilityReader: NSViewRepresentable {
         var onChange: ((Bool) -> Void)?
         private var observation: NSKeyValueObservation?
         private weak var observedWindow: NSWindow?
+        private weak var observedToolbar: NSToolbar?
+        private var lastReportedVisible: Bool?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -1202,30 +1207,39 @@ private struct WindowToolbarVisibilityReader: NSViewRepresentable {
         }
 
         func attachAndReport() {
-            guard observedWindow !== window else {
-                reportCurrent()
+            let currentToolbar = window?.toolbar
+            guard observedWindow !== window || observedToolbar !== currentToolbar else {
+                reportIfChanged(currentToolbar?.isVisible ?? true)
                 return
             }
             observation?.invalidate()
             observation = nil
             observedWindow = window
-            if let toolbar = window?.toolbar {
+            observedToolbar = currentToolbar
+            if let toolbar = currentToolbar {
                 observation = toolbar.observe(\.isVisible, options: [.initial, .new]) { [weak self] toolbar, _ in
                     let visible = toolbar.isVisible
                     DispatchQueue.main.async {
-                        self?.onChange?(visible)
+                        self?.deliverIfChanged(visible)
                     }
                 }
             } else {
-                reportCurrent()
+                reportIfChanged(true)
             }
         }
 
-        private func reportCurrent() {
-            let visible = window?.toolbar?.isVisible ?? true
+        private func reportIfChanged(_ visible: Bool) {
+            guard lastReportedVisible != visible else { return }
+            lastReportedVisible = visible
             DispatchQueue.main.async { [weak self] in
                 self?.onChange?(visible)
             }
+        }
+
+        private func deliverIfChanged(_ visible: Bool) {
+            guard lastReportedVisible != visible else { return }
+            lastReportedVisible = visible
+            onChange?(visible)
         }
     }
 }

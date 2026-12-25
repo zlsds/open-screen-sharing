@@ -118,6 +118,8 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var timelineCount = 0
     @PerceptionIgnored private var runningStutters = 0
     @PerceptionIgnored private var timelineDirty = false
+    @PerceptionIgnored private var publishesUIState = false
+    @PerceptionIgnored private var latestFigures: Figures?
     @PerceptionIgnored private var lastFiguresPublish: CFTimeInterval = -.infinity
     @PerceptionIgnored private var lastTimelinePublish: CFTimeInterval = -.infinity
     @PerceptionIgnored private var remoteMilliseconds: Double?
@@ -127,9 +129,30 @@ final class DebugInfoMonitor {
 
     @PerceptionIgnored private(set) var presentationRun: Int?
 
+    var latestLoss: Double? { latestFigures?.loss }
+
     init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
         self.sessionID = sessionID
         self.sessionTitle = sessionTitle
+    }
+
+    func setPublishesUIState(_ enabled: Bool) {
+        guard publishesUIState != enabled else { return }
+        publishesUIState = enabled
+        guard enabled, isRunning.load(ordering: .relaxed) else { return }
+        let now = CACurrentMediaTime()
+        if figures != latestFigures {
+            figures = latestFigures
+            lastFiguresPublish = now
+        }
+        if stutters != runningStutters {
+            stutters = runningStutters
+        }
+        if timelineCount > 0 && (timelineDirty || timeline.isEmpty) {
+            publishTimeline()
+            timelineDirty = false
+            lastTimelinePublish = now
+        }
     }
 
     func configureDiagnostics(sessionID: String, title: String) {
@@ -159,6 +182,7 @@ final class DebugInfoMonitor {
         timelineCount = 0
         runningStutters = 0
         timelineDirty = false
+        latestFigures = nil
         lastFiguresPublish = -.infinity
         lastTimelinePublish = -.infinity
         remoteMilliseconds = nil
@@ -223,6 +247,7 @@ final class DebugInfoMonitor {
         timelineCount = 0
         runningStutters = 0
         timelineDirty = false
+        latestFigures = nil
         previous = nil
         Diagnostics.removeSessionMetrics(sessionID: sessionID)
     }
@@ -377,7 +402,8 @@ final class DebugInfoMonitor {
             windowStart = now
         }
         guard let statistics else {
-            if figures != nil {
+            latestFigures = nil
+            if publishesUIState && figures != nil {
                 figures = nil
                 lastFiguresPublish = now
             }
@@ -426,7 +452,8 @@ final class DebugInfoMonitor {
             judderCount: counters.judderCount,
             cadenceHitPercent: cadenceHitPercent
         )
-        if figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
+        latestFigures = nextFigures
+        if publishesUIState && figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
             figures = nextFigures
             lastFiguresPublish = now
         }
@@ -463,7 +490,8 @@ final class DebugInfoMonitor {
         let prevStutters = timelineRing[currentIndex].stutters
         let prevLateness = timelineRing[currentIndex].lateness
         let addedStutters = max(counters.hitches, losses)
-        timelineRing[currentIndex].seconds += 1
+        let elapsedSeconds = max(1, min(Self.spanSeconds, Int(elapsed.rounded())))
+        timelineRing[currentIndex].seconds += elapsedSeconds
         timelineRing[currentIndex].stutters += addedStutters
         runningStutters += addedStutters
         if let lateness = counters.lateness {
@@ -473,16 +501,18 @@ final class DebugInfoMonitor {
         if spanAdded || timelineRing[currentIndex].stutters != prevStutters || timelineRing[currentIndex].lateness != prevLateness {
             timelineDirty = true
         }
-        if stutters != runningStutters && now - lastTimelinePublish >= Self.minimumPublishInterval {
-            stutters = runningStutters
-        }
-        if timelineDirty && (timeline.isEmpty || now - lastTimelinePublish >= Self.minimumPublishInterval) {
-            publishTimeline()
-            if stutters != runningStutters {
+        if publishesUIState {
+            if stutters != runningStutters && now - lastTimelinePublish >= Self.minimumPublishInterval {
                 stutters = runningStutters
             }
-            timelineDirty = false
-            lastTimelinePublish = now
+            if timelineDirty && (timeline.isEmpty || now - lastTimelinePublish >= Self.minimumPublishInterval) {
+                publishTimeline()
+                if stutters != runningStutters {
+                    stutters = runningStutters
+                }
+                timelineDirty = false
+                lastTimelinePublish = now
+            }
         }
         publishDiagnosticsMetrics(nextFigures, hasCadenceSamples: counters.cadenceCount > 0, statistics: statistics, context: context)
     }

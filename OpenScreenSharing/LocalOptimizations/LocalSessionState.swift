@@ -43,7 +43,7 @@ final class LocalSessionState {
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 
     // MARK: - Observable Cursor & Biometric Unlock State
-    var currentCursorKind: StandardCursor?
+    @PerceptionIgnored var currentCursorKind: StandardCursor?
     var isPromptingUnlockPassword = false
     var isUnlockingWithBiometrics = false
     var biometricUnlockStatusMessage: String?
@@ -70,6 +70,7 @@ final class LocalSessionState {
     // MARK: - Diagnostics Internals
     @PerceptionIgnored var isDebugOverlayVisible = false
     @PerceptionIgnored var diagnosticsSamplingTask: Task<Void, Never>?
+    @PerceptionIgnored var diagnosticsSamplingInterval: TimeInterval = 0
     @PerceptionIgnored var lastKnownRoundTripMilliseconds: Double?
     @PerceptionIgnored nonisolated(unsafe) var diagnosticsSettingsObserver: (any NSObjectProtocol)?
 
@@ -78,6 +79,11 @@ final class LocalSessionState {
     @PerceptionIgnored var serverNegotiatedSingleBand = false
     @PerceptionIgnored var videoStabilityTask: Task<Void, Never>?
     @PerceptionIgnored var pathBandAdaptTask: Task<Void, Never>?
+    @PerceptionIgnored var pathRoamTask: Task<Void, Never>?
+    @PerceptionIgnored var mode5RecoveryTask: Task<Void, Never>?
+    @PerceptionIgnored var pathGeneration: UInt64 = 0
+    @PerceptionIgnored var mode5RecoveryProbesThisPath = 0
+    @PerceptionIgnored var inPlaceMediaRestartAttempts = 0
     @PerceptionIgnored var cursorAssetsTask: Task<Void, Never>?
     @PerceptionIgnored var waitingForNetworkPath = false
     @PerceptionIgnored var reconnectBackoffActive = false
@@ -86,6 +92,7 @@ final class LocalSessionState {
     @PerceptionIgnored var silentEndpoints: Set<String> = []
     @PerceptionIgnored var lastSilentEndpointKey: String?
     @PerceptionIgnored var isRecoveringReconnect = false
+    @PerceptionIgnored var lastPipelineCursorVisible = true
     #if os(macOS)
     @PerceptionIgnored nonisolated(unsafe) var workspaceNotificationCenter: NotificationCenter?
     #endif

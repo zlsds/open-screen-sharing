@@ -14,11 +14,15 @@ import (
 )
 
 type mediaSession struct {
+	options         media.OfferOptions
+	hasOptions      bool
 	offer           *media.Offer
 	stream          *media.Stream
 	sink            media.Sink
 	starting        bool
 	reconfiguring   bool
+	renegotiating   bool
+	inPlaceRestarts int
 	unanswered      bool
 	reoffer         bool
 	portsSeen       bool
@@ -49,6 +53,11 @@ type mediaSink struct {
 
 func (s *mediaSink) VideoAccessUnit(unit media.VideoAccessUnit) {
 	if !s.session.videoArrived.Swap(true) {
+		s.client.access.Lock()
+		if s.client.media == s.session {
+			s.session.inPlaceRestarts = 0
+		}
+		s.client.access.Unlock()
 		if err := s.client.releaseInput(); err != nil {
 			s.client.logger.Debug("release input", "error", err)
 		}
@@ -91,7 +100,7 @@ func (c *Client) endMediaSession(session *mediaSession, cause error) {
 		if err != nil {
 			cause = E.Errors(cause, err)
 		} else if fallback != nil {
-			retry, err := c.startMediaSessionLocked(fallback, session.sink, session)
+			retry, err := c.startMediaSessionLocked(fallback, session.sink, session, media.OfferOptions{}, false, session.inPlaceRestarts)
 			if err != nil && retry != nil {
 				defer retry.stream.Close()
 			}
@@ -133,7 +142,7 @@ func (c *Client) StartMediaStream(options media.OfferOptions, sink media.Sink) e
 		return err
 	}
 	c.mediaLifecycle.Lock()
-	session, err := c.startMediaSessionLocked(offer, sink, nil)
+	session, err := c.startMediaSessionLocked(offer, sink, nil, options, true, 0)
 	c.mediaLifecycle.Unlock()
 	if err != nil && session != nil {
 		_ = session.stream.Close()
@@ -141,7 +150,7 @@ func (c *Client) StartMediaStream(options media.OfferOptions, sink media.Sink) e
 	return err
 }
 
-func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, previous *mediaSession) (*mediaSession, error) {
+func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, previous *mediaSession, options media.OfferOptions, hasOptions bool, inPlaceRestarts int) (*mediaSession, error) {
 	if c.closed.Load() {
 		return nil, net.ErrClosed
 	}
@@ -160,6 +169,7 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 	remote := c.conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()
 	local := c.conn.LocalAddr().(*net.TCPAddr).AddrPort().Addr()
 	session := &mediaSession{
+		options: options, hasOptions: hasOptions, inPlaceRestarts: inPlaceRestarts,
 		offer: offer, sink: sink, starting: true,
 		portsPayload: portsPayload, ports: ports, portsSeen: previous != nil, unanswered: previous != nil,
 	}
@@ -169,12 +179,25 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 		Logger: c.logger,
 		Restart: func() bool {
 			c.access.Lock()
-			defer c.access.Unlock()
-			if c.media != session || c.virtualDisplay == nil {
+			if c.media != session || c.closed.Load() || c.mediaStopping || c.preparing {
+				c.access.Unlock()
 				return false
 			}
-			c.logger.Warn("media stream is silent after the answer, reconfiguring the virtual display")
-			return c.reconfigureVirtualDisplayForceLocked(true) == nil
+			if c.virtualDisplay != nil {
+				c.logger.Warn("media stream is silent after the answer, reconfiguring the virtual display")
+				ok := c.reconfigureVirtualDisplayForceLocked(true) == nil
+				c.access.Unlock()
+				return ok
+			}
+			if !session.hasOptions || !session.portsSeen || session.renegotiating || !c.mediaStream || session.inPlaceRestarts >= 1 {
+				c.access.Unlock()
+				return false
+			}
+			session.renegotiating = true
+			c.access.Unlock()
+			c.logger.Warn("media stream is silent on physical display, renegotiating media stream in place")
+			go c.renegotiateMediaSession(session)
+			return true
 		},
 		RoundTrip: func() (time.Duration, bool) {
 			stats := c.Statistics()
@@ -214,6 +237,61 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 		return session, err
 	}
 	return session, nil
+}
+
+func (c *Client) renegotiateMediaSession(session *mediaSession) {
+	c.mediaLifecycle.Lock()
+	c.access.Lock()
+	if c.media != session || c.closed.Load() || c.mediaStopping {
+		c.access.Unlock()
+		c.mediaLifecycle.Unlock()
+		return
+	}
+	options := session.options
+	sink := session.sink
+	nextRestarts := session.inPlaceRestarts + 1
+	c.access.Unlock()
+
+	offer, err := media.NewOffer(options)
+	if err != nil {
+		c.mediaLifecycle.Unlock()
+		c.endMediaSession(session, media.ErrStreamSilent)
+		return
+	}
+
+	session.suppressStopped.Store(true)
+	c.access.Lock()
+	if c.media != session || c.closed.Load() || c.mediaStopping {
+		c.access.Unlock()
+		c.mediaLifecycle.Unlock()
+		return
+	}
+	c.media = nil
+	c.access.Unlock()
+	_ = session.stream.Close()
+
+	if err := c.SetMediaStream(false); err != nil {
+		c.mediaLifecycle.Unlock()
+		if c.closed.Load() {
+			session.notifyStopped(nil)
+		} else {
+			session.notifyStopped(media.ErrStreamSilent)
+		}
+		return
+	}
+
+	replacement, err := c.startMediaSessionLocked(offer, sink, nil, options, true, nextRestarts)
+	c.mediaLifecycle.Unlock()
+	if err != nil {
+		if replacement != nil {
+			_ = replacement.stream.Close()
+		}
+		if c.closed.Load() {
+			session.notifyStopped(nil)
+		} else {
+			session.notifyStopped(media.ErrStreamSilent)
+		}
+	}
 }
 
 func (c *Client) StopMediaStream() error {

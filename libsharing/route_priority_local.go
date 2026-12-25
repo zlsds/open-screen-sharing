@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -15,22 +16,35 @@ import (
 )
 
 const (
-	quad100IPv6Address     = "fd7a:115c:a1e0::53"
-	magicDNSMaxConcurrency = 8
+	quad100IPv6Address        = "fd7a:115c:a1e0::53"
+	defaultQuad100DNSAddr     = quad100Address + ":53"
+	defaultQuad100IPv6DNSAddr = "[" + quad100IPv6Address + "]:53"
+	magicDNSMaxConcurrency    = 8
+	dialHostCacheTTL          = 8 * time.Second
+	dialHostCacheMaxEntries   = 128
 )
 
+type dialHostCacheEntry struct {
+	resolved  string
+	expiresAt time.Time
+}
+
 var (
-	hotspotIPv4Prefix   = netip.MustParsePrefix("172.20.10.0/24")
-	fakeIPv4Prefix      = netip.MustParsePrefix("198.18.0.0/15")
-	quad100IPv6Addr     = netip.MustParseAddr(quad100IPv6Address)
-	quad100DNSAddr      = net.JoinHostPort(quad100Address, "53")
-	quad100IPv6DNSAddr  = net.JoinHostPort(quad100IPv6Address, "53")
-	routePriorityGrace  = 250 * time.Millisecond
-	lookupHost          = net.DefaultResolver.LookupHost
-	tailnetSuffixLookup = discoverTailnetSuffix
-	routeLocalSubnets   = activeDirectSubnets
-	probeRFBRoute       = probeServer
-	probeRDPRoute       = probeRDP
+	hotspotIPv4Prefix          = netip.MustParsePrefix("172.20.10.0/24")
+	fakeIPv4Prefix             = netip.MustParsePrefix("198.18.0.0/15")
+	quad100IPv6Addr            = netip.MustParseAddr(quad100IPv6Address)
+	quad100DNSAddr             = defaultQuad100DNSAddr
+	quad100IPv6DNSAddr         = defaultQuad100IPv6DNSAddr
+	routePriorityGrace         = 250 * time.Millisecond
+	lookupHost                 = net.DefaultResolver.LookupHost
+	tailnetSuffixLookup        = discoverTailnetSuffix
+	routeLocalSubnets          = activeDirectSubnets
+	hasLocalTailscaleInterface = defaultHasLocalTailscaleInterface
+	probeRFBRoute              = probeServer
+	probeRDPRoute              = probeRDP
+	dialHostNow                = time.Now
+	dialHostCacheMu            sync.Mutex
+	dialHostCache              = make(map[string]dialHostCacheEntry)
 )
 
 func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets []string, trustedFingerprint string, checksOwnScreen bool) (RouteProbe, error) {
@@ -71,16 +85,19 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		offSubnetPrivate bool
 		probe            ServerProbe
 	}
+	rfbProbe := probeRFBRoute
+	rdpProbe := probeRDPRoute
+	timeout := probeTimeout
 	results := make(chan outcome, len(candidates))
 	for pos, entry := range candidates {
 		go func(pos int, entry candidate) {
-			probeCtx, probeCancel := withProbeTimeout(probeGroupCtx)
+			probeCtx, probeCancel := context.WithTimeout(probeGroupCtx, timeout)
 			defer probeCancel()
 			var probe ServerProbe
 			if remoteProtocol == ProtocolRDP {
-				probe = probeRDPRoute(probeCtx, entry.host, entry.port, checksOwnScreen, false)
+				probe = rdpProbe(probeCtx, entry.host, entry.port, checksOwnScreen, false)
 			} else {
-				probe = probeRFBRoute(probeCtx, entry.host, entry.port, checksOwnScreen)
+				probe = rfbProbe(probeCtx, entry.host, entry.port, checksOwnScreen)
 			}
 			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, probe: probe}
 		}(pos, entry)
@@ -116,7 +133,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			return false
 		}
 		for i := 0; i < best.pos; i++ {
-			if pending[i] {
+			if pending[i] && !candidates[i].offSubnetPrivate {
 				return true
 			}
 		}
@@ -193,6 +210,9 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 }
 
 func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
+	if !canProbeQuad100() {
+		return netip.Addr{}, false
+	}
 	if !strings.HasSuffix(fqdn, ".") {
 		fqdn += "."
 	}
@@ -247,6 +267,9 @@ func extractTailscaleAAAA(msg dnsmessage.Message) (netip.Addr, bool) {
 }
 
 func exchangeQuad100DNS(ctx context.Context, qname string, qtype dnsmessage.Type) (dnsmessage.Message, bool) {
+	if !canProbeQuad100() {
+		return dnsmessage.Message{}, false
+	}
 	if msg, ok, responded := exchangeDNSServer(ctx, quad100DNSAddr, qname, qtype); ok || responded {
 		return msg, ok
 	}
@@ -447,6 +470,79 @@ func anyFakeIP(addrs []string) bool {
 	return false
 }
 
+func clearDialHostCache() {
+	dialHostCacheMu.Lock()
+	clear(dialHostCache)
+	dialHostCacheMu.Unlock()
+}
+
+func lookupDialHostCache(key string) (string, bool) {
+	now := dialHostNow()
+	dialHostCacheMu.Lock()
+	entry, ok := dialHostCache[key]
+	if ok && !now.Before(entry.expiresAt) {
+		delete(dialHostCache, key)
+		ok = false
+	}
+	dialHostCacheMu.Unlock()
+	if !ok {
+		return "", false
+	}
+	return entry.resolved, true
+}
+
+func storeDialHostCache(key, resolved string) {
+	now := dialHostNow()
+	dialHostCacheMu.Lock()
+	if len(dialHostCache) >= dialHostCacheMaxEntries {
+		for k, v := range dialHostCache {
+			if !now.Before(v.expiresAt) {
+				delete(dialHostCache, k)
+			}
+		}
+		if len(dialHostCache) >= dialHostCacheMaxEntries {
+			clear(dialHostCache)
+		}
+	}
+	dialHostCache[key] = dialHostCacheEntry{
+		resolved:  resolved,
+		expiresAt: now.Add(dialHostCacheTTL),
+	}
+	dialHostCacheMu.Unlock()
+}
+
+func defaultHasLocalTailscaleInterface() bool {
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+	for _, item := range addresses {
+		ipNet, ok := item.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100Addr {
+			return true
+		}
+		if addr.Is6() && tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr {
+			return true
+		}
+	}
+	return false
+}
+
+func canProbeQuad100() bool {
+	if quad100DNSAddr != defaultQuad100DNSAddr || quad100IPv6DNSAddr != defaultQuad100IPv6DNSAddr {
+		return true
+	}
+	return hasLocalTailscaleInterface()
+}
+
 func resolveDialHost(ctx context.Context, host string) string {
 	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
 	if trimmed == "" {
@@ -462,15 +558,27 @@ func resolveDialHost(ctx context.Context, host string) string {
 	if strings.Contains(normalized, ".") && !isTailscaleDomain(normalized) {
 		return host
 	}
+	if cached, hit := lookupDialHostCache(normalized); hit {
+		if cached != "" {
+			return cached
+		}
+		return host
+	}
 	lookupCtx, cancel := context.WithTimeout(ctx, quad100DNSTimeout)
 	addrs, err := lookupHost(lookupCtx, host)
 	cancel()
 	if err == nil && len(addrs) > 0 && !anyFakeIP(addrs) {
+		storeDialHostCache(normalized, "")
+		return host
+	}
+	if !canProbeQuad100() {
 		return host
 	}
 	if isTailscaleDomain(host) {
 		if addr, ok := lookupQuad100A(ctx, normalized); ok {
-			return addr.String()
+			resolved := addr.String()
+			storeDialHostCache(normalized, resolved)
+			return resolved
 		}
 		return host
 	}
@@ -480,7 +588,9 @@ func resolveDialHost(ctx context.Context, host string) string {
 		suffixCancel()
 		if suffix != "" {
 			if addr, ok := lookupQuad100A(ctx, normalized+"."+suffix); ok {
-				return addr.String()
+				resolved := addr.String()
+				storeDialHostCache(normalized, resolved)
+				return resolved
 			}
 		}
 	}

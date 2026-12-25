@@ -31,21 +31,27 @@ func rdpOptions(o *SessionOptions, seen func(fingerprint string)) (rdp.Options, 
 		name := sha256.Sum256([]byte(cacheKey))
 		graphicsCache = filepath.Join(o.CacheDirectory, "RDP", hex.EncodeToString(name[:8])+".gfxcache")
 	}
+	var performanceFlags uint32
+	if o.RDPPerformanceFlags > 0 {
+		performanceFlags = uint32(o.RDPPerformanceFlags)
+	}
 	return rdp.Options{
-		Address:        address,
-		Username:       o.Username,
-		Password:       o.Password,
-		ClientName:     o.ClientName,
-		KeyboardLayout: uint32(o.KeyboardLayout),
-		Clipboard:      o.SharedClipboard,
-		Audio:          o.Audio,
-		Microphone:     o.Microphone,
-		KeepAlive:      o.KeepAlive,
-		DisableUDP:        o.DisableUDP,
-		GraphicsCache:     graphicsCache,
-		Headless:          o.FileTransferOnly,
-		VerifyCertificate: verifyFingerprint(o.TrustedFingerprint, seen, rdp.ErrCertificateChanged),
-		Logger:            newLogger(),
+		Address:             address,
+		Username:            o.Username,
+		Password:            o.Password,
+		ClientName:          o.ClientName,
+		KeyboardLayout:      uint32(o.KeyboardLayout),
+		Clipboard:           o.SharedClipboard,
+		Audio:               o.Audio,
+		Microphone:          o.Microphone,
+		KeepAlive:           o.KeepAlive,
+		DisableUDP:          o.DisableUDP,
+		GraphicsCache:       graphicsCache,
+		Headless:            o.FileTransferOnly,
+		PerformanceFlags:    performanceFlags,
+		ReduceVisualEffects: o.ReduceVisualEffects,
+		VerifyCertificate:   verifyFingerprint(o.TrustedFingerprint, seen, rdp.ErrCertificateChanged),
+		Logger:              newLogger(),
 	}, nil
 }
 

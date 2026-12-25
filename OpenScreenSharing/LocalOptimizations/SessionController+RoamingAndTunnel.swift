@@ -3,6 +3,10 @@ import Network
 
 extension SessionController {
     static let reconnectLimit = 6
+    static let maxInPlaceMediaRestarts = 1
+    static let mode5RecoveryStabilityDuration: TimeInterval = 50
+    static let maxMode5RecoveryProbesPerPath = 2
+    static let pathRoamDebounceDuration: TimeInterval = 1.5
 
     var isProxyTunnel: Bool { local.isProxyTunnel }
     var streamBandMode: StreamBandMode { local.streamBandMode }
@@ -38,6 +42,10 @@ extension SessionController {
         NetworkPathMonitor.shared.isExpensive || NetworkPathMonitor.shared.isConstrained
     }
 
+    private var isNetworkConstrained: Bool {
+        NetworkPathMonitor.shared.isConstrained
+    }
+
     var resolvedAudioJitterProfile: AudioPlayer.JitterProfile {
         if activeAddress.kind == .tailscale || local.isProxyTunnel || isNetworkExpensiveOrConstrained {
             return .resilient
@@ -70,7 +78,11 @@ extension SessionController {
         if local.steppedDownToCoreDevice, let silentKey = local.lastSilentEndpointKey, nextAddressKey != silentKey {
             local.steppedDownToCoreDevice = false
             local.lastSilentEndpointKey = nil
+            local.mode5RecoveryTask?.cancel()
+            local.mode5RecoveryTask = nil
+            local.mode5RecoveryProbesThisPath = 0
         }
+        local.inPlaceMediaRestartAttempts = 0
         local.activeEndpointID = endpoint.id
         activeAddress = endpoint.address
         local.isProxyTunnel = viaProxyTunnel
@@ -82,7 +94,10 @@ extension SessionController {
         networkConfiguration = endpoint.networkConfiguration
         local.streamBandMode = endpoint.networkConfiguration.resolvedStreamBandMode
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress, viaProxyTunnel: viaProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+            for: activeAddress,
+            viaProxyTunnel: viaProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
             Diagnostics.record(category: "session", event: "mode5_stepdown_active")
@@ -155,7 +170,10 @@ extension SessionController {
         }
         let previous = local.sessionNetworkConfiguration
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
@@ -196,7 +214,10 @@ extension SessionController {
         }
         let previous = local.sessionNetworkConfiguration
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
@@ -233,19 +254,27 @@ extension SessionController {
             !sceneInBackground,
             usesHighPerformance,
             capabilities.contains(.highPerformance),
-            local.streamBandMode == .automatic,
-            local.activeVideoBands != nil,
-            networkConfiguration.quality == .localNetwork,
-            !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+            local.activeVideoBands != nil
         else { return }
+        let isLocalAuto =
+            local.streamBandMode == .automatic
+            && networkConfiguration.quality == .localNetwork
+            && !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        let isInternetHD =
+            networkConfiguration.quality == .internet && networkConfiguration.internetHighDefinition
+            || networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        guard isLocalAuto || isInternetHD else { return }
         let previous = local.sessionNetworkConfiguration
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
         let currentBands = local.activeVideoBands ?? previous?.bands
-        let isUpwardRestart = (currentBands ?? 0) == 1 && effectiveNetwork.bands > 1
+        let isUpwardRestart = isLocalAuto && (currentBands ?? 0) == 1 && effectiveNetwork.bands > 1
         if isUpwardRestart && (local.isProxyTunnel || local.serverNegotiatedSingleBand) {
             updateAudioJitterProfile()
             return
@@ -277,6 +306,7 @@ extension SessionController {
                 category: "session", event: "stream_band_mode_path_adapted",
                 fields: [
                     "bands": "\(effectiveNetwork.bands)",
+                    "maxBitrateMbps": "\(effectiveNetwork.maximumBitrate / 1_000_000)",
                     "expensive": NetworkPathMonitor.shared.isExpensive ? "true" : "false",
                     "constrained": NetworkPathMonitor.shared.isConstrained ? "true" : "false",
                 ])
@@ -299,9 +329,14 @@ extension SessionController {
         let runningSingleBand = videoFormat.bands <= 1
         let syncedBandMode: StreamBandMode = runningSingleBand ? .singleBand : .multiBand
         let keepGaming = effective.lowLatencyGamingMode && runningSingleBand
-        if effective.streamBandMode != syncedBandMode || effective.lowLatencyGamingMode != keepGaming {
+        let keepAdaptiveCap = runningSingleBand ? effective.adaptiveBitrateCapMbps : nil
+        if effective.streamBandMode != syncedBandMode
+            || effective.lowLatencyGamingMode != keepGaming
+            || effective.adaptiveBitrateCapMbps != keepAdaptiveCap
+        {
             effective.streamBandMode = syncedBandMode
             effective.lowLatencyGamingMode = keepGaming
+            effective.adaptiveBitrateCapMbps = keepAdaptiveCap
             local.sessionNetworkConfiguration = effective
             pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
             session?.updateNetworkConfiguration(effective, restart: false)
@@ -319,7 +354,10 @@ extension SessionController {
         guard info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel else { return }
         local.isProxyTunnel = info.viaProxyTunnel
         var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress, viaProxyTunnel: local.isProxyTunnel, isExpensiveOrConstrained: isNetworkExpensiveOrConstrained)
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
         if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
             effectiveNetwork.internetHighDefinition = false
         }
@@ -337,6 +375,8 @@ extension SessionController {
     func handleVideoFailure(_ failure: MediaFailure) {
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
+        local.mode5RecoveryTask?.cancel()
+        local.mode5RecoveryTask = nil
         if usesHighPerformance, failure.kind == .silent || failure.kind == .network, sceneInBackground {
             restartsHighPerformanceOnReturn = true
             return
@@ -348,6 +388,20 @@ extension SessionController {
                 || failure.kind == .undecodable || failure.kind == .refused || failure.kind == .other
         {
             fallbackToStandardMode(reason: failure)
+            return
+        }
+        if tcpAlive, hasConnected, !sceneInBackground, !isClosing,
+            failure.kind == .silent,
+            capabilities.contains(.highPerformance),
+            local.inPlaceMediaRestartAttempts < Self.maxInPlaceMediaRestarts
+        {
+            local.inPlaceMediaRestartAttempts += 1
+            Diagnostics.record(category: "session", event: "media_inplace_restart", fields: [
+                "attempt": "\(local.inPlaceMediaRestartAttempts)",
+                "steppedDownToCoreDevice": local.steppedDownToCoreDevice ? "true" : "false",
+                "networkQuality": local.sessionNetworkConfiguration?.quality.rawValue ?? "unknown",
+            ])
+            restartHighPerformance()
             return
         }
         if hasConnected, !sceneInBackground, !isClosing,
@@ -385,8 +439,10 @@ extension SessionController {
     }
 
     func scheduleVideoStabilityResetIfNeeded() {
+        scheduleMode5RecoveryIfNeeded()
         guard phase == .connected, isVideo, picture == .current, !sceneInBackground,
-            reconnectAttempts > 0 || !local.silentEndpoints.isEmpty, local.videoStabilityTask == nil
+            reconnectAttempts > 0 || !local.silentEndpoints.isEmpty || local.inPlaceMediaRestartAttempts > 0,
+            local.videoStabilityTask == nil
         else { return }
         let targetSession = session
         local.videoStabilityTask = Task { [weak self] in
@@ -404,6 +460,87 @@ extension SessionController {
             self.reconnectAttempts = 0
             self.local.silentEndpoints.removeAll()
             self.local.lastSilentEndpointKey = nil
+            self.local.inPlaceMediaRestartAttempts = 0
+        }
+    }
+
+    func scheduleMode5RecoveryIfNeeded() {
+        guard local.steppedDownToCoreDevice,
+            phase == .connected,
+            isVideo,
+            picture == .current,
+            !sceneInBackground,
+            !isClosing,
+            usesHighPerformance,
+            capabilities.contains(.highPerformance),
+            local.mode5RecoveryTask == nil,
+            local.mode5RecoveryProbesThisPath < Self.maxMode5RecoveryProbesPerPath
+        else { return }
+        let candidate = networkConfiguration.effectiveConfiguration(
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+            isConstrained: isNetworkConstrained)
+        guard candidate.quality == .internet && candidate.internetHighDefinition else { return }
+        let targetSession = session
+        let targetPathGeneration = local.pathGeneration
+        local.mode5RecoveryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(seconds: Self.mode5RecoveryStabilityDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.local.mode5RecoveryTask = nil
+            guard self.local.steppedDownToCoreDevice,
+                self.phase == .connected,
+                self.isVideo,
+                self.picture == .current,
+                !self.sceneInBackground,
+                !self.isClosing,
+                self.local.pathGeneration == targetPathGeneration,
+                self.local.mode5RecoveryProbesThisPath < Self.maxMode5RecoveryProbesPerPath,
+                let current = self.session,
+                let targetSession,
+                (current as AnyObject) === (targetSession as AnyObject)
+            else { return }
+
+            let loss = self.debugInfo.latestLoss
+            if let loss, loss >= 0.02 {
+                self.scheduleMode5RecoveryIfNeeded()
+                return
+            }
+
+            let effectiveNetwork = self.networkConfiguration.effectiveConfiguration(
+                for: self.activeAddress,
+                viaProxyTunnel: self.local.isProxyTunnel,
+                isExpensiveOrConstrained: self.isNetworkExpensiveOrConstrained,
+                isConstrained: self.isNetworkConstrained)
+            guard effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition else { return }
+
+            self.local.mode5RecoveryProbesThisPath += 1
+            self.local.steppedDownToCoreDevice = false
+            self.local.sessionNetworkConfiguration = effectiveNetwork
+            self.local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
+            self.pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+            self.updateAudioJitterProfile()
+            let newHDR = self.hdrPreference && DecoderCapabilities.current.supportsHDR && self.networkSupportsHDR
+            if newHDR != self.hdrEnabled {
+                self.setHDREnabledState(newHDR)
+                current.setHDR(newHDR)
+            }
+            let offerNetwork = self.offerNetworkConfiguration(for: effectiveNetwork)
+            self.local.offeredVideoBands = offerNetwork.bands
+            self.local.serverNegotiatedSingleBand = false
+            self.local.activeVideoBands = nil
+            current.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "mode5_recovery_probe",
+                fields: [
+                    "probeAttempt": "\(self.local.mode5RecoveryProbesThisPath)",
+                    "pathGeneration": "\(targetPathGeneration)",
+                    "maxBitrateMbps": "\(effectiveNetwork.maximumBitrate / 1_000_000)",
+                ])
         }
     }
 
@@ -430,9 +567,14 @@ extension SessionController {
 
     func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot, previous: NetworkPathSnapshot?) {
         guard !isClosing else { return }
+        NetworkConfiguration.refreshActiveLocalSubnetsAsync()
         if !snapshot.isSatisfied {
             local.pathBandAdaptTask?.cancel()
             local.pathBandAdaptTask = nil
+            local.pathRoamTask?.cancel()
+            local.pathRoamTask = nil
+            local.mode5RecoveryTask?.cancel()
+            local.mode5RecoveryTask = nil
             if case .reconnecting = phase, local.reconnectBackoffActive || local.waitingForNetworkPath {
                 reconnectTask?.cancel()
                 reconnectTask = nil
@@ -441,16 +583,27 @@ extension SessionController {
             }
             return
         }
+        let interfaceChanged = previous != nil && previous?.interfaceSignature != snapshot.interfaceSignature
+        if interfaceChanged {
+            local.pathGeneration &+= 1
+            local.mode5RecoveryProbesThisPath = 0
+            local.silentEndpoints.removeAll()
+            local.lastSilentEndpointKey = nil
+        }
         updateAudioJitterProfile()
         let snapshotExpensiveOrConstrained = snapshot.isExpensive || snapshot.isConstrained
         let shouldAdaptBandMode: Bool
         if let previous {
-            shouldAdaptBandMode = (previous.isExpensive || previous.isConstrained) != snapshotExpensiveOrConstrained
+            let previousExpensiveOrConstrained = previous.isExpensive || previous.isConstrained
+            shouldAdaptBandMode =
+                previousExpensiveOrConstrained != snapshotExpensiveOrConstrained
+                || previous.isConstrained != snapshot.isConstrained
         } else {
             shouldAdaptBandMode = snapshotExpensiveOrConstrained
-                && local.streamBandMode == .automatic
-                && local.sessionNetworkConfiguration?.quality == .localNetwork
-                && local.sessionNetworkConfiguration?.isSingleBandLocal == false
+                && ((local.streamBandMode == .automatic
+                    && local.sessionNetworkConfiguration?.quality == .localNetwork
+                    && local.sessionNetworkConfiguration?.isSingleBandLocal == false)
+                    || local.sessionNetworkConfiguration?.isInternetHighDefinition == true)
         }
         if shouldAdaptBandMode {
             local.pathBandAdaptTask?.cancel()
@@ -465,9 +618,95 @@ extension SessionController {
                 self.applyAutomaticStreamBandModeForNetworkPath()
             }
         }
+        if phase == .connected, interfaceChanged, !sceneInBackground, !local.isHeadlessFileTransfer {
+            scheduleActivePathRoamCheck(snapshot: snapshot)
+        }
         guard local.waitingForNetworkPath || (local.reconnectBackoffActive && previous != nil) else { return }
         guard !sceneInBackground, hasConnected, credentials != nil else { return }
         resumeReconnectFromNetworkPath()
+    }
+
+    private func scheduleActivePathRoamCheck(snapshot: NetworkPathSnapshot) {
+        let targetSession = session
+        local.pathRoamTask?.cancel()
+        local.pathRoamTask = Task { [weak self] in
+            do {
+                try await Task.sleep(seconds: Self.pathRoamDebounceDuration)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.local.pathRoamTask = nil
+            guard self.phase == .connected,
+                !self.sceneInBackground,
+                !self.isClosing,
+                let current = self.session,
+                let targetSession,
+                (current as AnyObject) === (targetSession as AnyObject)
+            else { return }
+
+            let currentlyNonDirectLAN =
+                self.activeAddress.kind != .privateNetwork
+                || self.local.isProxyTunnel
+                || self.networkConfiguration.isOffSubnetFallback(for: self.activeAddress)
+            let onUnconstrainedPath = !snapshot.isExpensive && !snapshot.isConstrained
+            let hasActiveTransfers = self.local.fileTransfers.contains(where: \.isActive)
+            if currentlyNonDirectLAN,
+                onUnconstrainedPath,
+                !hasActiveTransfers,
+                let credentials = self.credentials
+            {
+                let endpoints = self.configuredEndpoints()
+                let hasPrivateCandidate = endpoints.contains(where: { $0.address.kind == .privateNetwork })
+                if endpoints.count > 1 && hasPrivateCandidate {
+                    let result = await ServerProber.resolveRoute(
+                        endpoints: endpoints,
+                        remoteProtocol: self.route.remoteProtocol,
+                        trustedFingerprint: self.effectiveTrustedFingerprint)
+                    guard !Task.isCancelled,
+                        self.phase == .connected,
+                        !self.sceneInBackground,
+                        !self.isClosing,
+                        let stillCurrent = self.session,
+                        (stillCurrent as AnyObject) === (targetSession as AnyObject)
+                    else { return }
+                    if case .success(let resolved) = result,
+                        !resolved.viaProxyTunnel,
+                        resolved.endpoint.address.kind == .privateNetwork,
+                        resolved.endpoint.id != self.local.activeEndpointID || self.local.isProxyTunnel
+                    {
+                        Diagnostics.record(
+                            category: "session", event: "path_roam_upgrade_lan",
+                            fields: [
+                                "fromKind": "\(self.activeAddress.kind)",
+                                "fromProxyTunnel": self.local.isProxyTunnel ? "true" : "false",
+                            ])
+                        self.releaseAllKeys()
+                        self.teardown()
+                        self.setPhaseState(.reconnecting(attempt: 1))
+                        self.connect(
+                            with: credentials,
+                            resolvedEndpoint: resolved.endpoint,
+                            viaProxyTunnel: resolved.viaProxyTunnel)
+                        return
+                    }
+                }
+            }
+
+            Diagnostics.record(
+                category: "session", event: "path_roam_liveness_check",
+                fields: [
+                    "isVideo": self.isVideo ? "true" : "false",
+                    "expensive": snapshot.isExpensive ? "true" : "false",
+                    "constrained": snapshot.isConstrained ? "true" : "false",
+                ])
+            if self.isVideo {
+                current.requestKeyframe()
+            } else {
+                current.requestRefresh()
+            }
+            self.scheduleMode5RecoveryIfNeeded()
+        }
     }
 
     private func resumeReconnectFromNetworkPath() {
@@ -493,6 +732,8 @@ extension SessionController {
         teardown()
         reconnectAttempts = 0
         local.steppedDownToCoreDevice = false
+        local.mode5RecoveryProbesThisPath = 0
+        local.inPlaceMediaRestartAttempts = 0
         local.silentEndpoints.removeAll()
         local.lastSilentEndpointKey = nil
         setPhaseState(.reconnecting(attempt: 1))

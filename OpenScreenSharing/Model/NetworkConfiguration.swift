@@ -136,6 +136,9 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     static let bandwidthRangeMbps = 5...60
     static let defaultBandwidthMbps = 15
     static let gamingMaximumBitrateMbps = 35
+    static let proxyTunnelMaximumBitrateMbps = 15
+    static let expensiveInternetMaximumBitrateMbps = 10
+    static let constrainedMaximumBitrateMbps = 8
     static let lanGamingModeDefaultsKey = "lowLatencyGamingMode"
     static let defaultStreamBandModeDefaultsKey = "defaultStreamBandMode"
     static let defaultInternetFullChromaDefaultsKey = "defaultInternetFullChroma"
@@ -171,6 +174,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     var lowLatencyGamingMode = false
     var streamBandMode: StreamBandMode? = nil
     var internetFullChroma: Bool? = nil
+    var adaptiveBitrateCapMbps: Int? = nil
 
     init(
         quality: NetworkQuality = .localNetwork,
@@ -178,7 +182,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         internetBandwidthMbps: Int = defaultBandwidthMbps,
         lowLatencyGamingMode: Bool = false,
         streamBandMode: StreamBandMode? = nil,
-        internetFullChroma: Bool? = nil
+        internetFullChroma: Bool? = nil,
+        adaptiveBitrateCapMbps: Int? = nil
     ) {
         self.quality = quality
         self.internetHighDefinition = internetHighDefinition
@@ -186,6 +191,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         self.lowLatencyGamingMode = lowLatencyGamingMode
         self.streamBandMode = streamBandMode
         self.internetFullChroma = internetFullChroma
+        self.adaptiveBitrateCapMbps = adaptiveBitrateCapMbps
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -228,8 +234,12 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         internetFullChroma ?? Self.defaultInternetFullChroma
     }
 
+    static func refreshActiveLocalSubnetsAsync() {
+        CachedLocalSubnets.shared.refreshAsync()
+    }
+
     func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
-        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = CachedLocalSubnets.shared.current() else {
             return false
         }
         return !subnets.contains(where: { $0.contains(target) })
@@ -238,22 +248,34 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     func effectiveConfiguration(
         for address: ComputerAddress,
         viaProxyTunnel: Bool = false,
-        isExpensiveOrConstrained: Bool = false
+        isExpensiveOrConstrained: Bool = false,
+        isConstrained: Bool = false
     ) -> Self {
+        let constrained = isConstrained
+        let expensiveOrConstrained = isExpensiveOrConstrained || constrained
         if isOffSubnetFallback(for: address) {
+            let cappedBandwidth: Int
+            if constrained {
+                cappedBandwidth = min(bandwidthMbps, Self.constrainedMaximumBitrateMbps)
+            } else if expensiveOrConstrained {
+                cappedBandwidth = min(bandwidthMbps, Self.expensiveInternetMaximumBitrateMbps)
+            } else {
+                cappedBandwidth = internetBandwidthMbps
+            }
             return NetworkConfiguration(
                 quality: .internet,
                 internetHighDefinition: true,
-                internetBandwidthMbps: internetBandwidthMbps,
+                internetBandwidthMbps: cappedBandwidth,
                 internetFullChroma: internetFullChroma
             )
         }
         var resolved = self
+        resolved.adaptiveBitrateCapMbps = nil
         if resolved.quality == .localNetwork {
             let mode = resolved.resolvedStreamBandMode
             // Explicit single-band mode enables low-latency gaming presentation & 4:2:0/35 Mbps.
             // Automatic proxy/Tailscale/expensive/constrained single-band keeps the normal LAN presentation
-            // profile while negotiating single-band 4:2:0/35 Mbps transport options via `isSingleBandLocal`.
+            // profile while capping bitrate to match the underlying link instead of gaming 35 Mbps.
             resolved.streamBandMode = mode
             switch mode {
             case .singleBand:
@@ -263,9 +285,22 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
             case .automatic:
                 if resolved.lowLatencyGamingMode {
                     resolved.streamBandMode = .singleBand
-                } else if viaProxyTunnel || address.kind == .tailscale || isExpensiveOrConstrained {
+                } else if constrained {
                     resolved.streamBandMode = .singleBand
+                    resolved.adaptiveBitrateCapMbps = Self.constrainedMaximumBitrateMbps
+                } else if viaProxyTunnel || address.kind == .tailscale || expensiveOrConstrained {
+                    resolved.streamBandMode = .singleBand
+                    resolved.adaptiveBitrateCapMbps =
+                        (address.kind == .tailscale && expensiveOrConstrained)
+                        ? Self.expensiveInternetMaximumBitrateMbps
+                        : Self.proxyTunnelMaximumBitrateMbps
                 }
+            }
+        } else if resolved.quality == .internet && resolved.internetHighDefinition {
+            if constrained {
+                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.constrainedMaximumBitrateMbps)
+            } else if expensiveOrConstrained {
+                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.expensiveInternetMaximumBitrateMbps)
             }
         }
         return resolved
@@ -292,6 +327,9 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     var maximumBitrate: Int64 {
+        if let adaptiveBitrateCapMbps {
+            return Int64(adaptiveBitrateCapMbps) * 1_000_000
+        }
         if isSingleBandLocal || isLocalGaming {
             return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
         }
@@ -311,6 +349,82 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
             return resolvedInternetFullChroma ? .yuv444 : .yuv420
         }
         return .yuv444
+    }
+}
+
+private nonisolated final class CachedLocalSubnets: @unchecked Sendable {
+    static let shared = CachedLocalSubnets()
+
+    private let lock = NSLock()
+    private let refreshQueue = DispatchQueue(label: "io.nekohasekai.screensharing.local-subnets", qos: .utility)
+    private var cached: [IPv4Subnet]?
+    private var hasLoaded = false
+    private var refreshInFlight = false
+    private var pendingRefresh = false
+    private var lastRefreshUptime: TimeInterval = 0
+    private static let staleTTL: TimeInterval = 30
+
+    func current() -> [IPv4Subnet]? {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let loaded = hasLoaded
+        let value = cached
+        let isStale = !loaded || (now - lastRefreshUptime >= Self.staleTTL)
+        lock.unlock()
+
+        if !loaded {
+            if Thread.isMainThread {
+                refreshAsync()
+                return nil
+            }
+            return refreshSync()
+        }
+        if isStale {
+            refreshAsync()
+        }
+        return value
+    }
+
+    @discardableResult
+    func refreshSync() -> [IPv4Subnet]? {
+        let subnets = IPv4Subnet.active()
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        cached = subnets
+        hasLoaded = true
+        lastRefreshUptime = now
+        lock.unlock()
+        return subnets
+    }
+
+    func refreshAsync() {
+        lock.lock()
+        if refreshInFlight {
+            pendingRefresh = true
+            lock.unlock()
+            return
+        }
+        refreshInFlight = true
+        lock.unlock()
+
+        refreshQueue.async { [self] in
+            while true {
+                let subnets = IPv4Subnet.active()
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.lock()
+                cached = subnets
+                hasLoaded = true
+                lastRefreshUptime = now
+                let runAgain = pendingRefresh
+                pendingRefresh = false
+                if !runAgain {
+                    refreshInFlight = false
+                    lock.unlock()
+                    return
+                }
+                lock.unlock()
+            }
+        }
     }
 }
 

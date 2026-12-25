@@ -16,23 +16,44 @@ const (
 	StateAuthenticating
 )
 
+// MS-RDPBCGR §2.2.1.11.1.1.1 TS_EXTENDED_INFO_PACKET performanceFlags.
+const (
+	PerfDisableWallpaper         uint32 = 0x00000001
+	PerfDisableFullWindowDrag    uint32 = 0x00000002
+	PerfDisableMenuAnimations    uint32 = 0x00000004
+	PerfDisableTheming           uint32 = 0x00000008
+	PerfDisableCursorShadow      uint32 = 0x00000020
+	PerfEnableFontSmoothing      uint32 = 0x00000080
+	PerfEnableDesktopComposition uint32 = 0x00000100
+
+	PerfDefault uint32 = PerfEnableFontSmoothing | PerfEnableDesktopComposition
+
+	PerfReducedVisualEffects uint32 = PerfDisableWallpaper |
+		PerfDisableFullWindowDrag |
+		PerfDisableMenuAnimations |
+		PerfDisableTheming |
+		PerfEnableFontSmoothing
+)
+
 type Options struct {
-	Address           string
-	Username          string
-	Password          string
-	Domain            string
-	ClientName        string
-	Display           func(ctx context.Context) (width, height, scale int, err error)
-	KeyboardLayout    uint32
-	Clipboard         bool
-	Audio             bool
-	Microphone        bool
-	VerifyCertificate func(fingerprint string, authenticated bool) error
-	KeepAlive         bool
-	DisableUDP        bool
-	GraphicsCache     string
-	Headless          bool
-	Logger            *slog.Logger
+	Address             string
+	Username            string
+	Password            string
+	Domain              string
+	ClientName          string
+	Display             func(ctx context.Context) (width, height, scale int, err error)
+	KeyboardLayout      uint32
+	Clipboard           bool
+	Audio               bool
+	Microphone          bool
+	VerifyCertificate   func(fingerprint string, authenticated bool) error
+	KeepAlive           bool
+	DisableUDP          bool
+	GraphicsCache       string
+	Headless            bool
+	PerformanceFlags    uint32
+	ReduceVisualEffects bool
+	Logger              *slog.Logger
 }
 
 type AudioFormat struct {

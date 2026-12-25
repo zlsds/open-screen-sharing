@@ -413,6 +413,7 @@ final class SessionController: Identifiable {
         local.pathObserverID = NetworkPathMonitor.shared.addObserver { [weak self] snapshot, previous in
             self?.handleNetworkPathChange(snapshot, previous: previous)
         }
+        NetworkConfiguration.refreshActiveLocalSubnetsAsync()
     }
 
     deinit {
@@ -441,6 +442,8 @@ final class SessionController: Identifiable {
         guard session == nil, probeTask == nil else { return }
         if case .failed(let failure) = phase, failure.kind == .drawingFailed { return }
         local.steppedDownToCoreDevice = false
+        local.mode5RecoveryProbesThisPath = 0
+        local.inPlaceMediaRestartAttempts = 0
         local.silentEndpoints.removeAll()
         local.lastSilentEndpointKey = nil
         local.isRecoveringReconnect = false
@@ -481,7 +484,11 @@ final class SessionController: Identifiable {
         }
     }
 
-    private func configuredEndpoints() -> [ComputerEndpoint] {
+    var effectiveTrustedFingerprint: String {
+        allowsUnverifiedLogin ? "" : trustedFingerprint
+    }
+
+    func configuredEndpoints() -> [ComputerEndpoint] {
         if let computerID, let computer = store.computer(computerID) {
             return computer.endpoints
         }
@@ -841,6 +848,10 @@ final class SessionController: Identifiable {
         local.fileTransferAlert = nil
         local.pathBandAdaptTask?.cancel()
         local.pathBandAdaptTask = nil
+        local.pathRoamTask?.cancel()
+        local.pathRoamTask = nil
+        local.mode5RecoveryTask?.cancel()
+        local.mode5RecoveryTask = nil
         cancelPendingClipboardAndPasteState()
         releaseAllKeys()
         discardPendingPointerMove()
@@ -874,6 +885,8 @@ final class SessionController: Identifiable {
         teardown()
         reconnectAttempts = 0
         local.steppedDownToCoreDevice = false
+        local.mode5RecoveryProbesThisPath = 0
+        local.inPlaceMediaRestartAttempts = 0
         local.silentEndpoints.removeAll()
         local.lastSilentEndpointKey = nil
         local.isRecoveringReconnect = false
@@ -898,6 +911,10 @@ final class SessionController: Identifiable {
         local.videoStabilityTask = nil
         local.pathBandAdaptTask?.cancel()
         local.pathBandAdaptTask = nil
+        local.pathRoamTask?.cancel()
+        local.pathRoamTask = nil
+        local.mode5RecoveryTask?.cancel()
+        local.mode5RecoveryTask = nil
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
         local.appLaunchTask?.cancel()
@@ -950,7 +967,7 @@ final class SessionController: Identifiable {
         pointerModifiers = []
         nativeTouchIDs = []
         remotePointerVisible = true
-        pipeline.setCursorPosition(pointerPosition, visible: true)
+        syncPipelineCursorVisibility(true)
         dragID = nil
         dropTarget = nil
         remoteDragOffer = nil
@@ -975,6 +992,10 @@ final class SessionController: Identifiable {
         local.videoStabilityTask = nil
         local.pathBandAdaptTask?.cancel()
         local.pathBandAdaptTask = nil
+        local.pathRoamTask?.cancel()
+        local.pathRoamTask = nil
+        local.mode5RecoveryTask?.cancel()
+        local.mode5RecoveryTask = nil
         stopDebugSampling()
         #if os(iOS)
         local.pasteboardSyncTask?.cancel()
@@ -1036,6 +1057,7 @@ final class SessionController: Identifiable {
         guard screenVisible != visible else { return }
         screenVisible = visible
         updateRemoteWakefulness()
+        updateDebugSampling()
         if !visible {
             cancelBiometricAuth()
         } else if phase == .connected && !sceneInBackground {
@@ -1088,7 +1110,7 @@ final class SessionController: Identifiable {
         }
     }
 
-    private func restartHighPerformance() {
+    func restartHighPerformance() {
         guard usesHighPerformance, phase == .connected, !isVideo else { return }
         highPerformanceStartPending = true
         startHighPerformanceIfDisplayReady()
@@ -1237,6 +1259,8 @@ final class SessionController: Identifiable {
             if !video {
                 local.videoStabilityTask?.cancel()
                 local.videoStabilityTask = nil
+                local.mode5RecoveryTask?.cancel()
+                local.mode5RecoveryTask = nil
             } else if picture == .current {
                 scheduleVideoStabilityResetIfNeeded()
             }
@@ -1258,7 +1282,7 @@ final class SessionController: Identifiable {
         imageSize = size
         if pointerPosition == .zero || pointerPosition.x >= size.width || pointerPosition.y >= size.height {
             pointerPosition = CGPoint(x: size.width / 2, y: size.height / 2)
-            pipeline.setCursorPosition(pointerPosition, visible: remotePointerVisible)
+            syncPipelineCursorVisibility(remotePointerVisible)
         }
         screen?.imageSizeDidChange()
     }
@@ -1310,6 +1334,9 @@ final class SessionController: Identifiable {
     func fallbackToStandardMode(reason failure: MediaFailure) {
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
+        local.mode5RecoveryTask?.cancel()
+        local.mode5RecoveryTask = nil
+        local.inPlaceMediaRestartAttempts = 0
         local.activeVideoBands = nil
         local.offeredVideoBands = nil
         local.serverNegotiatedSingleBand = false
@@ -1351,7 +1378,7 @@ final class SessionController: Identifiable {
         pointerPosition = point
         if touchesNatively, CACurrentMediaTime() < local.suppressRemotePointerUntil {
             remotePointerVisible = false
-            pipeline.setCursorPosition(pointerPosition, visible: false, redraw: false)
+            syncPipelineCursorVisibility(false, redraw: false)
             return
         }
         updateCursorAfterMotion()
@@ -1396,11 +1423,11 @@ final class SessionController: Identifiable {
         case .pointerVisible(let visible):
             if visible, touchesNatively, CACurrentMediaTime() < local.suppressRemotePointerUntil {
                 remotePointerVisible = false
-                pipeline.setCursorPosition(pointerPosition, visible: false)
+                syncPipelineCursorVisibility(false)
                 return
             }
             remotePointerVisible = visible
-            pipeline.setCursorPosition(pointerPosition, visible: visible)
+            syncPipelineCursorVisibility(visible)
         case .clipboardUnreadable(let message):
             alert = AlertState(String(localized: "Clipboard Sync Failed"), errorMessage: message)
         case .clipboardNotRestored(let message):
@@ -2280,9 +2307,17 @@ final class SessionController: Identifiable {
         updateCursorAfterMotion()
     }
 
+    private func syncPipelineCursorVisibility(_ visible: Bool, redraw: Bool = true) {
+        if !redraw && visible == local.lastPipelineCursorVisible {
+            return
+        }
+        local.lastPipelineCursorVisible = visible
+        pipeline.setCursorPosition(pointerPosition, visible: visible, redraw: redraw)
+    }
+
     private func updateCursorAfterMotion() {
         let redraw = !(screen?.canSkipCursorPositionRedraw ?? false)
-        pipeline.setCursorPosition(pointerPosition, visible: remotePointerVisible, redraw: redraw)
+        syncPipelineCursorVisibility(remotePointerVisible, redraw: redraw)
     }
 
     func movePointer(to point: CGPoint) {
@@ -2296,8 +2331,7 @@ final class SessionController: Identifiable {
             return
         }
         guard !holdsPointer else { return }
-        let gamingInput = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
-        if !pointerButtons.isEmpty && gamingInput {
+        if !pointerButtons.isEmpty {
             pipeline.noteInteractiveInput()
         } else {
             pipeline.notePointerHover()
@@ -2323,7 +2357,7 @@ final class SessionController: Identifiable {
     func hidePointerForTouch() {
         guard remotePointerVisible else { return }
         remotePointerVisible = false
-        pipeline.setCursorPosition(pointerPosition, visible: false)
+        syncPipelineCursorVisibility(false)
     }
 
     func sendTouches(_ touches: [RemoteTouch], isScrollPan: Bool = false, scrollGlideSpeed: Double? = nil) {
@@ -2405,8 +2439,7 @@ final class SessionController: Identifiable {
             updateAssistCursor()
             return
         }
-        let gamingInput = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
-        if changed && gamingInput {
+        if changed {
             pipeline.noteInteractiveInput()
         }
         sendPointer(at: pointerPosition, buttons: buttons)

@@ -62,6 +62,15 @@ struct DebugInfoView: View {
         return ("0" as NSString).size(withAttributes: [.font: font]).width * CGFloat(Self.columns)
     }
 
+    private var compactSummaryMinWidth: CGFloat {
+        #if os(iOS)
+        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
+        #else
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
+        #endif
+        return ceil(("120 fps · ~999 ms · 99.9 Mbps" as NSString).size(withAttributes: [.font: font]).width)
+    }
+
     static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
         guard let network = figures?.networkMilliseconds,
               let remote = figures?.remoteMilliseconds,
@@ -146,6 +155,7 @@ struct DebugInfoView: View {
                         .monospacedDigit()
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .frame(minWidth: compactSummaryMinWidth, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.system(size: max(9, fontSize - 2), weight: .semibold))
                         .foregroundStyle(.white.opacity(0.65))
@@ -390,6 +400,11 @@ struct TitlebarDebugInfoItem: View {
     @Binding var isExpanded: Bool
     @State private var isHovered = false
 
+    private static let stableMinWidth: CGFloat = {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        return ceil(("120 fps · ~999 ms" as NSString).size(withAttributes: [.font: font]).width)
+    }()
+
     var body: some View {
         WithPerceptionTracking {
             let summary = DebugInfoView.compactTitlebarSummary(figures: controller.debugInfo.figures)
@@ -402,6 +417,7 @@ struct TitlebarDebugInfoItem: View {
                     .font(.system(size: 11.5, weight: .regular).monospacedDigit())
                     .foregroundStyle(isExpanded ? .primary : .secondary)
                     .lineLimit(1)
+                    .frame(minWidth: Self.stableMinWidth, alignment: .trailing)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
