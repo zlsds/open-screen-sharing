@@ -215,6 +215,7 @@ struct AnchoredFloatingRailView: View {
 
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -297,48 +298,37 @@ struct AnchoredFloatingRailView: View {
 
         let gap = ToolbarLayout.capsuleGroupSpacing
         let margin = ToolbarLayout.floatingMargin
-        let fixedLength = itemSize * 2 + gap
-        let estimatedExpandedLen = allCommands.isEmpty
-            ? fixedLength
-            : fixedLength + gap + 2 * ToolbarLayout.capsuleGroupPadding + CGFloat(min(allCommands.count, ToolbarLayout.maximumSlots)) * itemSize
-
-        let pillGeometry = FloatingPillTransitionLayout.resolve(
-            FloatingPillLayoutInput(
+        let resolvedRail = FloatingPillTransitionLayout.resolveRail(
+            FloatingRailLayoutInput(
                 containerSize: size,
                 safeAreaInsets: safeAreaInsets,
                 edge: pillEdge,
                 normalizedLocation: anchor.location,
-                pillSize: CGSize(width: itemSize, height: itemSize),
-                expandedLength: estimatedExpandedLen,
-                expandedCrossSize: itemSize,
+                itemSize: itemSize,
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                itemCount: allCommands.count,
+                maximumSlots: ToolbarLayout.maximumSlots,
                 margin: margin,
                 gap: gap,
-                reduceMotion: reduceMotion
+                capsulePadding: ToolbarLayout.capsuleGroupPadding,
+                includesDisconnect: true,
+                alwaysShowsMore: true,
+                reduceMotion: reduceMotion,
+                occlusions: obstructions.occlusions,
+                clearance: ToolbarLayout.dockClearance
             )
         )
 
-        let basePlacement = FloatingToolbarPlacement(
-            size: size,
-            anchor: anchor,
-            itemWidth: itemSize,
-            closes: true,
-            commandCount: allCommands.count,
-            obstructions: obstructions
-        )
-
-        let effectiveSlots = min(max(min(slots, basePlacement.slots), 0), allCommands.count)
-        let inBar = Array(allCommands.prefix(effectiveSlots))
-        let overflow = Array(allCommands.dropFirst(effectiveSlots))
+        let inBar = Array(allCommands.prefix(resolvedRail.visibleCount))
+        let overflow = Array(allCommands.dropFirst(resolvedRail.visibleCount))
         let resolvedPlan = ToolbarPlan(inBar: inBar, overflow: overflow)
 
-        let center = dragPoint ?? CGPoint(x: pillGeometry.pillFrame.midX, y: pillGeometry.pillFrame.midY)
-        let half = itemSize / 2
-        let axis: Axis = (pillGeometry.direction == .left || pillGeometry.direction == .right) ? .horizontal : .vertical
-        let barLeading = FloatingToolbarAnchor.clamp(center.x, margin + half, size.width - margin - half) - half
-        let barTop = FloatingToolbarAnchor.clamp(center.y, margin + half, size.height - margin - half) - half
-        let unitAnchor = UnitPoint(x: pillGeometry.anchorUnitPoint.x, y: pillGeometry.anchorUnitPoint.y)
+        let resolvedItemSize = resolvedRail.itemSize
+        let center = dragPoint ?? CGPoint(x: resolvedRail.pillFrame.midX, y: resolvedRail.pillFrame.midY)
+        let axis: Axis = resolvedRail.direction.isHorizontal ? .horizontal : .vertical
+        let unitAnchor = UnitPoint(x: resolvedRail.anchorUnitPoint.x, y: resolvedRail.anchorUnitPoint.y)
 
-        let barTransition: AnyTransition = switch pillGeometry.transition {
+        let barTransition: AnyTransition = switch resolvedRail.transition {
         case .reduceMotionCrossfade:
             .opacity
         case .anchoredScaleAndFade(_, let scale):
@@ -353,15 +343,8 @@ struct AnchoredFloatingRailView: View {
             if controller.isToolbarVisible, dragPoint == nil {
                 expandedRailBar(
                     plan: resolvedPlan,
-                    direction: pillGeometry.direction,
-                    axis: axis,
-                    center: center,
-                    barLeading: barLeading,
-                    barTop: barTop,
-                    half: half,
-                    gap: gap,
-                    margin: margin,
-                    size: size
+                    resolved: resolvedRail,
+                    axis: axis
                 )
                 .transition(barTransition)
             }
@@ -379,10 +362,10 @@ struct AnchoredFloatingRailView: View {
                             .padding(4)
                     }
                     Image(systemName: controller.isToolbarVisible ? collapseSymbol(for: pillEdge) : "line.3.horizontal")
-                        .font(.system(size: itemSize * 0.38, weight: .semibold))
+                        .font(.system(size: resolvedItemSize * 0.38, weight: .semibold))
                         .foregroundStyle(controller.isToolbarVisible ? Color.white : Color.primary)
                 }
-                .frame(width: itemSize, height: itemSize)
+                .frame(width: resolvedItemSize, height: resolvedItemSize)
                 .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: handleShape)
                 .overlay {
                     if !controller.isToolbarVisible {
@@ -415,7 +398,7 @@ struct AnchoredFloatingRailView: View {
                         dragPoint = FloatingToolbarAnchor.clampBall(
                             CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
                             in: size,
-                            ballSize: itemSize,
+                            ballSize: resolvedItemSize,
                             obstructions: obstructions
                         )
                     }
@@ -425,12 +408,12 @@ struct AnchoredFloatingRailView: View {
                             x: start.x + value.translation.width + (value.predictedEndTranslation.width - value.translation.width) * 0.2,
                             y: start.y + value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.2
                         )
-                        finishDrag(at: projected, in: size, obstructions: obstructions)
+                        finishDrag(at: projected, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
                     }
             )
             .onChangeCompat(of: isDragging) { dragging in
                 if !dragging, let point = dragPoint {
-                    finishDrag(at: point, in: size, obstructions: obstructions)
+                    finishDrag(at: point, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
                 }
             }
             .position(x: center.x, y: center.y)
@@ -442,15 +425,8 @@ struct AnchoredFloatingRailView: View {
     @ViewBuilder
     private func expandedRailBar(
         plan: ToolbarPlan,
-        direction: FloatingPillExpandDirection,
-        axis: Axis,
-        center: CGPoint,
-        barLeading: CGFloat,
-        barTop: CGFloat,
-        half: CGFloat,
-        gap: CGFloat,
-        margin: CGFloat,
-        size: CGSize
+        resolved: FloatingRailResolvedLayout,
+        axis: Axis
     ) -> some View {
         let bar = GlassEffectContainerCompat(spacing: 0) {
             AxisStack(axis, spacing: ToolbarLayout.capsuleGroupSpacing) {
@@ -472,55 +448,51 @@ struct AnchoredFloatingRailView: View {
                     .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, in: Capsule())
                 }
 
-                Menu {
-                    SessionMoreMenuView(controller: controller)
-                } label: {
-                    Label("More", systemImage: "ellipsis")
-                }
-                .resolutionPopover(
-                    controller: controller,
-                    isPresented: Binding(
-                        get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
-                        set: { controller.isShowingResolution = $0 }
+                if resolved.showsMore {
+                    Menu {
+                        SessionMoreMenuView(controller: controller)
+                    } label: {
+                        Label("More", systemImage: "ellipsis")
+                    }
+                    .resolutionPopover(
+                        controller: controller,
+                        isPresented: Binding(
+                            get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
+                            set: { controller.isShowingResolution = $0 }
+                        )
                     )
-                )
-                .accessibilityShowsLargeContentViewer()
-                .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: Circle())
+                    .accessibilityShowsLargeContentViewer()
+                    .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: Circle())
+                }
             }
         }
         .menuOrderFixedCompat()
-        .labelStyle(FloatingRailLabelStyle(size: itemSize))
+        .labelStyle(FloatingRailLabelStyle(size: resolved.itemSize))
         .environment(\.sessionBarStyle, .glass)
         .buttonStyle(.plain)
         .font(.body.weight(.medium))
-        .fixedSize(horizontal: true, vertical: true)
         .environment(\.layoutDirection, layoutDirection)
         .simultaneousGesture(TapGesture().onEnded { barInteractionRevision &+= 1 })
         .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
             if controller.isToolbarVisible { controller.toolbarBarFrame = frame }
         }
 
-        switch direction {
-        case .right:
+        let barAlignment: Alignment = switch resolved.direction {
+        case .right: .leading
+        case .left: .trailing
+        case .down: .top
+        case .up: .bottom
+        }
+
+        if resolved.fitsWithinExpandedFrame {
             bar
-                .padding(.leading, max(margin, center.x + half + gap))
-                .padding(.top, max(0, barTop))
-                .frame(width: size.width, height: size.height, alignment: .topLeading)
-        case .left:
+                .frame(width: resolved.expandedFrame.width, height: resolved.expandedFrame.height, alignment: barAlignment)
+                .offset(x: resolved.expandedFrame.minX, y: resolved.expandedFrame.minY)
+        } else {
             bar
-                .padding(.trailing, max(margin, size.width - (center.x - half - gap)))
-                .padding(.top, max(0, barTop))
-                .frame(width: size.width, height: size.height, alignment: .topTrailing)
-        case .down:
-            bar
-                .padding(.leading, max(0, barLeading))
-                .padding(.top, max(margin, center.y + half + gap))
-                .frame(width: size.width, height: size.height, alignment: .topLeading)
-        case .up:
-            bar
-                .padding(.leading, max(0, barLeading))
-                .padding(.bottom, max(margin, size.height - (center.y - half - gap)))
-                .frame(width: size.width, height: size.height, alignment: .bottomLeading)
+                .frame(width: resolved.expandedFrame.width, height: resolved.expandedFrame.height, alignment: barAlignment)
+                .clipped()
+                .offset(x: resolved.expandedFrame.minX, y: resolved.expandedFrame.minY)
         }
     }
 
@@ -533,8 +505,8 @@ struct AnchoredFloatingRailView: View {
         }
     }
 
-    private func finishDrag(at point: CGPoint, in size: CGSize, obstructions: ScreenObstructions) {
-        let snapped = FloatingToolbarAnchor.snap(point: point, in: size, ballSize: itemSize, obstructions: obstructions)
+    private func finishDrag(at point: CGPoint, in size: CGSize, ballSize: CGFloat, obstructions: ScreenObstructions) {
+        let snapped = FloatingToolbarAnchor.snap(point: point, in: size, ballSize: ballSize, obstructions: obstructions)
         dragStart = nil
         withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
             settings.floatingToolbarAnchor = snapped

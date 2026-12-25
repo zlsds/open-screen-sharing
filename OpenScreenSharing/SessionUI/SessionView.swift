@@ -95,12 +95,38 @@ struct SessionView: View {
         if let dock {
             return ToolbarLayout.capsuleSlots(width: dock.length, itemWidth: toolbarItemWidth)
         }
-        return FloatingToolbarPlacement(
-            size: toolbarArea,
-            anchor: settings.floatingToolbarAnchor,
-            itemWidth: toolbarItemWidth,
-            closes: closesToolbar,
-            obstructions: controller.isFullScreen ? controller.screenObstructions : ScreenObstructions()
+        let anchor = settings.floatingToolbarAnchor
+        let pillEdge: FloatingPillEdge = switch anchor.edge {
+        case .left: .left
+        case .right: .right
+        case .top: .top
+        case .bottom: .bottom
+        }
+        let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
+        let excludedIDs = Set(controller.inputBarCommands.map(\.rawValue))
+        let offeredCount = config.visibleCommandIDs(excluding: excludedIDs)
+            .compactMap(SessionCommand.init(rawValue:))
+            .filter { $0.isOffered(by: controller) && $0.isEnabled(in: controller) }
+            .count
+        return FloatingPillTransitionLayout.resolveRail(
+            FloatingRailLayoutInput(
+                containerSize: toolbarArea,
+                safeAreaInsets: safeAreaInsets,
+                edge: pillEdge,
+                normalizedLocation: anchor.location,
+                itemSize: toolbarItemWidth,
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                itemCount: offeredCount,
+                maximumSlots: ToolbarLayout.maximumSlots,
+                margin: ToolbarLayout.floatingMargin,
+                gap: ToolbarLayout.capsuleGroupSpacing,
+                capsulePadding: ToolbarLayout.capsuleGroupPadding,
+                includesDisconnect: true,
+                alwaysShowsMore: true,
+                reduceMotion: reduceMotion,
+                occlusions: controller.isFullScreen ? controller.screenObstructions.occlusions : [],
+                clearance: ToolbarLayout.dockClearance
+            )
         ).slots
     }
 
