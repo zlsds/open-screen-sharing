@@ -374,6 +374,17 @@ func (d *ssrcDepacketizer) stalledOnNonSyncWithNewer() bool {
 	return d.unit.hasPicture
 }
 
+func (d *ssrcDepacketizer) stalledOnDamagedWithNewer() bool {
+	if d.heldCount == 0 || !d.haveUnit || !d.damaged {
+		return false
+	}
+	if !timestampNewer(d.newestHeld, d.unit.timestamp) {
+		return false
+	}
+	idx := d.lowestHeldIndex()
+	return idx >= 0 && d.held[idx].packet.timestamp == d.unit.timestamp
+}
+
 func (d *ssrcDepacketizer) giveUp(now int64) {
 	if d.heldCount > 0 {
 		d.skipGap(now)

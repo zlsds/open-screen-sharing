@@ -98,6 +98,7 @@ func (c *Client) receiveStatus() error {
 		}
 	case StatusDisplaysSleep, StatusDisplaysWake:
 		asleep := status == StatusDisplaysSleep
+		var renegotiate *mediaSession
 		c.access.Lock()
 		if c.media != nil {
 			c.media.stream.SetDisplaysAsleep(asleep)
@@ -108,10 +109,19 @@ func (c *Client) receiveStatus() error {
 			// UUID 44908B06-F788-3822-ABC4-2285001F6A8D, SendFrameBuffer
 			// 0x1000217b0..0x100021828, 0x1000218d4).
 			if !asleep {
-				err = c.reconfigureVirtualDisplayLocked()
+				if c.virtualDisplay != nil {
+					err = c.reconfigureVirtualDisplayLocked()
+				} else if !c.closed.Load() && !c.mediaStopping && !c.preparing && c.media.hasOptions && c.media.portsSeen && !c.media.renegotiating && c.mediaStream {
+					c.media.renegotiating = true
+					renegotiate = c.media
+				}
 			}
 		}
 		c.access.Unlock()
+		if renegotiate != nil {
+			c.logger.Debug("displays woke on physical display, renegotiating media stream")
+			go c.renegotiateMediaSession(renegotiate)
+		}
 		if err != nil {
 			return err
 		}

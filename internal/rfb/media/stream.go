@@ -494,7 +494,15 @@ func (s *Stream) SetDisplaysAsleep(asleep bool) {
 	}
 	s.restartedAt = time.Time{}
 	s.awaitPacketsLocked()
+	var wakeVideo *leg
+	if !asleep && s.answer != nil {
+		s.answeredAt = time.Now()
+		wakeVideo = s.video
+	}
 	s.access.Unlock()
+	if wakeVideo != nil && wakeVideo.conn != nil {
+		_ = wakeVideo.conn.SetReadDeadline(time.Now())
+	}
 	if changed {
 		select {
 		case s.rateWake <- struct{}{}:
