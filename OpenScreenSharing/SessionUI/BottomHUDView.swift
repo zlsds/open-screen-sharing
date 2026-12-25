@@ -62,7 +62,7 @@ enum BottomHUDFormatter {
         }
 
         let accessibilitySummary = String(
-            localized: "Est. Frame Delay \(latencyText), Active Max Stall \(detailStallText)"
+            localized: "Estimated delay \(latencyText), Max excess stall \(detailStallText)"
         )
         return BottomHUDDisplay(
             latencyText: latencyText,
@@ -83,7 +83,6 @@ struct BottomHUDView: View {
     var presentsPopover: Bool = true
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    private let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     // Stable columns: values do not resize the rail when milliseconds change from 9 ms to 1000 ms.
     // Intrinsic labeled width = 6 + 7 + 5 + 64 + 5 + 64 + 6 = 157 pt.
     private static let labelWidth: CGFloat = 64
@@ -135,7 +134,7 @@ struct BottomHUDView: View {
                             .offset(x: 4, y: -3)
                     }
                     .frame(minWidth: 44, minHeight: 44)
-                    .glassEffectCompat(tint: Color.black.opacity(0.4), in: shape)
+                    .shadow(color: .black.opacity(0.6), radius: 1.5, x: 0, y: 0.5)
                     .contentShape(Rectangle())
                 } else {
                     HStack(spacing: 5) {
@@ -143,12 +142,12 @@ struct BottomHUDView: View {
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
-                        metricColumn("Delay", value: display.latencyText, color: .white)
-                        metricColumn("Stall", value: display.stallText, color: stallColor)
+                        metricColumn("Delay", value: display.latencyText, color: .white.opacity(0.92))
+                        metricColumn("Max stall", value: display.stallText, color: stallColor)
                     }
                     .padding(.horizontal, 6)
                     .frame(minHeight: 44)
-                    .glassEffectCompat(tint: Color.black.opacity(0.4), in: shape)
+                    .shadow(color: .black.opacity(0.6), radius: 1.5, x: 0, y: 0.5)
                     .contentShape(Rectangle())
                 }
             }

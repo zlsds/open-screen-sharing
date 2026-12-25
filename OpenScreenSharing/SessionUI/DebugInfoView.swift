@@ -54,7 +54,7 @@ struct DebugInfoView: View {
 
     private var width: CGFloat {
         // Keep the narrow popover readable without relying on monospaced prose.
-        horizontalSizeClass == .compact ? 236 : 268
+        horizontalSizeClass == .compact ? 252 : 284
     }
 
     private var compactSummaryMinWidth: CGFloat {
@@ -269,12 +269,19 @@ struct DebugInfoView: View {
             .padding(.bottom, 4)
 
             VStack(spacing: 6) {
-                VStack(spacing: 4) {
-                    row(
-                        "Est. Frame Delay", latency.map { "~" + Self.milliseconds($0) },
-                        color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere),
-                        emphasized: true)
-                    row("Active Max Stall", hudDisplay.detailStallText, color: stallColor, emphasized: true)
+                VStack(spacing: 6) {
+                    metricRowWithNote(
+                        String(localized: "Estimated delay"),
+                        latency.map { "~" + Self.milliseconds($0) },
+                        note: String(localized: "Estimated frame delay (not input latency or RTT)"),
+                        color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere)
+                    )
+                    metricRowWithNote(
+                        String(localized: "Max excess stall"),
+                        hudDisplay.detailStallText,
+                        note: String(localized: "Max extra interval beyond expected frame cadence during active updates (not full-device freeze)"),
+                        color: stallColor
+                    )
                 }
                 VStack(spacing: 3) {
                     pair {
@@ -400,6 +407,21 @@ struct DebugInfoView: View {
                 trailing()
             }
             .layoutPriority(1)
+        }
+    }
+
+    private func metricRowWithNote(
+        _ label: String,
+        _ value: String?,
+        note: String,
+        color: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            row(label, value, color: color, emphasized: true)
+            Text(verbatim: note)
+                .font(.system(size: max(9.5, fontSize - 1.5), weight: .regular))
+                .foregroundStyle(.white.opacity(0.58))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

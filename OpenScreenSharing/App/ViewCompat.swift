@@ -294,11 +294,20 @@ extension View {
     }
 
     @ViewBuilder
-    func glassEffectCompat(tint: Color? = nil, in shape: some Shape) -> some View {
+    func glassEffectCompat(tint: Color? = nil, interactive: Bool = false, in shape: some Shape) -> some View {
         if #available(iOS 26, macOS 26, *) {
-            glassEffect(tint.map { Glass.regular.tint($0) } ?? .regular, in: shape)
+            glassEffect(makeLiquidGlass(tint: tint, interactive: interactive), in: shape)
         } else {
             background(.regularMaterial, in: shape)
+        }
+    }
+
+    @ViewBuilder
+    func glassEffectIDCompat(_ id: some Hashable & Sendable, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            glassEffectID(id, in: namespace)
+        } else {
+            self
         }
     }
 
@@ -357,6 +366,18 @@ struct WithPerceptionTracking<Content: View>: View {
     var body: Content { content() }
 }
 #endif
+
+@available(iOS 26, macOS 26, *)
+private func makeLiquidGlass(tint: Color?, interactive: Bool) -> Glass {
+    var glass: Glass = .regular
+    if let tint {
+        glass = glass.tint(tint)
+    }
+    if interactive {
+        glass = glass.interactive()
+    }
+    return glass
+}
 
 struct GlassEffectContainerCompat<Content: View>: View {
     private let spacing: CGFloat?

@@ -15,6 +15,7 @@ struct RemoteAppsView: View {
     @ScaledMetric(relativeTo: .caption) private var tileWidth: CGFloat = 78
     @ScaledMetric(relativeTo: .caption) private var shortcutLabelSize: CGFloat = 12
     private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    private let bannerShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
     private let settings = AppSettings.shared
     private let quickInputs = QuickInputs.shared
 
@@ -74,95 +75,99 @@ struct RemoteAppsView: View {
         let isPC = controller.info.platform == .pc
         return Group {
             if controller.local.isRemoteSwitcherChordActive {
-                HStack(spacing: 6) {
-                    stripButton(
-                        title: String(localized: "Prev"),
-                        systemImage: "chevron.left",
-                        accessibilityLabel: String(localized: "Previous App"),
-                        disabled: !isControlling,
-                        tint: nil
-                    ) {
-                        triggerHaptic()
-                        controller.beginOrStepRemoteAppSwitcher(backward: true)
-                    }
-                    stripButton(
-                        title: String(localized: "Next"),
-                        systemImage: "chevron.right",
-                        accessibilityLabel: String(localized: "Next App"),
-                        disabled: !isControlling,
-                        tint: nil
-                    ) {
-                        triggerHaptic()
-                        controller.beginOrStepRemoteAppSwitcher(backward: false)
-                    }
-                    stripButton(
-                        title: String(localized: "Select"),
-                        systemImage: "checkmark",
-                        accessibilityLabel: String(localized: "Select App"),
-                        disabled: false,
-                        tint: .accentColor
-                    ) {
-                        triggerHaptic()
-                        controller.confirmRemoteAppSwitcher()
-                    }
-                    stripButton(
-                        title: String(localized: "Cancel"),
-                        systemImage: "xmark",
-                        accessibilityLabel: String(localized: "Cancel Switcher"),
-                        disabled: false,
-                        tint: Color.white.opacity(0.16)
-                    ) {
-                        triggerHaptic()
-                        controller.cancelRemoteAppSwitcher()
-                    }
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
+                GlassEffectContainerCompat(spacing: 6) {
                     HStack(spacing: 6) {
                         stripButton(
-                            title: isPC ? "Alt+Tab" : "Cmd+Tab",
-                            systemImage: "rectangle.on.rectangle",
-                            accessibilityLabel: isPC ? String(localized: "Switch Windows") : String(localized: "Switch Apps"),
+                            title: String(localized: "Prev"),
+                            systemImage: "chevron.left",
+                            accessibilityLabel: String(localized: "Previous App"),
+                            disabled: !isControlling,
+                            tint: nil
+                        ) {
+                            triggerHaptic()
+                            controller.beginOrStepRemoteAppSwitcher(backward: true)
+                        }
+                        stripButton(
+                            title: String(localized: "Next"),
+                            systemImage: "chevron.right",
+                            accessibilityLabel: String(localized: "Next App"),
                             disabled: !isControlling,
                             tint: nil
                         ) {
                             triggerHaptic()
                             controller.beginOrStepRemoteAppSwitcher(backward: false)
                         }
-                        if controller.canPerform(.missionControl) {
+                        stripButton(
+                            title: String(localized: "Select"),
+                            systemImage: "checkmark",
+                            accessibilityLabel: String(localized: "Select App"),
+                            disabled: false,
+                            tint: .accentColor.opacity(0.42)
+                        ) {
+                            triggerHaptic()
+                            controller.confirmRemoteAppSwitcher()
+                        }
+                        stripButton(
+                            title: String(localized: "Cancel"),
+                            systemImage: "xmark",
+                            accessibilityLabel: String(localized: "Cancel Switcher"),
+                            disabled: false,
+                            tint: nil
+                        ) {
+                            triggerHaptic()
+                            controller.cancelRemoteAppSwitcher()
+                        }
+                    }
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainerCompat(spacing: 6) {
+                        HStack(spacing: 6) {
                             stripButton(
-                                title: String(localized: "Mission Control"),
-                                systemImage: "rectangle.3.group",
-                                accessibilityLabel: nil,
+                                title: isPC ? "Alt+Tab" : "Cmd+Tab",
+                                systemImage: "rectangle.on.rectangle",
+                                accessibilityLabel: isPC ? String(localized: "Switch Windows") : String(localized: "Switch Apps"),
                                 disabled: !isControlling,
                                 tint: nil
                             ) {
                                 triggerHaptic()
-                                controller.perform(.missionControl)
+                                controller.beginOrStepRemoteAppSwitcher(backward: false)
                             }
-                        }
-                        if controller.canPerform(.appWindows) {
-                            stripButton(
-                                title: String(localized: "App Windows"),
-                                systemImage: "rectangle.stack",
-                                accessibilityLabel: nil,
-                                disabled: !isControlling,
-                                tint: nil
-                            ) {
-                                triggerHaptic()
-                                controller.perform(.appWindows)
+                            if controller.canPerform(.missionControl) {
+                                stripButton(
+                                    title: String(localized: "Mission Control"),
+                                    systemImage: "rectangle.3.group",
+                                    accessibilityLabel: nil,
+                                    disabled: !isControlling,
+                                    tint: nil
+                                ) {
+                                    triggerHaptic()
+                                    controller.perform(.missionControl)
+                                }
                             }
-                        }
-                        if showsHeaderEditButton {
-                            stripButton(
-                                title: String(localized: "Edit"),
-                                systemImage: "slider.horizontal.3",
-                                accessibilityLabel: String(localized: "Edit App Shortcuts"),
-                                disabled: false,
-                                tint: nil
-                            ) {
-                                triggerHaptic()
-                                onEditDeck()
+                            if controller.canPerform(.appWindows) {
+                                stripButton(
+                                    title: String(localized: "App Windows"),
+                                    systemImage: "rectangle.stack",
+                                    accessibilityLabel: nil,
+                                    disabled: !isControlling,
+                                    tint: nil
+                                ) {
+                                    triggerHaptic()
+                                    controller.perform(.appWindows)
+                                }
+                            }
+                            if showsHeaderEditButton {
+                                stripButton(
+                                    title: String(localized: "Edit"),
+                                    systemImage: "slider.horizontal.3",
+                                    accessibilityLabel: String(localized: "Edit App Shortcuts"),
+                                    disabled: false,
+                                    tint: nil
+                                ) {
+                                    triggerHaptic()
+                                    onEditDeck()
+                                }
                             }
                         }
                     }
@@ -194,7 +199,7 @@ struct RemoteAppsView: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(canConfirm ? Color.accentColor.opacity(0.82) : Color.white.opacity(0.12), in: actionShape)
-                        .contentShape(Rectangle())
+                        .contentShape(actionShape)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canConfirm)
@@ -209,18 +214,18 @@ struct RemoteAppsView: View {
                         .foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.white.opacity(0.16), in: actionShape)
-                        .contentShape(Rectangle())
+                        .background(Color.white.opacity(0.14), in: actionShape)
+                        .contentShape(actionShape)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Cancel (Esc)"))
             }
         }
         .padding(8)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.white.opacity(0.08), in: bannerShape)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.2), lineWidth: 1)
+            bannerShape
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                 .allowsHitTesting(false)
         }
     }
@@ -291,10 +296,10 @@ struct RemoteAppsView: View {
                         .background(Color.white.opacity(0.08), in: actionShape)
                         .overlay {
                             actionShape
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                                 .allowsHitTesting(false)
                         }
-                        .contentShape(Rectangle())
+                        .contentShape(actionShape)
                     }
                     .buttonStyle(.plain)
                     .disabled(!enabled)
@@ -314,13 +319,13 @@ struct RemoteAppsView: View {
                     .foregroundStyle(.white.opacity(0.82))
                     .padding(.horizontal, 10)
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.white.opacity(0.05), in: actionShape)
+                    .background(Color.white.opacity(0.06), in: actionShape)
                     .overlay {
                         actionShape
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                             .allowsHitTesting(false)
                     }
-                    .contentShape(Rectangle())
+                    .contentShape(actionShape)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Edit App Shortcuts"))
@@ -336,8 +341,7 @@ struct RemoteAppsView: View {
         tint: Color?,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = actionShape
-        return Button(action: action) {
+        Button(action: action) {
             Group {
                 if controller.local.isRemoteSwitcherChordActive {
                     VStack(spacing: 3) {
@@ -361,15 +365,11 @@ struct RemoteAppsView: View {
                 }
             }
             .foregroundStyle(.white.opacity(disabled ? 0.35 : 0.94))
-            .padding(.horizontal, controller.local.isRemoteSwitcherChordActive ? 4 : 10)
+            .padding(.horizontal, controller.local.isRemoteSwitcherChordActive ? 4 : 12)
             .frame(minWidth: 44, minHeight: 44)
-            .background(tint ?? Color.white.opacity(0.1), in: shape)
-            .overlay {
-                shape
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
+            .contentShape(Capsule())
+            .glassEffectCompat(tint: tint, interactive: true, in: Capsule())
+            .opacity(disabled ? 0.65 : 1)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -377,8 +377,7 @@ struct RemoteAppsView: View {
     }
 
     private func shortcutTileButton(_ tile: ResolvedTile) -> some View {
-        let shape = actionShape
-        return Button {
+        Button {
             triggerHaptic()
             tile.action()
         } label: {
@@ -393,13 +392,13 @@ struct RemoteAppsView: View {
             .foregroundStyle(.white.opacity(tile.disabled ? 0.3 : 0.92))
             .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Color.white.opacity(0.075), in: shape)
+            .background(Color.white.opacity(0.08), in: actionShape)
             .overlay {
-                shape
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                actionShape
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .contentShape(Rectangle())
+            .contentShape(actionShape)
         }
         .buttonStyle(.plain)
         .disabled(tile.disabled)

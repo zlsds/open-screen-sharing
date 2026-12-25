@@ -215,8 +215,8 @@ struct PortraitBottomDockView<
     @ViewBuilder let hudContent: () -> HUDContent
 
     @State private var railWidth: CGFloat = PortraitDockMetrics.narrowWidthThreshold
+    @Namespace private var tabNamespace
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
     private var metrics: PortraitDockLayoutState {
         PortraitDockMetrics.layout(
@@ -288,55 +288,59 @@ struct PortraitBottomDockView<
 
     private func rail(height: CGFloat) -> some View {
         HStack(spacing: 0) {
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Disconnect")
-            .accessibilityIdentifier("PortraitDock.Disconnect")
-
-            Button(action: onToggleExpanded) {
-                Group {
-                    if isExpanded {
-                        Image(systemName: "chevron.down")
+            GlassEffectContainerCompat(spacing: 4) {
+                HStack(spacing: 4) {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
                             .font(.system(size: 16, weight: .semibold))
-                    } else {
-                        HStack(spacing: 2) {
-                            Image(systemName: selectedTab.systemImage)
-                                .font(.system(size: 14, weight: .semibold))
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 10, weight: .bold))
-                        }
+                            .foregroundStyle(.white)
+                            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                            .contentShape(Capsule())
+                            .glassEffectCompat(interactive: true, in: Capsule())
                     }
-                }
-                .foregroundStyle(.white)
-                .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
-                .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isExpanded ? "Collapse Panel" : "Expand Panel")
-            .accessibilityIdentifier("PortraitDock.Expand")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Disconnect")
+                    .accessibilityIdentifier("PortraitDock.Disconnect")
 
-            if showsCompactModifiersInRail {
-                HStack(spacing: 0) {
-                    ForEach(compactModifiers, id: \.self) { modifier in
-                        ModifierKeyButton(
-                            controller: controller,
-                            modifier: modifier,
-                            height: PortraitDockMetrics.minimumHitTarget
-                        )
-                        .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
+                    Button(action: onToggleExpanded) {
+                        Group {
+                            if isExpanded {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 16, weight: .semibold))
+                            } else {
+                                HStack(spacing: 2) {
+                                    Image(systemName: selectedTab.systemImage)
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
+                        .contentShape(Capsule())
+                        .glassEffectCompat(interactive: true, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse Panel" : "Expand Panel")
+                    .accessibilityIdentifier("PortraitDock.Expand")
+
+                    if showsCompactModifiersInRail {
+                        HStack(spacing: 0) {
+                            ForEach(compactModifiers, id: \.self) { modifier in
+                                ModifierKeyButton(
+                                    controller: controller,
+                                    modifier: modifier,
+                                    height: PortraitDockMetrics.minimumHitTarget
+                                )
+                            }
+                        }
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 16, weight: .medium))
+                        .environment(\.colorScheme, .dark)
+                        .glassEffectCompat(interactive: true, in: Capsule())
                     }
                 }
-                .labelStyle(.iconOnly)
-                .font(.system(size: 16, weight: .medium))
-                .environment(\.colorScheme, .dark)
             }
 
             Spacer(minLength: 0)
@@ -347,32 +351,36 @@ struct PortraitBottomDockView<
             Spacer(minLength: 0)
 
             let keyboardVisible = controller.isKeyboardVisible
-            Button {
-                controller.toggleKeyboard()
-            } label: {
-                Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(keyboardVisible ? "Hide Keyboard" : "Show Keyboard")
-            .accessibilityIdentifier("PortraitDock.Keyboard")
+            GlassEffectContainerCompat(spacing: 4) {
+                HStack(spacing: 4) {
+                    Button {
+                        controller.toggleKeyboard()
+                    } label: {
+                        Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(.white)
+                            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                            .contentShape(Capsule())
+                            .glassEffectCompat(interactive: true, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(keyboardVisible ? "Hide Keyboard" : "Show Keyboard")
+                    .accessibilityIdentifier("PortraitDock.Keyboard")
 
-            Menu {
-                SessionMoreMenuContent(controller: controller)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
-                    .contentShape(Rectangle())
+                    Menu {
+                        SessionMoreMenuContent(controller: controller)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                            .contentShape(Capsule())
+                            .glassEffectCompat(interactive: true, in: Capsule())
+                    }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("PortraitDock.More")
+                }
             }
-            .accessibilityLabel("More")
-            .accessibilityIdentifier("PortraitDock.More")
         }
         .padding(.horizontal, 4)
         .frame(maxWidth: .infinity)
@@ -380,55 +388,63 @@ struct PortraitBottomDockView<
     }
 
     private var switcherRow: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(PortraitDockTab.allCases, id: \.self) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        onSelectTab(tab)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: tab.systemImage)
-                                .font(.system(size: 15, weight: .medium))
-                            if railWidth >= 375 && !dynamicTypeSize.isAccessibilitySize {
-                                Text(tab.title)
-                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+        GlassEffectContainerCompat(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(PortraitDockTab.allCases, id: \.self) { tab in
+                        let isSelected = selectedTab == tab
+                        Button {
+                            onSelectTab(tab)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 15, weight: .medium))
+                                if railWidth >= 375 && !dynamicTypeSize.isAccessibilitySize {
+                                    Text(tab.title)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
                             }
+                            .foregroundStyle(.white.opacity(isSelected ? 1 : 0.68))
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: PortraitDockMetrics.minimumHitTarget, maxWidth: .infinity, minHeight: PortraitDockMetrics.minimumHitTarget)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.accentColor.opacity(0.32))
+                                        .padding(3)
+                                        .matchedGeometryEffect(id: "activeTab", in: tabNamespace)
+                                }
+                            }
+                            .contentShape(Capsule())
                         }
-                        .foregroundStyle(.white.opacity(isSelected ? 1 : 0.65))
-                        .padding(.horizontal, 8)
-                        .frame(minWidth: PortraitDockMetrics.minimumHitTarget, maxWidth: .infinity, minHeight: PortraitDockMetrics.minimumHitTarget)
-                        .background {
-                            actionShape.fill(Color.white.opacity(isSelected ? 0.18 : 0.07))
-                                .padding(.vertical, 3)
-                        }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(tab.title))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityIdentifier("PortraitDock.Tab.\(tab.rawValue)")
+                    }
+                }
+                .glassEffectCompat(interactive: true, in: Capsule())
+                .animation(.smoothCompat(duration: 0.18), value: selectedTab)
+
+                if let onCustomize {
+                    let showsCustomize = selectedTab == .controls || selectedTab == .apps
+                    Button(action: onCustomize) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                            .contentShape(Capsule())
+                            .glassEffectCompat(interactive: true, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text(tab.title))
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("PortraitDock.Tab.\(tab.rawValue)")
+                    .opacity(showsCustomize ? 1 : 0)
+                    .allowsHitTesting(showsCustomize)
+                    .accessibilityHidden(!showsCustomize)
+                    .accessibilityLabel("Customize Panel")
+                    .accessibilityIdentifier("PortraitDock.Customize")
                 }
-            }
-
-            if let onCustomize {
-                let showsCustomize = selectedTab == .controls || selectedTab == .apps
-                Button(action: onCustomize) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                        .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .opacity(showsCustomize ? 1 : 0)
-                .allowsHitTesting(showsCustomize)
-                .accessibilityHidden(!showsCustomize)
-                .accessibilityLabel("Customize Panel")
-                .accessibilityIdentifier("PortraitDock.Customize")
             }
         }
         .padding(.horizontal, 8)
