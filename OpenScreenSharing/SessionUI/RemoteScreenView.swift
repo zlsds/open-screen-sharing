@@ -5,18 +5,32 @@ import UIKit
 struct RemoteScreenView: UIViewRepresentable {
     let controller: SessionController
     let hasInputArea: Bool
+    let usesPortraitDock: Bool
     let matchesWindow: Bool
     let fillsScreen: Bool
     let mode: SessionMode
     let virtualDisplayHeight: CGFloat?
+    let stableVirtualDisplayArea: CGSize?
 
-    init(controller: SessionController, virtualDisplayHeight: CGFloat? = nil) {
+    init(
+        controller: SessionController,
+        virtualDisplayHeight: CGFloat? = nil,
+        stableVirtualDisplayArea: CGSize? = nil
+    ) {
         self.controller = controller
         hasInputArea = controller.hasInputArea
+        usesPortraitDock = controller.isUnfoldedPhonePortrait
         matchesWindow = controller.wantsVirtualDisplay
         fillsScreen = AppSettings.shared.pictureFillsScreen
         mode = controller.mode
         self.virtualDisplayHeight = virtualDisplayHeight
+        if let stableVirtualDisplayArea {
+            self.stableVirtualDisplayArea = stableVirtualDisplayArea
+        } else if usesPortraitDock {
+            self.stableVirtualDisplayArea = SmartVirtualDisplayPolicy.portraitBaseLogicalSize
+        } else {
+            self.stableVirtualDisplayArea = nil
+        }
     }
 
     func makeUIView(context: Context) -> RemoteScreenUIView {
@@ -25,9 +39,11 @@ struct RemoteScreenView: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteScreenUIView, context: Context) {
         view.hasInputArea = hasInputArea
+        view.usesPortraitDock = usesPortraitDock
         view.windowTracker.setMatchesWindow(matchesWindow)
         view.windowTracker.setFillsScreen(fillsScreen)
         view.windowTracker.setVirtualDisplayHeight(virtualDisplayHeight)
+        view.windowTracker.setStableVirtualDisplayArea(stableVirtualDisplayArea)
         view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
     }
 }
@@ -60,6 +76,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
             }
         }
     }
+    fileprivate(set) var usesPortraitDock = false
 
     private var keyboardVisible = false
     private var keyboardVisibilityGeneration: UInt64 = 0
@@ -337,7 +354,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var coveredKeyboardTop: CGFloat? {
-        guard keyInput.isFirstResponder, !hasInputArea else { return nil }
+        guard keyInput.isFirstResponder, !hasInputArea, !usesPortraitDock else { return nil }
         var top = keyboardLayoutGuide.layoutFrame.minY
         if KeyboardAccessoryBar.showsInSession {
             top = min(top, safeAreaLayoutGuide.layoutFrame.maxY) - KeyboardAccessoryBar.height
@@ -368,7 +385,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var fitScale: CGFloat {
-        let area = windowTracker.virtualDisplayArea ?? fitArea
+        let area = fitArea
         let scale = min(area.width / imageSize.width, area.height / imageSize.height)
         let devicePixels = scale * contentScaleFactor
         return devicePixels >= 1 && devicePixels < 1.01 ? 1 / contentScaleFactor : scale

@@ -67,6 +67,9 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
         if DeviceModel.isDuo {
             displays.append((CGSize(width: 669, height: 951), 3))
         }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            displays.append((SmartVirtualDisplayPolicy.portraitBaseLogicalSize, max(screenScale, 2)))
+        }
         #else
         for screen in NSScreen.screens {
             displays.append((screen.frame.size, screen.backingScaleFactor))
@@ -97,6 +100,62 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
         var mode = self
         mode.width -= mode.width % step
         return mode
+    }
+}
+
+nonisolated struct SmartVirtualDisplayPolicy: Sendable {
+    static let portraitWorkspaceAspectRatio: CGFloat = 1.25
+    static let portraitBaseLogicalSize = CGSize(width: 1000, height: 800)
+
+    static func targetArea(
+        for area: CGSize,
+        isUnfoldedPhonePortrait: Bool
+    ) -> CGSize {
+        guard isUnfoldedPhonePortrait else { return area }
+        return portraitBaseLogicalSize
+    }
+
+    static func mode(
+        matching area: CGSize,
+        screenScale: CGFloat,
+        resolutionScale: CGFloat = 1,
+        isUnfoldedPhonePortrait: Bool,
+        wantsVirtualDisplay: Bool = true
+    ) -> VirtualDisplayMode? {
+        guard wantsVirtualDisplay else { return nil }
+        guard area.width.isFinite, area.height.isFinite, area.width >= 1, area.height >= 1 else {
+            return nil
+        }
+        let target = targetArea(for: area, isUnfoldedPhonePortrait: isUnfoldedPhonePortrait)
+        return VirtualDisplayMode(
+            matching: target,
+            screenScale: screenScale,
+            resolutionScale: resolutionScale
+        )
+    }
+
+    static func stableArea(
+        windowSize: CGSize,
+        safeAreaTop: CGFloat,
+        safeAreaBottom: CGFloat,
+        safeAreaLeft: CGFloat,
+        safeAreaRight: CGFloat,
+        fillsScreen: Bool,
+        isUnfoldedPhonePortrait: Bool
+    ) -> CGSize? {
+        guard windowSize.width.isFinite, windowSize.height.isFinite,
+            windowSize.width >= 1, windowSize.height >= 1
+        else { return nil }
+        if isUnfoldedPhonePortrait {
+            return portraitBaseLogicalSize
+        }
+        if fillsScreen {
+            return windowSize
+        }
+        let width = max(0, windowSize.width - max(0, safeAreaLeft) - max(0, safeAreaRight))
+        let height = max(0, windowSize.height - max(0, safeAreaTop) - max(0, safeAreaBottom))
+        guard width >= 1, height >= 1 else { return nil }
+        return CGSize(width: width, height: height)
     }
 }
 

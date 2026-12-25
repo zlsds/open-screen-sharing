@@ -6,9 +6,9 @@ import SwiftUI
 final class ToolbarLayout {
     #if os(iOS)
     static let mac = ToolbarLayout(
-        platform: .mac, key: "SessionToolbar", defaultBar: [.zoomMode, .audio, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+        platform: .mac, key: "SessionToolbar", defaultBar: [.zoomMode, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
     static let pc = ToolbarLayout(
-        platform: .pc, key: "SessionToolbar.PC", defaultBar: [.zoomMode, .audio, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+        platform: .pc, key: "SessionToolbar.PC", defaultBar: [.zoomMode, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
     #else
     static let mac = ToolbarLayout(
         platform: .mac, key: "SessionToolbar", defaultBar: [.displays, .audio, .pointerLock, .keyboard, .clipboard])

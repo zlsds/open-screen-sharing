@@ -9,6 +9,7 @@ extension SessionController {
         #if os(iOS)
         if !visible {
             cancelAutoKeyboardPending()
+            releaseUIHeldModifiers()
             if isKeyboardVisible {
                 if automatic {
                     local.isAutoDismissingKeyboard = true
@@ -30,6 +31,9 @@ extension SessionController {
 
     func keyboardVisibilityDidChange(_ visible: Bool) {
         #if os(iOS)
+        if !visible {
+            releaseUIHeldModifiers()
+        }
         if !visible, isKeyboardVisible {
             if local.isAutoDismissingKeyboard {
                 local.isAutoDismissingKeyboard = false
@@ -88,7 +92,7 @@ extension SessionController {
             }
         case .maybeHide(_, let tapTime):
             if kind?.isNonTextPointer == true,
-                !hasInputArea,
+                allowsAutoKeyboardForLayout,
                 !secureInput,
                 AppSettings.shared.autoShowKeyboard,
                 AppSettings.shared.autoHideKeyboard,
@@ -115,7 +119,7 @@ extension SessionController {
     func handleAutoKeyboardSecureInputEntered(wasSecureInput: Bool) {
         #if os(iOS)
         if secureInput, !wasSecureInput, case .show(let tapPoint, let tapTime) = local.autoKeyboardPendingAction,
-            !hasInputArea, !showsBiometricUnlockBanner, !isUnlockingWithBiometrics
+            allowsAutoKeyboardForLayout, !isRemoteScreenLocked, !showsBiometricUnlockBanner, !isUnlockingWithBiometrics
         {
             let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
             Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
@@ -143,6 +147,14 @@ extension SessionController {
     }
 
     #if os(iOS)
+    private var allowsAutoKeyboardForLayout: Bool {
+        !hasInputArea || isUnfoldedPhonePortrait
+    }
+
+    private var canAutoShowForSecureInput: Bool {
+        secureInput && !isRemoteScreenLocked && !showsBiometricUnlockBanner && !isUnlockingWithBiometrics
+    }
+
     func cancelAutoKeyboardPending() {
         local.autoKeyboardWindowTask?.cancel()
         local.autoKeyboardWindowTask = nil
@@ -160,7 +172,7 @@ extension SessionController {
 
     func handleTrackpadPrimaryTap(at viewPoint: CGPoint) {
         local.lastTapViewPoint = viewPoint
-        guard !hasInputArea else { return }
+        guard allowsAutoKeyboardForLayout else { return }
         let now = CACurrentMediaTime()
         Diagnostics.record(category: "keyboard", event: "trackpad_tap", fields: [
             "cursorKind": local.currentCursorKind?.diagnosticName ?? "nil",
@@ -172,10 +184,11 @@ extension SessionController {
         ])
         if !isKeyboardVisible {
             guard canAutoShowKeyboard(at: viewPoint) else { return }
-            if local.currentCursorKind?.isTextInput == true || (secureInput && !showsBiometricUnlockBanner && !isUnlockingWithBiometrics) {
+            let confirmedTextCursor = !isUnfoldedPhonePortrait && local.currentCursorKind?.isTextInput == true
+            if confirmedTextCursor || canAutoShowForSecureInput {
                 Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
                     "mode": "trackpad",
-                    "trigger": local.currentCursorKind?.isTextInput == true ? "cursor_immediate" : "secure_input_immediate",
+                    "trigger": confirmedTextCursor ? "cursor_immediate" : "secure_input_immediate",
                     "latencyMs": "0",
                 ])
                 setKeyboardVisible(true, automatic: true)
@@ -223,7 +236,7 @@ extension SessionController {
     func handleNativeTouchTap(at viewPoint: CGPoint, imagePoint: CGPoint) {
         local.lastTapViewPoint = viewPoint
         local.lastTouchImagePoint = imagePoint
-        guard !hasInputArea else { return }
+        guard allowsAutoKeyboardForLayout else { return }
         let now = CACurrentMediaTime()
         local.recentNativeTapTimes.removeAll { now - $0 > 1.0 }
         local.recentNativeTapTimes.append(now)
@@ -243,7 +256,7 @@ extension SessionController {
 
         if !isKeyboardVisible {
             guard canAutoShowKeyboard(at: viewPoint) else { return }
-            if secureInput && !showsBiometricUnlockBanner && !isUnlockingWithBiometrics {
+            if canAutoShowForSecureInput {
                 Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
                     "mode": "native",
                     "trigger": "secure_input_immediate",
@@ -256,13 +269,13 @@ extension SessionController {
             let wasIBeam = local.currentCursorKind?.isTextInput == true
             beginAutoKeyboardObservationWindow(action: .show(viewPoint: viewPoint, tapTime: now))
             let probeSent = sendStealthCursorProbe(at: imagePoint, now: now)
-            if wasIBeam && probeSent {
+            if wasIBeam && probeSent && !isUnfoldedPhonePortrait {
                 let confirmDelay = autoKeyboardIBeamConfirmDelay
                 local.autoKeyboardIBeamConfirmTask = Task { [weak self] in
                     try? await Task.sleep(seconds: confirmDelay)
                     guard !Task.isCancelled, let self else { return }
                     self.local.autoKeyboardIBeamConfirmTask = nil
-                    guard !self.hasInputArea,
+                    guard self.allowsAutoKeyboardForLayout,
                         case .show(let tapPoint, let tapTime) = self.local.autoKeyboardPendingAction,
                         self.local.currentCursorKind?.isTextInput == true
                     else { return }
@@ -371,7 +384,7 @@ extension SessionController {
     }
 
     private func canAutoShowKeyboard(at viewPoint: CGPoint) -> Bool {
-        guard !hasInputArea,
+        guard allowsAutoKeyboardForLayout,
             AppSettings.shared.autoShowKeyboard,
             isControlling,
             !usesHardwareKeyboard,

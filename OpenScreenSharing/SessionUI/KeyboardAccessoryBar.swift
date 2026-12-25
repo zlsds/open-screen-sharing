@@ -21,8 +21,17 @@ struct KeyboardAccessoryBar: View {
 
     var body: some View {
         WithPerceptionTracking {
-            let gap: CGFloat = divided ? ToolbarLayout.capsuleGroupSpacing : 10
-            HStack(spacing: 0) {
+            if !controller.isKeyboardVisible && (!divided || controller.isUnfoldedPhonePortrait) {
+                EmptyView()
+            } else {
+                accessoryBody
+            }
+        }
+    }
+
+    private var accessoryBody: some View {
+        let gap: CGFloat = divided ? ToolbarLayout.capsuleGroupSpacing : 10
+        return HStack(spacing: 0) {
                 if #available(iOS 16, *), embedded, !showsCandidates, controller.canPasteImages {
                     PhotoPasteButton(controller: controller)
                 }
@@ -96,7 +105,6 @@ struct KeyboardAccessoryBar: View {
             .font(.body.weight(.medium))
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             .frame(height: barHeight)
-        }
     }
 
     private var showsModifierChords: Bool {

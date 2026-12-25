@@ -15,6 +15,7 @@ final class ScreenWindowTracker {
         var orientation: UIInterfaceOrientation
         var obstructionsVersion: UInt64
         var virtualDisplayHeight: CGFloat?
+        var stableVirtualDisplayArea: CGSize?
         var screenArea: CGRect?
         var virtualDisplayArea: CGRect?
     }
@@ -46,6 +47,8 @@ final class ScreenWindowTracker {
     private var reportedScale: CGFloat?
     private var matchesWindow = false
     private var virtualDisplayHeight: CGFloat?
+    private var stableVirtualDisplayArea: CGSize?
+    private static let virtualDisplayDebounceSeconds: TimeInterval = 0.30
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
     private var obstructionsVersion: UInt64 = 0
@@ -88,6 +91,7 @@ final class ScreenWindowTracker {
             cache.isPhone == isPhone,
             cache.obstructionsVersion == obstructionsVersion,
             cache.virtualDisplayHeight == virtualDisplayHeight,
+            cache.stableVirtualDisplayArea == stableVirtualDisplayArea,
             !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
         {
             return (cache.screenArea, cache.virtualDisplayArea)
@@ -110,19 +114,25 @@ final class ScreenWindowTracker {
                         }
                     }
                 case .portraitUpsideDown:
+                    insets.top = safeAreaInsets.top
                     insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
-                        if rect.midY >= area.midY {
+                        if rect.midY < area.midY {
+                            insets.top = max(insets.top, rect.maxY - area.minY)
+                        } else {
                             insets.bottom = max(insets.bottom, area.maxY - rect.minY)
                         }
                     }
                 default:
                     insets.top = safeAreaInsets.top
+                    insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
                         if rect.midY < area.midY {
                             insets.top = max(insets.top, rect.maxY - area.minY)
+                        } else {
+                            insets.bottom = max(insets.bottom, area.maxY - rect.minY)
                         }
                     }
                 }
@@ -134,7 +144,12 @@ final class ScreenWindowTracker {
         let screenResult = visible.isNull || visible.isEmpty ? nil : visible
 
         let virtualDisplayResult: CGRect?
-        if let virtualDisplayHeight, virtualDisplayHeight > 0, !viewBounds.isEmpty {
+        if let stableVirtualDisplayArea,
+            stableVirtualDisplayArea.width.isFinite, stableVirtualDisplayArea.height.isFinite,
+            stableVirtualDisplayArea.width >= 1, stableVirtualDisplayArea.height >= 1
+        {
+            virtualDisplayResult = CGRect(origin: .zero, size: stableVirtualDisplayArea)
+        } else if let virtualDisplayHeight, virtualDisplayHeight > 0, !viewBounds.isEmpty {
             let targetBounds = CGRect(
                 x: viewBounds.minX,
                 y: viewBounds.minY,
@@ -158,6 +173,7 @@ final class ScreenWindowTracker {
             orientation: orientation,
             obstructionsVersion: obstructionsVersion,
             virtualDisplayHeight: virtualDisplayHeight,
+            stableVirtualDisplayArea: stableVirtualDisplayArea,
             screenArea: screenResult,
             virtualDisplayArea: virtualDisplayResult
         )
@@ -252,9 +268,10 @@ final class ScreenWindowTracker {
             reportTask = nil
             return
         }
-        guard reportTask == nil else { return }
+        reportTask?.cancel()
         reportTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
+            try? await Task.sleep(seconds: Self.virtualDisplayDebounceSeconds)
+            guard !Task.isCancelled, let self else { return }
             self.reportTask = nil
             self.reportArea()
         }
@@ -282,6 +299,7 @@ final class ScreenWindowTracker {
     func setFillsScreen(_ fills: Bool) {
         guard fills != fillsScreen else { return }
         fillsScreen = fills
+        screenAreaCache = nil
         view.setNeedsLayout()
     }
 
@@ -295,6 +313,13 @@ final class ScreenWindowTracker {
     func setVirtualDisplayHeight(_ height: CGFloat?) {
         guard height != virtualDisplayHeight else { return }
         virtualDisplayHeight = height
+        geometryDidChange()
+    }
+
+    func setStableVirtualDisplayArea(_ area: CGSize?) {
+        guard area != stableVirtualDisplayArea else { return }
+        stableVirtualDisplayArea = area
+        screenAreaCache = nil
         geometryDidChange()
     }
 

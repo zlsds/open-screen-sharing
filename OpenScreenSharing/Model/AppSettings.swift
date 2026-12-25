@@ -34,6 +34,8 @@ final class AppSettings {
         static let computerRemoteUploadFolders = "computerRemoteUploadFolders"
         static let portraitControlDeckMac = "portraitControlDeckMac"
         static let portraitControlDeckPC = "portraitControlDeckPC"
+        static let portraitDockExpanded = "portraitDockExpanded"
+        static let portraitDockTab = "portraitDockTab"
     }
 
     var showsDebugInfo: Bool {
@@ -172,6 +174,14 @@ final class AppSettings {
         didSet { store.set(portraitControlDeckPC, for: Key.portraitControlDeckPC) }
     }
 
+    var portraitDockExpanded: Bool {
+        didSet { store.set(portraitDockExpanded, for: Key.portraitDockExpanded) }
+    }
+
+    var portraitDockTab: PortraitDockTab {
+        didSet { store.set(portraitDockTab, for: Key.portraitDockTab) }
+    }
+
     func portraitControlDeck(for platform: RemotePlatform) -> [PortraitDeckTile] {
         if platform == .pc {
             return PortraitDeckTile.normalized(portraitControlDeckPC, fallback: PortraitDeckTile.defaultPCDeck())
@@ -277,7 +287,9 @@ final class AppSettings {
     init() {
         showsDebugInfo = store.value(Bool.self, for: Key.showsDebugInfo) ?? false
         cursorStyle = store.value(CursorStyle.self, for: Key.cursorStyle) ?? .system
-        pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
+        pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? false
+        portraitDockExpanded = store.value(Bool.self, for: Key.portraitDockExpanded) ?? false
+        portraitDockTab = store.value(PortraitDockTab.self, for: Key.portraitDockTab) ?? .controls
         sharpenText = store.value(Bool.self, for: Key.sharpenText) ?? false
         #if os(iOS)
         pinchZooms = store.value(Bool.self, for: Key.pinchZooms) ?? (UIDevice.current.userInterfaceIdiom == .phone && !DeviceModel.isDuo)
@@ -328,4 +340,10 @@ enum CursorStyle: Codable, Hashable {
 enum ComputerLayout: String, Codable {
     case grid
     case list
+}
+
+enum PortraitDockTab: String, Codable, Hashable, CaseIterable, Sendable {
+    case controls
+    case trackpad
+    case apps
 }
