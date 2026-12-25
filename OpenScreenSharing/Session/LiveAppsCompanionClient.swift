@@ -940,7 +940,7 @@ nonisolated struct LiveAppsCacheBinding: Equatable, Hashable, Sendable {
 nonisolated struct LiveAppsFetchLease: Equatable, Sendable {
     let generation: UInt64
     let scope: LiveAppsCacheBinding
-    let expiresAtNs: UInt64?
+    let expiresAtNs: UInt64
 }
 
 actor LiveAppsClientSessionCache {
@@ -967,11 +967,11 @@ actor LiveAppsClientSessionCache {
     var currentScope: LiveAppsCacheBinding? { activeScope }
 
     @discardableResult
-    func beginSession(scope: LiveAppsCacheBinding, leaseExpiresAtNs: UInt64? = nil) -> UInt64 {
+    func beginSession(scope: LiveAppsCacheBinding, leaseExpiresAtNs: UInt64) -> UInt64 {
         sessionGeneration &+= 1
         cachedResponse = nil
         cachedAtNs = nil
-        if scope.isValid {
+        if scope.isValid, leaseExpiresAtNs > clock.nowNanoseconds() {
             activeScope = scope
             activeLeaseExpiresAtNs = leaseExpiresAtNs
         } else {
@@ -982,17 +982,17 @@ actor LiveAppsClientSessionCache {
     }
 
     func beginFetchLease(ttlSeconds: Int = LiveAppsProtocol.defaultLeaseTTLSeconds) -> LiveAppsFetchLease? {
-        guard let activeScope, activeScope.isValid else {
+        guard let activeScope, activeScope.isValid, let activeLeaseExpiresAtNs else {
             return nil
         }
         let clampedSeconds = UInt64(min(max(1, ttlSeconds), LiveAppsProtocol.maxLeaseTTLSeconds))
         let nowNs = clock.nowNanoseconds()
-        if let activeLeaseExpiresAtNs, nowNs >= activeLeaseExpiresAtNs {
+        guard nowNs < activeLeaseExpiresAtNs else {
             return nil
         }
         let (candidateExpiresAtNs, overflow) = nowNs.addingReportingOverflow(clampedSeconds * 1_000_000_000)
         let boundedByTTL = overflow ? UInt64.max : candidateExpiresAtNs
-        let effectiveExpiresAtNs = activeLeaseExpiresAtNs.map { min(boundedByTTL, $0) } ?? boundedByTTL
+        let effectiveExpiresAtNs = min(boundedByTTL, activeLeaseExpiresAtNs)
         return LiveAppsFetchLease(
             generation: sessionGeneration,
             scope: activeScope,
@@ -1076,7 +1076,7 @@ actor LiveAppsClientSessionCache {
         sessionGeneration &+= 1
         cachedResponse = nil
         cachedAtNs = nil
-        if let newBinding, newBinding.isValid {
+        if let newBinding, newBinding.isValid, let leaseExpiresAtNs, leaseExpiresAtNs > clock.nowNanoseconds() {
             activeScope = newBinding
             activeLeaseExpiresAtNs = leaseExpiresAtNs
         } else {
@@ -1099,7 +1099,7 @@ actor LiveAppsClientSessionCache {
 
     private func evictIfExpired() {
         guard cachedResponse != nil else { return }
-        guard let cachedAt = cachedAtNs, maxEntryAgeNs > 0 else {
+        guard let cachedAt = cachedAtNs, let activeLeaseExpiresAtNs, maxEntryAgeNs > 0 else {
             cachedResponse = nil
             cachedAtNs = nil
             sessionGeneration &+= 1
@@ -1107,7 +1107,7 @@ actor LiveAppsClientSessionCache {
         }
         let nowNs = clock.nowNanoseconds()
         let withinAge = nowNs >= cachedAt && (nowNs - cachedAt) < maxEntryAgeNs
-        let withinLease = activeLeaseExpiresAtNs.map { nowNs < $0 } ?? true
+        let withinLease = nowNs < activeLeaseExpiresAtNs
         guard withinAge && withinLease else {
             cachedResponse = nil
             cachedAtNs = nil
@@ -1119,16 +1119,14 @@ actor LiveAppsClientSessionCache {
     private func isLeaseFresh(_ lease: LiveAppsFetchLease) -> Bool {
         guard lease.scope.isValid,
               let activeScope,
+              let activeLeaseExpiresAtNs,
               lease.generation == sessionGeneration,
               lease.scope == activeScope
         else {
             return false
         }
         let nowNs = clock.nowNanoseconds()
-        if let activeLeaseExpiresAtNs, nowNs >= activeLeaseExpiresAtNs {
-            return false
-        }
-        if let expiresAtNs = lease.expiresAtNs, nowNs >= expiresAtNs {
+        guard nowNs < activeLeaseExpiresAtNs, nowNs < lease.expiresAtNs else {
             return false
         }
         return true
