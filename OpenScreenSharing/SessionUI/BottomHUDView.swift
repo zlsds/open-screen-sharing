@@ -175,9 +175,9 @@ struct BottomHUDView: View {
                             controller: controller,
                             externalExpanded: $isExpanded,
                             managesVisibility: false,
-                            showsCompactPill: false
+                            showsCompactPill: false,
+                            usesCardChrome: false
                         )
-                        .padding(6)
                         .popoverOnCompact()
                     }
             } else {

@@ -9,6 +9,7 @@ struct DebugInfoView: View {
     var externalExpanded: Binding<Bool>? = nil
     var managesVisibility = true
     var showsCompactPill = true
+    var usesCardChrome = true
     var maxWidth: CGFloat? = nil
     var maxHeight: CGFloat? = nil
 
@@ -256,18 +257,22 @@ struct DebugInfoView: View {
 
         let bodyGroups = VStack(alignment: .leading, spacing: 8) {
             metricGroup(title: "Latency") {
-                metricRowWithNote(
+                row(
                     String(localized: "Estimated delay"),
                     latency.map { "~" + Self.milliseconds($0) },
-                    note: String(localized: "Frame delay estimate, not input RTT"),
-                    color: Self.semanticValueColor(latency, warning: Self.latencyWarning, severe: Self.latencySevere)
+                    color: Self.semanticValueColor(latency, warning: Self.latencyWarning, severe: Self.latencySevere),
+                    emphasized: true
                 )
-                metricRowWithNote(
+                .help(String(localized: "Frame delay estimate, not input RTT"))
+                .accessibilityHint(Text("Frame delay estimate, not input RTT"))
+                row(
                     String(localized: "Max excess stall"),
                     hudDisplay.detailStallText,
-                    note: String(localized: "Peak extra gap during active updates"),
-                    color: stallColor
+                    color: stallColor,
+                    emphasized: true
                 )
+                .help(String(localized: "Peak extra gap during active updates"))
+                .accessibilityHint(Text("Peak extra gap during active updates"))
                 row(
                     remoteName, remote.map(Self.milliseconds),
                     color: Self.semanticValueColor(remote, warning: Self.remoteWarning, severe: Self.remoteSevere)
@@ -332,7 +337,7 @@ struct DebugInfoView: View {
 
         let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
-        return VStack(spacing: 0) {
+        let cardContent = VStack(spacing: 0) {
             // Header chrome: Liquid Glass strictly on interactive icon buttons.
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
@@ -429,13 +434,21 @@ struct DebugInfoView: View {
         .frame(width: cardWidth)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-                .allowsHitTesting(false)
+
+        return Group {
+            if usesCardChrome {
+                cardContent
+                    .background(.regularMaterial, in: cardShape)
+                    .overlay {
+                        cardShape
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+            } else {
+                cardContent
+            }
         }
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
     }
 
     private func metricGroup<Content: View>(
@@ -539,21 +552,6 @@ struct DebugInfoView: View {
                 trailing()
             }
             .layoutPriority(1)
-        }
-    }
-
-    private func metricRowWithNote(
-        _ label: String,
-        _ value: String?,
-        note: String,
-        color: Color
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            row(label, value, color: color, emphasized: true)
-            Text(verbatim: note)
-                .font(.system(size: max(9, fontSize - 2), weight: .regular))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
