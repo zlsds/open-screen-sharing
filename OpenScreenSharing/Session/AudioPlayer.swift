@@ -36,22 +36,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         var lostPackets: Int
     }
 
-    private nonisolated struct QueuedUnit: Sendable {
-        var unit: AudioAccessUnit
-        var arrival: CFTimeInterval
-        var generation: UInt64
+    private nonisolated enum PendingItem: Sendable {
+        case audio(unit: AudioAccessUnit, arrival: CFTimeInterval)
+        case control(@Sendable () -> Void)
     }
 
     private nonisolated struct InputQueueState {
-        var units: [QueuedUnit] = []
-        var generation: UInt64 = 0
+        var items: [PendingItem] = []
         var drainScheduled = false
     }
 
     private let queue = DispatchQueue(label: "io.nekohasekai.screensharing.audio", qos: .userInteractive)
     private let inputQueue = LockedState(initialState: InputQueueState())
-    private var inputBatch: [QueuedUnit] = []
-    private var appliedGeneration: UInt64 = 0
+    private var inputBatch: [PendingItem] = []
     #if os(iOS)
     private let sessionToken = UUID()
     #endif
@@ -106,8 +103,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private var observers: [any NSObjectProtocol] = []
     private let failed: @Sendable (any Error) -> Void
     private let stopped: @Sendable () -> Void
+    #if DEBUG
     var testTraceHook: (@Sendable (String) -> Void)?
     var testPlayHook: (@Sendable () -> Bool)?
+    #endif
 
     private static let lagWindow = 1000
     private static let reviewInterval = 25
@@ -214,42 +213,30 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         #endif
     }
 
-    private func enqueueControl(_ body: @escaping @Sendable () -> Void) {
+    private func enqueueControl(discardTrailingAudio: Bool = false, _ body: @escaping @Sendable () -> Void) {
         inputQueue.withLock { state in
-            state.generation &+= 1
-            let targetGeneration = state.generation
-            queue.async { [self] in
-                body()
-                if targetGeneration > appliedGeneration {
-                    appliedGeneration = targetGeneration
+            if discardTrailingAudio {
+                while case .audio = state.items.last {
+                    state.items.removeLast()
                 }
-                let shouldDrain = inputQueue.withLock { state -> Bool in
-                    if stoppedAtomic.load(ordering: .acquiring) {
-                        state.units.removeAll(keepingCapacity: false)
-                        state.drainScheduled = false
-                        return false
-                    }
-                    guard let first = state.units.first,
-                        first.generation <= appliedGeneration,
-                        !state.drainScheduled
-                    else { return false }
-                    state.drainScheduled = true
-                    return true
-                }
-                if shouldDrain {
-                    drainPendingUnits()
-                }
+            }
+            state.items.append(.control(body))
+            guard !state.drainScheduled else { return }
+            state.drainScheduled = true
+            queue.async { [weak self] in
+                self?.drainPendingItems()
             }
         }
     }
 
+    #if DEBUG
     @discardableResult
     func flushQueueForTesting(timeoutSeconds: TimeInterval = 2.0) -> Bool {
         let deadline = CACurrentMediaTime() + timeoutSeconds
         while true {
             queue.sync {}
             let done = inputQueue.withLock { state in
-                state.units.isEmpty && !state.drainScheduled
+                state.items.isEmpty && !state.drainScheduled
             }
             if done {
                 queue.sync {}
@@ -260,6 +247,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             }
         }
     }
+    #endif
 
     func setJitterProfile(_ profile: JitterProfile) {
         let minMicros = Int((profile.minimumTarget * 1_000_000).rounded())
@@ -326,11 +314,12 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         stoppedAtomic.store(true, ordering: .releasing)
         playingAtomic.store(false, ordering: .relaxed)
         inputQueue.withLock { state in
-            state.units.removeAll(keepingCapacity: false)
-            state.generation &+= 1
+            state.items.removeAll(keepingCapacity: false)
             state.drainScheduled = false
             queue.async { [self] in
+                #if DEBUG
                 testTraceHook?("stop")
+                #endif
                 inputBatch.removeAll(keepingCapacity: false)
                 foreground = false
                 cancelPendingRetry()
@@ -345,7 +334,9 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     func setInBackground(_ background: Bool) {
         enqueueControl { [self] in
+            #if DEBUG
             testTraceHook?("background:\(background)")
+            #endif
             foreground = !background
             if background {
                 cancelPendingRetry()
@@ -378,6 +369,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     private func attemptPlay(nextRetryIndex: Int, rebuildEngine: Bool) {
         guard !stoppedAtomic.load(ordering: .relaxed), !started, foreground, !interrupted else { return }
+        #if DEBUG
         if let testPlayHook {
             if testPlayHook() {
                 cancelPendingRetry()
@@ -387,6 +379,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             }
             return
         }
+        #endif
         if rebuildEngine {
             teardownEngine()
         }
@@ -525,8 +518,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     func interrupt() {
-        enqueueControl { [self] in
+        enqueueControl(discardTrailingAudio: true) { [self] in
+            #if DEBUG
             testTraceHook?("interrupt")
+            #endif
             resumeAfterInterruption = started || retryWork != nil || blocked
             interrupted = true
             blocked = true
@@ -539,7 +534,9 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     func resume() {
         enqueueControl { [self] in
+            #if DEBUG
             testTraceHook?("resume")
+            #endif
             let shouldRecover =
                 resumeAfterInterruption || blocked || (hasReceivedAudio && CACurrentMediaTime() - lastSound < Self.quietLimit)
             resumeAfterInterruption = false
@@ -554,7 +551,7 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
     #if os(iOS)
     private func mediaServicesWereReset() {
-        enqueueControl { [self] in
+        enqueueControl(discardTrailingAudio: true) { [self] in
             let wasActive =
                 started || retryWork != nil || blocked || resumeAfterInterruption
                 || (hasReceivedAudio && CACurrentMediaTime() - lastSound < Self.quietLimit)
@@ -623,83 +620,80 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         let arrival = CACurrentMediaTime()
         inputQueue.withLock { state in
             guard !stoppedAtomic.load(ordering: .acquiring) else { return }
-            state.units.append(QueuedUnit(unit: unit, arrival: arrival, generation: state.generation))
+            state.items.append(.audio(unit: unit, arrival: arrival))
             guard !state.drainScheduled else { return }
             state.drainScheduled = true
             queue.async { [weak self] in
-                self?.drainPendingUnits()
+                self?.drainPendingItems()
             }
         }
     }
 
-    private func drainPendingUnits() {
+    private func drainPendingItems() {
         if stoppedAtomic.load(ordering: .acquiring) {
             inputQueue.withLock { state in
-                state.units.removeAll(keepingCapacity: false)
+                state.items.removeAll(keepingCapacity: false)
                 state.drainScheduled = false
             }
             inputBatch.removeAll(keepingCapacity: false)
             return
         }
-        let maxGeneration = appliedGeneration
+        // Drain a bounded prefix from the unified FIFO queue so every audio unit and
+        // every lifecycle/interruption/route control closure executes in strict FIFO order
+        // without older audio units ever executing under newer control state.
         let hasWork = inputQueue.withLock { state -> Bool in
-            guard !state.units.isEmpty else {
-                state.drainScheduled = false
-                return false
-            }
-            // Only pop leading units sealed at or before the latest applied control generation,
-            // bounded per turn so queued lifecycle/interruption/route controls never starve or reorder.
-            var eligibleCount = 0
-            let limit = min(state.units.count, Self.maxDrainBatchSize)
-            while eligibleCount < limit && state.units[eligibleCount].generation <= maxGeneration {
-                eligibleCount += 1
-            }
-            guard eligibleCount > 0 else {
-                // Remaining units belong to a newer control generation whose queued control closure
-                // will advance appliedGeneration and resume draining in strict FIFO order.
+            guard !state.items.isEmpty else {
                 state.drainScheduled = false
                 return false
             }
             inputBatch.removeAll(keepingCapacity: true)
-            if eligibleCount == state.units.count {
-                swap(&state.units, &inputBatch)
+            let count = min(state.items.count, Self.maxDrainBatchSize)
+            if count == state.items.count {
+                swap(&state.items, &inputBatch)
             } else {
-                inputBatch.append(contentsOf: state.units[..<eligibleCount])
-                state.units.removeFirst(eligibleCount)
+                inputBatch.append(contentsOf: state.items[..<count])
+                state.items.removeFirst(count)
             }
             return true
         }
         guard hasWork else { return }
-        for queued in inputBatch {
+        for item in inputBatch {
             if stoppedAtomic.load(ordering: .acquiring) {
                 inputBatch.removeAll(keepingCapacity: false)
                 inputQueue.withLock { state in
-                    state.units.removeAll(keepingCapacity: false)
+                    state.items.removeAll(keepingCapacity: false)
                     state.drainScheduled = false
                 }
                 return
             }
-            process(queued.unit, arrival: queued.arrival)
+            switch item {
+            case .audio(let unit, let arrival):
+                process(unit, arrival: arrival)
+            case .control(let body):
+                body()
+            }
         }
         inputBatch.removeAll(keepingCapacity: true)
         inputQueue.withLock { state in
             if stoppedAtomic.load(ordering: .acquiring) {
-                state.units.removeAll(keepingCapacity: false)
+                state.items.removeAll(keepingCapacity: false)
                 state.drainScheduled = false
                 return
             }
-            guard let next = state.units.first, next.generation <= maxGeneration else {
+            guard !state.items.isEmpty else {
                 state.drainScheduled = false
                 return
             }
             queue.async { [weak self] in
-                self?.drainPendingUnits()
+                self?.drainPendingItems()
             }
         }
     }
 
     private func process(_ unit: AudioAccessUnit, arrival: CFTimeInterval) {
+        #if DEBUG
         testTraceHook?("packet:\(unit.timestamp):fg=\(foreground):int=\(interrupted)")
+        #endif
         measure(arrival, timestamp: unit.timestamp, lost: unit.lost)
         hasReceivedAudio = true
         hasReceivedAudioAtomic.store(true, ordering: .relaxed)

@@ -309,7 +309,7 @@ func (a *videoAssembler) tick(now int64) {
 			if !stalled {
 				break
 			}
-			fastSkip := a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer()
+			fastSkip := a.bands == 1 && a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer()
 			if fastSkip || now >= a.giveUpAt(timestamp, since, newer) {
 				a.inDepacketize = true
 				depacketizer.giveUp(now)
@@ -418,7 +418,7 @@ func (a *videoAssembler) nextTick(now int64) (deadline int64, ok bool) {
 		if !stalled {
 			continue
 		}
-		if a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer() {
+		if a.bands == 1 && a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer() {
 			setMin(now)
 		} else {
 			setMin(a.giveUpAt(timestamp, since, newer))

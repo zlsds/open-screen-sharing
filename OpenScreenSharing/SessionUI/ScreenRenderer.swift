@@ -55,8 +55,10 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
     private var ycbcrPipelines: [YCbCrPipelineKey: MTLRenderPipelineState] = [:]
     private var ycbcrInFlight: Set<YCbCrPipelineKey> = []
     private var ycbcrFailedKeys: Set<YCbCrPipelineKey> = []
+    #if DEBUG
     private var testHDRPipelineBuilder: (@Sendable () throws -> Pipelines)?
     private var testYCbCrPipelineBuilder: (@Sendable (YCbCrPipelineKey) throws -> MTLRenderPipelineState)?
+    #endif
     private let hdrPrewarmed = ManagedAtomic<Bool>(false)
 
     static func shared() throws -> ScreenMetalContext {
@@ -235,6 +237,7 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
         return pipelines
     }
 
+    #if DEBUG
     func setTestPipelineBuilders(
         hdr: (@Sendable () throws -> Pipelines)? = nil,
         ycbcr: (@Sendable (YCbCrPipelineKey) throws -> MTLRenderPipelineState)? = nil,
@@ -263,6 +266,7 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
         }
         pipelineCondition.unlock()
     }
+    #endif
 
     func hdrPipelines() -> Result<Pipelines, any Error> {
         pipelineCondition.lock()
@@ -274,12 +278,15 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
             return cached
         }
         hdrBuildInFlight = true
+        #if DEBUG
         let customBuilder = testHDRPipelineBuilder
+        #endif
         pipelineCondition.unlock()
 
         let result: Result<Pipelines, any Error>
         do {
             let built: Pipelines
+            #if DEBUG
             if let customBuilder {
                 built = try customBuilder()
             } else {
@@ -299,6 +306,23 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
                     invertsCursor: false
                 )
             }
+            #else
+            built = try Self.makePipelines(
+                device: device,
+                library: library,
+                pointerLibrary: pointerLibrary,
+                quadVertexFunction: quadVertexFunction,
+                screen1TapFunction: screen1TapFunction,
+                screen1TapSharpenFunction: screen1TapSharpenFunction,
+                screen4TapFunction: screen4TapFunction,
+                screen4TapSharpenFunction: screen4TapSharpenFunction,
+                defaultYCbCrFunction: defaultYCbCrFunction,
+                pixelFormat: .rgba16Float,
+                cursorFunction: "cursorFragmentPQ",
+                pointerFunction: "pointerFragmentPQ",
+                invertsCursor: false
+            )
+            #endif
             result = .success(built)
         } catch {
             result = .failure(error)
@@ -389,10 +413,13 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
             return fallbackYCbCrPipeline(isHDR: key.isHDR)
         }
         ycbcrInFlight.insert(key)
+        #if DEBUG
         let customBuilder = testYCbCrPipelineBuilder
+        #endif
         pipelineCondition.unlock()
 
         let built: MTLRenderPipelineState?
+        #if DEBUG
         if let customBuilder {
             built = try? customBuilder(key)
         } else {
@@ -417,6 +444,28 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
                 built = nil
             }
         }
+        #else
+        let constants = MTLFunctionConstantValues()
+        var is4TapValue = key.is4Tap
+        var isSubsampledValue = key.isSubsampledChroma
+        var transferModeValue = key.transferMode
+        var isSharpenedValue = key.isSharpened
+        var is4TapChromaValue = key.is4TapChroma
+        constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+        constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
+        constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+        constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
+        constants.setConstantValue(&is4TapChromaValue, type: .bool, index: 4)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = quadVertexFunction
+        descriptor.colorAttachments[0].pixelFormat = key.isHDR ? .rgba16Float : .bgra8Unorm
+        if let function = try? library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants) {
+            descriptor.fragmentFunction = function
+            built = try? device.makeRenderPipelineState(descriptor: descriptor)
+        } else {
+            built = nil
+        }
+        #endif
 
         pipelineCondition.lock()
         let published: MTLRenderPipelineState?
