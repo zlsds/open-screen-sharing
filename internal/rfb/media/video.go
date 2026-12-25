@@ -63,6 +63,7 @@ type videoAssembler struct {
 	epoch        time.Time
 	onLoss       func()
 	owrdDelay    func() time.Duration
+	nextKeyframe func(now int64) int64
 	deliverOut   func(videoOutput)
 	onSync       func()
 	deferFlush   bool
@@ -154,7 +155,7 @@ func (a *videoAssembler) toTime(ns int64) time.Time {
 
 func (a *videoAssembler) expectAnswer(answer *Answer) {
 	if a.haveExpected && (answer.SSRC != a.expectedBase || answer.Width != a.width || answer.Height != a.height) {
-		a.requestSync()
+		a.resetStream()
 		a.recovering = false
 		clear(a.depacketizers)
 		clear(a.depacketizerCache[:])
@@ -303,23 +304,29 @@ func (a *videoAssembler) tick(now int64) {
 	a.now = now
 	pendingGap := false
 	for ssrc, depacketizer := range a.depacketizers {
-		timestamp, since, newer, stalled := depacketizer.stalled()
-		if !stalled {
-			continue
-		}
-		if now >= a.giveUpAt(timestamp, since, newer) {
-			a.inDepacketize = true
-			depacketizer.giveUp(now)
-			a.inDepacketize = false
-			if a.pendingReset {
-				a.applyPendingReset()
+		for {
+			timestamp, since, newer, stalled := depacketizer.stalled()
+			if !stalled {
 				break
 			}
-			if _, _, _, stillStalled := depacketizer.stalled(); stillStalled && a.inGroup(ssrc) {
+			fastSkip := a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer()
+			if fastSkip || now >= a.giveUpAt(timestamp, since, newer) {
+				a.inDepacketize = true
+				depacketizer.giveUp(now)
+				a.inDepacketize = false
+				if a.pendingReset {
+					a.applyPendingReset()
+					break
+				}
+				continue
+			}
+			if a.inGroup(ssrc) {
 				pendingGap = true
 			}
-		} else if a.inGroup(ssrc) {
-			pendingGap = true
+			break
+		}
+		if a.pendingReset {
+			break
 		}
 	}
 	if !a.deferFlush {
@@ -411,7 +418,11 @@ func (a *videoAssembler) nextTick(now int64) (deadline int64, ok bool) {
 		if !stalled {
 			continue
 		}
-		setMin(a.giveUpAt(timestamp, since, newer))
+		if a.awaitingSync && depacketizer.stalledOnNonSyncWithNewer() {
+			setMin(now)
+		} else {
+			setMin(a.giveUpAt(timestamp, since, newer))
+		}
 		if a.inGroup(ssrc) {
 			pendingGap = true
 		}
@@ -427,7 +438,13 @@ func (a *videoAssembler) nextTick(now int64) (deadline int64, ok bool) {
 		}
 	}
 	if a.wantsKeyframe() {
-		setMin(now + int64(receiveTick))
+		due := now + int64(receiveTick)
+		if a.nextKeyframe != nil {
+			if nextAt := a.nextKeyframe(now); nextAt > due {
+				due = nextAt
+			}
+		}
+		setMin(due)
 	}
 	return deadline, ok
 }
@@ -461,6 +478,10 @@ func (a *videoAssembler) requestSync() {
 	a.frameBands = 0
 	a.discontinuity = true
 	a.acknowledgmentPending = false
+}
+
+func (a *videoAssembler) resetStream() {
+	a.requestSync()
 	if a.inDepacketize {
 		a.pendingReset = true
 		return
@@ -514,6 +535,10 @@ func (a *videoAssembler) accept(unit accessUnit, damaged bool) {
 		a.recovering = true
 	}
 	if a.awaitingSync || !a.inGroup(unit.ssrc) {
+		if !a.decodeOrders {
+			a.recycleUnitBuffer(unit.data)
+			return
+		}
 		a.hold(unit)
 		return
 	}

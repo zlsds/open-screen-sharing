@@ -181,7 +181,8 @@ func (r *audioReceiver) nextDeadline() time.Time {
 }
 
 func (r *audioReceiver) tick(now time.Time) {
-	if r.occupied != 0 && now.Sub(r.heldSince) >= r.reorderWait() {
+	wait := r.reorderWait()
+	for r.occupied != 0 && now.Sub(r.heldSince) >= wait {
 		r.skip(now, false)
 	}
 }

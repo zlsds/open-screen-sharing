@@ -47,8 +47,9 @@ const (
 	firHoldoffActivePacketWindow   = 250 * time.Millisecond
 	firHoldoffMaxElapsed           = 1800 * time.Millisecond
 	firHoldoffMaxExtra             = 150 * time.Millisecond
-	receiveTick                    = 10 * time.Millisecond
+	receiveTick         = 10 * time.Millisecond
 	idleReceiveTick     = 100 * time.Millisecond
+	calmIdleReceiveTick = 500 * time.Millisecond
 	// RTP/RTCP video and audio datagrams fit well within a 4 KB cache-friendly slot
 	// (standard 1500 MTU + VLAN/VPN/tunnel overhead). With 128-packet batches, the
 	// contiguous recvmsg_x slab is 512 KB (16x smaller stride than 64 KB) and drains
@@ -56,7 +57,7 @@ const (
 	maxDatagram               = 4096
 	readBatchSize             = 128
 	audioBatchSize            = 8
-	videoDeliveryQueueSize    = 64
+	videoDeliveryQueueSize    = 32
 	oversizedDropWarnInterval = 5 * time.Second
 
 	drainQuiet   = 150 * time.Millisecond
@@ -141,11 +142,16 @@ type Stream struct {
 	pendingLTR   atomic.Uint64
 	reportWake   chan struct{}
 	reportReset  atomic.Bool
+	rateWake     chan struct{}
+	rateIdle     bool
 
 	rate                     rateFeedback
 	owrd                     atomic.Int64
 	owrdUpdatedAt            atomic.Int64
 	rttNanos                 atomic.Int64
+	nextKeyframeAt           atomic.Int64
+	nextKeyframeActiveAt     atomic.Int64
+	feedbackTicks            atomic.Uint64
 	owrdPrev                 time.Duration
 	owrdWindowStart          time.Duration
 	owrdWindowMax            time.Duration
@@ -176,7 +182,6 @@ type Stream struct {
 	audioAuthFailures        atomic.Uint64
 	audioLosses              atomic.Uint64
 	audioLatePackets         atomic.Uint64
-	receiveRTCP              []byte
 	feedbackRTCP             []byte
 }
 
@@ -214,13 +219,14 @@ func NewStream(config StreamConfig) *Stream {
 	}
 	now := time.Now()
 	return &Stream{
-		config:   config,
-		logger:   logger,
-		epoch:    now.Add(-time.Second),
+		config:     config,
+		logger:     logger,
+		epoch:      now.Add(-time.Second),
 		done:       make(chan struct{}),
 		keyframe:   make(chan struct{}, 1),
 		ltrCh:      make(chan struct{}, 1),
 		reportWake: make(chan struct{}, 1),
+		rateWake:   make(chan struct{}, 1),
 		rate:       newRateFeedback(now),
 	}
 }
@@ -456,6 +462,8 @@ func (s *Stream) awaitPacketsLocked() {
 	s.firstKeyframeRequest = time.Time{}
 	s.lastKeyframeRequest = time.Time{}
 	s.consecutiveFIRs = 0
+	s.nextKeyframeAt.Store(0)
+	s.nextKeyframeActiveAt.Store(0)
 	for _, target := range []*leg{s.video, s.audio} {
 		if target != nil {
 			target.heard.Store(false)
@@ -479,13 +487,20 @@ func (s *Stream) ExpectRestart() {
 // SendFrameBuffer 0x100021720..0x1000217e0, 0x100021aa4..0x100021ad4).
 func (s *Stream) SetDisplaysAsleep(asleep bool) {
 	s.access.Lock()
-	defer s.access.Unlock()
+	changed := s.displaysAsleep != asleep
 	s.displaysAsleep = asleep
 	if !asleep {
 		s.restartExpected = false
 	}
 	s.restartedAt = time.Time{}
 	s.awaitPacketsLocked()
+	s.access.Unlock()
+	if changed {
+		select {
+		case s.rateWake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *Stream) RequestKeyframe() {
@@ -689,15 +704,19 @@ func (s *Stream) stop(cause error) {
 // current deadline has expired, or the remaining window has narrowed enough
 // (including active->idle transitions) to extend to the next idle tick.
 func updateReadDeadline(conn *net.UDPConn, current *time.Time, now time.Time, target time.Time, hasTarget bool) {
+	updateReadDeadlineWithIdle(conn, current, now, target, hasTarget, idleReceiveTick)
+}
+
+func updateReadDeadlineWithIdle(conn *net.UDPConn, current *time.Time, now time.Time, target time.Time, hasTarget bool, idleTick time.Duration) {
 	if conn == nil {
 		return
 	}
-	want := now.Add(idleReceiveTick)
+	want := now.Add(idleTick)
 	if hasTarget && target.Before(want) {
 		want = target
 	}
 	if current.IsZero() || !now.Before(*current) || want.Before(*current) ||
-		(want.After(*current) && current.Sub(now) <= idleReceiveTick*3/5) {
+		(want.After(*current) && current.Sub(now) <= idleTick*3/5) {
 		_ = conn.SetReadDeadline(want)
 		*current = want
 	}
@@ -759,6 +778,7 @@ func (s *Stream) receiveVideo(video *leg) {
 	var assembler *videoAssembler
 	var appliedAnswer *Answer
 	var unitsAtAnswer uint64
+	var videoArrivedReported bool
 	var deadline time.Time
 	var nextWakeup time.Time
 	var hasWakeup bool
@@ -770,11 +790,23 @@ func (s *Stream) receiveVideo(video *leg) {
 			unit:      output.unit,
 			assembler: assembler,
 		}
+		if output.format != nil {
+			select {
+			case deliveryCh <- item:
+			case <-s.done:
+			}
+			return
+		}
+		if assembler != nil && assembler.awaitingSync && !output.unit.Sync {
+			assembler.recycleUnitBuffer(output.unit.Data)
+			return
+		}
 		select {
 		case deliveryCh <- item:
-		case <-s.done:
-			if output.format == nil && assembler != nil {
+		default:
+			if assembler != nil {
 				assembler.recycleUnitBuffer(output.unit.Data)
+				assembler.requestSync()
 			}
 		}
 	}
@@ -783,7 +815,11 @@ func (s *Stream) receiveVideo(video *leg) {
 		if len(s.keyframe) > 0 || s.latestAnswer.Load() != appliedAnswer {
 			updateReadDeadline(video.conn, &deadline, now, now, true)
 		} else {
-			updateReadDeadline(video.conn, &deadline, now, nextWakeup, hasWakeup)
+			idleTick := idleReceiveTick
+			if video.heard.Load() && !s.refusedPending.Load() {
+				idleTick = calmIdleReceiveTick
+			}
+			updateReadDeadlineWithIdle(video.conn, &deadline, now, nextWakeup, hasWakeup, idleTick)
 		}
 		datagrams, err := video.reader.Read()
 		now = time.Now()
@@ -826,10 +862,15 @@ func (s *Stream) receiveVideo(video *leg) {
 			s.requestKeyframe(video)
 		default:
 		}
+		prevAnswer := appliedAnswer
 		if s.applyVideoAnswer(assembler, &appliedAnswer, &unitsAtAnswer) {
 			s.requestKeyframe(video)
 		}
-		if err := s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver); err != nil {
+		if appliedAnswer != prevAnswer {
+			videoArrivedReported = false
+		}
+		gotRTPPackets, err := s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver)
+		if err != nil {
 			s.stop(err)
 			return
 		}
@@ -840,18 +881,27 @@ func (s *Stream) receiveVideo(video *leg) {
 				s.stop(assembler.err)
 				return
 			}
+			assembler.flush(nowMono)
 			s.queueVideoAcknowledgment(video, assembler)
 			if assembler.wantsKeyframe() {
 				s.requestKeyframe(video)
 			}
 		}
-		stopped := s.finishVideoCycle(video, assembler, appliedAnswer, unitsAtAnswer, now)
+		var stopped bool
+		if gotRTPPackets && videoArrivedReported && assembler != nil && !assembler.awaitingSync && s.latestAnswer.Load() == appliedAnswer {
+			s.storeVideoStats(assembler)
+		} else {
+			var arrived bool
+			stopped, arrived = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, now)
+			if arrived {
+				videoArrivedReported = true
+			}
+		}
 		video.reader.Release()
 		if stopped {
 			return
 		}
 		if assembler != nil {
-			assembler.flush(nowMono)
 			if nextAt, ok := assembler.nextTick(nowMono); ok {
 				nextWakeup = s.monoTime(nextAt)
 				hasWakeup = true
@@ -963,6 +1013,14 @@ func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFa
 		s.owrd.Store(int64(owrd))
 		s.owrdUpdatedAt.Store(s.monoNano(now))
 		s.observeOWRDTrendLocked(owrd, now)
+		if s.rateIdle && s.rate.videoArrived && !s.displaysAsleep &&
+			s.rate.haveSample && now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow {
+			s.rateIdle = false
+			select {
+			case s.rateWake <- struct{}{}:
+			default:
+			}
+		}
 	} else {
 		for _, received := range packets {
 			packet := received.packet
@@ -972,7 +1030,8 @@ func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFa
 	}
 }
 
-func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time, onDeliver func(videoOutput)) error {
+func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time, onDeliver func(videoOutput)) (bool, error) {
+	gotRTP := false
 	for len(datagrams) > 0 {
 		if datagram := datagrams[0]; isRTCP(datagram) {
 			if s.handleReports(video, datagram, now) && *assembler != nil && (*assembler).awaitingSync {
@@ -982,6 +1041,9 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 			continue
 		}
 		count, packets, authFailures := video.unprotectRTPRun(datagrams, scratch)
+		if len(packets) > 0 {
+			gotRTP = true
+		}
 		s.recordRTPBatch(video, packets, authFailures, now, true)
 		for _, received := range packets {
 			if *assembler == nil {
@@ -989,7 +1051,7 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 				*assembler, err = s.startVideoAssembler(video, received.packet, answer)
 				if err != nil {
 					clear(packets)
-					return err
+					return gotRTP, err
 				}
 				if *assembler == nil {
 					continue
@@ -1002,14 +1064,14 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 			(*assembler).push(received.packet, s.monoNano(now))
 			if (*assembler).err != nil {
 				clear(packets)
-				return (*assembler).err
+				return gotRTP, (*assembler).err
 			}
 			s.queueVideoAcknowledgment(video, *assembler)
 		}
 		clear(packets)
 		datagrams = datagrams[count:]
 	}
-	return nil
+	return gotRTP, nil
 }
 
 func (s *Stream) queueVideoAcknowledgment(video *leg, assembler *videoAssembler) {
@@ -1022,32 +1084,58 @@ func (s *Stream) queueVideoAcknowledgment(video *leg, assembler *videoAssembler)
 	}
 }
 
-func (s *Stream) finishVideoCycle(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool) {
-	if assembler != nil {
-		s.videoAccessUnitsReceived.Store(assembler.received)
-		s.videoAccessUnits.Store(assembler.units)
-		s.videoFrames.Store(assembler.frames)
-		s.videoLosses.Store(assembler.losses)
-		s.videoLatePackets.Store(assembler.late)
-		s.videoPlayoutDelay.Store(assembler.playoutDelay)
+func (s *Stream) storeVideoStats(assembler *videoAssembler) {
+	if assembler == nil {
+		return
 	}
+	s.videoAccessUnitsReceived.Store(assembler.received)
+	s.videoAccessUnits.Store(assembler.units)
+	s.videoFrames.Store(assembler.frames)
+	s.videoLosses.Store(assembler.losses)
+	s.videoLatePackets.Store(assembler.late)
+	s.videoPlayoutDelay.Store(assembler.playoutDelay)
+}
+
+func (s *Stream) finishVideoCycle(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool) {
+	stopped, _ = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, now)
+	return stopped
+}
+
+func (s *Stream) finishVideoCycleState(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool, videoArrived bool) {
+	s.storeVideoStats(assembler)
+	wakeRate := false
 	s.access.Lock()
 	if assembler != nil {
 		if s.answer == appliedAnswer && assembler.units > unitsAtAnswer {
-			s.rate.videoArrived = true
+			if !s.rate.videoArrived {
+				s.rate.videoArrived = true
+				if s.rateIdle && s.rate.haveSample && !s.displaysAsleep {
+					s.rateIdle = false
+					wakeRate = true
+				}
+			}
+			videoArrived = true
 		}
 		if !assembler.awaitingSync {
 			s.firstKeyframeRequest = time.Time{}
 			s.consecutiveFIRs = 0
+			s.nextKeyframeAt.Store(0)
+			s.nextKeyframeActiveAt.Store(0)
 		}
 	}
 	refused, restart, exhausted := s.evaluateVideoSilenceLocked(video, assembler, now)
 	s.access.Unlock()
+	if wakeRate {
+		select {
+		case s.rateWake <- struct{}{}:
+		default:
+		}
+	}
 	if refused || restart && (exhausted || s.config.Restart == nil || !s.config.Restart()) {
 		s.stop(ErrStreamSilent)
-		return true
+		return true, videoArrived
 	}
-	return false
+	return false, videoArrived
 }
 
 func (s *Stream) checkVideoSilence(video *leg, assembler *videoAssembler, now time.Time) (stopped bool) {
@@ -1145,10 +1233,13 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 	})
 	assembler.epoch = s.epoch
 	assembler.owrdDelay = s.currentOWRD
+	assembler.nextKeyframe = s.nextKeyframeDeadline
 	assembler.onSync = func() {
 		s.access.Lock()
 		s.firstKeyframeRequest = time.Time{}
 		s.consecutiveFIRs = 0
+		s.nextKeyframeAt.Store(0)
+		s.nextKeyframeActiveAt.Store(0)
 		s.access.Unlock()
 	}
 	if answer != nil && answer.SSRC != 0 {
@@ -1157,9 +1248,33 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 	return assembler, nil
 }
 
+func (s *Stream) nextKeyframeDeadline(nowMono int64) int64 {
+	due := s.nextKeyframeAt.Load()
+	if activeAt := s.nextKeyframeActiveAt.Load(); activeAt > due {
+		if lastPkt := s.owrdUpdatedAt.Load(); lastPkt > 0 && nowMono-lastPkt < int64(firHoldoffActivePacketWindow) {
+			bypassAt := lastPkt + int64(firHoldoffActivePacketWindow)
+			if due > bypassAt {
+				bypassAt = due
+			}
+			due = min(activeAt, bypassAt)
+		}
+	}
+	return due
+}
+
 func (s *Stream) requestKeyframe(video *leg) bool {
+	now := time.Now()
+	nowMono := s.monoNano(now)
+	if nextAt := s.nextKeyframeAt.Load(); nextAt > 0 && nowMono < nextAt {
+		return false
+	}
+	if activeAt := s.nextKeyframeActiveAt.Load(); activeAt > 0 && nowMono < activeAt {
+		if lastPkt := s.owrdUpdatedAt.Load(); lastPkt > 0 && nowMono-lastPkt < int64(firHoldoffActivePacketWindow) {
+			return false
+		}
+	}
 	s.refreshRoundTrip()
-	return s.requestKeyframeAt(video, time.Now())
+	return s.requestKeyframeAt(video, now)
 }
 
 func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
@@ -1177,6 +1292,16 @@ func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
 		}
 	}
 	if !s.lastKeyframeRequest.IsZero() && now.Sub(s.lastKeyframeRequest) < interval {
+		if baseAt := s.monoNano(s.lastKeyframeRequest.Add(baseInterval)); baseAt > 0 {
+			s.nextKeyframeAt.Store(baseAt)
+		}
+		if videoActive {
+			if activeAt := s.monoNano(s.lastKeyframeRequest.Add(interval)); activeAt > 0 {
+				s.nextKeyframeActiveAt.Store(activeAt)
+			}
+		} else {
+			s.nextKeyframeActiveAt.Store(0)
+		}
 		s.access.Unlock()
 		return false
 	}
@@ -1186,9 +1311,21 @@ func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
 	s.lastKeyframeRequest = now
 	s.consecutiveFIRs++
 	s.stats.KeyframeRequests++
-	s.receiveRTCP = appendKeyframeRequest(s.receiveRTCP[:0], video.localSSRC, video.sources, now)
+	if baseAt := s.monoNano(now.Add(baseInterval)); baseAt > 0 {
+		s.nextKeyframeAt.Store(baseAt)
+	}
+	if videoActive {
+		nextActive := consecutiveKeyframeInterval(baseInterval, s.consecutiveFIRs)
+		if activeAt := s.monoNano(now.Add(nextActive)); activeAt > 0 {
+			s.nextKeyframeActiveAt.Store(activeAt)
+		}
+	} else {
+		s.nextKeyframeActiveAt.Store(0)
+	}
+	var rtcpBuf [256]byte
+	packet := appendKeyframeRequest(rtcpBuf[:0], video.localSSRC, video.sources, now)
 	s.access.Unlock()
-	s.send(video, s.receiveRTCP)
+	s.send(video, packet)
 	return true
 }
 
@@ -1242,7 +1379,13 @@ func (s *Stream) receiveAudio(audio *leg) {
 			if s.isDone() {
 				return
 			}
-			if isTransientUDPError(err) {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				if audio.conn != nil {
+					_ = audio.conn.SetReadDeadline(time.Time{})
+				}
+				deadline = time.Time{}
+				transientSince = time.Time{}
+			} else if isTransientUDPError(err) {
 				if transientSince.IsZero() {
 					transientSince = now
 				} else if now.Sub(transientSince) >= transientLimit {
@@ -1254,7 +1397,7 @@ func (s *Stream) receiveAudio(audio *leg) {
 					return
 				case <-time.After(receiveTick):
 				}
-			} else if !errors.Is(err, os.ErrDeadlineExceeded) && !s.refused(audio, err) {
+			} else if !s.refused(audio, err) {
 				s.stop(E.Cause(err, "media: read audio leg"))
 				return
 			}
@@ -1330,6 +1473,19 @@ func (r *reportSchedule) shouldSend(now time.Time, heard bool) bool {
 	return false
 }
 
+func (r *reportSchedule) nextDelay(now time.Time, heard bool) time.Duration {
+	if !heard && r.punchIndex < len(startupReportDelays) {
+		if d := startupReportDelays[r.punchIndex] - now.Sub(r.startedAt); d > 0 {
+			return d
+		}
+		return 0
+	}
+	if d := reportInterval - now.Sub(r.lastReport); d > 0 {
+		return d
+	}
+	return 0
+}
+
 func newIdleReportSchedule(now time.Time) reportSchedule {
 	return reportSchedule{
 		startedAt:  now,
@@ -1340,8 +1496,6 @@ func newIdleReportSchedule(now time.Time) reportSchedule {
 
 func (s *Stream) feedback() {
 	defer s.wg.Done()
-	rateTicker := time.NewTicker(rateFeedbackInterval)
-	defer rateTicker.Stop()
 	s.sendReports()
 	now := time.Now()
 	lastKeepalive := now
@@ -1353,6 +1507,65 @@ func (s *Stream) feedback() {
 		default:
 		}
 	}
+	nextDelay := func(now time.Time) time.Duration {
+		s.access.Lock()
+		heard := s.video.heard.Load()
+		var delay time.Duration
+		switch {
+		case !s.displaysAsleep && s.rate.haveSample && s.rate.videoArrived &&
+			now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow:
+			s.rateIdle = false
+			delay = rateFeedbackInterval
+		case !s.displaysAsleep && heard && s.rate.haveSample && s.rate.videoArrived:
+			s.rateIdle = true
+			delay = wifiKeepaliveInterval - now.Sub(lastKeepalive)
+			if delay <= 0 {
+				delay = wifiKeepaliveInterval
+			}
+		default:
+			s.rateIdle = true
+			delay = reportInterval
+		}
+		s.access.Unlock()
+		if reportDelay := schedule.nextDelay(now, heard); reportDelay < delay {
+			delay = reportDelay
+		}
+		if delay < time.Millisecond {
+			delay = time.Millisecond
+		}
+		return delay
+	}
+	timer := time.NewTimer(nextDelay(now))
+	defer timer.Stop()
+
+	runTick := func(now time.Time) {
+		s.feedbackTicks.Add(1)
+		var report bool
+		var keepalive bool
+		var heard bool
+		s.access.Lock()
+		heard = s.video.heard.Load()
+		if !s.displaysAsleep {
+			s.feedbackRTCP, report = s.rate.appendReport(s.feedbackRTCP[:0], s.video.localSSRC, now)
+			if !report && heard && s.rate.haveSample && s.rate.videoArrived &&
+				now.Sub(s.rate.sampleArrival) > rateFeedbackStaleWindow &&
+				now.Sub(lastKeepalive) >= wifiKeepaliveInterval {
+				s.feedbackRTCP = appendReceiverReport(s.feedbackRTCP[:0], s.video.localSSRC, s.video.sources, now)
+				keepalive = true
+			}
+		}
+		s.access.Unlock()
+		if report || keepalive {
+			s.send(s.video, s.feedbackRTCP)
+			lastKeepalive = now
+		}
+		if schedule.shouldSend(now, heard) {
+			s.sendReports()
+			lastKeepalive = now
+		}
+		timer.Reset(nextDelay(now))
+	}
+
 	for {
 		select {
 		case <-s.done:
@@ -1366,7 +1579,13 @@ func (s *Stream) feedback() {
 				now = time.Now()
 				lastKeepalive = now
 				schedule = newReportSchedule(now)
+				timer.Reset(nextDelay(now))
 			}
+		case <-s.rateWake:
+			if s.isDone() {
+				return
+			}
+			runTick(time.Now())
 		case <-s.ltrCh:
 			if s.isDone() {
 				return
@@ -1377,28 +1596,8 @@ func (s *Stream) feedback() {
 				s.feedbackRTCP = appendReferenceAcknowledgment(s.feedbackRTCP[:0], ssrc, order)
 				s.send(s.video, s.feedbackRTCP)
 			}
-		case now := <-rateTicker.C:
-			var report bool
-			var keepalive bool
-			var heard bool
-			s.access.Lock()
-			s.feedbackRTCP, report = s.rate.appendReport(s.feedbackRTCP[:0], s.video.localSSRC, now)
-			heard = s.video.heard.Load()
-			if !report && heard && !s.displaysAsleep && s.rate.haveSample && s.rate.videoArrived &&
-				now.Sub(s.rate.sampleArrival) > rateFeedbackStaleWindow &&
-				now.Sub(lastKeepalive) >= wifiKeepaliveInterval {
-				s.feedbackRTCP = appendReceiverReport(s.feedbackRTCP[:0], s.video.localSSRC, s.video.sources, now)
-				keepalive = true
-			}
-			s.access.Unlock()
-			if report || keepalive {
-				s.send(s.video, s.feedbackRTCP)
-				lastKeepalive = now
-			}
-			if schedule.shouldSend(now, heard) {
-				s.sendReports()
-				lastKeepalive = now
-			}
+		case now := <-timer.C:
+			runTick(now)
 		}
 	}
 }

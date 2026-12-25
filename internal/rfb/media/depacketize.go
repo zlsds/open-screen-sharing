@@ -76,6 +76,48 @@ func isParameterSetByte(codec Codec, first byte) bool {
 	}
 }
 
+func isNonSyncVCLByte(codec Codec, first byte) bool {
+	switch codec {
+	case CodecHEVC:
+		nalType := int(first>>1) & 0x3f
+		return nalType < 32 && (nalType < 16 || nalType > 23)
+	default:
+		nalType := first & 0x1f
+		return nalType >= 1 && nalType <= 4
+	}
+}
+
+func isNonSyncVCLPayload(codec Codec, payload []byte) bool {
+	switch codec {
+	case CodecHEVC:
+		if len(payload) < 3 {
+			return false
+		}
+		nalType := int(payload[0]>>1) & 0x3f
+		if nalType < hevcNALAggregation {
+			return nalType < 32 && (nalType < 16 || nalType > 23)
+		}
+		if nalType == hevcNALFragment {
+			fuType := int(payload[2] & 0x3f)
+			return fuType < 32 && (fuType < 16 || fuType > 23)
+		}
+		return false
+	default:
+		if len(payload) == 0 {
+			return false
+		}
+		nalType := payload[0] & 0x1f
+		if nalType >= 1 && nalType <= 4 {
+			return true
+		}
+		if (nalType == h264NALFUA || nalType == h264NALFUB) && len(payload) >= 2 {
+			fuType := payload[1] & 0x1f
+			return fuType >= 1 && fuType <= 4
+		}
+		return false
+	}
+}
+
 type ssrcDepacketizer struct {
 	codec        Codec
 	decodeOrders bool
@@ -301,6 +343,43 @@ func (d *ssrcDepacketizer) stalled() (timestamp uint32, since int64, newer bool,
 	return 0, 0, false, false
 }
 
+// stalledOnNonSyncWithNewer reports whether the depacketizer is stalled on an
+// incomplete non-sync/non-parameter-set frame while a strictly newer frame is
+// already buffered in d.held. Callers use this only during awaitingSync to
+// fast-advance past dead P-frames without waiting out the reorder window.
+func (d *ssrcDepacketizer) stalledOnNonSyncWithNewer() bool {
+	if d.heldCount == 0 {
+		return false
+	}
+	if d.haveUnit {
+		if d.unit.sync || d.haveParams || d.fragmentInParam {
+			return false
+		}
+		if !timestampNewer(d.newestHeld, d.unit.timestamp) {
+			return false
+		}
+		if d.damaged {
+			return true
+		}
+		if d.inFragment {
+			if d.fragmentStart+4 >= len(d.nalUnits) {
+				return false
+			}
+			return isNonSyncVCLByte(d.codec, d.nalUnits[d.fragmentStart+4])
+		}
+		return d.unit.hasPicture
+	}
+	idx := d.lowestHeldIndex()
+	if idx < 0 {
+		return false
+	}
+	pkt := d.held[idx].packet
+	if !timestampNewer(d.newestHeld, pkt.timestamp) {
+		return false
+	}
+	return isNonSyncVCLPayload(d.codec, pkt.payload)
+}
+
 func (d *ssrcDepacketizer) giveUp(now int64) {
 	if d.heldCount > 0 {
 		d.skipGap(now)
@@ -389,6 +468,9 @@ func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
 	}
 	if d.haveUnit && d.unit.timestamp != packet.timestamp {
 		d.finish()
+		if d.resetPending != nil && *d.resetPending {
+			return
+		}
 	}
 	if !d.haveUnit {
 		d.haveUnit = true
@@ -478,6 +560,9 @@ func (d *ssrcDepacketizer) copyNALUnits(unit *accessUnit) {
 				nal, rest = nextNAL(rest)
 				unit.parameterSets = append(unit.parameterSets, bytes.Clone(nal))
 			}
+		}
+		if d.targetCap == 0 && len(d.nalUnits) > 0 {
+			d.targetCap = min(max(len(d.nalUnits)/4, 16<<10), maxPFrameTargetCap)
 		}
 	} else {
 		d.noteUnitSize(len(d.nalUnits))
