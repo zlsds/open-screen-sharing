@@ -324,15 +324,22 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    func handleBiometricFreshFrameDisplayed() {
-        guard local.biometricSessionGeneration > 0 else { return }
-        let isFirstFrameInGeneration = local.biometricFrameGeneration != local.biometricSessionGeneration
-        local.biometricFrameGeneration = local.biometricSessionGeneration
-        guard isFirstFrameInGeneration else { return }
+    private func handleBiometricPostLockFramePresented(
+        pipelineSessionGeneration: UInt64,
+        expectedPipelineSessionGeneration: UInt64,
+        expectedBiometricSessionGeneration: UInt64,
+        expectedLockEpoch: UInt64
+    ) {
+        guard pipelineSessionGeneration == expectedPipelineSessionGeneration,
+              local.biometricSessionGeneration == expectedBiometricSessionGeneration,
+              wakeUnlockCoordinator.lockKnowledge == .locked(epoch: expectedLockEpoch),
+              hasPicture || pipeline.currentPicture.picture == .current
+        else { return }
         let effects = wakeUnlockCoordinator.handle(
             .displayedFrameReceived(
-                sessionGeneration: local.biometricSessionGeneration,
-                context: currentWakeUnlockContext()
+                sessionGeneration: expectedBiometricSessionGeneration,
+                lockEpoch: expectedLockEpoch,
+                context: currentWakeUnlockContext(overrideFreshFrameForEpoch: expectedLockEpoch)
             )
         )
         applyWakeUnlockEffects(effects)
@@ -347,6 +354,8 @@ extension SessionController {
 
     func handleBiometricSessionGenerationAdvanced() {
         cancelWakeOnLAN()
+        pipeline.disarmRealFrameNotification()
+        pipeline.setFramePresentedHandler(nil)
         local.biometricSessionGeneration &+= 1
         local.biometricFrameGeneration = 0
         local.lastDisplayLayoutTime = 0
@@ -377,6 +386,8 @@ extension SessionController {
 
     func teardownBiometricState() {
         cancelWakeOnLAN()
+        pipeline.disarmRealFrameNotification()
+        pipeline.setFramePresentedHandler(nil)
         local.connectBannerWindowTask?.cancel()
         local.connectBannerWindowTask = nil
         local.biometricSessionGeneration &+= 1
@@ -436,9 +447,29 @@ extension SessionController {
                 "secureInput": secureInput ? "true" : "false",
             ])
         }
+        let baseline = pipeline.currentRealFrameGeneration
+        let previousEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch
         let effects = wakeUnlockCoordinator.handle(
             .screenLockChanged(locked: locked, context: currentWakeUnlockContext())
         )
+        if locked, let newEpoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch, newEpoch != previousEpoch {
+            let expectedBiometricGen = local.biometricSessionGeneration
+            let expectedPipelineGen = baseline.sessionGeneration
+            pipeline.setFramePresentedHandler { [weak self] pipelineGen, _ in
+                DispatchQueue.main.async {
+                    self?.handleBiometricPostLockFramePresented(
+                        pipelineSessionGeneration: pipelineGen,
+                        expectedPipelineSessionGeneration: expectedPipelineGen,
+                        expectedBiometricSessionGeneration: expectedBiometricGen,
+                        expectedLockEpoch: newEpoch
+                    )
+                }
+            }
+            pipeline.armNextRealFrameNotification(after: baseline)
+        } else if !locked {
+            pipeline.disarmRealFrameNotification()
+            pipeline.setFramePresentedHandler(nil)
+        }
         applyWakeUnlockEffects(effects)
     }
 
@@ -601,14 +632,16 @@ extension SessionController {
         return "\(id)|\(host):\(port)|\(info.fingerprint)"
     }
 
-    private func currentWakeUnlockContext() -> WakeUnlockContext {
+    private func currentWakeUnlockContext(overrideFreshFrameForEpoch: UInt64? = nil) -> WakeUnlockContext {
         let hasCompeting = local.isPromptingUnlockPassword
             || credentialPrompt != nil
             || alert != nil
             || local.isConfirmingUnverifiedBiometricUnlock
+        let confirmedEpoch = overrideFreshFrameForEpoch ?? wakeUnlockCoordinator.displayedFrameConfirmedEpoch
         let hasFreshFrame = local.biometricSessionGeneration > 0
-            && local.biometricFrameGeneration == local.biometricSessionGeneration
-            && hasPicture
+            && (hasPicture || pipeline.currentPicture.picture == .current)
+            && wakeUnlockCoordinator.lockKnowledge.lockedEpoch != nil
+            && confirmedEpoch == wakeUnlockCoordinator.lockKnowledge.lockedEpoch
         return WakeUnlockContext(
             isTrustedAppleSession: isPeerAuthenticatedForBiometricUnlock,
             isConnected: !isHeadlessFileTransfer && phase == .connected,

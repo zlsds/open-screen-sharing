@@ -32,6 +32,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var presentationEpoch: Int
     }
 
+    nonisolated struct RealFrameGeneration: Equatable, Sendable {
+        let sessionGeneration: UInt64
+        let frameGeneration: UInt64
+    }
+
     enum RenderPollResult {
         case consume(Snapshot)
         case renderCurrent
@@ -53,6 +58,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private struct PromotionEffects {
         var wake: (@Sendable () -> Void)?
         var shown: (@Sendable () -> Void)?
+        var framePresented: (@Sendable () -> Void)?
         var epoch = 0
         var firstPicture = 0
         var firstReady: (@Sendable (_ picture: Int) -> Void)?
@@ -167,6 +173,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var lastPromotedFormatGeneration: UInt64?
     private let atomicPresentationEpoch = ManagedAtomic<Int>(0)
     private var sessionGeneration: UInt64 = 0
+    private var realFrameGeneration: UInt64 = 0
+    private var armedFrameNotification: RealFrameGeneration?
+    private var framePresentedHandler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?
     private var dirty = false
     private var hasUnrenderedVideoFrame = false
     private var wakeHandler: (@Sendable () -> Void)?
@@ -293,6 +302,42 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.unlock()
     }
 
+    var currentRealFrameGeneration: RealFrameGeneration {
+        lock.lock()
+        defer { lock.unlock() }
+        return RealFrameGeneration(sessionGeneration: sessionGeneration, frameGeneration: realFrameGeneration)
+    }
+
+    func setFramePresentedHandler(_ handler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?) {
+        lock.lock()
+        framePresentedHandler = handler
+        lock.unlock()
+    }
+
+    func armNextRealFrameNotification(after baseline: RealFrameGeneration) {
+        lock.lock()
+        armedFrameNotification = baseline
+        if sessionGeneration == baseline.sessionGeneration,
+           realFrameGeneration > baseline.frameGeneration,
+           shown.picture == .current
+        {
+            armedFrameNotification = nil
+            let handler = framePresentedHandler
+            let sg = sessionGeneration
+            let fg = realFrameGeneration
+            lock.unlock()
+            handler?(sg, fg)
+            return
+        }
+        lock.unlock()
+    }
+
+    func disarmRealFrameNotification() {
+        lock.lock()
+        armedFrameNotification = nil
+        lock.unlock()
+    }
+
     var screenSize: (width: Int, height: Int) {
         lock.lock()
         defer { lock.unlock() }
@@ -309,6 +354,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     func advanceSessionGeneration() -> UInt64 {
         lock.lock()
         sessionGeneration &+= 1
+        armedFrameNotification = nil
         let next = sessionGeneration
         lock.unlock()
         return next
@@ -325,6 +371,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     func holdPicture() {
         update {
+            armedFrameNotification = nil
             bumpPresentationEpochLocked()
             lastPromotedFormatGeneration = nil
             resetPresentation()
@@ -879,13 +926,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let epoch = presentationEpoch
         scheduled.removeFirst(count)
         pictureGeneration &+= count
+        realFrameGeneration &+= 1
         videoFrame = frame.pixelBuffer
         strips = frame.strips
         canvasHeight = frame.canvasHeight
-        let callbacks = finishUpdateLocked(notifyWake: notifyWake)
+        let callbacks = finishUpdateLocked(notifyWake: notifyWake, frameAdvanced: true)
         return PromotionEffects(
             wake: callbacks.wake,
             shown: callbacks.shown,
+            framePresented: callbacks.framePresented,
             epoch: epoch,
             firstPicture: firstPicture,
             firstReady: firstReady,
@@ -896,6 +945,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func firePromotionEffects(_ effects: PromotionEffects) {
         effects.wake?()
         effects.shown?()
+        effects.framePresented?()
         guard let firstReady = effects.firstReady, isCurrentPresentation(epoch: effects.epoch) else { return }
         firstReady(effects.firstPicture)
         for (offset, ready) in effects.restReady.enumerated() {
@@ -914,7 +964,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     private func updateFramebuffer(generation: UInt64? = nil, _ markDirty: (inout DirtyRegion) -> Void) throws -> Int? {
         copyLock.lock()
-        var callbacks: (wake: (@Sendable () -> Void)?, shown: (@Sendable () -> Void)?) = (nil, nil)
+        var callbacks: (wake: (@Sendable () -> Void)?, shown: (@Sendable () -> Void)?, framePresented: (@Sendable () -> Void)?) = (nil, nil, nil)
         let taken: Int?
         do {
             defer { copyLock.unlock() }
@@ -960,7 +1010,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                         framebufferHasPicture = true
                     }
                 }
-                callbacks = finishUpdateLocked()
+                if result != nil {
+                    realFrameGeneration &+= 1
+                }
+                callbacks = finishUpdateLocked(frameAdvanced: result != nil)
             }
             lock.unlock()
             var spares = 0
@@ -974,6 +1027,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         callbacks.wake?()
         callbacks.shown?()
+        callbacks.framePresented?()
         return taken
     }
 
@@ -1202,7 +1256,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         callbacks.shown?()
     }
 
-    private func finishUpdateLocked(notifyWake: Bool = true) -> (wake: (@Sendable () -> Void)?, shown: (@Sendable () -> Void)?) {
+    private func finishUpdateLocked(notifyWake: Bool = true, frameAdvanced: Bool = false) -> (
+        wake: (@Sendable () -> Void)?,
+        shown: (@Sendable () -> Void)?,
+        framePresented: (@Sendable () -> Void)?
+    ) {
         let newShown = shownLocked()
         if newShown.picture == .current {
             held = nil
@@ -1211,9 +1269,23 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         dirty = true
         let shownChanged = newShown != shown
         shown = newShown
+        var framePresented: (@Sendable () -> Void)?
+        if frameAdvanced && newShown.picture == .current,
+           let armed = armedFrameNotification,
+           armed.sessionGeneration == sessionGeneration,
+           realFrameGeneration > armed.frameGeneration
+        {
+            armedFrameNotification = nil
+            if let handler = framePresentedHandler {
+                let sg = sessionGeneration
+                let fg = realFrameGeneration
+                framePresented = { handler(sg, fg) }
+            }
+        }
         return (
             wake: (notifyWake && !wasDirty) ? wakeHandler : nil,
-            shown: shownChanged ? shownHandler : nil
+            shown: shownChanged ? shownHandler : nil,
+            framePresented: framePresented
         )
     }
 }

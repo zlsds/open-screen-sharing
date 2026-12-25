@@ -371,6 +371,7 @@ final class SessionController: Identifiable {
     @PerceptionIgnored var activeAddress: ComputerAddress
     @PerceptionIgnored private var probeTask: Task<Void, Never>?
     @PerceptionIgnored private var trustedFingerprint = ""
+    @PerceptionIgnored private var preConnectionPinnedFingerprint = ""
     @PerceptionIgnored private var allowsUnverifiedLogin = false
     @PerceptionIgnored private var passwordUpdate = PasswordUpdate.keep
     @PerceptionIgnored private var usedSavedPassword = false
@@ -491,6 +492,9 @@ final class SessionController: Identifiable {
             usesHighPerformance = !local.isHeadlessFileTransfer && stored.usesHighPerformance
             keyboardSources = stored.keyboardSources.map(MacInputSource.init(id:))
             trustedFingerprint = stored.trustedFingerprint
+            preConnectionPinnedFingerprint = stored.trustedFingerprint
+        } else {
+            preConnectionPinnedFingerprint = ""
         }
         if local.isHeadlessFileTransfer {
             usesHighPerformance = false
@@ -534,7 +538,7 @@ final class SessionController: Identifiable {
               !allowsUnverifiedLogin
         else { return false }
         let peerFP = info.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pinnedFP = trustedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pinnedFP = preConnectionPinnedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         return !peerFP.isEmpty && !pinnedFP.isEmpty && peerFP == pinnedFP
     }
 
@@ -921,6 +925,7 @@ final class SessionController: Identifiable {
 
     func trustCertificate(_ fingerprint: String) {
         trustedFingerprint = fingerprint
+        preConnectionPinnedFingerprint = fingerprint
         if let computerID {
             save { try $0.setTrustedFingerprint(fingerprint, for: computerID) }
         }
@@ -929,6 +934,7 @@ final class SessionController: Identifiable {
 
     func allowUnverifiedLogin() {
         allowsUnverifiedLogin = true
+        preConnectionPinnedFingerprint = ""
         retry()
     }
 
@@ -1336,7 +1342,6 @@ final class SessionController: Identifiable {
         self.picture = picture
         if picture == .current {
             hasPicture = true
-            handleBiometricFreshFrameDisplayed()
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             } else {
@@ -2461,6 +2466,7 @@ final class SessionController: Identifiable {
         var hasBegan = false
         for touch in touches where touch.phase == .began {
             hasBegan = true
+            if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
             noteUserInputActivity()
             #if os(iOS)
             cancelAutoKeyboardPending()
@@ -2685,6 +2691,8 @@ final class SessionController: Identifiable {
 
     func perform(_ command: SystemCommand) {
         guard isControlling else { return }
+        if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+        noteUserInputActivity()
         textCursorMayHaveMoved()
         if capabilities.contains(command.capability) {
             dispatchInput(cancelsPendingPaste: true) { session in
@@ -2839,11 +2847,17 @@ final class SessionController: Identifiable {
         case .flagsChanged:
             if event.keyCode == MacKey.capsLock.keyCode {
                 if isControlling {
+                    if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+                    noteUserInputActivity()
                     setCapsLock(event.modifierFlags.contains(.capsLock))
                 }
                 return false
             }
             guard let key = Self.modifierKeys[event.keyCode] else { return false }
+            if isControlling {
+                if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+                noteUserInputActivity()
+            }
             let flags = event.modifierFlags
             let down = flags.rawValue & Self.deviceModifierMask == 0 ? flags.contains(key.flag) : flags.rawValue & key.deviceMask != 0
             inferredModifierKeys.remove(id)
@@ -2853,11 +2867,17 @@ final class SessionController: Identifiable {
             syncModifiers(flags)
             return handled
         case .keyDown where event.isARepeat:
+            if isControlling {
+                if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+                noteUserInputActivity()
+            }
             guard let pressed = pressedKeys[id] else { return isControlling }
             send(pressed, down: true)
             return true
         case .keyDown, .keyUp:
             if event.type == .keyDown, isControlling {
+                if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+                noteUserInputActivity()
                 keyboardType = .current
             }
             syncModifiers(event.modifierFlags)
@@ -2925,9 +2945,6 @@ final class SessionController: Identifiable {
             return true
         }
         guard isControlling, let mapped = mapping() else { return false }
-        if let modifier = ModifierKey(keysym: mapped.keysym), lockedModifiers.contains(modifier), mapped.keysym == modifier.keysym {
-            return true
-        }
         if !mapped.isModifier { textCursorMayHaveMoved() }
         if secureInput, !Keysym.typesInSecureInput(mapped.keysym) {
             showSecureInputNotice()
@@ -2937,6 +2954,26 @@ final class SessionController: Identifiable {
             release(previous)
         }
         if mapped.isModifier {
+            if local.isRemoteSwitcherChordActive {
+                cancelRemoteSwitcherChordIfActive()
+            }
+            if let canonical = ModifierKey(keysym: mapped.keysym) {
+                stickyModifiers.remove(canonical)
+                let removedLocked = lockedModifiers.remove(canonical) != nil
+                let removedPressed = pressedModifiers.remove(canonical) != nil
+                if removedLocked || removedPressed {
+                    let heldByPhysical = pressedKeys.values.contains { $0 == canonical.macKey }
+                    let heldBySwitcher = local.remoteSwitcherOwnsSyntheticKey
+                        && local.remoteSwitcherChordModifier == canonical
+                    if !heldByPhysical && !heldBySwitcher {
+                        if info.platform != .pc && mapped == canonical.macKey {
+                            pressedKeys[id] = mapped
+                            return true
+                        }
+                        send(canonical.macKey, down: false)
+                    }
+                }
+            }
             pressModifier(mapped, id: id, tappable: true)
             return true
         }
@@ -2987,6 +3024,15 @@ final class SessionController: Identifiable {
 
     private func release(_ key: MacKey) {
         guard info.platform == .pc, let modifier = ModifierKey(keysym: key.keysym) else {
+            if pressedKeys.values.contains(key) { return }
+            if let canonical = ModifierKey(keysym: key.keysym), key == canonical.macKey {
+                if lockedModifiers.contains(canonical)
+                    || pressedModifiers.contains(canonical)
+                    || (local.remoteSwitcherOwnsSyntheticKey && local.remoteSwitcherChordModifier == canonical)
+                {
+                    return
+                }
+            }
             send(key, down: false)
             return
         }
@@ -3016,6 +3062,8 @@ final class SessionController: Identifiable {
 
     func replaceText(deleting count: Int, with text: String) -> Bool {
         guard isControlling else { return false }
+        if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+        noteUserInputActivity()
         let asText = lockedModifiers.union(pressedModifiers).union(stickyModifiers).isSubset(of: [.shift])
         for _ in 0..<count { tapKey(.backspace) }
         let typed = insertText(text)
@@ -3252,6 +3300,8 @@ final class SessionController: Identifiable {
 
     func perform(_ input: QuickInput) {
         guard isControlling else { return }
+        if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
+        noteUserInputActivity()
         performMapping(input.steps(for: mappingTarget), held: [])
     }
 
@@ -3445,13 +3495,22 @@ final class SessionController: Identifiable {
             setModifier(modifier, locked: false)
         } else if stickyModifiers.contains(modifier) {
             stickyModifiers.remove(modifier)
-        } else if isControlling {
+        } else if isControlling,
+                  !isModifierPhysicallyHeld(modifier),
+                  !isModifierOwnedBySyntheticSwitcher(modifier)
+        {
             stickyModifiers.insert(modifier)
         }
     }
 
     func setModifier(_ modifier: ModifierKey, locked: Bool) {
-        guard locked != lockedModifiers.contains(modifier), !locked || isControlling else { return }
+        guard locked != lockedModifiers.contains(modifier) else { return }
+        if locked {
+            guard isControlling,
+                  !isModifierPhysicallyHeld(modifier),
+                  !isModifierOwnedBySyntheticSwitcher(modifier)
+            else { return }
+        }
         stickyModifiers.remove(modifier)
         let wasHeldBefore = isModifierRemotelyHeld(modifier)
         if locked {
@@ -3466,7 +3525,13 @@ final class SessionController: Identifiable {
     }
 
     func setModifier(_ modifier: ModifierKey, pressed: Bool) {
-        guard pressed != pressedModifiers.contains(modifier), !pressed || isControlling else { return }
+        guard pressed != pressedModifiers.contains(modifier) else { return }
+        if pressed {
+            guard isControlling,
+                  !isModifierPhysicallyHeld(modifier),
+                  !isModifierOwnedBySyntheticSwitcher(modifier)
+            else { return }
+        }
         stickyModifiers.remove(modifier)
         let wasHeldBefore = isModifierRemotelyHeld(modifier)
         if pressed {
