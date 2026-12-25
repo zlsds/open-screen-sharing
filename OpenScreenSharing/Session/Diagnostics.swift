@@ -251,24 +251,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         "prompt_unlock_setup",
     ]
 
-    private static let unifiedProtocolAllowedKeys: Set<String> = [
-        "source",
-        "version",
-        "sessionStateHex",
+    private static let unifiedProtocolBooleanKeys: Set<String> = [
         "onConsole",
         "screenLockedBitmask",
-        "knownness",
-        "displayCount",
         "hasVirtual",
         "clientInitiated",
         "changed",
         "secureInput",
-        "flagsHex",
         "screenLocked",
-        "code",
-        "name",
-        "lockState",
-        "lockEpoch",
         "freshFrame",
         "secureEpochMatch",
         "hasBoundCredential",
@@ -280,13 +270,84 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         "competingPrompt",
         "bioEnabled",
         "bioAvailable",
-        "missingGates",
         "fromMenu",
         "locked",
-        "epoch",
         "hasSavedUnlock",
         "atomicDisplaysPacket",
     ]
+
+    private static let unifiedProtocolSources: Set<String> = [
+        "apple_displays",
+        "rdp_displays",
+        "standard_displays",
+        "unknown_displays",
+        "apple_keyboard_source",
+        "apple_status",
+        "auto_locked_epoch",
+        "manual_verified",
+        "unlock_sheet",
+    ]
+
+    private static let unifiedProtocolLockStates: Set<String> = [
+        "unknown",
+        "unlocked",
+        "locked",
+    ]
+
+    private static let unifiedProtocolKnownnessValues: Set<String> = [
+        "bitmask_locked",
+        "unconfirmed_or_unlocked",
+        "non_apple_or_unknown",
+    ]
+
+    private static let unifiedProtocolAppleStatusNames: Set<String> = [
+        "session-ending",
+        "pasteboard-changed",
+        "pasteboard-needs-data",
+        "heartbeat",
+        "displays-sleep",
+        "displays-wake",
+        "connection-paused",
+        "connection-resumed",
+        "control-allowed",
+        "observe-only",
+        "pointer-hidden",
+        "pointer-shown",
+        "busy-cursor-start",
+        "busy-cursor-end",
+        "user-session-changed",
+    ]
+
+    private static let unifiedProtocolMissingGates: Set<String> = [
+        "disconnected",
+        "observeOnly",
+        "biometricUnlockDisabled",
+        "biometricHardwareUnavailable",
+        "notVisible",
+        "competingPrompt",
+        "untrustedPeer",
+        "alreadySubmitted",
+        "lockStateUnconfirmed",
+        "awaitingFreshPostLockFrame",
+        "passwordFieldNotReady",
+        "legacyPasswordNeedsLink",
+        "noBoundPassword",
+    ]
+
+    private static let unifiedProtocolAllowedKeys: Set<String> = unifiedProtocolBooleanKeys.union([
+        "source",
+        "version",
+        "sessionStateHex",
+        "knownness",
+        "displayCount",
+        "flagsHex",
+        "code",
+        "name",
+        "lockState",
+        "lockEpoch",
+        "missingGates",
+        "epoch",
+    ])
 
     private static let defaultDirectoryURL = AppDirectory.caches.appendingPathComponent("Diagnostics", isDirectory: true)
 
@@ -1453,7 +1514,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             guard unifiedProtocolAllowedKeys.contains(key), let rawValue = fields[key] else {
                 continue
             }
-            let safeValue = sanitizeUnifiedProtocolValue(rawValue)
+            if key == "missingGates", rawValue.isEmpty {
+                continue
+            }
+            let safeValue = validateUnifiedProtocolValue(forKey: key, value: rawValue) ?? "<redacted>"
             parts.append("\(key)=\(safeValue)")
         }
         if parts.isEmpty {
@@ -1462,19 +1526,76 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         return "\(event) \(parts.joined(separator: " "))"
     }
 
-    private static func sanitizeUnifiedProtocolValue(_ value: String) -> String {
-        guard !value.isEmpty, value.count <= 128 else {
-            return "<dropped>"
+    private static func isCanonicalDecimalUInt64(_ value: String, max: UInt64 = UInt64.max) -> Bool {
+        guard !value.isEmpty, value.count <= 20, let parsed = UInt64(value), parsed <= max else {
+            return false
         }
-        for scalar in value.unicodeScalars {
+        return String(parsed) == value
+    }
+
+    private static func isCanonicalHexUInt32(_ value: String) -> Bool {
+        guard value.hasPrefix("0x") else { return false }
+        let hex = value.dropFirst(2)
+        guard !hex.isEmpty, hex.count <= 8 else { return false }
+        for scalar in hex.unicodeScalars {
             let v = scalar.value
-            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
-            let isSafePunct = v == 0x5F || v == 0x2D || v == 0x2C || v == 0x28 || v == 0x29 // _ - , ( )
-            if !(isAlphaNum || isSafePunct) {
-                return "<dropped>"
+            let isDigit = v >= 0x30 && v <= 0x39
+            let isLowerHex = v >= 0x61 && v <= 0x66
+            if !(isDigit || isLowerHex) {
+                return false
             }
         }
-        return value
+        guard let parsed = UInt32(hex, radix: 16) else { return false }
+        return String(parsed, radix: 16) == String(hex)
+    }
+
+    private static func validateUnifiedProtocolValue(forKey key: String, value: String) -> String? {
+        if unifiedProtocolBooleanKeys.contains(key) {
+            return (value == "true" || value == "false") ? value : nil
+        }
+        switch key {
+        case "version", "code":
+            return isCanonicalDecimalUInt64(value, max: UInt64(UInt16.max)) ? value : nil
+        case "displayCount":
+            return isCanonicalDecimalUInt64(value, max: 256) ? value : nil
+        case "epoch":
+            return isCanonicalDecimalUInt64(value) ? value : nil
+        case "lockEpoch":
+            if value == "none" { return value }
+            return isCanonicalDecimalUInt64(value) ? value : nil
+        case "sessionStateHex":
+            return isCanonicalHexUInt32(value) ? value : nil
+        case "flagsHex":
+            if value == "unknown" { return value }
+            return isCanonicalHexUInt32(value) ? value : nil
+        case "source":
+            return unifiedProtocolSources.contains(value) ? value : nil
+        case "lockState":
+            return unifiedProtocolLockStates.contains(value) ? value : nil
+        case "knownness":
+            return unifiedProtocolKnownnessValues.contains(value) ? value : nil
+        case "name":
+            if unifiedProtocolAppleStatusNames.contains(value) {
+                return value
+            }
+            if value.hasPrefix("status("), value.hasSuffix(")") {
+                let inner = String(value.dropFirst(7).dropLast())
+                if isCanonicalDecimalUInt64(inner, max: UInt64(UInt16.max)) {
+                    return value
+                }
+            }
+            return nil
+        case "missingGates":
+            guard !value.isEmpty else { return nil }
+            let tokens = value.split(separator: ",", omittingEmptySubsequences: false)
+            guard !tokens.isEmpty, tokens.count <= unifiedProtocolMissingGates.count else { return nil }
+            for token in tokens {
+                guard unifiedProtocolMissingGates.contains(String(token)) else { return nil }
+            }
+            return value
+        default:
+            return nil
+        }
     }
 
     private static func sanitizeFields(_ fields: [String: String]) -> [String: String] {
