@@ -298,12 +298,14 @@ extension View {
         if #available(iOS 26, macOS 26, *) {
             glassEffect(makeLiquidGlass(tint: tint, interactive: interactive), in: shape)
         } else {
-            background(.regularMaterial, in: shape)
-                .overlay {
+            background {
+                ZStack {
+                    shape.fill(.regularMaterial)
                     if let tint {
-                        shape.fill(tint).allowsHitTesting(false)
+                        shape.fill(tint)
                     }
                 }
+            }
         }
     }
 

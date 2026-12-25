@@ -33,20 +33,16 @@ struct ComputersView: View {
     @State private var visibleSize: CGSize = .zero
     @State private var searchText = ""
     @State private var filter: ConnectionFilter = .all
-    @State private var cardLabelHeights: [Computer.ID: CGFloat] = [:]
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.locale) private var locale
     @State private var margin: CGFloat = 16
-    private static let cardWidth: CGFloat = 340
     #else
     @State private var selection: Set<Computer.ID> = []
     @FocusState private var focusedLayout: ComputerLayout?
     private let margin: CGFloat = 20
-    private static let cardWidth: CGFloat = 220
     #endif
-    private static let cardSpacing: CGFloat = 20
-    private static let rowSpacing: CGFloat = 24
     private static let gridPadding: CGFloat = 12
 
     var body: some View {
@@ -197,15 +193,6 @@ struct ComputersView: View {
         availabilityMonitor.availability(of: computer) == .available || activity.activeComputerIDs.contains(computer.id)
     }
 
-    private var cardLabelHeight: CGFloat {
-        cardLabelHeights.values.max() ?? 56
-    }
-
-    private func recordCardLabelHeight(_ height: CGFloat, for id: Computer.ID) {
-        guard height > 0, abs((cardLabelHeights[id] ?? 0) - height) > 1 else { return }
-        cardLabelHeights[id] = height
-    }
-
     private var monitoredServers: [ComputerAddress: RemoteProtocol] {
         var result = Dictionary(
             store.computers.flatMap { computer in computer.endpoints.map { ($0.address, computer.remoteProtocol) } },
@@ -231,14 +218,16 @@ struct ComputersView: View {
 
     private func filterBar(horizontalPadding: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                filterPill(.all, title: String(localized: "All"), count: store.orderedComputers.count + nearbyUnadded.count)
-                filterPill(.online, title: String(localized: "Online"), count: onlineSavedCount)
-                if pinnedSavedCount > 0 || filter == .pinned {
-                    filterPill(.pinned, title: String(localized: "Pinned"), count: pinnedSavedCount)
-                }
-                if !nearbyUnadded.isEmpty || !nearby.hasSearched || filter == .nearby {
-                    filterPill(.nearby, title: String(localized: "Nearby"), count: nearbyUnadded.count)
+            GlassEffectContainerCompat(spacing: 8) {
+                HStack(spacing: 8) {
+                    filterPill(.all, title: String(localized: "All"), count: store.orderedComputers.count + nearbyUnadded.count)
+                    filterPill(.online, title: String(localized: "Online"), count: onlineSavedCount)
+                    if pinnedSavedCount > 0 || filter == .pinned {
+                        filterPill(.pinned, title: String(localized: "Pinned"), count: pinnedSavedCount)
+                    }
+                    if !nearbyUnadded.isEmpty || !nearby.hasSearched || filter == .nearby {
+                        filterPill(.nearby, title: String(localized: "Nearby"), count: nearbyUnadded.count)
+                    }
                 }
             }
             .padding(.horizontal, horizontalPadding)
@@ -265,20 +254,14 @@ struct ComputersView: View {
             .foregroundStyle(selected ? .white : .primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(
-                Capsule().fill(selected ? Color.accentColor : pillFill)
+            .glassEffectCompat(
+                tint: selected ? Color.accentColor.opacity(0.85) : nil,
+                interactive: true,
+                in: Capsule()
             )
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var pillFill: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemFill)
-        #else
-        Color(nsColor: .quaternarySystemFill)
-        #endif
     }
 
     @ViewBuilder
@@ -390,16 +373,14 @@ struct ComputersView: View {
             .onDeleteCommand(perform: deleteSelection)
             #endif
         } else if #available(iOS 27, macOS 27, *), canReorder {
-            let constrainUnpinned = constrainForMixedGrid(in: unpinned)
             cardGrid(pinned: [], unpinned: unpinned, nearby: discovered) {
-                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainUnpinned) } }
+                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer) } }
                     .reorderable()
             }
             .reorderContainer(for: Computer.self) { move($0) }
         } else {
-            let constrainUnpinned = constrainForMixedGrid(in: unpinned)
             cardGrid(pinned: pinned, unpinned: unpinned, nearby: discovered) {
-                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainUnpinned) } }
+                ForEach(unpinned) { computer in WithPerceptionTracking { card(computer) } }
             }
         }
     }
@@ -523,12 +504,13 @@ struct ComputersView: View {
 
     @ViewBuilder
     private func nearbyGridSection(_ discovered: [NearbyComputer]) -> some View {
+        let layout = gridLayout
         if !discovered.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: layout.isCompactTwoColumn ? 8 : 12) {
                 Text("Nearby")
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
+                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing) {
                     ForEach(discovered) { computer in
                         Button {
                             if let connectNearby { connectNearby(computer) } else { newConnection() }
@@ -541,7 +523,8 @@ struct ComputersView: View {
                                 latencyDisplay: nearbyLatencyDisplay(for: computer),
                                 protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
                                 linkBadge: "LAN",
-                                isResolving: computer.address == nil
+                                isResolving: computer.address == nil,
+                                isCompact: layout.isCompactTwoColumn
                             )
                         }
                         .buttonStyle(.plain)
@@ -559,34 +542,35 @@ struct ComputersView: View {
         nearby discovered: [NearbyComputer],
         @ViewBuilder unpinnedCards: () -> some View
     ) -> some View {
+        let layout = gridLayout
+        let sectionHeaderSpacing: CGFloat = layout.isCompactTwoColumn ? 8 : 12
         #if os(iOS)
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if showsFilterBar {
                     WithPerceptionTracking {
                         filterBar(horizontalPadding: margin)
                     }
                 }
-                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                VStack(alignment: .leading, spacing: layout.rowSpacing) {
                     if !pinned.isEmpty {
-                        let constrainPinned = constrainForMixedGrid(in: pinned)
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: sectionHeaderSpacing) {
                             Text("Pinned")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
-                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
-                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainPinned) } }
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing) {
+                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
                             }
                         }
                     }
                     if !unpinned.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: sectionHeaderSpacing) {
                             if !pinned.isEmpty {
                                 Text("Connections")
                                     .font(.headline)
                                     .foregroundStyle(.secondary)
                             }
-                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing, content: unpinnedCards)
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing, content: unpinnedCards)
                         }
                     }
                     nearbyGridSection(discovered)
@@ -603,26 +587,25 @@ struct ComputersView: View {
         let unpinnedCardsView = unpinnedCards()
         return ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                VStack(alignment: .leading, spacing: layout.rowSpacing) {
                     if !pinned.isEmpty {
-                        let constrainPinned = constrainForMixedGrid(in: pinned)
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: sectionHeaderSpacing) {
                             Text("Pinned")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
-                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) {
-                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer, constrainForMixedGrid: constrainPinned) } }
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing) {
+                                ForEach(pinned) { computer in WithPerceptionTracking { card(computer) } }
                             }
                         }
                     }
                     if !unpinned.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: sectionHeaderSpacing) {
                             if !pinned.isEmpty {
                                 Text("Connections")
                                     .font(.headline)
                                     .foregroundStyle(.secondary)
                             }
-                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Self.rowSpacing) { unpinnedCardsView }
+                            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing) { unpinnedCardsView }
                         }
                     }
                     nearbyGridSection(discovered)
@@ -679,76 +662,39 @@ struct ComputersView: View {
     }
 
     private var gridColumns: [GridItem] {
-        #if os(iOS)
-        if sizeClass == .compact {
-            return [GridItem(.flexible(), alignment: .top)]
-        }
-        #endif
         let layout = gridLayout
         return Array(
-            repeating: GridItem(layout.cardWidth.map { .fixed($0) } ?? .flexible(), spacing: Self.cardSpacing, alignment: .top),
-            count: layout.columns)
+            repeating: GridItem(
+                layout.cardWidth.map { .fixed($0) } ?? .flexible(),
+                spacing: layout.cardSpacing,
+                alignment: .top
+            ),
+            count: layout.columns
+        )
     }
 
-    private func previewAspectRatios(for computers: [Computer]) -> [CGFloat?] {
-        computers.map { $0.thumbnail.flatMap(ThumbnailCache.aspectRatio(for:)) }
-    }
-
-    private func constrainForMixedGrid(in computers: [Computer]) -> Bool {
-        #if os(iOS)
-        if sizeClass == .compact { return false }
-        #endif
-        guard gridLayout.columns > 1 else { return false }
-        return ComputerCardLayout.hasMixedOrientations(previewAspectRatios(for: computers))
-    }
-
-    private var gridCardAspectRatio: CGFloat {
-        let sections = [pinnedComputers, unpinnedComputers].filter { !$0.isEmpty }
-        var effectiveRatios: [CGFloat] = []
-        for section in sections {
-            let ratios = previewAspectRatios(for: section)
-            let constrain = ComputerCardLayout.hasMixedOrientations(ratios)
-            for raw in ratios {
-                effectiveRatios.append(
-                    ComputerCardLayout.containerAspectRatio(
-                        imageWidth: raw,
-                        imageHeight: raw.map { _ in 1 },
-                        constrainForMixedGrid: constrain
-                    )
-                )
-            }
-        }
-        return effectiveRatios.min() ?? ComputerCard.aspectRatio
-    }
-
-    private var gridLayout: (columns: Int, cardWidth: CGFloat?) {
+    private var gridLayout: ComputersGridConfiguration {
         let count = max(1, max(pinnedComputers.count, max(unpinnedComputers.count, visibleNearby.count)))
-        let width = visibleSize.width - margin * 2
-        let height = visibleSize.height - Self.gridPadding * 2
-        let maxColumns = max(1, Int((width + Self.cardSpacing) / (Self.cardWidth + Self.cardSpacing)))
-        let cardAspect = gridCardAspectRatio
-        for columns in 1...max(1, min(count, maxColumns)) {
-            let rows = (count + columns - 1) / columns
-            let cardWidth = (width - Self.cardSpacing * CGFloat(columns - 1)) / CGFloat(columns)
-            let cardHeight = cardWidth / cardAspect + cardLabelHeight
-            if CGFloat(rows) * cardHeight + Self.rowSpacing * CGFloat(rows - 1) <= height {
-                return (max(1, columns), nil)
-            }
-        }
-        let cardWidth = ((height - cardLabelHeight) * cardAspect).rounded(.down)
-        if count <= maxColumns, cardWidth >= Self.cardWidth {
-            return (max(1, count), cardWidth)
-        }
-        return (max(1, maxColumns), nil)
+        #if os(iOS)
+        let isCompact = sizeClass == .compact
+        let isMacOS = false
+        #else
+        let isCompact = false
+        let isMacOS = true
+        #endif
+        return ComputersGridLayout.resolve(
+            availableContainerWidth: visibleSize.width,
+            isCompactHorizontalSizeClass: isCompact,
+            isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize,
+            isMacOS: isMacOS,
+            itemCount: count,
+            horizontalMargin: margin
+        )
     }
 
     #if os(iOS)
-    private func card(_ computer: Computer, constrainForMixedGrid: Bool = false) -> some View {
-        let aspectRatio = ComputerCard.previewAspectRatio(
-            for: computer.thumbnail,
-            constrainForMixedGrid: constrainForMixedGrid
-        )
-        return Button {
+    private func card(_ computer: Computer) -> some View {
+        Button {
             connect(SessionRoute(computer: computer))
         } label: {
             ComputerCard(
@@ -764,14 +710,11 @@ struct ComputersView: View {
                 groupBadge: settings.group(for: computer.id),
                 isFavorite: settings.isFavorite(computer.id),
                 isLiveSession: activity.activeComputerIDs.contains(computer.id),
-                constrainForMixedGrid: constrainForMixedGrid
+                isCompact: gridLayout.isCompactTwoColumn
             )
         }
         .buttonStyle(.plain)
         .hoverEffectDisabledCompat()
-        .onGeometryChangeCompat(for: CGFloat.self, of: { max(0, $0.size.height - $0.size.width / aspectRatio) }) {
-            recordCardLabelHeight($0, for: computer.id)
-        }
         .contextMenu { menu(computer) }
     }
 
@@ -822,12 +765,8 @@ struct ComputersView: View {
         }
     }
     #else
-    private func card(_ computer: Computer, constrainForMixedGrid: Bool = false) -> some View {
-        let aspectRatio = ComputerCard.previewAspectRatio(
-            for: computer.thumbnail,
-            constrainForMixedGrid: constrainForMixedGrid
-        )
-        return ComputerCard(
+    private func card(_ computer: Computer) -> some View {
+        ComputerCard(
             name: computer.displayName,
             detail: computer.secondaryAddressDetail,
             device: computer.device,
@@ -841,11 +780,8 @@ struct ComputersView: View {
             isFavorite: settings.isFavorite(computer.id),
             isLiveSession: activity.activeComputerIDs.contains(computer.id),
             isSelected: selection.contains(computer.id),
-            constrainForMixedGrid: constrainForMixedGrid
+            isCompact: gridLayout.isCompactTwoColumn
         )
-        .onGeometryChangeCompat(for: CGFloat.self, of: { max(0, $0.size.height - $0.size.width / aspectRatio) }) {
-            recordCardLabelHeight($0, for: computer.id)
-        }
         .onTapGesture(count: 2) { connect(SessionRoute(computer: computer)) }
         .simultaneousGesture(
             TapGesture().onEnded {
@@ -1053,7 +989,6 @@ struct ComputersView: View {
         do {
             try ComputerStore.shared.delete(computer.id)
             settings.pruneComputerMetadata(for: computer.id)
-            cardLabelHeights.removeValue(forKey: computer.id)
         } catch {
             alert = AlertState(String(localized: "Delete Failed"), error: error)
         }

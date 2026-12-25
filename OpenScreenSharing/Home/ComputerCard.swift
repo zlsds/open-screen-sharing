@@ -3,41 +3,7 @@ import SwiftUI
 
 nonisolated enum ComputerCardLayout {
     static let defaultAspectRatio: CGFloat = 16.0 / 10.0
-    static let minAspectRatio: CGFloat = 0.75
-    static let multiColumnMixedMinAspectRatio: CGFloat = 1.0
-    static let maxAspectRatio: CGFloat = 16.0 / 9.0
-    static let cornerRadius: CGFloat = 18
-
-    static func containerAspectRatio(
-        imageWidth: CGFloat?,
-        imageHeight: CGFloat?,
-        constrainForMixedGrid: Bool = false
-    ) -> CGFloat {
-        guard let width = imageWidth, let height = imageHeight, width > 0, height > 0 else {
-            return defaultAspectRatio
-        }
-        let natural = width / height
-        guard natural.isFinite, natural > 0 else { return defaultAspectRatio }
-        let lowerBound = constrainForMixedGrid
-            ? max(minAspectRatio, multiColumnMixedMinAspectRatio)
-            : minAspectRatio
-        return min(max(natural, lowerBound), maxAspectRatio)
-    }
-
-    static func hasMixedOrientations(_ aspectRatios: [CGFloat?]) -> Bool {
-        var hasPortrait = false
-        var hasLandscape = false
-        for ratio in aspectRatios {
-            guard let ratio, ratio.isFinite, ratio > 0 else { continue }
-            if ratio < 1 {
-                hasPortrait = true
-            } else if ratio > 1 {
-                hasLandscape = true
-            }
-            if hasPortrait && hasLandscape { return true }
-        }
-        return false
-    }
+    static let cornerRadius: CGFloat = 14
 
     static func fittedImageSize(
         imageWidth: CGFloat,
@@ -78,6 +44,81 @@ nonisolated enum ComputerCardLayout {
             containerAspectRatio: containerAspectRatio
         )
         return waste.areaFraction > 0.01
+    }
+}
+
+nonisolated struct ComputersGridConfiguration: Equatable, Sendable {
+    let columns: Int
+    let cardWidth: CGFloat?
+    let cardSpacing: CGFloat
+    let rowSpacing: CGFloat
+    let isCompactTwoColumn: Bool
+}
+
+nonisolated enum ComputersGridLayout {
+    static let compactMinTwoColumnWidth: CGFloat = 360
+    static let compactCardSpacing: CGFloat = 12
+    static let compactRowSpacing: CGFloat = 16
+
+    static let regularMinCardWidth: CGFloat = 210
+    static let macOSMinCardWidth: CGFloat = 200
+    static let accessibilityWideMinCardWidth: CGFloat = 280
+    static let maxSingleCardWidth: CGFloat = 320
+    static let wideCardSpacing: CGFloat = 16
+    static let wideRowSpacing: CGFloat = 20
+
+    static func resolve(
+        availableContainerWidth: CGFloat,
+        isCompactHorizontalSizeClass: Bool,
+        isAccessibilityDynamicType: Bool,
+        isMacOS: Bool,
+        itemCount: Int,
+        horizontalMargin: CGFloat
+    ) -> ComputersGridConfiguration {
+        if isCompactHorizontalSizeClass {
+            let useSingleColumn = isAccessibilityDynamicType
+                || (availableContainerWidth > 0 && availableContainerWidth < compactMinTwoColumnWidth)
+            if useSingleColumn {
+                return ComputersGridConfiguration(
+                    columns: 1,
+                    cardWidth: nil,
+                    cardSpacing: compactCardSpacing,
+                    rowSpacing: compactRowSpacing,
+                    isCompactTwoColumn: false
+                )
+            }
+            return ComputersGridConfiguration(
+                columns: 2,
+                cardWidth: nil,
+                cardSpacing: compactCardSpacing,
+                rowSpacing: compactRowSpacing,
+                isCompactTwoColumn: true
+            )
+        }
+
+        let contentWidth = max(0, availableContainerWidth - horizontalMargin * 2)
+        let baseMinWidth = isMacOS ? macOSMinCardWidth : regularMinCardWidth
+        let minCardWidth = isAccessibilityDynamicType ? max(baseMinWidth, accessibilityWideMinCardWidth) : baseMinWidth
+        guard contentWidth > 0 else {
+            return ComputersGridConfiguration(
+                columns: 1,
+                cardWidth: itemCount <= 1 ? maxSingleCardWidth : nil,
+                cardSpacing: wideCardSpacing,
+                rowSpacing: wideRowSpacing,
+                isCompactTwoColumn: false
+            )
+        }
+
+        let maxColumns = max(1, Int((contentWidth + wideCardSpacing) / (minCardWidth + wideCardSpacing)))
+        let estimatedCardWidth = (contentWidth - wideCardSpacing * CGFloat(maxColumns - 1)) / CGFloat(maxColumns)
+        let cappedCardWidth: CGFloat? = estimatedCardWidth > maxSingleCardWidth ? maxSingleCardWidth : nil
+        return ComputersGridConfiguration(
+            columns: maxColumns,
+            cardWidth: cappedCardWidth,
+            cardSpacing: wideCardSpacing,
+            rowSpacing: wideRowSpacing,
+            isCompactTwoColumn: false
+        )
     }
 }
 
@@ -178,25 +219,10 @@ struct ComputerCard: View {
     var isLiveSession = false
     var isResolving = false
     var isSelected = false
-    var constrainForMixedGrid = false
+    var isCompact = false
 
     static let aspectRatio: CGFloat = ComputerCardLayout.defaultAspectRatio
     private static let cornerRadius: CGFloat = ComputerCardLayout.cornerRadius
-
-    static func previewAspectRatio(for thumbnail: Data?, constrainForMixedGrid: Bool = false) -> CGFloat {
-        guard let thumbnail, let natural = ThumbnailCache.aspectRatio(for: thumbnail) else {
-            return aspectRatio
-        }
-        return ComputerCardLayout.containerAspectRatio(
-            imageWidth: natural,
-            imageHeight: 1,
-            constrainForMixedGrid: constrainForMixedGrid
-        )
-    }
-
-    private var previewAspectRatio: CGFloat {
-        Self.previewAspectRatio(for: thumbnail, constrainForMixedGrid: constrainForMixedGrid)
-    }
 
     @ScaledMetric(relativeTo: .headline) private var dotSize: CGFloat = 12
     @State private var isHovered = false
@@ -225,17 +251,16 @@ struct ComputerCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let resolvedAspectRatio = previewAspectRatio
-            RoundedRectangle(cornerRadius: Self.cornerRadius)
+        VStack(alignment: .leading, spacing: isCompact ? 6 : 8) {
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .fill(Self.fill)
-                .aspectRatio(resolvedAspectRatio, contentMode: .fit)
+                .aspectRatio(Self.aspectRatio, contentMode: .fit)
                 .overlay {
                     if let thumbnail {
                         ComputerThumbnail(
                             data: thumbnail,
                             device: device,
-                            containerAspectRatio: resolvedAspectRatio,
+                            containerAspectRatio: Self.aspectRatio,
                             dimmed: availability == .unavailable
                         )
                     } else {
@@ -255,15 +280,15 @@ struct ComputerCard: View {
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: 44)
+                        .frame(height: isCompact ? 36 : 44)
                         .allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .top) {
                     if protocolBadge != nil || isLiveSession || isFavorite {
-                        HStack(alignment: .top, spacing: 6) {
+                        HStack(alignment: .top, spacing: isCompact ? 4 : 6) {
                             if let protocolBadge {
-                                ProtocolBadge(text: protocolBadge)
+                                ProtocolBadge(text: protocolBadge, truncatable: isCompact)
                             }
                             Spacer(minLength: 4)
                             if isLiveSession || isFavorite {
@@ -278,17 +303,17 @@ struct ComputerCard: View {
                                 .layoutPriority(1)
                             }
                         }
-                        .padding(8)
+                        .padding(isCompact ? 6 : 8)
                         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     }
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: Self.cornerRadius)
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                         .allowsHitTesting(false)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
-                .availabilityDot(availability, size: min(dotSize, 16), inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
+                .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+                .availabilityDot(availability, size: min(dotSize, isCompact ? 12 : 16), inset: Self.cornerRadius * (1 - 1 / 2.squareRoot()))
             ComputerLabel(
                 name: name,
                 detail: detail,
@@ -297,9 +322,10 @@ struct ComputerCard: View {
                 latencyDisplay: availability == .unavailable ? nil : latencyDisplay,
                 groupBadge: groupBadge,
                 isResolving: isResolving,
-                usesCardLayout: true
+                usesCardLayout: true,
+                isCompact: isCompact
             )
-            .font(.headline)
+            .font(isCompact ? .subheadline : .headline)
         }
         .contentShape(Rectangle())
         .background {
@@ -547,11 +573,12 @@ private struct ComputerLabel: View {
     var isLiveSession = false
     var isResolving = false
     var usesCardLayout = false
+    var isCompact = false
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: usesCardLayout ? 3 : 4) {
+        VStack(alignment: .leading, spacing: usesCardLayout ? (isCompact ? 2 : 3) : 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if isFavorite {
                     Image(systemName: "star.fill")
@@ -561,8 +588,8 @@ private struct ComputerLabel: View {
                         .accessibilityLabel(Text("Pinned"))
                 }
                 Text(name)
-                    .font(.headline.weight(.semibold))
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .font((usesCardLayout && isCompact ? Font.subheadline : Font.headline).weight(.semibold))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : (usesCardLayout && isCompact ? 1 : 2))
                     .layoutPriority(1)
                 Spacer(minLength: 0)
                 if isLiveSession {
@@ -775,35 +802,10 @@ enum ThumbnailCache {
         cache.countLimit = maxEntries
         return cache
     }()
-    private static let maxAspectRatioCacheBytes = 8 * 1024 * 1024
-    private static let aspectRatioCache: NSCache<NSData, NSNumber> = {
-        let cache = NSCache<NSData, NSNumber>()
-        cache.totalCostLimit = maxAspectRatioCacheBytes
-        cache.countLimit = 128
-        return cache
-    }()
     private(set) static var generation: UInt64 = 0
 
     static func image(for data: Data) -> CGImage? {
         cache.object(forKey: data as NSData)
-    }
-
-    static func aspectRatio(for data: Data) -> CGFloat? {
-        let key = data as NSData
-        let keyCost = max(1, data.count)
-        if let image = cache.object(forKey: key), image.width > 0, image.height > 0 {
-            return CGFloat(image.width) / CGFloat(image.height)
-        }
-        if let cached = aspectRatioCache.object(forKey: key) {
-            let value = cached.doubleValue
-            return value > 0 ? CGFloat(value) : nil
-        }
-        guard let ratio = readAspectRatio(from: data) else {
-            aspectRatioCache.setObject(NSNumber(value: 0), forKey: key, cost: keyCost)
-            return nil
-        }
-        aspectRatioCache.setObject(NSNumber(value: Double(ratio)), forKey: key, cost: keyCost)
-        return ratio
     }
 
     static func insert(_ image: CGImage, for data: Data, generation capturedGeneration: UInt64) {
@@ -811,31 +813,11 @@ enum ThumbnailCache {
         let key = data as NSData
         let cost = max(1, image.bytesPerRow * image.height)
         cache.setObject(image, forKey: key, cost: cost)
-        if image.width > 0, image.height > 0 {
-            aspectRatioCache.setObject(
-                NSNumber(value: Double(image.width) / Double(image.height)),
-                forKey: key,
-                cost: max(1, data.count)
-            )
-        }
     }
 
     static func clear() {
         generation &+= 1
         cache.removeAllObjects()
-        aspectRatioCache.removeAllObjects()
-    }
-
-    private static func readAspectRatio(from data: Data) -> CGFloat? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
-              width > 0, height > 0 else {
-            return nil
-        }
-        let ratio = width / height
-        return ratio.isFinite && ratio > 0 ? CGFloat(ratio) : nil
     }
 }
 

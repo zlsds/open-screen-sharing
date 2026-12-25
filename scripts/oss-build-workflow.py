@@ -349,6 +349,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def validate_source_packages_alternates(sp_path: Path) -> None:
+    checkouts_dir = sp_path / "checkouts"
+    if not checkouts_dir.is_dir():
+        return
+    for pkg_dir in sorted(checkouts_dir.iterdir()):
+        alt_file = pkg_dir / ".git/objects/info/alternates"
+        if not alt_file.is_file():
+            continue
+        objects_dir = alt_file.parent.parent
+        for line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            target = line.strip()
+            if not target:
+                continue
+            target_path = Path(target)
+            resolved = target_path if target_path.is_absolute() else (objects_dir / target_path)
+            if not resolved.is_dir():
+                raise GuardError(
+                    f"Broken git alternate in {alt_file} -> {target}. "
+                    f"Repair alternates to point inside {sp_path / 'repositories'}."
+                )
+
+
 def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
     dry_run = not args.execute
     t0 = time.monotonic()
@@ -431,18 +453,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             })
 
             # Fail fast if copied SourcePackages checkouts have broken git alternates or stale Libsharing path.
-            checkouts_dir = sp_path / "checkouts"
-            if checkouts_dir.is_dir():
-                for pkg_dir in sorted(checkouts_dir.iterdir()):
-                    alt_file = pkg_dir / ".git/objects/info/alternates"
-                    if alt_file.is_file():
-                        for line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                            target = line.strip()
-                            if target and not Path(target).is_dir():
-                                raise GuardError(
-                                    f"Broken git alternate in {alt_file} -> {target}. "
-                                    f"Repair alternates to point inside {sp_path / 'repositories'}."
-                                )
+            validate_source_packages_alternates(sp_path)
             ws_state = sp_path / "workspace-state.json"
             if ws_state.is_file():
                 expected_lib = str(canonical_path(wt) / "Frameworks/Libsharing")
