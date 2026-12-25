@@ -134,9 +134,18 @@ nonisolated enum BiometricUnlock {
         Diagnostics.record(category: "biometric", event: event, fields: fields)
     }
 
+    private struct ActiveAuthState {
+        var context: LAContext?
+        var cancelled = false
+    }
+
     static func authenticate(reason: String, delayBeforePrompt: TimeInterval = 0) async -> BiometricAuthResult {
         if delayBeforePrompt > 0 {
-            try? await Task.sleep(seconds: delayBeforePrompt)
+            do {
+                try await Task.sleep(seconds: delayBeforePrompt)
+            } catch {
+                return .cancelled
+            }
             if Task.isCancelled {
                 return .cancelled
             }
@@ -154,7 +163,15 @@ nonisolated enum BiometricUnlock {
         for attempt in 0...1 {
             let retried = attempt > 0
             if retried {
-                try? await Task.sleep(seconds: 0.25)
+                do {
+                    try await Task.sleep(seconds: 0.25)
+                } catch {
+                    recordDiagnostic(
+                        event: "auth_cancelled",
+                        fields: ["biometry": kindName, "retried": "true", "reason": "task_cancelled"]
+                    )
+                    return .cancelled
+                }
                 if Task.isCancelled {
                     recordDiagnostic(
                         event: "auth_cancelled",
@@ -164,6 +181,7 @@ nonisolated enum BiometricUnlock {
                 }
             }
 
+            let activeAuth = LockedState(initialState: ActiveAuthState())
             let context = LAContext()
             var error: NSError?
             guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
@@ -181,76 +199,160 @@ nonisolated enum BiometricUnlock {
                 return .failed(code: code, message: message)
             }
 
-            do {
-                let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-                if ok {
-                    recordDiagnostic(
-                        event: "auth_success",
-                        fields: ["biometry": kindName, "retried": retried ? "true" : "false"]
-                    )
-                    return .success
+            let outcome = await withTaskCancellationHandler { () -> BiometricAuthResult in
+                let shouldProceed = activeAuth.withLock { state -> Bool in
+                    if state.cancelled || Task.isCancelled {
+                        state.cancelled = true
+                        return false
+                    }
+                    state.context = context
+                    return true
                 }
-                recordDiagnostic(
-                    event: "auth_failed",
-                    fields: [
-                        "biometry": kindName,
-                        "code": "\(LAError.Code.authenticationFailed.rawValue)",
-                        "stage": "evaluate_false",
-                        "retried": retried ? "true" : "false",
-                    ]
-                )
-                return .failed(
-                    code: LAError.Code.authenticationFailed.rawValue,
-                    message: String(localized: "Authentication failed.")
-                )
-            } catch let laError as LAError {
-                switch laError.code {
-                case .systemCancel, .appCancel:
-                    if !retried {
+                guard shouldProceed else {
+                    context.invalidate()
+                    recordDiagnostic(
+                        event: "auth_cancelled",
+                        fields: ["biometry": kindName, "retried": retried ? "true" : "false", "reason": "cancelled_before_eval"]
+                    )
+                    return .cancelled
+                }
+                defer {
+                    _ = activeAuth.withLock { state -> LAContext? in
+                        let current = state.context
+                        state.context = nil
+                        return current
+                    }
+                }
+
+                do {
+                    let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+                    let wasCancelled = activeAuth.withLock { $0.cancelled } || Task.isCancelled
+                    if wasCancelled {
                         recordDiagnostic(
-                            event: "auth_retry",
-                            fields: ["biometry": kindName, "code": "\(laError.errorCode)"]
+                            event: "auth_cancelled",
+                            fields: ["biometry": kindName, "retried": retried ? "true" : "false", "reason": "cancelled_during_eval"]
                         )
-                        continue
+                        return .cancelled
+                    }
+                    if ok {
+                        recordDiagnostic(
+                            event: "auth_success",
+                            fields: ["biometry": kindName, "retried": retried ? "true" : "false"]
+                        )
+                        return .success
                     }
                     recordDiagnostic(
                         event: "auth_failed",
-                        fields: ["biometry": kindName, "code": "\(laError.errorCode)", "retried": "true"]
-                    )
-                    return .failed(code: laError.errorCode, message: laError.localizedDescription)
-                case .userCancel, .userFallback:
-                    recordDiagnostic(
-                        event: "auth_cancelled",
                         fields: [
                             "biometry": kindName,
-                            "code": "\(laError.errorCode)",
+                            "code": "\(LAError.Code.authenticationFailed.rawValue)",
+                            "stage": "evaluate_false",
                             "retried": retried ? "true" : "false",
                         ]
                     )
-                    return .cancelled
-                default:
+                    return .failed(
+                        code: LAError.Code.authenticationFailed.rawValue,
+                        message: String(localized: "Authentication failed.")
+                    )
+                } catch let laError as LAError {
+                    let wasCancelled = activeAuth.withLock { $0.cancelled } || Task.isCancelled
+                    if wasCancelled {
+                        recordDiagnostic(
+                            event: "auth_cancelled",
+                            fields: [
+                                "biometry": kindName,
+                                "code": "\(laError.errorCode)",
+                                "retried": retried ? "true" : "false",
+                                "reason": "task_cancelled",
+                            ]
+                        )
+                        return .cancelled
+                    }
+                    switch laError.code {
+                    case .appCancel:
+                        // Never blindly retry an app-initiated cancellation.
+                        recordDiagnostic(
+                            event: "auth_cancelled",
+                            fields: [
+                                "biometry": kindName,
+                                "code": "\(laError.errorCode)",
+                                "retried": retried ? "true" : "false",
+                            ]
+                        )
+                        return .cancelled
+                    case .systemCancel:
+                        if !retried && !Task.isCancelled {
+                            recordDiagnostic(
+                                event: "auth_retry",
+                                fields: ["biometry": kindName, "code": "\(laError.errorCode)"]
+                            )
+                            return .failed(code: laError.errorCode, message: "__RETRY_SYSTEM_CANCEL__")
+                        }
+                        recordDiagnostic(
+                            event: "auth_failed",
+                            fields: ["biometry": kindName, "code": "\(laError.errorCode)", "retried": "true"]
+                        )
+                        return .failed(code: laError.errorCode, message: laError.localizedDescription)
+                    case .userCancel, .userFallback:
+                        recordDiagnostic(
+                            event: "auth_cancelled",
+                            fields: [
+                                "biometry": kindName,
+                                "code": "\(laError.errorCode)",
+                                "retried": retried ? "true" : "false",
+                            ]
+                        )
+                        return .cancelled
+                    default:
+                        recordDiagnostic(
+                            event: "auth_failed",
+                            fields: [
+                                "biometry": kindName,
+                                "code": "\(laError.errorCode)",
+                                "retried": retried ? "true" : "false",
+                            ]
+                        )
+                        return .failed(code: laError.errorCode, message: laError.localizedDescription)
+                    }
+                } catch {
+                    let wasCancelled = activeAuth.withLock { $0.cancelled } || Task.isCancelled
+                    if wasCancelled {
+                        recordDiagnostic(
+                            event: "auth_cancelled",
+                            fields: ["biometry": kindName, "retried": retried ? "true" : "false", "reason": "task_cancelled"]
+                        )
+                        return .cancelled
+                    }
+                    let nsError = error as NSError
                     recordDiagnostic(
                         event: "auth_failed",
                         fields: [
                             "biometry": kindName,
-                            "code": "\(laError.errorCode)",
+                            "code": "\(nsError.code)",
                             "retried": retried ? "true" : "false",
                         ]
                     )
-                    return .failed(code: laError.errorCode, message: laError.localizedDescription)
+                    return .failed(code: nsError.code, message: nsError.localizedDescription)
                 }
-            } catch {
-                let nsError = error as NSError
-                recordDiagnostic(
-                    event: "auth_failed",
-                    fields: [
-                        "biometry": kindName,
-                        "code": "\(nsError.code)",
-                        "retried": retried ? "true" : "false",
-                    ]
-                )
-                return .failed(code: nsError.code, message: nsError.localizedDescription)
+            } onCancel: {
+                let toInvalidate = activeAuth.withLock { state -> LAContext? in
+                    state.cancelled = true
+                    let current = state.context
+                    state.context = nil
+                    return current
+                }
+                toInvalidate?.invalidate()
             }
+
+            if case .failed(let code, let message) = outcome,
+               code == LAError.Code.systemCancel.rawValue,
+               message == "__RETRY_SYSTEM_CANCEL__",
+               !retried,
+               !Task.isCancelled
+            {
+                continue
+            }
+            return outcome
         }
         return .cancelled
     }

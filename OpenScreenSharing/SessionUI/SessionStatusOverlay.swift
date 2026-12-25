@@ -25,7 +25,10 @@ struct SessionStatusOverlay: View {
     }
 
     private var progressTitle: String? {
-        switch (controller.phase, controller.picture) {
+        if controller.local.isWakeOnLANActive {
+            return controller.local.wakeOnLANStatusMessage ?? String(localized: "Waking Mac…")
+        }
+        return switch (controller.phase, controller.picture) {
         case (.preparingCursors, _): String(localized: "Preparing Remote Cursors…")
         case _ where isConnecting: String(localized: "Connecting…")
         case _ where isReconnecting: String(localized: "Reconnecting…")
@@ -73,8 +76,16 @@ struct SessionStatusOverlay: View {
                         #if os(iOS)
                         .controlSize(.large)
                         #endif
-                        if controller.phase == .waitingForPermission {
+                        if controller.local.isWakeOnLANActive {
+                            Button("Cancel", role: .cancel) {
+                                controller.cancelWakeOnLAN()
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .glassButtonStyleCompat()
+                            .controlSize(.large)
+                        } else if controller.phase == .waitingForPermission {
                             Button("Cancel", role: .cancel, action: onClose)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .glassButtonStyleCompat()
                                 .controlSize(.large)
                         }
@@ -93,7 +104,7 @@ struct SessionStatusOverlay: View {
                     #endif
                 }
             }
-            .alert(Binding(get: { failure.map(failureAlert) }, set: { _ in }))
+            .alert(Binding(get: { controller.local.isWakeOnLANActive ? nil : failure.map(failureAlert) }, set: { _ in }))
             .alert(
                 "Choose Session",
                 isPresented: Binding(get: { sessionChoice != nil }, set: { _ in }),
@@ -139,6 +150,25 @@ struct SessionStatusOverlay: View {
             connectAnyway = { controller.trustCertificate(fingerprint) }
         case .unverifiedServer:
             connectAnyway = { controller.allowUnverifiedLogin() }
+        case .unreachable, .hostNotFound:
+            if controller.canOfferWakeOnLAN {
+                let presentation = failure.presentation(computerName: controller.title, remoteProtocol: remoteProtocol)
+                var message = presentation.reason ?? failure.message
+                if let wolStatus = controller.local.wakeOnLANStatusMessage, !wolStatus.isEmpty {
+                    message = message.isEmpty ? wolStatus : "\(message)\n\n\(wolStatus)"
+                }
+                return AlertState(
+                    title: presentation.title,
+                    message: message,
+                    actions: [
+                        AlertState.Action(label: String(localized: "Wake Mac (WOL)"), role: nil) {
+                            controller.wakeUnreachableHostWithWOL()
+                        },
+                        AlertState.Action(label: String(localized: "Close"), role: .cancel, isDefault: true, perform: onClose),
+                    ])
+            }
+            return AlertState(
+                failure, computerName: controller.title, remoteProtocol: remoteProtocol, closeLabel: String(localized: "Close"), onClose: onClose)
         case .takenOver:
             return AlertState(failure, computerName: controller.title, remoteProtocol: remoteProtocol, onClose: onClose)
         default:
