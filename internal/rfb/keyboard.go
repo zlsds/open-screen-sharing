@@ -106,16 +106,33 @@ func (c *Client) SendKeyCode(keyCode uint16, keyboardType KeyboardType, keysym u
 		}
 		return c.SendKey(keysym, down)
 	}
-	if c.observing() {
+	c.access.Lock()
+	if c.mode == ModeObserve {
+		c.access.Unlock()
 		return E.New("rfb: key events are not sent while observing")
 	}
-	c.trackKey(keysym, down)
-	wrapBlock, wrapKey := c.wrapCipher()
-	message, err := encryptedKeyMessageWithBlock(wrapBlock, wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
+	c.trackKeyLocked(keysym, down)
+	message, err := encryptedKeyMessageWithBlock(c.wrapBlock, c.wrapKey, keyFlagKeyCodeValid|keyFlagPreferKeyCode, appleKeysym(keysym), down, keyboardType, keyCode)
 	if err != nil {
+		c.access.Unlock()
 		return err
 	}
-	return c.sendKeyboard(message)
+	err = c.sendKeyboardLocked(message)
+	c.access.Unlock()
+	return err
+}
+
+func (c *Client) sendKeyboardLocked(message []byte) error {
+	c.keyboard.queueAccess.Lock()
+	if c.keyboard.draining {
+		c.keyboard.queue = append(c.keyboard.queue, func() {
+			c.sendInput(message, false)
+		})
+		c.keyboard.queueAccess.Unlock()
+		return nil
+	}
+	c.keyboard.queueAccess.Unlock()
+	return c.sendInputLocked(message, false)
 }
 
 func (c *Client) sendKeyboard(message []byte) error {

@@ -315,24 +315,35 @@ func rgb555ToBGRA(value uint32) uint32 {
 	return 0xff000000 | channels | (channels>>5)&0x070707
 }
 
+// Two 256-entry tables (2 KiB total, L1-resident) split big-endian RGB555
+// expansion across high and low bytes with disjoint output bit positions:
+// rgb555Hi[b0] | rgb555Lo[b1] == rgb555ToBGRA(uint32(b0)<<8 | uint32(b1)).
+var rgb555Hi, rgb555Lo = func() (hi, lo [256]uint32) {
+	for b := range 256 {
+		hi[b] = rgb555ToBGRA(uint32(b) << 8)
+		lo[b] = rgb555ToBGRA(uint32(b)) & 0x00ffffff
+	}
+	return hi, lo
+}()
+
 func blitThousands(framebuffer *bgra.Image, x, y, width, height int, data []byte) {
 	clipped := image.Rect(x, y, x+width, y+height).Intersect(framebuffer.Bounds())
 	for line := clipped.Min.Y; line < clipped.Max.Y; line++ {
 		row := data[((line-y)*width+clipped.Min.X-x)*2:][:clipped.Dx()*2]
 		target := framebuffer.Pix[framebuffer.Offset(clipped.Min.X, line):][:clipped.Dx()*4]
 		for len(row) >= 8 {
+			_ = row[7]
 			_ = target[15]
-			w := binary.BigEndian.Uint64(row)
-			p0 := rgb555ToBGRA(uint32(w >> 48))
-			p1 := rgb555ToBGRA(uint32((w >> 32) & 0xffff))
-			p2 := rgb555ToBGRA(uint32((w >> 16) & 0xffff))
-			p3 := rgb555ToBGRA(uint32(w & 0xffff))
+			p0 := rgb555Hi[row[0]] | rgb555Lo[row[1]]
+			p1 := rgb555Hi[row[2]] | rgb555Lo[row[3]]
+			p2 := rgb555Hi[row[4]] | rgb555Lo[row[5]]
+			p3 := rgb555Hi[row[6]] | rgb555Lo[row[7]]
 			binary.LittleEndian.PutUint64(target, uint64(p0)|uint64(p1)<<32)
 			binary.LittleEndian.PutUint64(target[8:], uint64(p2)|uint64(p3)<<32)
 			row, target = row[8:], target[16:]
 		}
 		for len(row) >= 2 {
-			binary.LittleEndian.PutUint32(target, rgb555ToBGRA(uint32(binary.BigEndian.Uint16(row))))
+			binary.LittleEndian.PutUint32(target, rgb555Hi[row[0]]|rgb555Lo[row[1]])
 			row, target = row[2:], target[4:]
 		}
 	}

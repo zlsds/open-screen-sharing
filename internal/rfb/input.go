@@ -167,14 +167,18 @@ func (c *Client) SendScroll(x, y int, deltaX, deltaY float64) error {
 		c.access.Unlock()
 		return E.New("rfb: scrolling is not sent while observing")
 	}
-	buttons := c.wireButtons(c.buttons)
 	wireX, wireY := c.wirePositionLocked(x, y)
-	apple := c.info.Dialect == DialectApple
 	if c.info.Accepts(0x17) {
+		stopped := c.stopScrollMomentumLocked()
+		err := c.sendInputLocked(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{}), false)
 		c.access.Unlock()
-		c.StopScrollMomentum()
-		return c.sendInput(scrollWheelMessage(wireX, wireY, deltaX, deltaY, scrollEvent{}), false)
+		if stopped != nil {
+			close(stopped.stop)
+		}
+		return err
 	}
+	buttons := c.wireButtons(c.buttons)
+	apple := c.info.Dialect == DialectApple
 	pointsPerPulse := float64(standardPointsPerPulse)
 	if apple {
 		pointsPerPulse = applePointsPerPulse
@@ -185,7 +189,6 @@ func (c *Client) SendScroll(x, y int, deltaX, deltaY float64) error {
 	pulsesY := int(c.scrollRemainderY)
 	c.scrollRemainderX -= float64(pulsesX)
 	c.scrollRemainderY -= float64(pulsesY)
-	c.access.Unlock()
 	var messages []byte
 	pulse := func(count int, positive, negative uint8) {
 		bit := positive
@@ -209,9 +212,12 @@ func (c *Client) SendScroll(x, y int, deltaX, deltaY float64) error {
 		pulse(pulsesX, wheelLeft, wheelRight)
 	}
 	if len(messages) == 0 {
+		c.access.Unlock()
 		return nil
 	}
-	return c.sendInput(messages, false)
+	err := c.sendInputLocked(messages, false)
+	c.access.Unlock()
+	return err
 }
 
 type scrollEvent struct {
@@ -279,19 +285,27 @@ func clampFloat(value, low, high float64) float64 {
 }
 
 func (c *Client) SendKey(keysym uint32, down bool) error {
-	if c.observing() {
+	c.access.Lock()
+	if c.mode == ModeObserve {
+		c.access.Unlock()
 		return E.New("rfb: key events are not sent while observing")
 	}
-	c.trackKey(keysym, down)
+	c.trackKeyLocked(keysym, down)
 	if c.info.Dialect == DialectApple {
 		keysym = appleKeysym(keysym)
 	}
-	return c.sendKeyboard(keyEventMessage(down, keysym))
+	err := c.sendKeyboardLocked(keyEventMessage(down, keysym))
+	c.access.Unlock()
+	return err
 }
 
 func (c *Client) trackKey(keysym uint32, down bool) {
 	c.access.Lock()
-	defer c.access.Unlock()
+	c.trackKeyLocked(keysym, down)
+	c.access.Unlock()
+}
+
+func (c *Client) trackKeyLocked(keysym uint32, down bool) {
 	if !down {
 		delete(c.heldKeys, keysym)
 		return

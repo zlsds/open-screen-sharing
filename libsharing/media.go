@@ -296,6 +296,7 @@ func (s *Session) releaseHighPerformance(client *rfb.Client, takeOver uint32) {
 		return
 	}
 	s.disconnecting, s.takenOver = true, true
+	s.activeRemote.Store(nil)
 	id := s.newPeerMessageLocked()
 	s.cancelPromptsLocked()
 	s.access.Unlock()
@@ -467,12 +468,17 @@ func (e *mediaEvents) VideoAccessUnit(unit media.VideoAccessUnit) {
 		return
 	}
 	var hold time.Duration
-	if !unit.CompletedAt.IsZero() {
-		hold = max(time.Since(unit.CompletedAt), 0)
-	}
 	var composed time.Duration
-	if !unit.ComposedAt.IsZero() {
-		composed = time.Since(unit.ComposedAt)
+	hasCompleted := !unit.CompletedAt.IsZero()
+	hasComposed := !unit.ComposedAt.IsZero()
+	if hasCompleted || hasComposed {
+		now := time.Now()
+		if hasCompleted {
+			hold = max(now.Sub(unit.CompletedAt), 0)
+		}
+		if hasComposed {
+			composed = now.Sub(unit.ComposedAt)
+		}
 	}
 	e.session.handler.OnVideoAccessUnit(VideoAccessUnit{
 		Data:               unit.Data,
@@ -486,7 +492,7 @@ func (e *mediaEvents) VideoAccessUnit(unit media.VideoAccessUnit) {
 		ChangedBands:       int32(unit.ChangedBands),
 		Discontinuity:      unit.Discontinuity,
 		HoldNanoseconds:    int64(hold),
-		Composed:           !unit.ComposedAt.IsZero(),
+		Composed:           hasComposed,
 		ComposeNanoseconds: int64(composed),
 	})
 }

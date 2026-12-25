@@ -61,12 +61,17 @@ type SessionHandler interface {
 	OnDeviceInfo(model string, deviceColor string, enclosureColor string)
 }
 
+type remoteHolder struct {
+	remote remote
+}
+
 type Session struct {
 	options SessionOptions
 	handler SessionHandler
 
 	access              sync.Mutex
 	remote              remote
+	activeRemote        atomic.Pointer[remoteHolder]
 	cancel              context.CancelFunc
 	resizing            bool
 	attached            *bgra.Image
@@ -367,9 +372,10 @@ func (s *Session) run(ctx context.Context, dial func(ctx context.Context) (remot
 		return
 	}
 	s.access.Lock()
-	cancelled := ctx.Err() != nil
+	cancelled := ctx.Err() != nil || s.disconnecting
 	if !cancelled {
 		s.remote = connected
+		s.activeRemote.Store(&remoteHolder{remote: connected})
 	}
 	late := s.setup
 	s.setup = sessionSetup{}
@@ -463,6 +469,7 @@ func (s *Session) finish(err error) {
 	s.pendingMediaRestart = nil
 	s.lastRunningOffer = nil
 	s.remote = nil
+	s.activeRemote.Store(nil)
 	s.attached = nil
 	s.cancelPromptsLocked()
 	takenOver := s.takenOver
@@ -549,6 +556,7 @@ func (s *Session) Disconnect() {
 	s.pendingMediaRestart = nil
 	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
+	s.activeRemote.Store(nil)
 	s.cancelPromptsLocked()
 	s.access.Unlock()
 	s.closeDone()
@@ -559,14 +567,13 @@ func (s *Session) Disconnect() {
 	}
 }
 
-const abortCloseTimeout = 5 * time.Second
-
 func (s *Session) Abort() {
 	s.access.Lock()
 	s.disconnecting = true
 	s.pendingMediaRestart = nil
 	s.lastRunningOffer = nil
 	cancel, connected := s.cancel, s.remote
+	s.activeRemote.Store(nil)
 	s.cancelPromptsLocked()
 	s.access.Unlock()
 	s.closeDone()
@@ -574,13 +581,7 @@ func (s *Session) Abort() {
 		cancel()
 	}
 	if connected != nil {
-		go func() {
-			timer := time.AfterFunc(abortCloseTimeout, func() {
-				_ = connected.Abort()
-			})
-			_ = connected.Close()
-			timer.Stop()
-		}()
+		_ = connected.Abort()
 	}
 }
 
@@ -619,12 +620,10 @@ func (s *Session) AttachFramebuffer(address int64, width int32, height int32, by
 }
 
 func (s *Session) connectedRemote() (remote, error) {
-	s.access.Lock()
-	defer s.access.Unlock()
-	if s.remote == nil || s.disconnecting {
-		return nil, E.New("not connected")
+	if holder := s.activeRemote.Load(); holder != nil {
+		return holder.remote, nil
 	}
-	return s.remote, nil
+	return nil, E.New("not connected")
 }
 
 func (s *Session) connected() (*rfb.Client, error) {
