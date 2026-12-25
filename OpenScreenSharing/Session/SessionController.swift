@@ -194,6 +194,7 @@ final class SessionController: Identifiable {
 
     var hasInputArea: Bool {
         if sessionGeometry.division != nil { return sessionGeometry.horizontalFold != nil }
+        if isUnfoldedPhonePortrait { return false }
         return mode.controls && sessionGeometry.size.height > sessionGeometry.size.width
     }
 
@@ -213,9 +214,21 @@ final class SessionController: Identifiable {
     var stickyModifiers: Set<ModifierKey> = []
     private(set) var lockedModifiers: Set<ModifierKey> = []
     private(set) var pressedModifiers: Set<ModifierKey> = []
-    var credentialPrompt: CredentialPrompt?
+    var credentialPrompt: CredentialPrompt? {
+        didSet {
+            if (credentialPrompt == nil) != (oldValue == nil) {
+                handleBiometricCompetingPromptChanged()
+            }
+        }
+    }
     @PerceptionIgnored private(set) var computerID: UUID?
-    var alert: AlertState?
+    var alert: AlertState? {
+        didSet {
+            if (alert == nil) != (oldValue == nil) {
+                handleBiometricCompetingPromptChanged()
+            }
+        }
+    }
     private(set) var isClosing = false
     private(set) var dropTarget: DropTarget?
     var isShowingResolution = false
@@ -750,6 +763,9 @@ final class SessionController: Identifiable {
     ) {
         local.clipboardWriteGuard.withLock { $0.sessionGeneration &+= 1 }
         invalidateRemoteClipboardSyncState(resetAutoSyncSkip: true)
+        invalidatePendingAppSearch()
+        releaseRemoteAppSwitcherChordIfNeeded()
+        handleBiometricSessionGenerationAdvanced()
         let effectiveNetwork = configureSessionNetwork(endpoint: endpoint, viaProxyTunnel: viaProxyTunnel)
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
@@ -917,9 +933,9 @@ final class SessionController: Identifiable {
         local.mode5RecoveryTask = nil
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
-        local.appLaunchTask?.cancel()
-        local.appLaunchTask = nil
-        local.appLaunchGeneration &+= 1
+        invalidatePendingAppSearch()
+        releaseRemoteAppSwitcherChordIfNeeded()
+        cancelWakeOnLAN()
         if cursorAssets == nil {
             cursorAssetsAttempted = false
         }
@@ -982,12 +998,15 @@ final class SessionController: Identifiable {
         sceneInBackground = true
         activeWhenBackgrounded = phase.isActive
         captureThumbnail()
+        invalidatePendingAppSearch()
+        releaseRemoteAppSwitcherChordIfNeeded()
+        releaseUIHeldModifiers()
         releaseAllKeys()
         stopScrollMomentum()
         updateMicrophone()
         sink?.setSceneInBackground(true)
         updateRemoteWakefulness()
-        cancelBiometricAuth()
+        handleBiometricVisibilityChanged(visible: false)
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
         local.pathBandAdaptTask?.cancel()
@@ -1015,9 +1034,7 @@ final class SessionController: Identifiable {
         refreshUnlockPasswordState()
         guard sceneInBackground else {
             sendChangedClipboard()
-            if phase == .connected {
-                maybeScheduleAutoBiometricUnlock()
-            }
+            handleBiometricVisibilityChanged(visible: screenVisible)
             return
         }
         sceneInBackground = false
@@ -1043,7 +1060,7 @@ final class SessionController: Identifiable {
                 session?.requestRefresh()
             }
             sendChangedClipboard()
-            maybeScheduleAutoBiometricUnlock()
+            handleBiometricVisibilityChanged(visible: screenVisible)
             if restartsHighPerformance {
                 restartHighPerformance()
             }
@@ -1059,10 +1076,10 @@ final class SessionController: Identifiable {
         updateRemoteWakefulness()
         updateDebugSampling()
         if !visible {
-            cancelBiometricAuth()
-        } else if phase == .connected && !sceneInBackground {
-            maybeScheduleAutoBiometricUnlock()
+            invalidatePendingAppSearch()
+            releaseRemoteAppSwitcherChordIfNeeded()
         }
+        handleBiometricVisibilityChanged(visible: visible && !sceneInBackground)
     }
 
     func updateRemoteWakefulness() {
@@ -1313,10 +1330,12 @@ final class SessionController: Identifiable {
             #if os(iOS)
             screen?.cancelActiveInput()
             #endif
+            invalidatePendingAppSearch()
+            releaseRemoteAppSwitcherChordIfNeeded()
+            releaseUIHeldModifiers()
             releaseAllKeys()
-        } else {
-            maybeScheduleAutoBiometricUnlock()
         }
+        handleBiometricModeChanged()
         updateAssistCursor()
     }
 
@@ -1392,6 +1411,10 @@ final class SessionController: Identifiable {
         keyboardSourceID = source
         let wasSecureInput = self.secureInput
         self.secureInput = secureInput
+        if secureInput {
+            invalidatePendingAppSearch()
+            releaseRemoteAppSwitcherChordIfNeeded()
+        }
         handleBiometricKeyboardSourceChange(wasSecureInput: wasSecureInput, secureInput: secureInput)
         handleAutoKeyboardSecureInputEntered(wasSecureInput: wasSecureInput)
         rememberKeyboardSource(source)
@@ -1935,11 +1958,15 @@ final class SessionController: Identifiable {
             #if os(iOS)
             screen?.cancelActiveInput()
             #endif
+            invalidatePendingAppSearch()
+            releaseRemoteAppSwitcherChordIfNeeded()
+            releaseUIHeldModifiers()
             releaseAllKeys()
             flushPendingInput()
         }
         mode = newMode
         session?.setMode(newMode)
+        handleBiometricModeChanged()
         updateAssistCursor()
         rememberState()
     }
@@ -2149,7 +2176,13 @@ final class SessionController: Identifiable {
     private func requestVirtualDisplay(holdingPicture: Bool = false) {
         guard virtualDisplayRequests.isOpening || phase == .connected && capabilities.contains(.virtualDisplay),
             wantsVirtualDisplay,
-            let mode = VirtualDisplayMode(matching: displayArea, screenScale: displayScale, resolutionScale: resolutionScale)
+            let mode = SmartVirtualDisplayPolicy.mode(
+                matching: displayArea,
+                screenScale: displayScale,
+                resolutionScale: resolutionScale,
+                isUnfoldedPhonePortrait: isUnfoldedPhonePortrait,
+                wantsVirtualDisplay: wantsVirtualDisplay
+            )
         else { return }
         virtualDisplayRequests.request(mode)
         if holdingPicture, phase == .connected, !virtualDisplayRequests.isIdle {
@@ -2321,6 +2354,7 @@ final class SessionController: Identifiable {
     }
 
     func movePointer(to point: CGPoint) {
+        noteUserInputActivity()
         #if os(iOS)
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
@@ -2341,7 +2375,7 @@ final class SessionController: Identifiable {
 
     var automaticallyUsesNativeTouch: Bool {
         #if os(iOS)
-        hasInputArea || PointerLock.hasTrackpad
+        hasInputArea || isUnfoldedPhonePortrait || PointerLock.hasTrackpad
         #else
         false
         #endif
@@ -2375,6 +2409,7 @@ final class SessionController: Identifiable {
         var hasBegan = false
         for touch in touches where touch.phase == .began {
             hasBegan = true
+            noteUserInputActivity()
             #if os(iOS)
             cancelAutoKeyboardPending()
             cancelStealthProbeReturn()
@@ -2459,6 +2494,7 @@ final class SessionController: Identifiable {
     private static let multiClickDistance: CGFloat = 4
 
     func press(_ button: PointerButtons, clickCount count: Int? = nil) {
+        noteUserInputActivity()
         #if os(iOS)
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
@@ -2667,6 +2703,7 @@ final class SessionController: Identifiable {
 
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
         if down {
+            noteUserInputActivity()
             cancelAutoKeyboardPending()
             cancelStealthProbeReturn()
         }
@@ -3098,12 +3135,14 @@ final class SessionController: Identifiable {
 
     func typeKey(_ key: MacKey) {
         guard isControlling else { return }
+        noteUserInputActivity()
         textCursorMayHaveMoved()
         tapKey(key)
     }
 
     func typeKey(_ key: MacKey, modifiers: Set<ModifierKey>) {
         guard isControlling else { return }
+        noteUserInputActivity()
         textCursorMayHaveMoved()
         stickyModifiers = []
         let touchModifiers = lockedModifiers.union(pressedModifiers)
@@ -3831,7 +3870,13 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionScreenLockChanged(_ locked: Bool) {
         guard !isDetached else { return }
-        onMain { $0.handle(screenLocked: locked) }
+        onMain {
+            if locked {
+                $0.invalidatePendingAppSearch()
+                $0.releaseRemoteAppSwitcherChordIfNeeded()
+            }
+            $0.handle(screenLocked: locked)
+        }
     }
 
     func sessionCursorChanged(_ cursor: CursorShape?) {

@@ -6,7 +6,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     case audio, sendAudio
     case nativeTouch
     case observe = "control"
-    case pointerLock, keyboard, quickInput, unlockWithBiometrics
+    case pointerLock, keyboard, quickInput, remoteApps, unlockWithBiometrics
     case missionControl, appWindows, showDesktop, launchpad
     case clipboard, files, screenshot
     case debugInfo, diagnostics
@@ -31,6 +31,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "Native Touch"
         case .keyboard: "Keyboard"
         case .quickInput: "Quick Input"
+        case .remoteApps: "Apps"
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
         case .clipboard: "Clipboard"
@@ -68,6 +69,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "hand.tap"
         case .keyboard: "keyboard"
         case .quickInput: "text.insert"
+        case .remoteApps: "app.badge"
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.systemImage
         case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.systemImage
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
@@ -82,7 +84,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         switch self {
         case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .fullChroma, .screenshot: .view
         case .audio, .sendAudio: .sound
-        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
+        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .remoteApps, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
         case .clipboard, .files: .clipboard
         case .debugInfo, .diagnostics: .debug
         }
@@ -105,9 +107,9 @@ enum SessionCommand: String, CaseIterable, Identifiable {
             .debugInfo, .diagnostics:
             true
         #if os(iOS)
-        case .keyboard, .nativeTouch: true
+        case .keyboard, .nativeTouch, .remoteApps: true
         #else
-        case .keyboard: false
+        case .keyboard, .remoteApps: false
         case .nativeTouch:
             if #available(macOS 27, *) { NSScreen.screens.contains { $0.touchCapabilities.contains(.multiTouch) } } else { false }
         #endif
@@ -136,6 +138,12 @@ enum SessionCommand: String, CaseIterable, Identifiable {
             return controller.canSwitchRemoteFullChroma && offers(.highPerformance)
         case .observe: return offers(.control) && offers(.observe)
         case .keyboard, .quickInput: return offers(.control)
+        case .remoteApps:
+            #if os(iOS)
+            return !controller.isUnfoldedPhonePortrait && offers(.control)
+            #else
+            return false
+            #endif
         case .nativeTouch: return capabilities.contains(.touch) && !controller.automaticallyUsesNativeTouch
         case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
         #if os(iOS)
@@ -162,7 +170,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .fullChroma: return connected && controller.canSwitchRemoteFullChroma
         case .observe: return controller.capabilities.contains(.control)
         case .pointerLock: return controller.canLockPointer
-        case .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad:
+        case .nativeTouch, .keyboard, .quickInput, .remoteApps, .missionControl, .appWindows, .showDesktop, .launchpad:
             return controller.isControlling
         case .unlockWithBiometrics:
             return controller.canUnlockWithBiometrics
@@ -297,6 +305,11 @@ struct SessionCommandView: View {
             } label: { label }
         case .quickInput:
             Menu { QuickInputItems(controller: controller) } label: { label }
+        case .remoteApps:
+            Button {
+                controller.local.isShowingIPadAppsPopover.toggle()
+            } label: { label }
+            .barItemSelected(style == .barItem && controller.local.isShowingIPadAppsPopover)
         case .unlockWithBiometrics:
             Button {
                 controller.unlockMacWithBiometrics(fromMenu: style == .menuItem)

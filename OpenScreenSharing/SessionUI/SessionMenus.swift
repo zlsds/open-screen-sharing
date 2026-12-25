@@ -303,7 +303,7 @@ struct SessionMoreMenuContent: View {
     let controller: SessionController
 
     #if os(iOS)
-    private static let quickControls: [SessionCommand] = [.files, .screenshot, .debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
+    private static let quickControls: [SessionCommand] = [.remoteApps, .files, .screenshot, .debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
     #endif
 
     var body: some View {
@@ -328,7 +328,7 @@ struct SessionMoreMenuContent: View {
                     Menu {
                         if category == .control {
                             let local: [SessionCommand] = [.observe, .pointerLock, .nativeTouch, .keyboard]
-                            let actions: [SessionCommand] = [.quickInput, .unlockWithBiometrics]
+                            let actions: [SessionCommand] = [.remoteApps, .quickInput, .unlockWithBiometrics]
                             let localCommands = commands.filter { local.contains($0) }
                             let actionCommands = commands.filter { actions.contains($0) }
                             let otherCommands = commands.filter { !local.contains($0) && !actions.contains($0) }

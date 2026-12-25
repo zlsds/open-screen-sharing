@@ -39,6 +39,14 @@ final class LocalSessionState {
     @PerceptionIgnored var isHeadlessFileTransfer = false
     @PerceptionIgnored var appLaunchTask: Task<Void, Never>?
     @PerceptionIgnored var appLaunchGeneration: UInt64 = 0
+    @PerceptionIgnored var inputActivityGeneration: UInt64 = 0
+    @PerceptionIgnored weak var pendingAppSearchSession: AnyObject?
+    var pendingAppSearchName: String?
+    var pendingAppSearchGeneration: UInt64 = 0
+    var pendingAppSearchStatus: String?
+    var isRemoteSwitcherChordActive = false
+    var remoteSwitcherChordModifier: ModifierKey?
+    var isShowingIPadAppsPopover = false
     var fileTransferAlert: AlertState?
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 
@@ -47,6 +55,10 @@ final class LocalSessionState {
     var isPromptingUnlockPassword = false
     var isUnlockingWithBiometrics = false
     var biometricUnlockStatusMessage: String?
+    var biometricPasswordSubmitted = false
+    var biometricUnlockConfirmed = false
+    var isWakeOnLANActive = false
+    var wakeOnLANStatusMessage: String?
     var isConfirmingUnverifiedBiometricUnlock = false
     var isRemoteScreenLocked = false
     var hasKnownScreenLockState = false
@@ -64,8 +76,13 @@ final class LocalSessionState {
     @PerceptionIgnored var autoBiometricUnlockTask: Task<Void, Never>?
     @PerceptionIgnored var biometricAuthTask: Task<Void, Never>?
     @PerceptionIgnored var biometricAuthGeneration: UInt64 = 0
+    @PerceptionIgnored var biometricSessionGeneration: UInt64 = 0
     @PerceptionIgnored var biometricAuthAllowsUnverified = false
     @PerceptionIgnored var biometricStatusClearTask: Task<Void, Never>?
+    @PerceptionIgnored var wakeOnLANTask: Task<Void, Never>?
+    @PerceptionIgnored var wakeDisplayWaitTask: Task<Void, Never>?
+    @PerceptionIgnored var unlockConfirmTimeoutTask: Task<Void, Never>?
+    @PerceptionIgnored var wakeUnlockCoordinatorStorage: AnyObject?
 
     // MARK: - Diagnostics Internals
     @PerceptionIgnored var isDebugOverlayVisible = false

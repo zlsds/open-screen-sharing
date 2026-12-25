@@ -34,7 +34,12 @@ struct SessionView: View {
     @State private var portraitDeckMode: PortraitDeckMode = .controls
     @State private var isEditingPortraitDeck = false
     @State private var editingDeckSlot: Int? = nil
+    @State private var isHUDExpanded = false
     private let quickInputs = QuickInputs.shared
+
+    private var usesPortraitDock: Bool {
+        isSelectedTab == nil && controller.isUnfoldedPhonePortrait
+    }
 
     private var showsPortraitDeck: Bool {
         controller.softwareKeyboard == nil || (controller.sessionGeometry.horizontalFold == nil && controller.softwareKeyboardHeight == 0)
@@ -53,7 +58,7 @@ struct SessionView: View {
         return controller.softwareKeyboard == nil
     }
 
-    private var isToolbarDocked: Bool { showsInputToolbar || dock != nil || isSelectedTab != nil }
+    private var isToolbarDocked: Bool { usesPortraitDock || showsInputToolbar || dock != nil || isSelectedTab != nil }
 
     private var toolbarSlots: Int {
         if isSelectedTab != nil {
@@ -121,7 +126,30 @@ struct SessionView: View {
 
     #if os(iOS)
     private var showsKeyboardBar: Bool {
-        !controller.hasInputArea && KeyboardAccessoryBar.showsInSession && controller.isKeyboardVisible
+        !controller.hasInputArea && !usesPortraitDock && KeyboardAccessoryBar.showsInSession && controller.isKeyboardVisible
+    }
+
+    private var showsDebugHUD: Bool {
+        settings.showsDebugInfo && controller.phase.isActive
+    }
+
+    private var portraitDockUsesInlineHUD: Bool {
+        let width = controller.sessionGeometry.size.width
+        if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
+        if settings.portraitDockExpanded || !controller.isControlling || controller.isKeyboardVisible { return true }
+        return width >= 420
+    }
+
+    private var portraitDockLayout: PortraitDockLayoutState? {
+        guard usesPortraitDock else { return nil }
+        return PortraitDockMetrics.layout(
+            totalSize: controller.sessionGeometry.size,
+            bottomSafeArea: bottomSafeArea,
+            isExpanded: settings.portraitDockExpanded,
+            isKeyboardVisible: controller.isKeyboardVisible,
+            softwareKeyboardHeight: controller.softwareKeyboardHeight,
+            isControlling: controller.isControlling
+        )
     }
 
     private var biometricBannerTopInset: CGFloat {
@@ -133,56 +161,31 @@ struct SessionView: View {
             .map(\.maxY)
             .max() ?? 0
         let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
-        let overlaySize = controller.debugOverlaySize
-        let containerWidth = controller.sessionGeometry.size.width
-        let rawHeight = inputLayout?.screenHeight ?? controller.sessionGeometry.size.height
-        let containerHeight = rawHeight > 0 ? rawHeight : obstructions.areaHeight
-        let debugClearance: CGFloat
-        if settings.showsDebugInfo, controller.phase.isActive, overlaySize.height > 0 {
-            let debugPadding = controller.debugInfoInset ?? 8
-            let estimatedBannerHalfWidth: CGFloat = 190
-            let bannerMaxX = containerWidth / 2 + estimatedBannerHalfWidth
-            let debugMinX = containerWidth - debugPadding - overlaySize.width
-            if containerWidth <= 0 || bannerMaxX > debugMinX {
-                debugClearance = debugPadding + overlaySize.height + 8
-            } else {
-                debugClearance = 0
-            }
-        } else {
-            debugClearance = 0
-        }
-        let rawInset = max(base, occlusionBottom + 8, topDockBottom + base, debugClearance)
-        if containerHeight > 0 {
-            return min(rawInset, max(base, containerHeight - 120))
+        let containerHeight = inputLayout?.screenHeight ?? controller.sessionGeometry.size.height
+        let effectiveHeight = containerHeight > 0 ? containerHeight : obstructions.areaHeight
+        let rawInset = max(base, occlusionBottom + 8, topDockBottom + base)
+        if effectiveHeight > 0 {
+            return min(rawInset, max(base, effectiveHeight - 120))
         }
         return rawInset
     }
 
     private var sessionSurface: some View {
-        let split = inputLayout
-        let inputToolbar = showsInputToolbar
+        let portraitLayout = portraitDockLayout
+        let split = portraitLayout == nil ? inputLayout : nil
+        let inputToolbar = portraitLayout == nil && showsInputToolbar
         let plan = ToolbarLayout.layout(for: controller).plan(for: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
+        let screenHeight: CGFloat? = portraitLayout?.screenHeight ?? split?.screenHeight
+        let stableVirtualArea: CGSize? = portraitLayout != nil ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize : nil
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
-                screen(virtualDisplayHeight: split?.virtualDisplayHeight)
-                    .ignoresSafeArea(split == nil ? .all : [])
-                    .overlay(alignment: .topTrailing) {
-                        if settings.showsDebugInfo, controller.phase.isActive {
-                            let inset = controller.debugInfoInset
-                            DebugInfoView(controller: controller)
-                                .padding(EdgeInsets(top: inset ?? 8, leading: 8, bottom: 8, trailing: inset ?? 8))
-                                .ignoresSafeArea(edges: inset == nil ? [] : [.top, .trailing])
-                        }
-                    }
+                screen(virtualDisplayHeight: split?.virtualDisplayHeight, stableVirtualDisplayArea: stableVirtualArea)
+                    .ignoresSafeArea(portraitLayout == nil && split == nil ? .all : [])
                     .overlay(alignment: .top) {
                         VStack(spacing: 8) {
-                            if controller.showsBiometricUnlockBanner {
-                                BiometricUnlockBanner(controller: controller)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            } else if let status = controller.biometricUnlockStatusMessage {
-                                BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            if portraitLayout == nil {
+                                biometricOverlayContent
                             }
                             if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
                                 ScreenshotToastView(controller: controller)
@@ -192,11 +195,42 @@ struct SessionView: View {
                         .padding(.top, biometricBannerTopInset)
                         .padding(.horizontal, 16)
                     }
+                    .overlay(alignment: .bottom) {
+                        if portraitLayout != nil {
+                            VStack(spacing: 8) {
+                                biometricOverlayContent
+                                if showsDebugHUD && !portraitDockUsesInlineHUD {
+                                    HStack {
+                                        Spacer(minLength: 0)
+                                        BottomHUDView(
+                                            controller: controller,
+                                            isExpanded: $isHUDExpanded,
+                                            isCompactIconOnly: false,
+                                            availableWidth: controller.sessionGeometry.size.width
+                                        )
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if portraitLayout == nil, showsDebugHUD {
+                            BottomHUDView(
+                                controller: controller,
+                                isExpanded: $isHUDExpanded,
+                                availableWidth: controller.sessionGeometry.size.width
+                            )
+                            .padding(.trailing, 12)
+                            .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
+                        }
+                    }
                     .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
                     .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
                     .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
-                        if isSelectedTab == nil, !inputToolbar {
+                        if portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
                             FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
                                 .onGeometryChangeCompat(for: CGSize.self) { $0.size } action: { toolbarArea = $0 }
                                 .ignoresSafeArea(
@@ -205,15 +239,18 @@ struct SessionView: View {
                                 )
                         }
                     }
-                    .frame(height: split?.screenHeight)
+                    .frame(height: screenHeight)
             }
             .overlay(alignment: .top) {
-                if let split {
+                if let portraitLayout {
+                    portraitDockLowerArea(layout: portraitLayout)
+                        .padding(.top, portraitLayout.screenHeight)
+                } else if let split {
                     lowerScreen(toolbar: inputToolbar ? plan : nil, topInset: split.inputInset)
                         .padding(.top, split.screenHeight)
                 }
             }
-            .ignoresSafeArea(split == nil ? [] : .all)
+            .ignoresSafeArea(portraitLayout == nil && split == nil ? [] : .all)
             .background {
                 FullScreenReader(isFullScreen: $controller.isFullScreen)
                     .onGeometryChangeCompat(for: SessionGeometry.self) { proxy in
@@ -225,6 +262,165 @@ struct SessionView: View {
                     } action: { controller.sessionGeometry = $0 }
                     .ignoresSafeArea()
             }
+    }
+
+    @ViewBuilder
+    private var biometricOverlayContent: some View {
+        let isPortraitBottom = portraitDockLayout != nil
+        let edge: Edge = isPortraitBottom ? .bottom : .top
+        if controller.showsBiometricUnlockBanner {
+            BiometricUnlockBottomBanner(controller: controller)
+                .transition(.move(edge: edge).combined(with: .opacity))
+        } else if let status = controller.biometricUnlockStatusMessage {
+            let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+            BiometricUnlockBottomStatusPill(
+                message: status,
+                isWorking: working,
+                onCancel: working ? { controller.cancelBiometricAuth() } : nil
+            )
+            .transition(.move(edge: edge).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
+    private func portraitDockLowerArea(layout: PortraitDockLayoutState) -> some View {
+        if layout.showsKeyboardAccessoryBar {
+            VStack(spacing: 0) {
+                KeyboardAccessoryBar(controller: controller, divided: true)
+                    .frame(height: PortraitDockMetrics.keyboardAccessoryHeight)
+            }
+            .padding(.bottom, layout.effectiveBottomInset)
+            .frame(maxWidth: .infinity)
+            .frame(height: layout.dockHeight, alignment: .top)
+            .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(height: 1)
+            }
+            .environment(\.colorScheme, .dark)
+        } else {
+            PortraitBottomDockView(
+                controller: controller,
+                isExpanded: settings.portraitDockExpanded,
+                selectedTab: settings.portraitDockTab,
+                bottomSafeArea: bottomSafeArea,
+                onToggleExpanded: {
+                    Self.clickFeedback.impactOccurred()
+                    let nextExpanded = !settings.portraitDockExpanded
+                    if !nextExpanded {
+                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                    }
+                    withAnimation(.smoothCompat(duration: 0.2)) {
+                        settings.portraitDockExpanded = nextExpanded
+                    }
+                },
+                onSelectTab: { tab in
+                    guard settings.portraitDockTab != tab else { return }
+                    Self.clickFeedback.impactOccurred()
+                    if settings.portraitDockTab == .apps && tab != .apps {
+                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                    }
+                    withAnimation(.smoothCompat(duration: 0.18)) {
+                        settings.portraitDockTab = tab
+                    }
+                },
+                onCustomize: {
+                    Self.clickFeedback.impactOccurred()
+                    editingDeckSlot = nil
+                    isEditingPortraitDeck = true
+                },
+                onClose: controller.close,
+                controlsContent: {
+                    compactPortraitControlGrid(tileHeight: layout.tileHeight)
+                        .padding(.horizontal, 8)
+                },
+                trackpadContent: {
+                    compactPortraitTrackpad(height: layout.bodyHeight)
+                },
+                appsContent: {
+                    RemoteAppsView(
+                        controller: controller,
+                        onEditDeck: {
+                            editingDeckSlot = nil
+                            isEditingPortraitDeck = true
+                        },
+                        bodyHeight: layout.bodyHeight,
+                        showsBackground: false,
+                        showsHeaderEditButton: false
+                    )
+                    .padding(.horizontal, 8)
+                },
+                hudContent: {
+                    if showsDebugHUD && portraitDockUsesInlineHUD {
+                        let width = controller.sessionGeometry.size.width
+                        BottomHUDView(
+                            controller: controller,
+                            isExpanded: $isHUDExpanded,
+                            isCompactIconOnly: width < BottomHUDFormatter.compactIconOnlyThreshold,
+                            availableWidth: width
+                        )
+                    }
+                }
+            )
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(height: 1)
+            }
+            .environment(\.colorScheme, .dark)
+        }
+    }
+
+    private func compactPortraitControlGrid(tileHeight: CGFloat) -> some View {
+        let tiles = settings.portraitControlDeck(for: controller.info.platform)
+        let inputs = quickInputs.inputs
+        return VStack(spacing: PortraitDockMetrics.tileSpacing) {
+            ForEach(0..<PortraitDockMetrics.gridRows, id: \.self) { row in
+                HStack(spacing: PortraitDockMetrics.tileSpacing) {
+                    ForEach(0..<PortraitDockMetrics.gridColumns, id: \.self) { col in
+                        let index = row * PortraitDockMetrics.gridColumns + col
+                        WithPerceptionTracking {
+                            configuredDeckTile(tiles[index], index: index, quickInputs: inputs, fixedHeight: tileHeight)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func compactPortraitTrackpad(height: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return ZStack {
+            SessionTrackpad(controller: controller)
+            VStack {
+                Spacer()
+                Capsule()
+                    .fill(.white.opacity(0.16))
+                    .frame(width: 36, height: 3)
+                    .padding(.bottom, 6)
+            }
+            .allowsHitTesting(false)
+            HStack {
+                Spacer()
+                Capsule()
+                    .fill(.white.opacity(0.12))
+                    .frame(width: 3, height: 40)
+                    .padding(.trailing, 8)
+            }
+            .allowsHitTesting(false)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .background(Color.white.opacity(0.055))
+        .clipShape(shape)
+        .overlay {
+            shape
+                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 8)
     }
 
     private var inputLayout: (screenHeight: CGFloat, virtualDisplayHeight: CGFloat?, inputInset: CGFloat)? {
@@ -404,7 +600,7 @@ struct SessionView: View {
     }
 
     @ViewBuilder
-    private func configuredDeckTile(_ tile: PortraitDeckTile, index: Int, quickInputs: [QuickInput]) -> some View {
+    private func configuredDeckTile(_ tile: PortraitDeckTile, index: Int, quickInputs: [QuickInput], fixedHeight: CGFloat? = nil) -> some View {
         let primaryModifier: ModifierKey = controller.info.platform == .pc ? .control : .command
         let isControlling = controller.isControlling
         let resolved = resolveDeckTile(tile, index: index, quickInputs: quickInputs, primaryModifier: primaryModifier, isControlling: isControlling)
@@ -414,6 +610,7 @@ struct SessionView: View {
             accessibilityLabel: resolved.accessibilityLabel,
             disabled: resolved.disabled,
             isSubtleEmpty: resolved.isEmpty,
+            fixedHeight: fixedHeight,
             action: resolved.action
         )
         .contextMenu {
@@ -527,25 +724,27 @@ struct SessionView: View {
         accessibilityLabel: String? = nil,
         disabled: Bool,
         isSubtleEmpty: Bool = false,
+        fixedHeight: CGFloat? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Button {
             Self.clickFeedback.impactOccurred()
             action()
         } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: fixedHeight == nil ? 4 : 2) {
                 Image(systemName: systemImage)
-                    .font(.system(size: isSubtleEmpty ? 14 : 16, weight: .medium))
+                    .font(.system(size: isSubtleEmpty ? 14 : (fixedHeight == nil ? 16 : 14), weight: .medium))
                 if !title.isEmpty {
                     Text(verbatim: title)
                         .font(.caption2.weight(.medium))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                        .minimumScaleFactor(0.75)
                 }
             }
             .foregroundStyle(.white.opacity(isSubtleEmpty ? 0.28 : (disabled ? 0.3 : 0.9)))
-            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: fixedHeight ?? 44, maxHeight: fixedHeight ?? .infinity)
             .background(Color.white.opacity(isSubtleEmpty ? 0.035 : 0.075), in: shape)
             .overlay {
                 shape
@@ -627,6 +826,55 @@ struct SessionView: View {
                 .background {
                     if isActive {
                         Color.clear.focusedSceneValue(\.sessionController, controller)
+                    }
+                }
+                .onChangeCompat(of: showsDebugHUD, initial: true) { visible in
+                    controller.setDebugOverlayVisible(visible)
+                    if !visible {
+                        isHUDExpanded = false
+                        controller.debugOverlaySize = .zero
+                    }
+                }
+                .onChangeCompat(of: controller.isKeyboardVisible) { visible in
+                    if visible {
+                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                    }
+                }
+                .onChangeCompat(of: usesPortraitDock) { isPortrait in
+                    if isPortrait {
+                        controller.local.isShowingIPadAppsPopover = false
+                    }
+                    controller.releaseRemoteAppSwitcherChordIfNeeded()
+                }
+                .onDisappear {
+                    controller.setDebugOverlayVisible(false)
+                    controller.debugOverlaySize = .zero
+                    controller.releaseRemoteAppSwitcherChordIfNeeded()
+                }
+                .popover(
+                    isPresented: Binding(
+                        get: { !usesPortraitDock && controller.local.isShowingIPadAppsPopover },
+                        set: { presented in
+                            controller.local.isShowingIPadAppsPopover = presented
+                            if !presented {
+                                controller.releaseRemoteAppSwitcherChordIfNeeded()
+                            }
+                        }
+                    )
+                ) {
+                    RemoteAppsView(
+                        controller: controller,
+                        onEditDeck: {
+                            controller.local.isShowingIPadAppsPopover = false
+                            editingDeckSlot = nil
+                            isEditingPortraitDeck = true
+                        },
+                        bodyHeight: nil,
+                        showsBackground: true
+                    )
+                    .popoverOnCompact()
+                    .onDisappear {
+                        controller.releaseRemoteAppSwitcherChordIfNeeded()
                     }
                 }
                 .sheet(isPresented: $controller.isCustomizingToolbar) {
@@ -796,11 +1044,16 @@ struct SessionView: View {
                             .transition(.opacity)
                     }
                     if controller.showsBiometricUnlockBanner {
-                        BiometricUnlockBanner(controller: controller)
+                        BiometricUnlockBottomBanner(controller: controller)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     } else if let status = controller.biometricUnlockStatusMessage {
-                        BiometricUnlockStatusPill(message: status, isWorking: controller.isUnlockingWithBiometrics)
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                        let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+                        BiometricUnlockBottomStatusPill(
+                            message: status,
+                            isWorking: working,
+                            onCancel: working ? { controller.cancelBiometricAuth() } : nil
+                        )
+                        .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
                         ScreenshotToastView(controller: controller)
@@ -879,8 +1132,14 @@ struct SessionView: View {
     #endif
 
     #if os(iOS)
-    private func screen(virtualDisplayHeight: CGFloat?) -> some View {
-        screenContent(RemoteScreenView(controller: controller, virtualDisplayHeight: virtualDisplayHeight))
+    private func screen(virtualDisplayHeight: CGFloat?, stableVirtualDisplayArea: CGSize? = nil) -> some View {
+        screenContent(
+            RemoteScreenView(
+                controller: controller,
+                virtualDisplayHeight: virtualDisplayHeight,
+                stableVirtualDisplayArea: stableVirtualDisplayArea
+            )
+        )
     }
     #else
     private var screen: some View {
@@ -906,115 +1165,6 @@ struct SessionView: View {
             SessionStatusOverlay(controller: controller, onClose: controller.close)
                 .environment(\.colorScheme, .dark)
         }
-    }
-}
-
-private struct BiometricUnlockBanner: View {
-    let controller: SessionController
-
-    private var subtitle: String? {
-        if let status = controller.biometricUnlockStatusMessage, !status.isEmpty {
-            return status
-        }
-        if !controller.hasUnlockPassword {
-            return String(localized: "Tap to save & unlock")
-        }
-        return nil
-    }
-
-    var body: some View {
-        WithPerceptionTracking {
-            let biometry = BiometricUnlock.biometryKind
-            HStack(spacing: 4) {
-                Button {
-                    controller.unlockMacWithBiometrics()
-                } label: {
-                    HStack(spacing: 10) {
-                        if controller.isUnlockingWithBiometrics {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 24, height: 24)
-                        } else {
-                            Image(systemName: biometry.systemImage)
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 24, height: 24)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(String(localized: biometry.unlockBannerTitle))
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            if let subtitle {
-                                Text(subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                    }
-                    .padding(.leading, 16)
-                    .padding(.trailing, 10)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.isUnlockingWithBiometrics)
-
-                Button {
-                    controller.dismissUnlockBanner()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Dismiss"))
-                .padding(.trailing, 6)
-            }
-            .glassEffectCompat(in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
-        }
-    }
-}
-
-private struct BiometricUnlockStatusPill: View {
-    let message: String
-    let isWorking: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            if isWorking {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Image(systemName: BiometricUnlock.biometryKind.systemImage)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            Text(message)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(minHeight: 44)
-        .glassEffectCompat(in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
-        .allowsHitTesting(false)
     }
 }
 
