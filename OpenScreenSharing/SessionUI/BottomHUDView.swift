@@ -8,6 +8,7 @@ struct BottomHUDDisplay: Equatable, Sendable {
         case unmeasured
     }
 
+    var fpsText: String
     var latencyText: String
     var stallText: String
     var detailStallText: String
@@ -25,18 +26,22 @@ enum BottomHUDFormatter {
 
     static func format(
         figures: DebugInfoMonitor.Figures?,
-        isStatic: Bool? = nil
+        isStatic: Bool? = nil,
+        realtimeFPS: Double? = nil,
+        realtimeDelayMilliseconds: Double? = nil
     ) -> BottomHUDDisplay {
-        let latencyText: String
-        if let latency = DebugInfoView.estimatedLatency(from: figures), latency.isFinite, latency >= 0 {
-            latencyText = (0..<1).contains(latency) ? "~<1 ms" : String(format: "~%.0f ms", latency)
-        } else {
-            latencyText = "--"
-        }
+        let roundedFPS = PresentedFPSWindow.formattedIntegerFPS(realtimeFPS)
+        let fpsText = PresentedFPSWindow.formatFPSText(roundedFPS)
+        let fpsAccessibilityText = roundedFPS.map { "\($0) fps" } ?? "--"
+
+        let resolvedDelay = realtimeDelayMilliseconds ?? DebugInfoView.estimatedLatency(from: figures)
+        let latencyText = PresentedFPSWindow.formatDelayText(resolvedDelay)
 
         let hasRecentUpdates: Bool
         if let isStatic {
             hasRecentUpdates = !isStatic
+        } else if let roundedFPS {
+            hasRecentUpdates = roundedFPS > 0
         } else {
             hasRecentUpdates = figures?.hasRecentFrameUpdates ?? false
         }
@@ -62,9 +67,10 @@ enum BottomHUDFormatter {
         }
 
         let accessibilitySummary = String(
-            localized: "Estimated delay \(latencyText), Max excess stall \(detailStallText)"
+            localized: "Presented \(fpsAccessibilityText), Estimated delay \(latencyText)"
         )
         return BottomHUDDisplay(
+            fpsText: fpsText,
             latencyText: latencyText,
             stallText: stallText,
             detailStallText: detailStallText,
@@ -84,10 +90,11 @@ struct BottomHUDView: View {
     var popoverArrowEdge: Edge = .bottom
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    // Stable columns: values do not resize the rail when milliseconds change from 9 ms to 1000 ms.
-    // Intrinsic labeled width = 6 + 7 + 5 + 64 + 5 + 64 + 6 = 157 pt.
-    private static let labelWidth: CGFloat = 64
-    static let labeledMinimumWidth: CGFloat = 160
+    // Stable columns: values do not resize the rail when FPS or milliseconds change.
+    // Intrinsic labeled width = 8 + 7 + 6 + 36 + 6 + 60 + 8 = 131 pt.
+    private static let fpsColumnWidth: CGFloat = 36
+    private static let delayColumnWidth: CGFloat = 60
+    static let labeledMinimumWidth: CGFloat = 136
 
     private static let latencyWarning = 100.0
     private static let latencySevere = 200.0
@@ -108,8 +115,14 @@ struct BottomHUDView: View {
         WithPerceptionTracking {
             let monitor = controller.debugInfo
             let figures = monitor.figures
-            let display = BottomHUDFormatter.format(figures: figures)
-            let latency = DebugInfoView.estimatedLatency(from: figures)
+            let realtimeFPS = controller.realtimeHUDFPS
+            let realtimeDelay = controller.realtimeHUDDelayMilliseconds
+            let display = BottomHUDFormatter.format(
+                figures: figures,
+                realtimeFPS: realtimeFPS,
+                realtimeDelayMilliseconds: realtimeDelay
+            )
+            let latency = realtimeDelay ?? DebugInfoView.estimatedLatency(from: figures)
             let statusColor = healthColor(
                 figures: figures,
                 latency: latency,
@@ -117,7 +130,8 @@ struct BottomHUDView: View {
                 hasRecentUpdates: display.hasRecentFrameUpdates,
                 stutters: monitor.stutters
             )
-            let stallColor = stallTextColor(for: display.stallState)
+            let fpsColor = fpsTextColor(realtimeFPS: realtimeFPS, hasRecentUpdates: display.hasRecentFrameUpdates)
+            let delayColor = delayTextColor(latency: latency, hasRecentUpdates: display.hasRecentFrameUpdates)
 
             let button = Button {
                 withAnimation(.smoothCompat(duration: 0.2)) {
@@ -144,13 +158,13 @@ struct BottomHUDView: View {
                     .environment(\.colorScheme, .dark)
                     .contentShape(Capsule())
                 } else {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
-                        metricColumn("Delay", value: display.latencyText, color: .white.opacity(0.94))
-                        metricColumn("Max stall", value: display.stallText, color: stallColor)
+                        metricColumn("FPS", value: display.fpsText, color: fpsColor, width: Self.fpsColumnWidth)
+                        metricColumn("Delay", value: display.latencyText, color: delayColor, width: Self.delayColumnWidth)
                     }
                     .padding(.horizontal, 8)
                     .frame(minHeight: 44)
@@ -186,7 +200,7 @@ struct BottomHUDView: View {
         }
     }
 
-    private func metricColumn(_ label: LocalizedStringKey, value: String, color: Color) -> some View {
+    private func metricColumn(_ label: LocalizedStringKey, value: String, color: Color, width: CGFloat) -> some View {
         VStack(alignment: .trailing, spacing: 1) {
             Text(label)
                 .font(.system(size: 11, weight: .regular))
@@ -198,7 +212,7 @@ struct BottomHUDView: View {
                 .foregroundStyle(color)
         }
         .lineLimit(1)
-        .frame(width: Self.labelWidth, alignment: .trailing)
+        .frame(width: width, alignment: .trailing)
     }
 
     private func healthColor(
@@ -235,14 +249,20 @@ struct BottomHUDView: View {
         return .green
     }
 
-    private func stallTextColor(for state: BottomHUDDisplay.StallState) -> Color {
-        switch state {
-        case .active(let ms):
-            if ms >= Self.stallSevere { return .red }
-            if ms >= Self.stallWarning { return .orange }
-            return .white.opacity(0.9)
-        case .noRecentUpdates, .unmeasured:
+    private func fpsTextColor(realtimeFPS: Double?, hasRecentUpdates: Bool) -> Color {
+        guard let rounded = PresentedFPSWindow.formattedIntegerFPS(realtimeFPS),
+              rounded > 0,
+              hasRecentUpdates
+        else { return .white.opacity(0.65) }
+        return .white.opacity(0.94)
+    }
+
+    private func delayTextColor(latency: Double?, hasRecentUpdates: Bool) -> Color {
+        guard let latency, latency.isFinite, latency >= 0, hasRecentUpdates else {
             return .white.opacity(0.65)
         }
+        if latency >= Self.latencySevere { return .red }
+        if latency >= Self.latencyWarning { return .orange }
+        return .white.opacity(0.94)
     }
 }

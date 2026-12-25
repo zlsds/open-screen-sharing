@@ -106,6 +106,11 @@ final class LocalSessionState {
     @PerceptionIgnored var diagnosticsSamplingInterval: TimeInterval = 0
     @PerceptionIgnored var lastKnownRoundTripMilliseconds: Double?
     @PerceptionIgnored nonisolated(unsafe) var diagnosticsSettingsObserver: (any NSObjectProtocol)?
+    @PerceptionIgnored var hudFPSSamplingTask: Task<Void, Never>?
+    @PerceptionIgnored var hudFPSWindow = PresentedFPSWindow()
+    @PerceptionIgnored var lastHUDDelayBucket: Int?
+    var realtimeHUDFPSInteger: Int?
+    var realtimeHUDDelayMilliseconds: Double?
 
     // MARK: - Roaming, Reconnect & Cursor Assets Internals
     @PerceptionIgnored var offeredVideoBands: Int?

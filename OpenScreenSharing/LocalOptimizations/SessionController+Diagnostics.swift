@@ -7,6 +7,22 @@ extension SessionController {
         local.diagnosticsSamplingTask != nil
     }
 
+    var isHUDFPSSamplingActive: Bool {
+        local.hudFPSSamplingTask != nil
+    }
+
+    var realtimeHUDFPSInteger: Int? {
+        local.realtimeHUDFPSInteger
+    }
+
+    var realtimeHUDFPS: Double? {
+        local.realtimeHUDFPSInteger.map(Double.init)
+    }
+
+    var realtimeHUDDelayMilliseconds: Double? {
+        local.realtimeHUDDelayMilliseconds
+    }
+
     func setDebugOverlayVisible(_ visible: Bool) {
         guard local.isDebugOverlayVisible != visible else { return }
         local.isDebugOverlayVisible = visible
@@ -36,6 +52,7 @@ extension SessionController {
                 isLiveServerRunning: Diagnostics.shared.isLiveServerRunning
             )
             if local.diagnosticsSamplingTask != nil && local.diagnosticsSamplingInterval == interval {
+                updateHUDFPSSampling()
                 return
             }
             local.diagnosticsSamplingTask?.cancel()
@@ -49,12 +66,14 @@ extension SessionController {
                     try? await Task.sleep(seconds: interval)
                 }
             }
+            updateHUDFPSSampling()
         } else {
             stopDebugSampling(finalizeSession: false)
         }
     }
 
     func stopDebugSampling(finalizeSession: Bool = false) {
+        stopHUDFPSSampling()
         local.diagnosticsSamplingTask?.cancel()
         local.diagnosticsSamplingTask = nil
         local.diagnosticsSamplingInterval = 0
@@ -62,6 +81,96 @@ extension SessionController {
             debugInfo.stop(finalizeSession: finalizeSession)
         } else if finalizeSession {
             Diagnostics.finalizeSessionMetrics(sessionID: debugInfo.sessionID)
+        }
+    }
+
+    func updateHUDFPSSampling() {
+        let shouldRun = PresentedFPSWindow.shouldSample(
+            isHUDVisible: local.isDebugOverlayVisible,
+            isConnected: phase == .connected,
+            isSceneInBackground: sceneInBackground,
+            isScreenVisible: screenVisible
+        )
+        if shouldRun {
+            guard local.hudFPSSamplingTask == nil else { return }
+            local.hudFPSWindow.reset()
+            sampleHUDMetricsOnce()
+            local.hudFPSSamplingTask = Task { [weak self] in
+                while !Task.isCancelled, let self {
+                    try? await Task.sleep(seconds: PresentedFPSWindow.defaultSampleInterval)
+                    guard !Task.isCancelled else { break }
+                    self.sampleHUDMetricsOnce()
+                }
+            }
+        } else {
+            stopHUDFPSSampling()
+        }
+    }
+
+    func stopHUDFPSSampling() {
+        local.hudFPSSamplingTask?.cancel()
+        local.hudFPSSamplingTask = nil
+        local.hudFPSWindow.reset()
+        local.lastHUDDelayBucket = nil
+        if local.realtimeHUDFPSInteger != nil {
+            local.realtimeHUDFPSInteger = nil
+        }
+        if local.realtimeHUDDelayMilliseconds != nil {
+            local.realtimeHUDDelayMilliseconds = nil
+        }
+    }
+
+    private func sampleHUDMetricsOnce() {
+        guard PresentedFPSWindow.shouldSample(
+            isHUDVisible: local.isDebugOverlayVisible,
+            isConnected: phase == .connected,
+            isSceneInBackground: sceneInBackground,
+            isScreenVisible: screenVisible
+        ) else {
+            stopHUDFPSSampling()
+            return
+        }
+        guard let snapshot = debugInfo.realtimeHUDSnapshot else {
+            local.hudFPSWindow.reset()
+            local.lastHUDDelayBucket = nil
+            if local.realtimeHUDFPSInteger != nil {
+                local.realtimeHUDFPSInteger = nil
+            }
+            if local.realtimeHUDDelayMilliseconds != nil {
+                local.realtimeHUDDelayMilliseconds = nil
+            }
+            return
+        }
+        let nowNanos = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        let fps = local.hudFPSWindow.record(
+            run: snapshot.run,
+            cumulativeFrames: snapshot.cumulativePresentedFrames,
+            monotonicNanos: nowNanos
+        )
+        let roundedFPS = PresentedFPSWindow.formattedIntegerFPS(fps)
+        if local.realtimeHUDFPSInteger != roundedFPS {
+            local.realtimeHUDFPSInteger = roundedFPS
+        }
+        let freshDelays = local.hudFPSWindow.recordDelayTotals(
+            run: snapshot.run,
+            deviceSeconds: snapshot.cumulativeDeviceDelaySeconds,
+            deviceCount: snapshot.cumulativeDeviceDelayCount,
+            remoteSeconds: snapshot.cumulativeRemoteDelaySeconds,
+            remoteCount: snapshot.cumulativeRemoteDelayCount
+        )
+        let delayMs = PresentedFPSWindow.estimatedDelayMilliseconds(
+            networkMs: debugInfo.latestNetworkMilliseconds,
+            remoteMs: freshDelays.remoteMs
+                ?? snapshot.latestWindowRemoteMilliseconds
+                ?? debugInfo.latestRemoteMilliseconds,
+            deviceMs: freshDelays.deviceMs
+                ?? snapshot.latestWindowDeviceMilliseconds
+                ?? debugInfo.latestDeviceMilliseconds
+        )
+        let delayBucket = PresentedFPSWindow.delayDisplayBucket(delayMs)
+        if local.lastHUDDelayBucket != delayBucket {
+            local.lastHUDDelayBucket = delayBucket
+            local.realtimeHUDDelayMilliseconds = delayBucket.map(Double.init)
         }
     }
 

@@ -106,6 +106,10 @@ final class DebugInfoMonitor {
         var currentWindowActiveMaxStall: TimeInterval?
         var totalReady = 0
         var totalShown = 0
+        var totalDelaySum = 0.0
+        var totalDelayCount: UInt64 = 0
+        var totalRemoteDelaySum = 0.0
+        var totalRemoteDelayCount: UInt64 = 0
         var activeCaptureDeltaSum = 0.0
         var activeCaptureDeltaCount = 0
         var pendingLongFreezeEvents: [DiagnosticLongFreezeEvent] = []
@@ -179,8 +183,44 @@ final class DebugInfoMonitor {
 
     @PerceptionIgnored private(set) var presentationRun: Int?
 
+    nonisolated struct RealtimeHUDSnapshot: Equatable, Sendable {
+        let run: Int
+        let cumulativePresentedFrames: UInt64
+        let cumulativeDeviceDelaySeconds: Double
+        let cumulativeDeviceDelayCount: UInt64
+        let cumulativeRemoteDelaySeconds: Double
+        let cumulativeRemoteDelayCount: UInt64
+        let latestWindowRemoteMilliseconds: Double?
+        let latestWindowDeviceMilliseconds: Double?
+    }
+
     var latestLoss: Double? { latestFigures?.loss }
     var latestActiveMaxStallMilliseconds: Double? { latestFigures?.activeMaxStallMilliseconds }
+    var latestNetworkMilliseconds: Double? { latestFigures?.networkMilliseconds }
+    var latestRemoteMilliseconds: Double? { remoteMilliseconds }
+    var latestDeviceMilliseconds: Double? { deviceMilliseconds }
+
+    nonisolated var realtimeHUDSnapshot: RealtimeHUDSnapshot? {
+        guard isRunning.load(ordering: .acquiring) else { return nil }
+        return timingState.withLock { state in
+            let remoteMs: Double? = state.remoteDelayCount > 0
+                ? (state.remoteDelaySum / Double(state.remoteDelayCount)) * 1000
+                : nil
+            let deviceMs: Double? = state.delayCount > 0
+                ? (state.delaySum / Double(state.delayCount)) * 1000
+                : nil
+            return RealtimeHUDSnapshot(
+                run: state.run,
+                cumulativePresentedFrames: UInt64(max(0, state.totalShown)),
+                cumulativeDeviceDelaySeconds: state.totalDelaySum,
+                cumulativeDeviceDelayCount: state.totalDelayCount,
+                cumulativeRemoteDelaySeconds: state.totalRemoteDelaySum,
+                cumulativeRemoteDelayCount: state.totalRemoteDelayCount,
+                latestWindowRemoteMilliseconds: remoteMs.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil },
+                latestWindowDeviceMilliseconds: deviceMs.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            )
+        }
+    }
 
     init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
         self.sessionID = sessionID
@@ -282,6 +322,10 @@ final class DebugInfoMonitor {
             state.currentWindowActiveMaxStall = nil
             state.totalReady = 0
             state.totalShown = 0
+            state.totalDelaySum = 0
+            state.totalDelayCount = 0
+            state.totalRemoteDelaySum = 0
+            state.totalRemoteDelayCount = 0
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: false)
@@ -317,6 +361,10 @@ final class DebugInfoMonitor {
             state.currentWindowActiveMaxStall = nil
             state.totalReady = 0
             state.totalShown = 0
+            state.totalDelaySum = 0
+            state.totalDelayCount = 0
+            state.totalRemoteDelaySum = 0
+            state.totalRemoteDelayCount = 0
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: false)
@@ -392,6 +440,8 @@ final class DebugInfoMonitor {
                         if delay.isFinite {
                             state.delaySum += delay
                             state.delayCount += 1
+                            state.totalDelaySum += delay
+                            state.totalDelayCount &+= 1
                             if delay > late {
                                 late = delay
                             }
@@ -401,6 +451,8 @@ final class DebugInfoMonitor {
                             if remoteDelay.isFinite {
                                 state.remoteDelaySum += remoteDelay
                                 state.remoteDelayCount += 1
+                                state.totalRemoteDelaySum += remoteDelay
+                                state.totalRemoteDelayCount &+= 1
                             }
                         }
                     }

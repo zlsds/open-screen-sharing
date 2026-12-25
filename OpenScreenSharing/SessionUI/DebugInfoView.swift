@@ -71,7 +71,7 @@ struct DebugInfoView: View {
         #else
         let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
         #endif
-        return ceil(("~999 ms · 999 ms" as NSString).size(withAttributes: [.font: font]).width)
+        return ceil(("120 · ~999 ms" as NSString).size(withAttributes: [.font: font]).width)
     }
 
     nonisolated static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
@@ -82,9 +82,18 @@ struct DebugInfoView: View {
         return remote + network + device
     }
 
-    static func compactTitlebarSummary(figures: DebugInfoMonitor.Figures?) -> String {
-        let fpsText = figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—"
-        let latencyText = estimatedLatency(from: figures).map { (0..<1).contains($0) ? "~<1 ms" : String(format: "~%.0f ms", $0) } ?? "—"
+    static func compactTitlebarSummary(
+        figures: DebugInfoMonitor.Figures?,
+        realtimeFPS: Double? = nil,
+        realtimeDelayMilliseconds: Double? = nil
+    ) -> String {
+        let resolvedFPS = PresentedFPSWindow.formattedIntegerFPS(realtimeFPS).map(Double.init)
+            ?? figures?.shownPerSecond
+        let fpsText = resolvedFPS.map { String(format: "%.0f fps", $0) } ?? "—"
+        let resolvedDelay = realtimeDelayMilliseconds ?? estimatedLatency(from: figures)
+        let latencyText = resolvedDelay.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }.map {
+            $0 < 1.0 ? "~<1 ms" : String(format: "~%.0f ms", $0)
+        } ?? "—"
         return "\(fpsText) · \(latencyText)"
     }
 
@@ -139,7 +148,7 @@ struct DebugInfoView: View {
                         statusColor: statusColor
                     )
                 } else if showsCompactPill {
-                    compactPill(figures: figures, statusColor: statusColor)
+                    compactPill(figures: figures, stutters: stutters)
                 }
             }
             .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { size in
@@ -162,9 +171,30 @@ struct DebugInfoView: View {
         }
     }
 
-    private func compactPill(figures: DebugInfoMonitor.Figures?, statusColor: Color) -> some View {
-        let display = BottomHUDFormatter.format(figures: figures)
-        let summary = "\(display.latencyText) · \(display.stallText)"
+    private func compactPill(figures: DebugInfoMonitor.Figures?, stutters: Int) -> some View {
+        let realtimeFPS = controller.realtimeHUDFPS
+        let realtimeDelay = controller.realtimeHUDDelayMilliseconds
+        let display = BottomHUDFormatter.format(
+            figures: figures,
+            realtimeFPS: realtimeFPS,
+            realtimeDelayMilliseconds: realtimeDelay
+        )
+        let resolvedDelay = realtimeDelay ?? Self.estimatedLatency(from: figures)
+        let compactDotColor = healthColor(
+            figures: figures,
+            latency: resolvedDelay,
+            stutters: stutters,
+            hasRecentUpdates: display.hasRecentFrameUpdates
+        )
+        let fpsColor: Color = (PresentedFPSWindow.formattedIntegerFPS(realtimeFPS) ?? 0) > 0 && display.hasRecentFrameUpdates
+            ? .primary : .secondary
+        let delayColor: Color = {
+            guard let resolvedDelay, resolvedDelay.isFinite, resolvedDelay >= 0, display.hasRecentFrameUpdates else {
+                return .secondary
+            }
+            return Self.semanticValueColor(resolvedDelay, warning: Self.latencyWarning, severe: Self.latencySevere)
+        }()
+        let summary = display.accessibilitySummary
 
         return HStack(spacing: 4) {
             Button {
@@ -174,9 +204,19 @@ struct DebugInfoView: View {
             } label: {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(statusColor)
+                        .fill(compactDotColor)
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("FPS")
+                            .font(.system(size: max(9, fontSize - 2), weight: .regular))
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: display.fpsText)
+                            .font(.system(size: fontSize, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(fpsColor)
+                    }
+                    .frame(minWidth: 32, alignment: .leading)
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Delay")
                             .font(.system(size: max(9, fontSize - 2), weight: .regular))
@@ -184,17 +224,9 @@ struct DebugInfoView: View {
                         Text(verbatim: display.latencyText)
                             .font(.system(size: fontSize, weight: .semibold))
                             .monospacedDigit()
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(delayColor)
                     }
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Max stall")
-                            .font(.system(size: max(9, fontSize - 2), weight: .regular))
-                            .foregroundStyle(.secondary)
-                        Text(verbatim: display.stallText)
-                            .font(.system(size: fontSize, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(compactStallColor(display.stallState))
-                    }
+                    .frame(minWidth: 56, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.system(size: max(9, fontSize - 2), weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -482,7 +514,12 @@ struct DebugInfoView: View {
         return String(localized: "Standard")
     }
 
-    private func healthColor(figures: DebugInfoMonitor.Figures?, latency: Double?, stutters: Int) -> Color {
+    private func healthColor(
+        figures: DebugInfoMonitor.Figures?,
+        latency: Double?,
+        stutters: Int,
+        hasRecentUpdates: Bool? = nil
+    ) -> Color {
         let loss = figures?.lossy == true ? figures?.loss : nil
         if (latency ?? 0) >= Self.latencySevere
             || (loss ?? 0) >= Self.lossSevere
@@ -496,21 +533,11 @@ struct DebugInfoView: View {
         {
             return .orange
         }
-        if figures == nil || figures?.hasRecentFrameUpdates == false {
+        let recent = hasRecentUpdates ?? (figures?.hasRecentFrameUpdates ?? false)
+        if figures == nil || !recent {
             return .secondary
         }
         return .green
-    }
-
-    private func compactStallColor(_ state: BottomHUDDisplay.StallState) -> Color {
-        switch state {
-        case .active(let ms):
-            if ms >= Self.deviceSevere { return .red }
-            if ms >= Self.deviceWarning { return .orange }
-            return .primary
-        case .noRecentUpdates, .unmeasured:
-            return .secondary
-        }
     }
 
     private func semanticStallColor(_ state: BottomHUDDisplay.StallState) -> Color {
@@ -596,7 +623,11 @@ struct TitlebarDebugInfoItem: View {
 
     var body: some View {
         WithPerceptionTracking {
-            let summary = DebugInfoView.compactTitlebarSummary(figures: controller.debugInfo.figures)
+            let summary = DebugInfoView.compactTitlebarSummary(
+                figures: controller.debugInfo.figures,
+                realtimeFPS: controller.realtimeHUDFPS,
+                realtimeDelayMilliseconds: controller.realtimeHUDDelayMilliseconds
+            )
             Button {
                 withAnimation(.smoothCompat(duration: 0.2)) {
                     isExpanded.toggle()
