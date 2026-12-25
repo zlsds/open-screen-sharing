@@ -71,7 +71,7 @@ struct DebugInfoView: View {
         return ceil(("120 fps · ~999 ms · 99.9 Mbps" as NSString).size(withAttributes: [.font: font]).width)
     }
 
-    static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
+    nonisolated static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
         guard let network = figures?.networkMilliseconds,
               let remote = figures?.remoteMilliseconds,
               let device = figures?.deviceMilliseconds
@@ -83,6 +83,26 @@ struct DebugInfoView: View {
         let fpsText = figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—"
         let latencyText = estimatedLatency(from: figures).map { (0..<1).contains($0) ? "~<1 ms" : String(format: "~%.0f ms", $0) } ?? "—"
         return "\(fpsText) · \(latencyText)"
+    }
+
+    static func activeStallText(from figures: DebugInfoMonitor.Figures?) -> String {
+        BottomHUDFormatter.format(figures: figures).stallText
+    }
+
+    private var actionButtonSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
+    }
+
+    private var diagnosticsMinHeight: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        30
+        #endif
     }
 
     var body: some View {
@@ -171,11 +191,14 @@ struct DebugInfoView: View {
 
             Button {
                 settings.showsDebugInfo = false
+                if externalExpanded != nil {
+                    isExpanded = false
+                }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: max(10, fontSize - 1), weight: .bold))
                     .foregroundStyle(.white.opacity(0.75))
-                    .frame(width: 30, height: 30)
+                    .frame(width: actionButtonSize, height: actionButtonSize)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -202,6 +225,13 @@ struct DebugInfoView: View {
         let dialect = controller.info.dialect
         let isVideo = controller.isVideo
         let diagnosticsOn = settings.collectDiagnostics
+        let hudDisplay = BottomHUDFormatter.format(figures: figures)
+        let stallColor: Color = switch hudDisplay.stallState {
+        case .active(let ms):
+            Self.color(ms, warning: Self.deviceWarning, severe: Self.deviceSevere)
+        case .staticScreen, .unmeasured:
+            .white.opacity(0.65)
+        }
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 HStack(spacing: 4) {
@@ -220,7 +250,7 @@ struct DebugInfoView: View {
                     Image(systemName: "chevron.up")
                         .font(.system(size: max(10, fontSize - 1), weight: .semibold))
                         .foregroundStyle(.white.opacity(0.78))
-                        .frame(width: 28, height: 28)
+                        .frame(width: actionButtonSize, height: actionButtonSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -228,11 +258,14 @@ struct DebugInfoView: View {
 
                 Button {
                     settings.showsDebugInfo = false
+                    if externalExpanded != nil {
+                        isExpanded = false
+                    }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: max(10, fontSize - 1), weight: .bold))
                         .foregroundStyle(.white.opacity(0.78))
-                        .frame(width: 28, height: 28)
+                        .frame(width: actionButtonSize, height: actionButtonSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -251,6 +284,7 @@ struct DebugInfoView: View {
                     row(
                         "Est. Frame Delay", latency.map(Self.milliseconds),
                         color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere))
+                    row("Active Max Stall", hudDisplay.stallText, color: stallColor)
                     row(
                         "  " + remoteName, remote.map(Self.milliseconds),
                         color: Self.color(remote, warning: Self.remoteWarning, severe: Self.remoteSevere))
@@ -296,7 +330,7 @@ struct DebugInfoView: View {
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: diagnosticsMinHeight, alignment: .leading)
                 .background(diagnosticsOn ? Color.green.opacity(0.16) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
             }
@@ -352,7 +386,11 @@ struct DebugInfoView: View {
     }
 
     private func dropsFrames(_ figures: DebugInfoMonitor.Figures?) -> Bool {
-        guard controller.isVideo, let ready = figures?.readyPerSecond, let shown = figures?.shownPerSecond else { return false }
+        guard controller.isVideo,
+              figures?.isPictureStatic != true,
+              let ready = figures?.readyPerSecond,
+              let shown = figures?.shownPerSecond
+        else { return false }
         return ready - shown > Self.dropWarning
     }
 

@@ -2,6 +2,10 @@ import Atomics
 import Foundation
 
 extension SessionController {
+    var isDebugSamplingActive: Bool {
+        local.diagnosticsSamplingTask != nil
+    }
+
     func setDebugOverlayVisible(_ visible: Bool) {
         guard local.isDebugOverlayVisible != visible else { return }
         local.isDebugOverlayVisible = visible
@@ -29,7 +33,7 @@ extension SessionController {
                 debugInfo.start()
             }
             local.diagnosticsSamplingTask = Task { [weak self] in
-                while !Task.isCancelled, let self {
+                while !Task.isCancelled, let self, self.debugInfo.isRunning.load(ordering: .relaxed) {
                     await self.sampleDebugInfoAsync()
                     try? await Task.sleep(seconds: interval)
                 }
@@ -61,7 +65,7 @@ extension SessionController {
             statistics = await Task.detached(priority: .utility) {
                 sampledSession.statistics()
             }.value
-            guard !Task.isCancelled, phase == .connected,
+            guard !Task.isCancelled, phase == .connected, !sceneInBackground, screenVisible,
                 let currentSession = session,
                 (currentSession as AnyObject) === (sampledSession as AnyObject)
             else { return }

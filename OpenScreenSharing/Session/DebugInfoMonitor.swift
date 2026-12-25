@@ -17,6 +17,8 @@ final class DebugInfoMonitor {
         var loss: Double?
         var judderCount: Int = 0
         var cadenceHitPercent: Double = 0
+        var activeMaxStallMilliseconds: Double? = nil
+        var isPictureStatic: Bool = false
     }
 
     nonisolated struct SampleContext: Equatable, Sendable {
@@ -79,6 +81,9 @@ final class DebugInfoMonitor {
         var cadenceHead = 0
         var cadenceCount = 0
         var cadenceHits = 0
+        var hasEverReceivedOrPresentedPicture = false
+        var lastPictureActivityAt: CFTimeInterval?
+        var currentWindowActiveMaxStall: TimeInterval?
     }
 
     private nonisolated struct WindowCounters {
@@ -93,13 +98,21 @@ final class DebugInfoMonitor {
         var judderCount: Int
         var cadenceCount: Int
         var cadenceHits: Int
+        var hasEverReceivedOrPresentedPicture: Bool
+        var lastPictureActivityAt: CFTimeInterval?
+        var waitingCount: Int
+        var activeMaxStall: TimeInterval?
     }
 
     nonisolated static let stutter = 0.05
+    nonisolated static let activeTransitionMaxInterval: TimeInterval = 0.5
+    nonisolated static let staticIdleThreshold: TimeInterval = 1.5
+    nonisolated static let activeStallWindowSeconds: TimeInterval = 8.0
     static let spans = 60
     static let spanSeconds = 5
     private nonisolated static let maxWaiting = 64
     private nonisolated static let waitingMask = maxWaiting - 1
+    private nonisolated static let maxActiveStallHistory = 64
     private nonisolated static let judderThreshold: TimeInterval = 0.006
     private nonisolated static let cadenceHitTolerance: TimeInterval = 0.003
     private nonisolated static let cadenceWindowSize = 120
@@ -124,6 +137,7 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var lastTimelinePublish: CFTimeInterval = -.infinity
     @PerceptionIgnored private var remoteMilliseconds: Double?
     @PerceptionIgnored private var deviceMilliseconds: Double?
+    @PerceptionIgnored private var activeStallHistory: [(at: CFTimeInterval, stallSeconds: TimeInterval)] = []
     @PerceptionIgnored private var windowStart: CFTimeInterval = 0
     @PerceptionIgnored private var previous: SessionStatistics?
 
@@ -164,7 +178,10 @@ final class DebugInfoMonitor {
     }
 
     func start() {
-        let now = CACurrentMediaTime()
+        start(at: CACurrentMediaTime())
+    }
+
+    func start(at now: CFTimeInterval) {
         windowStart = now
         if figures != nil {
             figures = nil
@@ -187,6 +204,7 @@ final class DebugInfoMonitor {
         lastTimelinePublish = -.infinity
         remoteMilliseconds = nil
         deviceMilliseconds = nil
+        activeStallHistory.removeAll(keepingCapacity: false)
         previous = nil
         let run = timingState.withLock { state -> Int in
             state.run &+= 1
@@ -214,6 +232,9 @@ final class DebugInfoMonitor {
             state.cadenceHead = 0
             state.cadenceCount = 0
             state.cadenceHits = 0
+            state.hasEverReceivedOrPresentedPicture = false
+            state.lastPictureActivityAt = nil
+            state.currentWindowActiveMaxStall = nil
             return state.run
         }
         presentationRun = run
@@ -241,6 +262,9 @@ final class DebugInfoMonitor {
             state.cadenceHead = 0
             state.cadenceCount = 0
             state.cadenceHits = 0
+            state.hasEverReceivedOrPresentedPicture = false
+            state.lastPictureActivityAt = nil
+            state.currentWindowActiveMaxStall = nil
         }
         timelineRing.removeAll(keepingCapacity: false)
         timelineHead = 0
@@ -248,6 +272,7 @@ final class DebugInfoMonitor {
         runningStutters = 0
         timelineDirty = false
         latestFigures = nil
+        activeStallHistory.removeAll(keepingCapacity: false)
         previous = nil
         Diagnostics.removeSessionMetrics(sessionID: sessionID)
     }
@@ -257,6 +282,10 @@ final class DebugInfoMonitor {
         timingState.withLock { state in
             if let lastPicture = state.lastPicture, picture <= lastPicture { return }
             state.ready += 1
+            state.hasEverReceivedOrPresentedPicture = true
+            if arrival.isFinite {
+                state.lastPictureActivityAt = max(state.lastPictureActivityAt ?? arrival, arrival)
+            }
             guard state.waitingRing.count == Self.maxWaiting else { return }
             let tail: Int
             if state.waitingCount == Self.maxWaiting {
@@ -276,8 +305,12 @@ final class DebugInfoMonitor {
             guard run == state.run, time >= state.startedAt else { return }
             if let lastPicture = state.lastPicture, picture <= lastPicture { return }
             if let lastPresentation = state.lastPresentation, time <= lastPresentation { return }
+            let prevPresentation = state.lastPresentation
+            let queueCountBeforePop = state.waitingCount
             state.lastPicture = picture
             state.lastPresentation = time
+            state.hasEverReceivedOrPresentedPicture = true
+            state.lastPictureActivityAt = max(state.lastPictureActivityAt ?? time, time)
             state.shown += 1
             var newest: Ready?
             var late: TimeInterval = 0
@@ -324,6 +357,9 @@ final class DebugInfoMonitor {
             }
             state.waitingHead = newHead
             state.waitingCount = keptCount
+            let hasQueuedBacklog = queueCountBeforePop > 1 || keptCount > 0
+            let interPresentDelta = prevPresentation.map { time - $0 }
+            var isActiveTransition = (interPresentDelta.map { $0 >= 0 && $0 <= Self.activeTransitionMaxInterval } ?? false) || hasQueuedBacklog
             guard let newest else { return }
             if let capture = newest.capture {
                 guard capture.isFinite else {
@@ -337,6 +373,7 @@ final class DebugInfoMonitor {
                 let captureDelta = capture - last.capture
                 guard presentDelta.isFinite, captureDelta.isFinite else { return }
                 late = max(presentDelta - captureDelta, 0)
+                isActiveTransition = (captureDelta >= 0 && captureDelta <= Self.activeTransitionMaxInterval) || hasQueuedBacklog
                 if captureDelta > 0, captureDelta <= 0.10 {
                     let cadenceError = abs(presentDelta - captureDelta)
                     if cadenceError > Self.judderThreshold {
@@ -364,6 +401,9 @@ final class DebugInfoMonitor {
                 state.lastShown = nil
             }
             state.lateness = max(state.lateness ?? 0, late)
+            if isActiveTransition && late.isFinite && late >= 0 {
+                state.currentWindowActiveMaxStall = max(state.currentWindowActiveMaxStall ?? 0, late)
+            }
             if late > Self.stutter {
                 state.hitches += 1
             }
@@ -371,8 +411,11 @@ final class DebugInfoMonitor {
     }
 
     func sample(_ statistics: SessionStatistics?, context: SampleContext? = nil) {
+        sampleAt(statistics, context: context, now: CACurrentMediaTime())
+    }
+
+    func sampleAt(_ statistics: SessionStatistics?, context: SampleContext? = nil, now: CFTimeInterval) {
         guard isRunning.load(ordering: .relaxed) else { return }
-        let now = CACurrentMediaTime()
         let counters = timingState.withLock { state -> WindowCounters in
             let snapshot = WindowCounters(
                 ready: state.ready,
@@ -385,7 +428,11 @@ final class DebugInfoMonitor {
                 hitches: state.hitches,
                 judderCount: state.judderCount,
                 cadenceCount: state.cadenceCount,
-                cadenceHits: state.cadenceHits
+                cadenceHits: state.cadenceHits,
+                hasEverReceivedOrPresentedPicture: state.hasEverReceivedOrPresentedPicture,
+                lastPictureActivityAt: state.lastPictureActivityAt,
+                waitingCount: state.waitingCount,
+                activeMaxStall: state.currentWindowActiveMaxStall
             )
             state.ready = 0
             state.shown = 0
@@ -395,6 +442,7 @@ final class DebugInfoMonitor {
             state.remoteDelayCount = 0
             state.lateness = nil
             state.hitches = 0
+            state.currentWindowActiveMaxStall = nil
             return snapshot
         }
         defer {
@@ -439,6 +487,26 @@ final class DebugInfoMonitor {
         let cadenceHitPercent = counters.cadenceCount > 0
             ? (Double(counters.cadenceHits) / Double(counters.cadenceCount)) * 100.0
             : 0.0
+        let idleDuration = counters.lastPictureActivityAt.map { max(0, now - $0) } ?? 0
+        let isPictureStatic = counters.hasEverReceivedOrPresentedPicture
+            && counters.waitingCount == 0
+            && counters.ready == 0
+            && counters.shown == 0
+            && idleDuration >= Self.staticIdleThreshold
+        if isPictureStatic {
+            activeStallHistory.removeAll(keepingCapacity: true)
+        } else {
+            activeStallHistory.removeAll { now - $0.at > Self.activeStallWindowSeconds }
+            if let windowMax = counters.activeMaxStall, windowMax.isFinite, windowMax >= 0 {
+                if activeStallHistory.count >= Self.maxActiveStallHistory {
+                    activeStallHistory.removeFirst(activeStallHistory.count - Self.maxActiveStallHistory + 1)
+                }
+                activeStallHistory.append((at: now, stallSeconds: windowMax))
+            }
+        }
+        let activeMaxStallMilliseconds: Double? = isPictureStatic
+            ? nil
+            : activeStallHistory.map(\.stallSeconds).max().map { $0 * 1000 }
         let nextFigures = Figures(
             readyPerSecond: measured ? Double(counters.ready) / elapsed : nil,
             shownPerSecond: measured ? Double(counters.shown) / elapsed : nil,
@@ -450,7 +518,9 @@ final class DebugInfoMonitor {
             lossy: statistics.packets != nil,
             loss: loss,
             judderCount: counters.judderCount,
-            cadenceHitPercent: cadenceHitPercent
+            cadenceHitPercent: cadenceHitPercent,
+            activeMaxStallMilliseconds: activeMaxStallMilliseconds,
+            isPictureStatic: isPictureStatic
         )
         latestFigures = nextFigures
         if publishesUIState && figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
