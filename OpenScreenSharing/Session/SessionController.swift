@@ -2460,7 +2460,7 @@ final class SessionController: Identifiable {
             pipeline.noteScrollActivity(gliding: true, glideDuration: glideDuration)
         } else if !isGamingMode && isScrollPan {
             pipeline.noteScrollActivity(gliding: false)
-        } else if isGamingMode {
+        } else if isGamingMode || touches.contains(where: { $0.phase != .cancelled }) {
             pipeline.noteInteractiveInput()
         }
         let now = CACurrentMediaTime()

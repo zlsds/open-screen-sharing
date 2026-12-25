@@ -99,8 +99,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             interactiveMaxJitterHold: 0.018,
             maxLateSkip: 0.065,
             maxScheduled: 8,
-            jitterQuantile: 0.98,
-            decaySlewRate: 0.04,
+            jitterQuantile: 0.95,
+            decaySlewRate: 0.10,
             jitterWindow: 2.5,
             idleResetInterval: 4.0
         )
@@ -686,7 +686,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             lastInteractiveInput > 0 && now >= lastInteractiveInput && (now - lastInteractiveInput) < Self.interactiveInputWindow
         let smoothPursuit = currentScrollBlend(at: now) > 0.5
         let interactiveCapActive = recentInteractiveInput && !smoothPursuit
-        let interactiveTarget = min(learnedHold, max(presentationProfile.interactiveMaxJitterHold, learnedHold * 0.60))
+        let interactiveTarget = min(learnedHold, presentationProfile.interactiveMaxJitterHold)
         let targetHold = interactiveCapActive ? interactiveTarget : learnedHold
         let appliedHold: TimeInterval
         let effectiveLatency: TimeInterval
@@ -904,7 +904,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 stale += 1
             }
         }
-        let lateDrop = due >= 3 ? min(stale + 1, due) : min(1, due)
+        let lateDrop = (due >= 2 && stale > 0) ? min(stale + 1, due) : min(1, due)
         return max(lateDrop, overflow)
     }
 
