@@ -346,11 +346,20 @@ extension SessionController {
         }
     }
 
-    func invalidatePendingAppSearch(reason: String? = nil) {
+    private func clearPendingAppSearchAndTask(reason: String? = nil) {
         local.appLaunchTask?.cancel()
         local.appLaunchTask = nil
         local.appLaunchGeneration &+= 1
         clearPendingAppSearchState(status: reason)
+    }
+
+    func invalidateLiveAppsSession(sendRemoteRevoke: Bool = true) {
+        LiveAppsCompanionClientRegistry.shared.invalidateSession(for: self, sendRemoteRevoke: sendRemoteRevoke)
+    }
+
+    func invalidatePendingAppSearch(reason: String? = nil) {
+        clearPendingAppSearchAndTask(reason: reason)
+        invalidateLiveAppsSession()
     }
 
     func beginRemoteAppSearch(
@@ -363,12 +372,12 @@ extension SessionController {
               let sessionObject = session.map({ $0 as AnyObject }),
               let sessionToken = startSnapshot.sessionToken
         else {
-            invalidatePendingAppSearch(reason: nil)
+            clearPendingAppSearchAndTask(reason: nil)
             return
         }
 
         guard canSendLauncherQueryDirectly(name) else {
-            invalidatePendingAppSearch(reason: String(localized: "Switch Mac input source to English to search"))
+            clearPendingAppSearchAndTask(reason: String(localized: "Switch Mac input source to English to search"))
             return
         }
 
@@ -470,7 +479,7 @@ extension SessionController {
 
     func confirmPendingRemoteAppSearch() {
         let rejection = validatePendingAppSearchConfirmation()
-        invalidatePendingAppSearch(reason: nil)
+        clearPendingAppSearchAndTask(reason: nil)
         guard rejection == nil else { return }
         typeKey(.returnKey)
     }
@@ -482,7 +491,7 @@ extension SessionController {
         } else {
             canDismiss = false
         }
-        invalidatePendingAppSearch(reason: nil)
+        clearPendingAppSearchAndTask(reason: nil)
         if canDismiss {
             typeKey(.escape)
         }
@@ -518,7 +527,7 @@ extension SessionController {
     }
 
     func beginOrStepRemoteAppSwitcher(backward: Bool = false) {
-        invalidatePendingAppSearch()
+        clearPendingAppSearchAndTask()
 
         let modifier: ModifierKey = info.platform == .pc ? .option : .command
         let snapshot = currentRemoteAppSwitcherSnapshot(targetModifier: modifier)
