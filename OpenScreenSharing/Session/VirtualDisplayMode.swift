@@ -363,18 +363,83 @@ nonisolated struct PlannedVirtualDisplayResolution: Equatable, Sendable {
     var nativeScale: CGFloat { mode.nativeScale }
 }
 
+nonisolated struct ViewportFitMetrics: Equatable, Sendable {
+    var fitArea: CGRect
+    var imageSize: CGSize
+    var fitScale: CGFloat
+    var imageRect: CGRect
+    var aspectError: CGFloat
+    var relativeAspectError: CGFloat
+    var fillRatio: CGFloat
+    var horizontalLetterbox: CGFloat
+    var verticalLetterbox: CGFloat
+    var cropArea: CGFloat
+}
+
 /// Pure, UIKit/SwiftUI-free planner for virtual display resolution matching.
 ///
 /// - Preserves the approved unfolded iPhone portrait `2000×2500` (`1000×1250@2` HiDPI / `2000×2500@1`) rule.
 /// - In landscape on iPhone/iPad, matches actual native physical pixels using RFB-valid density (`2` for HiDPI, `1` fallback)
-///   with even-pixel alignment and protocol maximum clamping (`16384`).
+///   with even-pixel alignment and protocol maximum clamping (`16384`), respecting the exact aspect ratio of `viewportSize`.
 /// - Never overrides manual physical display or All Displays selection.
 /// - Preserves caller `preservesFullChroma` (4:4:4) intent without downgrade.
 nonisolated enum NativeDisplayResolutionPlanner {
     /// Matches `rfb.VirtualDisplayLargestSide` / SkyLight `IOSurfaceGetPropertyMaximum`.
     static let protocolMaximumSide = 16384
-    /// Maximum vertical inset (e.g. home indicator) tolerated when treating an iPhone landscape viewport as full-screen.
-    static let phoneLandscapeSafeAreaTolerance: CGFloat = 24
+
+    /// Computes aspect-fit rendering metrics matching `RemoteScreenUIView.fitScale` / `imageRect`
+    /// against `fitArea`. Pass `displayScale > 0` to mirror pixel-snapped UIKit layout; leave `0`
+    /// for exact geometric fill/aspect verification without sub-point rounding jitter.
+    static func viewportFitMetrics(
+        imageSize: CGSize,
+        fitArea: CGRect,
+        displayScale: CGFloat = 0
+    ) -> ViewportFitMetrics? {
+        guard imageSize.width.isFinite, imageSize.height.isFinite, imageSize.width > 0, imageSize.height > 0,
+            fitArea.width.isFinite, fitArea.height.isFinite, fitArea.width > 0, fitArea.height > 0
+        else { return nil }
+        var scale = min(fitArea.width / imageSize.width, fitArea.height / imageSize.height)
+        if displayScale.isFinite, displayScale > 0 {
+            let devicePixels = scale * displayScale
+            if devicePixels >= 1 && devicePixels < 1.01 {
+                scale = 1 / displayScale
+            }
+        }
+        let renderedSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        var origin = CGPoint(
+            x: fitArea.midX - renderedSize.width / 2,
+            y: renderedSize.height > fitArea.height ? fitArea.minY : fitArea.midY - renderedSize.height / 2
+        )
+        if displayScale.isFinite, displayScale > 0 {
+            origin.x = (origin.x * displayScale).rounded() / displayScale
+            origin.y = (origin.y * displayScale).rounded() / displayScale
+        }
+        let imageRect = CGRect(origin: origin, size: renderedSize)
+        let intersection = imageRect.intersection(fitArea)
+        let visibleArea = (intersection.isNull || intersection.isEmpty) ? 0 : intersection.width * intersection.height
+        let totalImageArea = imageRect.width * imageRect.height
+        let fitTotalArea = fitArea.width * fitArea.height
+        let imageAspect = imageSize.width / imageSize.height
+        let fitAspect = fitArea.width / fitArea.height
+        let aspectError = abs(imageAspect - fitAspect)
+        let relativeAspectError = aspectError / fitAspect
+        let fillRatio = visibleArea / fitTotalArea
+        let horizontalLetterbox = max(0, (fitArea.width - renderedSize.width) / 2)
+        let verticalLetterbox = max(0, (fitArea.height - renderedSize.height) / 2)
+        let cropArea = max(0, totalImageArea - visibleArea)
+        return ViewportFitMetrics(
+            fitArea: fitArea,
+            imageSize: imageSize,
+            fitScale: scale,
+            imageRect: imageRect,
+            aspectError: aspectError,
+            relativeAspectError: relativeAspectError,
+            fillRatio: fillRatio,
+            horizontalLetterbox: horizontalLetterbox,
+            verticalLetterbox: verticalLetterbox,
+            cropArea: cropArea
+        )
+    }
 
     static func plan(_ input: NativeDisplayResolutionInput) -> PlannedVirtualDisplayResolution? {
         guard input.wantsVirtualDisplay, input.sizingSource == .automatic else { return nil }
@@ -415,8 +480,7 @@ nonisolated enum NativeDisplayResolutionPlanner {
         if isLandscape {
             let basePoints = resolvedLandscapePoints(
                 viewport: viewport,
-                screenSize: input.screenSize,
-                isPhone: input.isPhone
+                screenSize: input.screenSize
             )
             var rawPixelWidth = basePoints.width * effectiveScale * input.resolutionScale
             var rawPixelHeight = basePoints.height * effectiveScale * input.resolutionScale
@@ -487,8 +551,7 @@ nonisolated enum NativeDisplayResolutionPlanner {
 
     private static func resolvedLandscapePoints(
         viewport: CGSize,
-        screenSize: CGSize,
-        isPhone: Bool
+        screenSize: CGSize
     ) -> CGSize {
         guard screenSize.width.isFinite, screenSize.height.isFinite,
             screenSize.width >= 1, screenSize.height >= 1
@@ -503,15 +566,8 @@ nonisolated enum NativeDisplayResolutionPlanner {
         if matchesFullScreen {
             return screenLandscape
         }
-        // Full-screen iPhone landscape reports horizontal safe-area insets (Dynamic Island / rounded corners)
-        // while keeping height within home-indicator tolerance; match actual physical screen pixels.
-        let matchesFullScreenPhone =
-            isPhone
-            && viewport.width <= screenLandscape.width + 1
-            && abs(viewport.height - screenLandscape.height) <= phoneLandscapeSafeAreaTolerance
-        if matchesFullScreenPhone {
-            return screenLandscape
-        }
+        // Always preserve the exact aspect ratio of the actual viewport (safe-area inset when
+        // fillsScreen is false, or Split View bounds) so aspect-fit never adds extra letterboxing.
         return viewport
     }
 

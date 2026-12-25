@@ -2324,6 +2324,24 @@ final class SessionController: Identifiable {
     }
 
     private func sendPlannedVirtualDisplay(_ mode: VirtualDisplayMode, holdingPicture: Bool) {
+        let fit = NativeDisplayResolutionPlanner.viewportFitMetrics(
+            imageSize: CGSize(width: mode.pixelWidth, height: mode.pixelHeight),
+            fitArea: CGRect(origin: .zero, size: displayArea)
+        )
+        Diagnostics.record(
+            category: "display",
+            event: "virtual_display_request",
+            fields: [
+                "mode": "\(mode.width)x\(mode.height)@\(mode.density)x",
+                "pixels": "\(mode.pixelWidth)x\(mode.pixelHeight)",
+                "viewport": "\(Int(displayArea.width.rounded()))x\(Int(displayArea.height.rounded()))",
+                "screen": "\(Int(screenSize.width.rounded()))x\(Int(screenSize.height.rounded()))",
+                "nativeScale": String(format: "%.2f", Double(displayScale)),
+                "fillsScreen": "\(AppSettings.shared.pictureFillsScreen)",
+                "fillRatio": fit.map { String(format: "%.4f", Double($0.fillRatio)) } ?? "n/a",
+                "aspectError": fit.map { String(format: "%.4f", Double($0.relativeAspectError)) } ?? "n/a",
+            ]
+        )
         virtualDisplayRequests.request(mode)
         if holdingPicture, phase == .connected, !virtualDisplayRequests.isIdle {
             awaitsResolutionChange = true

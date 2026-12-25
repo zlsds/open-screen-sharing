@@ -301,6 +301,7 @@ final class ScreenWindowTracker {
         fillsScreen = fills
         screenAreaCache = nil
         view.setNeedsLayout()
+        geometryDidChange()
     }
 
     func setMatchesWindow(_ matches: Bool) {

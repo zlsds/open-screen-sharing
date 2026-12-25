@@ -346,7 +346,7 @@ final class AppSettings {
     init() {
         showsDebugInfo = store.value(Bool.self, for: Key.showsDebugInfo) ?? false
         cursorStyle = store.value(CursorStyle.self, for: Key.cursorStyle) ?? .system
-        pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? false
+        pictureFillsScreen = store.value(Bool.self, for: Key.pictureFillsScreen) ?? true
         portraitDockExpanded = store.value(Bool.self, for: Key.portraitDockExpanded) ?? false
         portraitDockTab = store.value(PortraitDockTab.self, for: Key.portraitDockTab) ?? .controls
         sharpenText = store.value(Bool.self, for: Key.sharpenText) ?? false
