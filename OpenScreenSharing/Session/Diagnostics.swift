@@ -24,12 +24,26 @@ nonisolated struct DiagnosticLogEntry: Codable, Identifiable, Sendable, Equatabl
     let message: String
 }
 
+nonisolated struct DiagnosticLongFreezeEvent: Codable, Sendable, Equatable {
+    let timestamp: Date
+    let monotonicMs: Int64
+    let excessStallMs: Double
+    let presentDeltaMs: Double?
+    let captureDeltaMs: Double?
+    let thresholdMs: Double
+    let queuedBacklog: Bool
+}
+
 nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var sessionID: String
+    var hostID: String? = nil
     var title: String
+    var startedAt: Date? = nil
     var updatedAt: Date
+    var monotonicMs: Int64? = nil
     var readyFPS: Double?
     var shownFPS: Double?
+    var expectedFrameIntervalMs: Double? = nil
     var bitsPerSecond: Double?
     var encoding: String?
     var videoCodec: String? = nil
@@ -52,6 +66,8 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var scheduledQueueDepth: Int? = nil
     var drawableWaitMs: Double? = nil
     var droppedFrames: Int? = nil
+    var receivedFrames: Int? = nil
+    var presentedFrames: Int? = nil
     var judderCount: Int? = nil
     var cadenceHitPercent: Double? = nil
     var audioTargetMs: Double? = nil
@@ -66,20 +82,28 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var negotiatedHeight: Int? = nil
     var negotiatedDensity: Double? = nil
     var connectionMode: String? = nil
+    var networkPath: String? = nil
     var remoteProtocol: String? = nil
     var activeMaxStallMs: Double? = nil
+    var activeMaxExcessStallMs: Double? = nil
     var rttProxyMs: Double? = nil
     var wakeUnlockPhase: String? = nil
     var portraitDockMode: String? = nil
+    var longFreezeEvents: [DiagnosticLongFreezeEvent]? = nil
+    var missingMetrics: [String]? = nil
 }
 
 nonisolated struct DiagnosticSessionEnrichment: Sendable, Equatable {
+    var hostID: String? = nil
+    var startedAt: Date? = nil
+    var monotonicMs: Int64? = nil
     var viewportWidth: Double? = nil
     var viewportHeight: Double? = nil
     var negotiatedWidth: Int? = nil
     var negotiatedHeight: Int? = nil
     var negotiatedDensity: Double? = nil
     var connectionMode: String? = nil
+    var networkPath: String? = nil
     var remoteProtocol: String? = nil
     var activeMaxStallMs: Double? = nil
     var rttProxyMs: Double? = nil
@@ -130,10 +154,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static let maxLogs = 512
     private static let maxFinalizedSessionIDs = 256
     private static let maxFieldLength = 512
-    private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
+    static let noDataValue = "no_data"
+    static let defaultMaxFileBytes: UInt64 = 2 * 1024 * 1024
+    static let defaultMaxBackupFiles = 2
     static let defaultMaxSessionsFileBytes: UInt64 = 512 * 1024
     static let defaultMaxRolledSessions = 64
     static let defaultSessionSummaryPersistInterval: TimeInterval = 15.0
+    static let defaultStallSamplePersistInterval: TimeInterval = 0
+    private static let maxLongFreezeEventsPerSample = 32
     private static let maxQueuedPersistenceLines = 2048
     private static let persistenceFlushThresholdBytes = 32 * 1024
     static let calmPersistenceFlushInterval: DispatchTimeInterval = .seconds(8)
@@ -281,14 +309,51 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let message: String
     }
 
+    private nonisolated struct PersistedStallSampleLine: Encodable, Sendable {
+        let kind: String
+        let sessionStatus: String
+        let timestamp: Date
+        let startedAt: Date?
+        let monotonicMs: Int64
+        let sessionID: String
+        let hostID: String?
+        let `protocol`: String?
+        let networkPath: String?
+        let codec: String?
+        let width: Int?
+        let height: Int?
+        let fps: Double?
+        let readyFPS: Double?
+        let expectedIntervalMs: Double?
+        let activeMaxExcessStallMs: Double?
+        let activeMaxStallMs: Double?
+        let longFreezeCount: Int
+        let longFreezeEvents: [DiagnosticLongFreezeEvent]?
+        let droppedFrames: Int?
+        let receivedFrames: Int?
+        let presentedFrames: Int?
+        let stutters: Int
+        let bitsPerSecond: Double?
+        let rttMs: Double?
+        let networkMs: Double?
+        let remoteMs: Double?
+        let deviceMs: Double?
+        let loss: Double?
+        let missingMetrics: [String]
+        let noDataSentinel: String
+    }
+
     private let directoryURL: URL
     private let currentLogURL: URL
     private let backupLogURL: URL
     private let latestSessionURL: URL
     private let sessionsLogURL: URL
+    private let maxFileBytes: UInt64
+    private let maxBackupFiles: Int
     private let maxSessionsFileBytes: UInt64
     private let maxRolledSessions: Int
     private let sessionSummaryPersistInterval: TimeInterval
+    private let stallSamplePersistInterval: TimeInterval
     private let enabledFlag = ManagedAtomic<Bool>(false)
     private let liveServerFlag = ManagedAtomic<Bool>(false)
     private let queuedPersistenceLines = ManagedAtomic<Int>(0)
@@ -302,6 +367,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private var ioBuffer = Data()
     private var ioFlushWorkItem: DispatchWorkItem?
     private var ioLastSessionSummaryWriteAt: TimeInterval = -.infinity
+    private var ioLastStallSampleWriteAt: [String: TimeInterval] = [:]
     private var ioPendingLatestSummary: PersistedLatestSessionSummary?
     private var ioLifecycleObservers: [any NSObjectProtocol] = []
 
@@ -312,6 +378,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     init(
         directoryURL: URL,
         sessionSummaryPersistInterval: TimeInterval = Diagnostics.defaultSessionSummaryPersistInterval,
+        stallSamplePersistInterval: TimeInterval = Diagnostics.defaultStallSamplePersistInterval,
+        maxFileBytes: UInt64 = Diagnostics.defaultMaxFileBytes,
+        maxBackupFiles: Int = Diagnostics.defaultMaxBackupFiles,
         maxSessionsFileBytes: UInt64 = Diagnostics.defaultMaxSessionsFileBytes,
         maxRolledSessions: Int = Diagnostics.defaultMaxRolledSessions,
         registersLifecycleObservers: Bool = true
@@ -322,6 +391,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         latestSessionURL = directoryURL.appendingPathComponent("latest-session.json", isDirectory: false)
         sessionsLogURL = directoryURL.appendingPathComponent("sessions.jsonl", isDirectory: false)
         self.sessionSummaryPersistInterval = max(0, sessionSummaryPersistInterval)
+        self.stallSamplePersistInterval = max(0, stallSamplePersistInterval)
+        self.maxFileBytes = max(256, maxFileBytes)
+        self.maxBackupFiles = max(1, maxBackupFiles)
         self.maxSessionsFileBytes = max(256, maxSessionsFileBytes)
         self.maxRolledSessions = max(1, maxRolledSessions)
 
@@ -460,6 +532,11 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             for session in snap.sessions {
                 let title = session.title.isEmpty ? "(untitled)" : session.title
                 var parts: [String] = ["\(title) [\(session.sessionID)]"]
+                if let hostID = session.hostID, !hostID.isEmpty {
+                    parts.append("host=\(hostID)")
+                } else {
+                    parts.append("host=\(Self.noDataValue)")
+                }
                 if let codec = session.videoCodec, !codec.isEmpty {
                     parts.append("codec=\(codec)")
                 } else if let encoding = session.encoding, !encoding.isEmpty {
@@ -564,8 +641,29 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let remoteProtocol = session.remoteProtocol, !remoteProtocol.isEmpty {
                     parts.append("proto=\(remoteProtocol)")
                 }
+                if let activeMaxExcessStallMs = session.activeMaxExcessStallMs {
+                    parts.append(String(format: "excessStall=%.1fms", activeMaxExcessStallMs))
+                }
                 if let activeMaxStallMs = session.activeMaxStallMs {
                     parts.append(String(format: "stall=%.1fms", activeMaxStallMs))
+                }
+                if let expectedInterval = session.expectedFrameIntervalMs {
+                    parts.append(String(format: "expected=%.1fms", expectedInterval))
+                }
+                if let receivedFrames = session.receivedFrames {
+                    parts.append("rxFrames=\(receivedFrames)")
+                }
+                if let presentedFrames = session.presentedFrames {
+                    parts.append("shownFrames=\(presentedFrames)")
+                }
+                if let freezes = session.longFreezeEvents, !freezes.isEmpty {
+                    parts.append("freezes=\(freezes.count)")
+                }
+                if let networkPath = session.networkPath, !networkPath.isEmpty {
+                    parts.append("netPath=\(networkPath)")
+                }
+                if let missing = session.missingMetrics, !missing.isEmpty {
+                    parts.append("no_data=[\(missing.joined(separator: ","))]")
                 }
                 if let rttProxyMs = session.rttProxyMs {
                     parts.append(String(format: "rtt=%.1fms", rttProxyMs))
@@ -664,16 +762,19 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             self.ioBuffer.removeAll(keepingCapacity: true)
             self.ioPendingLatestSummary = nil
             self.ioLastSessionSummaryWriteAt = -.infinity
+            self.ioLastStallSampleWriteAt.removeAll(keepingCapacity: false)
             self.closeIOFileHandle(flush: false)
             let fileManager = FileManager.default
             try? fileManager.removeItem(at: self.currentLogURL)
-            try? fileManager.removeItem(at: self.backupLogURL)
+            for index in 1...self.maxBackupFiles {
+                try? fileManager.removeItem(at: self.backupLogURL(index: index))
+            }
             try? fileManager.removeItem(at: self.latestSessionURL)
             try? fileManager.removeItem(at: self.sessionsLogURL)
         }
     }
 
-    private func recordEvent(category: String, event: String, fields: [String: String]) {
+    func recordEvent(category: String, event: String, fields: [String: String] = [:]) {
         guard isEnabled else { return }
         let safeCategory = Self.truncate(category, maxLength: 128)
         let safeEvent = Self.truncate(event, maxLength: 128)
@@ -764,18 +865,52 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
     }
 
+    func recordStallFreezeEvent(
+        _ freeze: DiagnosticLongFreezeEvent,
+        sessionID: String,
+        hostID: String?
+    ) {
+        guard isEnabled else { return }
+        let safeSessionID = Self.sanitizeText(sessionID, maxLength: 128)
+        let safeHostID = Self.sanitizeHostID(hostID) ?? Self.noDataValue
+        var fields: [String: String] = [
+            "sessionID": safeSessionID,
+            "hostID": safeHostID,
+            "excessStallMs": String(format: "%.2f", freeze.excessStallMs),
+            "thresholdMs": String(format: "%.1f", freeze.thresholdMs),
+            "monotonicMs": "\(freeze.monotonicMs)",
+            "queuedBacklog": freeze.queuedBacklog ? "true" : "false",
+        ]
+        if let presentDeltaMs = freeze.presentDeltaMs, presentDeltaMs.isFinite {
+            fields["presentDeltaMs"] = String(format: "%.2f", presentDeltaMs)
+        }
+        if let captureDeltaMs = freeze.captureDeltaMs, captureDeltaMs.isFinite {
+            fields["captureDeltaMs"] = String(format: "%.2f", captureDeltaMs)
+        }
+        recordEvent(category: "stall", event: "long_freeze", fields: fields)
+    }
+
     func storeSessionMetrics(_ metrics: DiagnosticSessionMetrics) {
         guard isEnabled else { return }
         let key = Self.sanitizeText(metrics.sessionID, maxLength: 128)
+        let nowMonotonicMs = max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000))
         let result = state.withLock { state -> (DiagnosticSessionMetrics, UInt64)? in
             guard !state.finalizedSessionIDs.contains(key) else { return nil }
             let previous = state.sessions[key]
-            let sanitized = DiagnosticSessionMetrics(
+            let safeHostID = Self.sanitizeHostID(metrics.hostID) ?? previous?.hostID
+            let safeConnectionMode = Self.sanitizeAllowed(metrics.connectionMode, in: Self.allowedConnectionModes) ?? previous?.connectionMode
+            let safeNetworkPath = Self.sanitizeAllowed(metrics.networkPath, in: Self.allowedConnectionModes) ?? safeConnectionMode ?? previous?.networkPath
+            let safeFreezes = metrics.longFreezeEvents.map { Array($0.suffix(Self.maxLongFreezeEventsPerSample)) }
+            var sanitized = DiagnosticSessionMetrics(
                 sessionID: key,
+                hostID: safeHostID,
                 title: Self.sanitizeText(metrics.title, maxLength: 256),
+                startedAt: metrics.startedAt ?? previous?.startedAt,
                 updatedAt: metrics.updatedAt,
+                monotonicMs: metrics.monotonicMs ?? nowMonotonicMs,
                 readyFPS: Self.finite(metrics.readyFPS),
                 shownFPS: Self.finite(metrics.shownFPS),
+                expectedFrameIntervalMs: Self.finite(metrics.expectedFrameIntervalMs),
                 bitsPerSecond: Self.finite(metrics.bitsPerSecond),
                 encoding: metrics.encoding.map { Self.sanitizeText($0, maxLength: 128) },
                 videoCodec: metrics.videoCodec.map { Self.sanitizeText($0, maxLength: 128) },
@@ -798,6 +933,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 scheduledQueueDepth: metrics.scheduledQueueDepth,
                 drawableWaitMs: Self.finite(metrics.drawableWaitMs),
                 droppedFrames: metrics.droppedFrames,
+                receivedFrames: metrics.receivedFrames,
+                presentedFrames: metrics.presentedFrames,
                 judderCount: metrics.judderCount,
                 cadenceHitPercent: Self.finite(metrics.cadenceHitPercent),
                 audioTargetMs: Self.finite(metrics.audioTargetMs),
@@ -811,18 +948,23 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 negotiatedWidth: metrics.negotiatedWidth ?? previous?.negotiatedWidth,
                 negotiatedHeight: metrics.negotiatedHeight ?? previous?.negotiatedHeight,
                 negotiatedDensity: Self.finite(metrics.negotiatedDensity) ?? previous?.negotiatedDensity,
-                connectionMode: Self.sanitizeAllowed(metrics.connectionMode, in: Self.allowedConnectionModes) ?? previous?.connectionMode,
+                connectionMode: safeConnectionMode,
+                networkPath: safeNetworkPath,
                 remoteProtocol: Self.sanitizeAllowed(metrics.remoteProtocol, in: Self.allowedRemoteProtocols) ?? previous?.remoteProtocol,
                 activeMaxStallMs: Self.finite(metrics.activeMaxStallMs),
-                rttProxyMs: Self.finite(metrics.rttProxyMs) ?? previous?.rttProxyMs,
+                activeMaxExcessStallMs: Self.finite(metrics.activeMaxExcessStallMs),
+                rttProxyMs: Self.finite(metrics.rttProxyMs),
                 wakeUnlockPhase: Self.sanitizeAllowed(metrics.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases) ?? previous?.wakeUnlockPhase,
-                portraitDockMode: Self.sanitizeAllowed(metrics.portraitDockMode, in: Self.allowedPortraitDockModes) ?? previous?.portraitDockMode
+                portraitDockMode: Self.sanitizeAllowed(metrics.portraitDockMode, in: Self.allowedPortraitDockModes) ?? previous?.portraitDockMode,
+                longFreezeEvents: safeFreezes
             )
+            sanitized.missingMetrics = Self.computeMissingMetrics(for: sanitized)
             state.sessions[key] = sanitized
             return (sanitized, state.clearGeneration)
         }
         guard let (stored, clearGeneration) = result else { return }
         enqueueLatestSessionSummary(stored, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
+        enqueueStallSampleLine(stored, sessionStatus: "active", clearGeneration: clearGeneration, force: !(stored.longFreezeEvents?.isEmpty ?? true))
     }
 
     func applySessionEnrichment(_ enrichment: DiagnosticSessionEnrichment, sessionID: String, title: String) {
@@ -830,6 +972,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let key = Self.sanitizeText(sessionID, maxLength: 128)
         let safeTitle = Self.sanitizeText(title, maxLength: 256)
         let now = Date()
+        let nowMonotonicMs = max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000))
         let result = state.withLock { state -> (DiagnosticSessionMetrics, UInt64)? in
             guard !state.finalizedSessionIDs.contains(key) else { return nil }
             var entry = state.sessions[key] ?? DiagnosticSessionMetrics(
@@ -841,18 +984,27 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             if !safeTitle.isEmpty {
                 entry.title = safeTitle
             }
+            if let hostID = Self.sanitizeHostID(enrichment.hostID) {
+                entry.hostID = hostID
+            }
+            if let startedAt = enrichment.startedAt {
+                entry.startedAt = entry.startedAt ?? startedAt
+            }
             entry.updatedAt = now
+            entry.monotonicMs = enrichment.monotonicMs ?? nowMonotonicMs
             entry.viewportWidth = Self.finite(enrichment.viewportWidth)
             entry.viewportHeight = Self.finite(enrichment.viewportHeight)
             entry.negotiatedWidth = enrichment.negotiatedWidth
             entry.negotiatedHeight = enrichment.negotiatedHeight
             entry.negotiatedDensity = Self.finite(enrichment.negotiatedDensity)
             entry.connectionMode = Self.sanitizeAllowed(enrichment.connectionMode, in: Self.allowedConnectionModes)
+            entry.networkPath = Self.sanitizeAllowed(enrichment.networkPath, in: Self.allowedConnectionModes) ?? entry.connectionMode
             entry.remoteProtocol = Self.sanitizeAllowed(enrichment.remoteProtocol, in: Self.allowedRemoteProtocols)
             entry.activeMaxStallMs = Self.finite(enrichment.activeMaxStallMs)
             entry.rttProxyMs = Self.finite(enrichment.rttProxyMs)
             entry.wakeUnlockPhase = Self.sanitizeAllowed(enrichment.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases)
             entry.portraitDockMode = Self.sanitizeAllowed(enrichment.portraitDockMode, in: Self.allowedPortraitDockModes)
+            entry.missingMetrics = Self.computeMissingMetrics(for: entry)
             state.sessions[key] = entry
             return (entry, state.clearGeneration)
         }
@@ -870,9 +1022,80 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
         if shouldPersist, didFinalize, let removed {
             let endedAt = Date()
+            enqueueStallSampleLine(removed, sessionStatus: "ended", clearGeneration: clearGeneration, force: true)
             enqueueEndedSessionSummary(removed, endedAt: endedAt, clearGeneration: clearGeneration)
         }
         flushPersistenceAsync()
+    }
+
+    private func enqueueStallSampleLine(
+        _ session: DiagnosticSessionMetrics,
+        sessionStatus: String,
+        clearGeneration: UInt64,
+        force: Bool
+    ) {
+        let monotonicMs = session.monotonicMs ?? max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000))
+        let missing = session.missingMetrics ?? Self.computeMissingMetrics(for: session)
+        let freezes = session.longFreezeEvents?.isEmpty == false ? session.longFreezeEvents : nil
+        let sample = PersistedStallSampleLine(
+            kind: "stall_sample",
+            sessionStatus: sessionStatus,
+            timestamp: session.updatedAt,
+            startedAt: session.startedAt,
+            monotonicMs: monotonicMs,
+            sessionID: session.sessionID,
+            hostID: session.hostID,
+            protocol: session.remoteProtocol,
+            networkPath: session.networkPath ?? session.connectionMode,
+            codec: session.videoCodec ?? session.encoding,
+            width: session.negotiatedWidth,
+            height: session.negotiatedHeight,
+            fps: session.shownFPS,
+            readyFPS: session.readyFPS,
+            expectedIntervalMs: session.expectedFrameIntervalMs,
+            activeMaxExcessStallMs: session.activeMaxExcessStallMs,
+            activeMaxStallMs: session.activeMaxStallMs,
+            longFreezeCount: freezes?.count ?? 0,
+            longFreezeEvents: freezes,
+            droppedFrames: session.droppedFrames,
+            receivedFrames: session.receivedFrames,
+            presentedFrames: session.presentedFrames,
+            stutters: session.stutters,
+            bitsPerSecond: session.bitsPerSecond,
+            rttMs: session.rttProxyMs,
+            networkMs: session.networkMs,
+            remoteMs: session.remoteMs,
+            deviceMs: session.deviceMs,
+            loss: session.loss,
+            missingMetrics: missing,
+            noDataSentinel: Self.noDataValue
+        )
+        let queued = queuedPersistenceLines.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
+        if queued > Self.maxQueuedPersistenceLines {
+            queuedPersistenceLines.wrappingDecrement(ordering: .releasing)
+            return
+        }
+        ioQueue.async { [self] in
+            defer { self.queuedPersistenceLines.wrappingDecrement(ordering: .releasing) }
+            guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if !force, self.stallSamplePersistInterval > 0 {
+                if let last = self.ioLastStallSampleWriteAt[sample.sessionID],
+                    (now - last) < self.stallSamplePersistInterval
+                {
+                    return
+                }
+            }
+            if sessionStatus == "ended" {
+                self.ioLastStallSampleWriteAt.removeValue(forKey: sample.sessionID)
+            } else {
+                if self.ioLastStallSampleWriteAt.count >= Self.maxFinalizedSessionIDs {
+                    self.ioLastStallSampleWriteAt.removeAll(keepingCapacity: false)
+                }
+                self.ioLastStallSampleWriteAt[sample.sessionID] = now
+            }
+            self.appendJSONLineOnIOQueue(sample, flushImmediately: force)
+        }
     }
 
     private func enqueueLatestSessionSummary(
@@ -1047,7 +1270,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         ioBuffer.append(data)
         ioBuffer.append(0x0A)
 
-        if flushImmediately || ioBuffer.count >= Self.persistenceFlushThresholdBytes {
+        let flushThreshold = min(Self.persistenceFlushThresholdBytes, Int(min(maxFileBytes, UInt64(Int.max))))
+        if flushImmediately || ioBuffer.count >= flushThreshold {
             flushBufferOnIOQueue()
         } else if ioFlushWorkItem == nil {
             let interval = currentPersistenceFlushInterval
@@ -1092,10 +1316,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
 
         let batchBytes = UInt64(ioBuffer.count)
-        if ioFileSize + batchBytes > Self.maxFileBytes {
+        if ioFileSize > 0 && ioFileSize + batchBytes > maxFileBytes {
             closeIOFileHandle(flush: false)
-            try? fileManager.removeItem(at: backupLogURL)
-            try? fileManager.moveItem(at: currentLogURL, to: backupLogURL)
+            rotateLogFilesOnIOQueue(fileManager: fileManager)
             fileManager.createFile(atPath: currentLogURL.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: currentLogURL) else {
                 ioDirectoryCreated = false
@@ -1114,6 +1337,29 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             ioDirectoryCreated = false
         }
         ioBuffer.removeAll(keepingCapacity: ioBuffer.count <= Self.persistenceFlushThresholdBytes * 2)
+    }
+
+    private func backupLogURL(index: Int) -> URL {
+        directoryURL.appendingPathComponent("session.\(index).jsonl", isDirectory: false)
+    }
+
+    private func rotateLogFilesOnIOQueue(fileManager: FileManager) {
+        let oldestURL = backupLogURL(index: maxBackupFiles)
+        try? fileManager.removeItem(at: oldestURL)
+        if maxBackupFiles > 1 {
+            for index in stride(from: maxBackupFiles - 1, through: 1, by: -1) {
+                let src = backupLogURL(index: index)
+                if fileManager.fileExists(atPath: src.path) {
+                    let dst = backupLogURL(index: index + 1)
+                    try? fileManager.removeItem(at: dst)
+                    try? fileManager.moveItem(at: src, to: dst)
+                }
+            }
+        }
+        if fileManager.fileExists(atPath: currentLogURL.path) {
+            try? fileManager.removeItem(at: backupLogURL)
+            try? fileManager.moveItem(at: currentLogURL, to: backupLogURL)
+        }
     }
 
     private static func shouldFlushEventImmediately(event: String) -> Bool {
@@ -1152,6 +1398,51 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             return nil
         }
         return allowlist.contains(value) ? value : nil
+    }
+
+    private static func sanitizeHostID(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.lowercased() == noDataValue {
+            return nil
+        }
+        if UUID(uuidString: trimmed) != nil {
+            return trimmed.lowercased()
+        }
+        if trimmed.hasPrefix("host-") {
+            let suffix = trimmed.dropFirst(5)
+            if !suffix.isEmpty, suffix.count <= 32, suffix.allSatisfy({ $0.isHexDigit }) {
+                return "host-" + suffix.lowercased()
+            }
+        }
+        // Never persist raw hostnames, IPs, emails, or credential-bearing strings.
+        return nil
+    }
+
+    static func computeMissingMetrics(for session: DiagnosticSessionMetrics) -> [String] {
+        var missing: [String] = []
+        if session.hostID == nil { missing.append("hostID") }
+        if session.remoteProtocol == nil { missing.append("protocol") }
+        if (session.networkPath ?? session.connectionMode) == nil { missing.append("networkPath") }
+        if (session.videoCodec ?? session.encoding) == nil { missing.append("codec") }
+        if session.negotiatedWidth == nil || session.negotiatedHeight == nil { missing.append("resolution") }
+        if session.readyFPS == nil { missing.append("readyFPS") }
+        if session.shownFPS == nil { missing.append("fps") }
+        if session.expectedFrameIntervalMs == nil { missing.append("expectedIntervalMs") }
+        if session.activeMaxExcessStallMs == nil { missing.append("activeMaxExcessStallMs") }
+        if session.droppedFrames == nil { missing.append("droppedFrames") }
+        if session.receivedFrames == nil { missing.append("receivedFrames") }
+        if session.presentedFrames == nil { missing.append("presentedFrames") }
+        if session.bitsPerSecond == nil { missing.append("bitsPerSecond") }
+        if session.rttProxyMs == nil { missing.append("rttMs") }
+        if session.networkMs == nil { missing.append("networkMs") }
+        if session.remoteMs == nil { missing.append("remoteMs") }
+        if session.deviceMs == nil { missing.append("deviceMs") }
+        if session.loss == nil { missing.append("loss") }
+        if session.judderCount == nil { missing.append("judderCount") }
+        if session.cadenceHitPercent == nil { missing.append("cadenceHitPercent") }
+        return missing
     }
 
     private static func redactSensitiveValue(_ text: String) -> String {

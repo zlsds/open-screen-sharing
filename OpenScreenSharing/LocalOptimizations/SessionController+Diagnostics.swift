@@ -14,6 +14,14 @@ extension SessionController {
         updateDebugSampling()
     }
 
+    static func diagnosticsSamplingInterval(
+        isDebugOverlayVisible: Bool,
+        liveDiagnosticsServer: Bool,
+        isLiveServerRunning: Bool
+    ) -> TimeInterval {
+        (isDebugOverlayVisible || liveDiagnosticsServer || isLiveServerRunning) ? 1 : 5
+    }
+
     func updateDebugSampling() {
         debugInfo.setPublishesUIState(local.isDebugOverlayVisible)
         let shouldRun =
@@ -22,9 +30,11 @@ extension SessionController {
             && screenVisible
             && (local.isDebugOverlayVisible || AppSettings.shared.collectDiagnostics)
         if shouldRun {
-            let interval: TimeInterval =
-                (local.isDebugOverlayVisible || AppSettings.shared.liveDiagnosticsServer || Diagnostics.shared.isLiveServerRunning)
-                ? 1 : 5
+            let interval = Self.diagnosticsSamplingInterval(
+                isDebugOverlayVisible: local.isDebugOverlayVisible,
+                liveDiagnosticsServer: AppSettings.shared.liveDiagnosticsServer,
+                isLiveServerRunning: Diagnostics.shared.isLiveServerRunning
+            )
             if local.diagnosticsSamplingTask != nil && local.diagnosticsSamplingInterval == interval {
                 return
             }
@@ -89,7 +99,9 @@ extension SessionController {
         let audio = sink?.audioTelemetry
         let presentation = isVideo ? pipeline.presentationSample : nil
         let enrichment = Diagnostics.shared.isEnabled ? makeDiagnosticSessionEnrichment(statistics) : nil
+        debugInfo.hostID = enrichment?.hostID
         let context = DebugInfoMonitor.SampleContext(
+            hostID: enrichment?.hostID,
             videoCodec: isVideo ? info.videoCodec : nil,
             pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
             networkQuality: network.quality.rawValue,
@@ -113,6 +125,7 @@ extension SessionController {
             negotiatedHeight: enrichment?.negotiatedHeight,
             negotiatedDensity: enrichment?.negotiatedDensity,
             connectionMode: enrichment?.connectionMode,
+            networkPath: enrichment?.networkPath,
             remoteProtocol: enrichment?.remoteProtocol,
             rttProxyMs: enrichment?.rttProxyMs,
             wakeUnlockPhase: enrichment?.wakeUnlockPhase,
@@ -179,15 +192,19 @@ extension SessionController {
         #endif
 
         return DiagnosticSessionEnrichment(
+            hostID: computerID?.uuidString.lowercased(),
+            monotonicMs: max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000)),
             viewportWidth: viewportWidth,
             viewportHeight: viewportHeight,
             negotiatedWidth: negotiatedWidth,
             negotiatedHeight: negotiatedHeight,
             negotiatedDensity: negotiatedDensity,
             connectionMode: connectionMode,
+            networkPath: connectionMode,
             remoteProtocol: remoteProtocol,
             activeMaxStallMs: debugInfo.latestActiveMaxStallMilliseconds,
-            rttProxyMs: statistics?.roundTripMilliseconds ?? local.lastKnownRoundTripMilliseconds,
+            // Strictly report measured RTT for this sample; never carry forward stale RTT as current telemetry.
+            rttProxyMs: statistics?.roundTripMilliseconds,
             wakeUnlockPhase: wakeUnlockPhase,
             portraitDockMode: portraitDockMode
         )
@@ -196,6 +213,8 @@ extension SessionController {
     func recordPhaseTransition(_ phase: SessionPhase) {
         let name: String
         var fields: [String: String] = [
+            "sessionID": debugInfo.sessionID,
+            "hostID": computerID?.uuidString.lowercased() ?? Diagnostics.noDataValue,
             "isVideo": isVideo ? "true" : "false",
             "touchesNatively": touchesNatively ? "true" : "false",
         ]
