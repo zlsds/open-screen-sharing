@@ -61,6 +61,7 @@ final class LocalSessionState {
     // MARK: - Observable Cursor & Biometric Unlock State
     @PerceptionIgnored var currentCursorKind: StandardCursor?
     var isPromptingUnlockPassword = false
+    var pendingLegacyMigrationConsent: LegacyMigrationConsentToken?
     var isUnlockingWithBiometrics = false
     var biometricUnlockStatusMessage: String?
     var biometricPasswordSubmitted = false

@@ -937,9 +937,9 @@ struct SessionView: View {
                     UnlockPasswordSheet(
                         computerName: controller.title,
                         canSave: controller.currentBiometricCredentialBinding() != nil,
-                        legacyMigrationAccount: controller.canConfirmLegacyUnlockMigration ? controller.legacyMigrationAccountLabel : nil,
-                        onConfirmLegacyMigration: {
-                            controller.confirmLegacyUnlockPasswordMigration()
+                        legacyMigrationConsent: controller.pendingLegacyMigrationConsent,
+                        onConfirmLegacyMigration: { token in
+                            controller.confirmLegacyUnlockPasswordMigration(token: token)
                         }
                     ) { password, remember in
                         controller.submitUnlockPassword(password, remember: remember)
@@ -1142,9 +1142,9 @@ struct SessionView: View {
                 UnlockPasswordSheet(
                     computerName: controller.title,
                     canSave: controller.currentBiometricCredentialBinding() != nil,
-                    legacyMigrationAccount: controller.canConfirmLegacyUnlockMigration ? controller.legacyMigrationAccountLabel : nil,
-                    onConfirmLegacyMigration: {
-                        controller.confirmLegacyUnlockPasswordMigration()
+                    legacyMigrationConsent: controller.pendingLegacyMigrationConsent,
+                    onConfirmLegacyMigration: { token in
+                        controller.confirmLegacyUnlockPasswordMigration(token: token)
                     }
                 ) { password, remember in
                     controller.submitUnlockPassword(password, remember: remember)
@@ -1210,22 +1210,38 @@ struct SessionView: View {
 private struct UnlockPasswordSheet: View {
     let computerName: String
     let canSave: Bool
-    var legacyMigrationAccount: String?
-    var onConfirmLegacyMigration: (() -> Void)?
+    var onConfirmLegacyMigration: ((LegacyMigrationConsentToken) -> Void)?
     let onSubmit: (String, Bool) -> Void
     let onCancel: () -> Void
 
+    @State private var frozenLegacyMigrationConsent: LegacyMigrationConsentToken?
     @State private var password = ""
     @State private var remember = true
     @FocusState private var isPasswordFocused: Bool
 
+    init(
+        computerName: String,
+        canSave: Bool,
+        legacyMigrationConsent: LegacyMigrationConsentToken? = nil,
+        onConfirmLegacyMigration: ((LegacyMigrationConsentToken) -> Void)? = nil,
+        onSubmit: @escaping (String, Bool) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.computerName = computerName
+        self.canSave = canSave
+        self._frozenLegacyMigrationConsent = State(initialValue: legacyMigrationConsent)
+        self.onConfirmLegacyMigration = onConfirmLegacyMigration
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+    }
+
     var body: some View {
         NavigationStackCompat {
             SheetForm(Text("Unlock “\(computerName)”")) {
-                if let legacyMigrationAccount, !legacyMigrationAccount.isEmpty, let onConfirmLegacyMigration {
+                if let token = frozenLegacyMigrationConsent, let onConfirmLegacyMigration {
                     Section {
-                        Button("Use Saved Password for \(legacyMigrationAccount) on \(computerName)") {
-                            onConfirmLegacyMigration()
+                        Button("Use Saved Password for \(token.binding.username) on \(token.computerName)") {
+                            onConfirmLegacyMigration(token)
                         }
                     } footer: {
                         Text("An older saved password exists for this Mac. Confirm to link it to this verified host and account.")

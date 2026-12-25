@@ -76,9 +76,20 @@ extension SessionController {
     var isPromptingUnlockPassword: Bool {
         get { local.isPromptingUnlockPassword }
         set {
+            if newValue {
+                if !local.isPromptingUnlockPassword {
+                    local.pendingLegacyMigrationConsent = captureLegacyMigrationConsentToken()
+                }
+            } else {
+                local.pendingLegacyMigrationConsent = nil
+            }
             local.isPromptingUnlockPassword = newValue
             handleBiometricCompetingPromptChanged()
         }
+    }
+
+    var pendingLegacyMigrationConsent: LegacyMigrationConsentToken? {
+        local.pendingLegacyMigrationConsent
     }
 
     var isUnlockingWithBiometrics: Bool { local.isUnlockingWithBiometrics }
@@ -361,6 +372,7 @@ extension SessionController {
         local.lastDisplayLayoutTime = 0
         local.hasKnownScreenLockState = false
         local.isRemoteScreenLocked = false
+        local.pendingLegacyMigrationConsent = nil
         let effects = wakeUnlockCoordinator.handle(.sessionChanged(context: currentWakeUnlockContext()))
         applyWakeUnlockEffects(effects)
     }
@@ -398,6 +410,7 @@ extension SessionController {
         local.hasAutoAttemptedBiometricUnlock = false
         local.isUnlockBannerDismissed = false
         local.isConfirmingUnverifiedBiometricUnlock = false
+        local.pendingLegacyMigrationConsent = nil
         local.isRemoteScreenLocked = false
         local.hasKnownScreenLockState = false
         local.biometricPasswordSubmitted = false
@@ -528,27 +541,72 @@ extension SessionController {
         )
     }
 
-    var canConfirmLegacyUnlockMigration: Bool {
+    private func captureLegacyMigrationConsentToken() -> LegacyMigrationConsentToken? {
+        let sessionID = currentWakeUnlockSessionID()
         guard isPeerAuthenticatedForBiometricUnlock,
+              sessionID > 0,
+              local.biometricSessionGeneration > 0,
               let binding = currentBiometricCredentialBinding(),
-              !BiometricUnlock.hasSavedUnlockPassword(for: binding)
-        else { return false }
-        return BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
-    }
-
-    var legacyMigrationAccountLabel: String {
-        currentBiometricCredentialBinding()?.username ?? ""
-    }
-
-    func confirmLegacyUnlockPasswordMigration() {
-        guard isPeerAuthenticatedForBiometricUnlock,
-              let binding = currentBiometricCredentialBinding(),
+              !BiometricUnlock.hasSavedUnlockPassword(for: binding),
               BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
-        else { return }
+        else { return nil }
+        return LegacyMigrationConsentToken(
+            binding: binding,
+            sessionID: sessionID,
+            sessionGeneration: local.biometricSessionGeneration,
+            lockEpoch: wakeUnlockCoordinator.lockKnowledge.lockedEpoch,
+            computerName: title
+        )
+    }
+
+    private func currentLegacyMigrationConsentSnapshot(hasBoundPasswordForBinding: Bool) -> LegacyMigrationConsentSnapshot {
+        let hasOtherCompetingPrompt = credentialPrompt != nil
+            || alert != nil
+            || local.isConfirmingUnverifiedBiometricUnlock
+        return LegacyMigrationConsentSnapshot(
+            currentBinding: currentBiometricCredentialBinding(),
+            sessionID: currentWakeUnlockSessionID(),
+            sessionGeneration: local.biometricSessionGeneration,
+            lockEpoch: wakeUnlockCoordinator.lockKnowledge.lockedEpoch,
+            isTrustedAppleSession: isPeerAuthenticatedForBiometricUnlock,
+            isConnected: !isHeadlessFileTransfer && phase == .connected,
+            isVisible: screenVisible && !sceneInBackground,
+            isControlling: isControlling,
+            isUnlockSheetPresented: local.isPromptingUnlockPassword,
+            hasOtherCompetingPrompt: hasOtherCompetingPrompt,
+            hasBoundPasswordForBinding: hasBoundPasswordForBinding
+        )
+    }
+
+    private func dismissStaleLegacyMigrationConsent(reason: String) {
+        isPromptingUnlockPassword = false
+        Diagnostics.record(category: "biometric", event: "legacy_migrate_stale_consent", fields: [
+            "reason": reason,
+        ])
+        setBiometricStatus(String(localized: "Session changed. Please try again."))
+    }
+
+    func confirmLegacyUnlockPasswordMigration(token: LegacyMigrationConsentToken) {
+        guard local.pendingLegacyMigrationConsent == token else {
+            dismissStaleLegacyMigrationConsent(reason: "token_mismatch")
+            return
+        }
+        // Fail closed BEFORE any Keychain read or write when session, binding, epoch, or prompt state changed.
+        let snapshot = currentLegacyMigrationConsentSnapshot(hasBoundPasswordForBinding: local.hasKeychainUnlockPassword)
+        guard LegacyMigrationConsentGate.canConfirm(token: token, current: snapshot) else {
+            dismissStaleLegacyMigrationConsent(reason: "gate_rejected")
+            return
+        }
+        guard !BiometricUnlock.hasSavedUnlockPassword(for: token.binding),
+              BiometricUnlock.hasMigratableLegacyUnlockPassword(for: token.binding.computerID)
+        else {
+            dismissStaleLegacyMigrationConsent(reason: "credential_changed")
+            return
+        }
         do {
-            try BiometricUnlock.migrateLegacyUnlockPassword(for: binding)
+            try BiometricUnlock.migrateLegacyUnlockPassword(for: token.binding)
             refreshCredentialRevision(forceIncrement: true)
-            local.isPromptingUnlockPassword = false
+            isPromptingUnlockPassword = false
             setBiometricStatus(String(localized: "Saved password linked to this account."))
             let effects = wakeUnlockCoordinator.handle(.credentialsChanged(context: currentWakeUnlockContext()))
             applyWakeUnlockEffects(effects)
@@ -679,6 +737,7 @@ extension SessionController {
     }
 
     func submitUnlockPassword(_ password: String, remember: Bool) {
+        local.pendingLegacyMigrationConsent = nil
         local.isPromptingUnlockPassword = false
         guard !password.isEmpty else { return }
         if remember {
