@@ -144,18 +144,15 @@ extension SessionController {
         readingClipboard = true
         Task { [weak self] in
             let (content, explanation) = await ClipboardAccess.shared.read()
-            let fingerprint = content.isEmpty ? Data() : await Task.detached(priority: .userInitiated) {
-                ClipboardAccess.normalizedFingerprint(content)
-            }.value
             guard let self else {
                 completion(false)
                 return
             }
-            self.readingClipboard = false
             if let explanation {
                 self.alert = explanation
             }
             if ClipboardAccess.containsConcealedOrTransient(in: content) {
+                self.readingClipboard = false
                 self.local.skippedAutoSyncClipboardChangeCount = changeCount
                 Diagnostics.record(category: "clipboard", event: "auto_sync_skipped", fields: [
                     "reason": "concealed_or_transient",
@@ -163,24 +160,42 @@ extension SessionController {
                 completion(false)
                 return
             }
+            let preHashChangeCount = ClipboardAccess.changeCount
+            let sameSessionPreHash =
+                targetSession != nil && self.session != nil
+                && (self.session as AnyObject) === (targetSession as AnyObject)
+            guard !content.isEmpty, self.phase == .connected, sameSessionPreHash,
+                self.local.clipboardWriteInFlightCount == 0, preHashChangeCount == changeCount
+            else {
+                self.readingClipboard = false
+                completion(false)
+                self.retryAutoSyncIfChanged(currentChangeCount: preHashChangeCount, expectedChangeCount: changeCount)
+                return
+            }
+            let nonTextBytes = ClipboardAccess.nonTextFlavorBytes(in: content)
+            if nonTextBytes > ClipboardAccess.maxAutoSyncNonTextBytes {
+                self.readingClipboard = false
+                self.local.skippedAutoSyncClipboardChangeCount = changeCount
+                var fields = Self.clipboardDiagnosticFields(content)
+                fields["reason"] = "payload_too_large"
+                fields["nonTextBytes"] = "\(nonTextBytes)"
+                Diagnostics.record(category: "clipboard", event: "auto_sync_skipped", fields: fields)
+                completion(false)
+                return
+            }
+            let fingerprint = await Task.detached(priority: .userInitiated) {
+                ClipboardAccess.normalizedFingerprint(content)
+            }.value
+            self.readingClipboard = false
             let currentChangeCount = ClipboardAccess.changeCount
             let sameSession =
                 targetSession != nil && self.session != nil
                 && (self.session as AnyObject) === (targetSession as AnyObject)
-            guard !content.isEmpty, self.phase == .connected, sameSession,
+            guard self.phase == .connected, sameSession,
                 self.local.clipboardWriteInFlightCount == 0, currentChangeCount == changeCount
             else {
                 completion(false)
-                if self.phase == .connected,
-                    self.local.clipboardWriteInFlightCount == 0,
-                    currentChangeCount != self.local.syncedClipboardChangeCount,
-                    currentChangeCount != self.local.skippedAutoSyncClipboardChangeCount,
-                    currentChangeCount != self.local.inFlightClipboardChangeCount,
-                    !ClipboardAccess.isSyncSuppressed(for: currentChangeCount),
-                    currentChangeCount != changeCount
-                {
-                    self.sendChangedClipboard()
-                }
+                self.retryAutoSyncIfChanged(currentChangeCount: currentChangeCount, expectedChangeCount: changeCount)
                 return
             }
             if let lastFingerprint = self.local.lastRemoteClipboardFingerprint, lastFingerprint == fingerprint {
@@ -189,16 +204,6 @@ extension SessionController {
                 Diagnostics.record(category: "clipboard", event: "auto_sync_skipped", fields: [
                     "reason": "matches_remote",
                 ])
-                completion(false)
-                return
-            }
-            let nonTextBytes = ClipboardAccess.nonTextFlavorBytes(in: content)
-            if nonTextBytes > ClipboardAccess.maxAutoSyncNonTextBytes {
-                self.local.skippedAutoSyncClipboardChangeCount = changeCount
-                var fields = Self.clipboardDiagnosticFields(content)
-                fields["reason"] = "payload_too_large"
-                fields["nonTextBytes"] = "\(nonTextBytes)"
-                Diagnostics.record(category: "clipboard", event: "auto_sync_skipped", fields: fields)
                 completion(false)
                 return
             }
@@ -217,6 +222,19 @@ extension SessionController {
             }
         }
         return true
+    }
+
+    private func retryAutoSyncIfChanged(currentChangeCount: Int, expectedChangeCount: Int) {
+        if phase == .connected,
+            local.clipboardWriteInFlightCount == 0,
+            currentChangeCount != local.syncedClipboardChangeCount,
+            currentChangeCount != local.skippedAutoSyncClipboardChangeCount,
+            currentChangeCount != local.inFlightClipboardChangeCount,
+            !ClipboardAccess.isSyncSuppressed(for: currentChangeCount),
+            currentChangeCount != expectedChangeCount
+        {
+            sendChangedClipboard()
+        }
     }
 
     private func sendPasteShortcut() {

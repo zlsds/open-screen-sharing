@@ -52,8 +52,9 @@ extension SessionController {
     }
 
     func handle(cursorKind kind: StandardCursor?) {
+        let updateTime = CACurrentMediaTime()
         local.currentCursorKind = kind
-        local.lastCursorUpdateTime = CACurrentMediaTime()
+        local.lastCursorUpdateTime = updateTime
         #if os(iOS)
         if kind?.isTextInput != true {
             local.autoKeyboardIBeamConfirmTask?.cancel()
@@ -72,7 +73,7 @@ extension SessionController {
         switch pending {
         case .show(let tapPoint, let tapTime):
             if kind?.isTextInput == true {
-                let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+                let latencyMs = Int(((updateTime - tapTime) * 1000).rounded())
                 Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
                     "mode": touchesNatively ? "native" : "trackpad",
                     "trigger": "cursor_update",
@@ -80,6 +81,10 @@ extension SessionController {
                     "latencyMs": "\(latencyMs)",
                 ])
                 triggerAutoKeyboardIfAllowed(at: tapPoint)
+            } else {
+                // First probe already elicited a cursor update; skip redundant 95ms follow-up probe.
+                local.autoKeyboardFollowUpProbeTask?.cancel()
+                local.autoKeyboardFollowUpProbeTask = nil
             }
         case .maybeHide(_, let tapTime):
             if kind?.isNonTextPointer == true,
@@ -88,9 +93,9 @@ extension SessionController {
                 AppSettings.shared.autoShowKeyboard,
                 AppSettings.shared.autoHideKeyboard,
                 !usesHardwareKeyboard,
-                CACurrentMediaTime() >= local.stealthProbeIgnoreHideUntil
+                updateTime >= local.stealthProbeIgnoreHideUntil
             {
-                let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+                let latencyMs = Int(((updateTime - tapTime) * 1000).rounded())
                 Diagnostics.record(category: "keyboard", event: "auto_hide", fields: [
                     "mode": touchesNatively ? "native" : "trackpad",
                     "cursorKind": kind?.diagnosticName ?? "nil",
@@ -99,6 +104,9 @@ extension SessionController {
                 setKeyboardVisible(false, automatic: true)
             } else if kind?.isTextInput == true {
                 cancelAutoKeyboardPending()
+            } else {
+                local.autoKeyboardFollowUpProbeTask?.cancel()
+                local.autoKeyboardFollowUpProbeTask = nil
             }
         }
         #endif
@@ -342,15 +350,18 @@ extension SessionController {
         }
 
         if scheduleFollowUp {
+            let probeStartTime = max(now, local.lastCursorUpdateTime)
             local.autoKeyboardFollowUpProbeTask?.cancel()
             local.autoKeyboardFollowUpProbeTask = Task { [weak self] in
                 try? await Task.sleep(seconds: 0.095)
                 guard !Task.isCancelled, let self,
                     self.local.autoKeyboardPendingAction != nil,
+                    self.local.lastCursorUpdateTime <= probeStartTime,
                     self.pointerButtons.isEmpty,
                     self.nativeTouchIDs.isEmpty,
                     !self.holdsPointer
                 else { return }
+                self.local.autoKeyboardFollowUpProbeTask = nil
                 let followUpNow = CACurrentMediaTime()
                 self.local.suppressRemotePointerUntil = max(self.local.suppressRemotePointerUntil, followUpNow + 0.55)
                 self.sendStealthCursorProbe(at: clamped, now: followUpNow, scheduleFollowUp: false)

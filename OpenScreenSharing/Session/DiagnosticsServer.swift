@@ -23,6 +23,8 @@ final class DiagnosticsServer {
     @PerceptionIgnored private var shouldRun = false
     @PerceptionIgnored private var isListenerActive = false
     @PerceptionIgnored private var generation: UInt64 = 0
+    @PerceptionIgnored private var addressRefreshGeneration: UInt64 = 0
+    @PerceptionIgnored private var addressRefreshTask: Task<Void, Never>?
     #if os(iOS)
     @PerceptionIgnored private var foregroundRestartDeadline: TimeInterval = 0
     #endif
@@ -91,11 +93,21 @@ final class DiagnosticsServer {
     }
 
     func refreshAddresses() {
+        addressRefreshGeneration &+= 1
+        let refreshGeneration = addressRefreshGeneration
         let currentPort = port
-        let addresses = Self.discoverAddresses()
-        let urls = addresses.map { "http://\($0):\(currentPort)/snapshot" }
-        if reachableURLs != urls {
-            reachableURLs = urls
+        addressRefreshTask?.cancel()
+        addressRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let addresses = Self.discoverAddresses()
+            guard !Task.isCancelled else { return }
+            let urls = addresses.map { "http://\($0):\(currentPort)/snapshot" }
+            await MainActor.run {
+                guard let self, self.addressRefreshGeneration == refreshGeneration else { return }
+                self.addressRefreshTask = nil
+                if self.reachableURLs != urls {
+                    self.reachableURLs = urls
+                }
+            }
         }
     }
 

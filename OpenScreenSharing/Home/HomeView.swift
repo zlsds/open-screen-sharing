@@ -45,6 +45,7 @@ struct HomeView: View {
     @State private var tutorials = SessionTutorial.unseen
     @State private var tabs = SessionTabs()
     @State private var sceneRequest = HomeRequest()
+    private let sessionActivity = SessionActivity.shared
     #endif
     private let homeRequest = HomeRequest.shared
 
@@ -107,6 +108,7 @@ struct HomeView: View {
                 }
             }
             .onChangeCompat(of: tabs.sessions.isEmpty) { watchConnections() }
+            .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
             #endif
             .modifier(StorageNoticeAlert())
             .alert($alert)
@@ -256,7 +258,10 @@ struct HomeView: View {
 
     private func watchConnections() {
         #if os(iOS)
-        let showsSession = activeSession != nil || !tabs.sessions.isEmpty || fileTransferSession != nil
+        let showsSession = activeSession != nil
+            || !tabs.sessions.isEmpty
+            || fileTransferSession != nil
+            || sessionActivity.hasActiveSessions
         let isWindowActive = true
         #else
         let showsSession = activeSession != nil || fileTransferSession != nil

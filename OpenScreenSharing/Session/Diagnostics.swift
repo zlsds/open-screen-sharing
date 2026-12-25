@@ -83,8 +83,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static let maxFieldLength = 512
     private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
     private static let maxQueuedPersistenceLines = 2048
-    private static let persistenceFlushThresholdBytes = 16 * 1024
-    private static let persistenceFlushInterval: DispatchTimeInterval = .milliseconds(500)
+    private static let persistenceFlushThresholdBytes = 32 * 1024
+    static let calmPersistenceFlushInterval: DispatchTimeInterval = .seconds(8)
+    static let liveServerPersistenceFlushInterval: DispatchTimeInterval = .seconds(2)
     private static let sensitiveKeyFragments = [
         "password",
         "secret",
@@ -223,12 +224,21 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     var isEnabled: Bool {
         get { enabledFlag.load(ordering: .relaxed) }
-        set { enabledFlag.store(newValue, ordering: .relaxed) }
+        set {
+            let previous = enabledFlag.exchange(newValue, ordering: .relaxed)
+            if previous && !newValue {
+                flushPersistenceAsync()
+            }
+        }
     }
 
     var isLiveServerRunning: Bool {
         get { liveServerFlag.load(ordering: .relaxed) }
         set { liveServerFlag.store(newValue, ordering: .relaxed) }
+    }
+
+    var currentPersistenceFlushInterval: DispatchTimeInterval {
+        isLiveServerRunning ? Self.liveServerPersistenceFlushInterval : Self.calmPersistenceFlushInterval
     }
 
     static func record(category: String, event: String, fields: [String: String] = [:]) {
@@ -248,7 +258,6 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     func snapshot() -> DiagnosticSnapshot {
-        flushPersistenceSync()
         let now = Date()
         let collectEnabled = isEnabled
         let liveServerRunning = isLiveServerRunning
@@ -447,6 +456,12 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         return Self.currentLogURL
     }
 
+    func flushPersistenceAsync() {
+        ioQueue.async { [self] in
+            self.flushBufferOnIOQueue()
+        }
+    }
+
     func flushPersistenceSync() {
         ioQueue.sync { [self] in
             self.flushBufferOnIOQueue()
@@ -509,7 +524,11 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             event: entry.event,
             fields: entry.fields
         )
-        enqueuePersistence(line, clearGeneration: clearGeneration)
+        enqueuePersistence(
+            line,
+            clearGeneration: clearGeneration,
+            flushImmediately: Self.shouldFlushEventImmediately(event: entry.event)
+        )
     }
 
     private func recordLogEntry(level: Int32, message: String) {
@@ -604,8 +623,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private func deleteSessionMetrics(sessionID: String) {
         let key = Self.truncate(sessionID, maxLength: 128)
         state.withLock { state in
-            state.sessions.removeValue(forKey: key)
+            _ = state.sessions.removeValue(forKey: key)
         }
+        flushPersistenceAsync()
     }
 
     private func closeIOFileHandle(flush: Bool = true) {
@@ -639,13 +659,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         if flushImmediately || ioBuffer.count >= Self.persistenceFlushThresholdBytes {
             flushBufferOnIOQueue()
         } else if ioFlushWorkItem == nil {
+            let interval = currentPersistenceFlushInterval
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.ioFlushWorkItem = nil
                 self.flushBufferOnIOQueue()
             }
             ioFlushWorkItem = workItem
-            ioQueue.asyncAfter(deadline: .now() + Self.persistenceFlushInterval, execute: workItem)
+            ioQueue.asyncAfter(deadline: .now() + interval, execute: workItem)
         }
     }
 
@@ -704,6 +725,15 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             ioDirectoryCreated = false
         }
         ioBuffer.removeAll(keepingCapacity: ioBuffer.count <= Self.persistenceFlushThresholdBytes * 2)
+    }
+
+    private static func shouldFlushEventImmediately(event: String) -> Bool {
+        let lowered = event.lowercased()
+        return lowered.contains("disconnect")
+            || lowered.contains("failed")
+            || lowered.contains("error")
+            || lowered.contains("crash")
+            || lowered.contains("terminated")
     }
 
     private static func sanitizeFields(_ fields: [String: String]) -> [String: String] {
