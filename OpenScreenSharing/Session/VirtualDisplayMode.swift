@@ -104,15 +104,26 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
 }
 
 nonisolated struct SmartVirtualDisplayPolicy: Sendable {
-    static let portraitWorkspaceAspectRatio: CGFloat = 1.25
-    static let portraitBaseLogicalSize = CGSize(width: 1000, height: 800)
+    /// Target unfolded iPhone portrait virtual display aspect ratio (Width / Height = 4:5).
+    static let portraitWorkspaceAspectRatio: CGFloat = 0.8
+    /// Target unfolded iPhone portrait physical pixel dimensions (Width × Height = 2000×2500, 5.0 MP, 4:5).
+    static let portraitPhysicalSize = CGSize(width: 2000, height: 2500)
+    /// Default HiDPI (2×) logical dimensions producing 2000×2500 physical pixels.
+    static let portraitBaseLogicalSize = CGSize(width: 1000, height: 1250)
+
+    /// Returns the logical target size yielding 2000×2500 physical pixels for the given display scale:
+    /// `1000×1250@2` when HiDPI (`screenScale >= 2`), or `2000×2500@1` when non-HiDPI (`screenScale < 2`).
+    static func portraitLogicalSize(forScreenScale screenScale: CGFloat) -> CGSize {
+        screenScale >= 2 ? portraitBaseLogicalSize : portraitPhysicalSize
+    }
 
     static func targetArea(
         for area: CGSize,
-        isUnfoldedPhonePortrait: Bool
+        isUnfoldedPhonePortrait: Bool,
+        screenScale: CGFloat = 2
     ) -> CGSize {
         guard isUnfoldedPhonePortrait else { return area }
-        return portraitBaseLogicalSize
+        return portraitLogicalSize(forScreenScale: screenScale)
     }
 
     static func mode(
@@ -126,7 +137,11 @@ nonisolated struct SmartVirtualDisplayPolicy: Sendable {
         guard area.width.isFinite, area.height.isFinite, area.width >= 1, area.height >= 1 else {
             return nil
         }
-        let target = targetArea(for: area, isUnfoldedPhonePortrait: isUnfoldedPhonePortrait)
+        let target = targetArea(
+            for: area,
+            isUnfoldedPhonePortrait: isUnfoldedPhonePortrait,
+            screenScale: screenScale
+        )
         return VirtualDisplayMode(
             matching: target,
             screenScale: screenScale,
@@ -141,13 +156,14 @@ nonisolated struct SmartVirtualDisplayPolicy: Sendable {
         safeAreaLeft: CGFloat,
         safeAreaRight: CGFloat,
         fillsScreen: Bool,
-        isUnfoldedPhonePortrait: Bool
+        isUnfoldedPhonePortrait: Bool,
+        screenScale: CGFloat = 2
     ) -> CGSize? {
         guard windowSize.width.isFinite, windowSize.height.isFinite,
             windowSize.width >= 1, windowSize.height >= 1
         else { return nil }
         if isUnfoldedPhonePortrait {
-            return portraitBaseLogicalSize
+            return portraitLogicalSize(forScreenScale: screenScale)
         }
         if fillsScreen {
             return windowSize
