@@ -138,7 +138,7 @@ struct SessionView: View {
         let width = controller.sessionGeometry.size.width
         if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
         if settings.portraitDockExpanded || !controller.isControlling || controller.isKeyboardVisible { return true }
-        return width >= 432
+        return width >= 448
     }
 
     private var portraitDockLayout: PortraitDockLayoutState? {
@@ -366,7 +366,8 @@ struct SessionView: View {
                         let width = controller.sessionGeometry.size.width
                         let modifiers = !settings.portraitDockExpanded && controller.isControlling
                             && !controller.isKeyboardVisible && width >= PortraitDockMetrics.narrowWidthThreshold
-                        let occupiedWidth = CGFloat(modifiers ? 6 : 4) * PortraitDockMetrics.minimumHitTarget + 8
+                        let gaps = CGFloat(modifiers ? 3 : 2) * 4
+                        let occupiedWidth = CGFloat(modifiers ? 6 : 4) * PortraitDockMetrics.minimumHitTarget + gaps + 8
                         BottomHUDView(
                             controller: controller,
                             isExpanded: $isHUDExpanded,

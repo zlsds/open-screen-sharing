@@ -299,6 +299,11 @@ extension View {
             glassEffect(makeLiquidGlass(tint: tint, interactive: interactive), in: shape)
         } else {
             background(.regularMaterial, in: shape)
+                .overlay {
+                    if let tint {
+                        shape.fill(tint).allowsHitTesting(false)
+                    }
+                }
         }
     }
 
