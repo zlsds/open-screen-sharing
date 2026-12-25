@@ -108,12 +108,20 @@ final class AppSettings {
 
     static let defaultDiagnosticsPort: UInt16 = 19847
 
+    static let biometricSettingsDidChange = Notification.Name("AppSettings.biometricSettingsDidChange")
+
     var biometricUnlock: Bool {
-        didSet { store.set(biometricUnlock, for: Key.biometricUnlock) }
+        didSet {
+            store.set(biometricUnlock, for: Key.biometricUnlock)
+            NotificationCenter.default.post(name: Self.biometricSettingsDidChange, object: nil)
+        }
     }
 
     var biometricAutoUnlock: Bool {
-        didSet { store.set(biometricAutoUnlock, for: Key.biometricAutoUnlock) }
+        didSet {
+            store.set(biometricAutoUnlock, for: Key.biometricAutoUnlock)
+            NotificationCenter.default.post(name: Self.biometricSettingsDidChange, object: nil)
+        }
     }
 
     var collectDiagnostics: Bool {

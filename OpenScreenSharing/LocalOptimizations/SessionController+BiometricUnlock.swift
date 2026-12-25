@@ -1,5 +1,67 @@
+import CryptoKit
+import Darwin
 import Foundation
 import QuartzCore
+
+private nonisolated struct ActiveOnLinkIPv4Subnet {
+    let address: UInt32
+    let netmask: UInt32
+
+    func contains(_ target: UInt32) -> Bool {
+        (address & netmask) == (target & netmask)
+    }
+
+    static func active() -> [Self]? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return nil }
+        defer { freeifaddrs(head) }
+
+        var subnets: [Self] = []
+        var current = head
+        while let entry = current?.pointee {
+            current = entry.ifa_next
+            guard let name = entry.ifa_name,
+                  let address = ipv4Value(entry.ifa_addr),
+                  let netmask = ipv4Value(entry.ifa_netmask, allowsCompactMask: true),
+                  netmask != 0,
+                  isPhysicalInterface(String(cString: name), flags: entry.ifa_flags, address: address)
+            else { continue }
+            subnets.append(Self(address: address, netmask: netmask))
+        }
+        return subnets
+    }
+
+    private static let hotspotSubnet = ActiveOnLinkIPv4Subnet(address: 0xAC14_0A00, netmask: 0xFFFF_FF00)
+
+    private static func isPhysicalInterface(_ name: String, flags: UInt32, address: UInt32) -> Bool {
+        let required = UInt32(IFF_UP | IFF_RUNNING)
+        let excluded = UInt32(IFF_LOOPBACK | IFF_POINTOPOINT)
+        guard flags & required == required && flags & excluded == 0 else { return false }
+        if name.hasPrefix("bridge") {
+            return hotspotSubnet.contains(address)
+        }
+        return !["ap", "awdl", "llw", "anpi", "pdp_ip"].contains(where: { name.hasPrefix($0) })
+    }
+
+    private static func ipv4Value(_ address: UnsafePointer<sockaddr>?, allowsCompactMask: Bool = false) -> UInt32? {
+        guard let address, address.pointee.sa_family == sa_family_t(AF_INET),
+              let offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)
+        else { return nil }
+        let width = MemoryLayout<in_addr>.size
+        let count = min(Int(address.pointee.sa_len) - offset, width)
+        guard count > 0, allowsCompactMask || count == width else { return nil }
+        let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(address).advanced(by: offset), count: count)
+        let value = bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return value << ((width - count) * 8)
+    }
+
+    static func parseIPv4(_ host: String) -> UInt32? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        var addr = in_addr()
+        guard Darwin.inet_pton(AF_INET, trimmed, &addr) == 1 else { return nil }
+        return UInt32(bigEndian: addr.s_addr)
+    }
+}
 
 extension SessionController {
     private var wakeUnlockCoordinator: WakeUnlockCoordinator {
@@ -53,8 +115,7 @@ extension SessionController {
         !isHeadlessFileTransfer
             && phase == .connected
             && isControlling
-            && info.dialect == .apple
-            && info.platform == .mac
+            && isPeerAuthenticatedForBiometricUnlock
             && BiometricUnlock.canAuthenticate
     }
 
@@ -80,6 +141,30 @@ extension SessionController {
         return endpoints.first(where: { $0.address.matches(activeAddress) }) ?? endpoints.first
     }
 
+    private var currentWOLEndpointKey: String {
+        let endpoint = currentWOLEndpoint
+        let idPart = endpoint?.id.uuidString ?? computerID?.uuidString ?? ""
+        let host = (activeAddress.host.isEmpty ? (endpoint?.address.host ?? route.host) : activeAddress.host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let port = activeAddress.port > 0 ? activeAddress.port : (endpoint?.address.port ?? route.port)
+        return "\(idPart)|\(host):\(port)|\(route.remoteProtocol.rawValue)"
+    }
+
+    private func hasVerifiedOnLinkLANRoute(for host: String, isLocalNetworkQuality: Bool) -> Bool {
+        guard !local.isProxyTunnel else { return false }
+        guard let subnets = ActiveOnLinkIPv4Subnet.active(), !subnets.isEmpty else {
+            return false
+        }
+        if let targetIPv4 = ActiveOnLinkIPv4Subnet.parseIPv4(host) {
+            return subnets.contains(where: { $0.contains(targetIPv4) })
+        }
+        guard WOLReadinessPolicy.isLANHost(host) else { return false }
+        return isLocalNetworkQuality
+            && !NetworkPathMonitor.shared.isExpensive
+            && !NetworkPathMonitor.shared.isConstrained
+    }
+
     private func currentWOLInput(for failure: SessionFailure) -> WOLReadinessPolicy.Input {
         let eligibility: WOLReadinessPolicy.FailureEligibility
         switch failure.kind {
@@ -93,12 +178,15 @@ extension SessionController {
         let mac = computerID.flatMap { AppSettings.shared.wakeMAC(for: $0) }
         let host = activeAddress.host.isEmpty ? (currentWOLEndpoint?.address.host ?? route.host) : activeAddress.host
         let quality = (local.sessionNetworkConfiguration ?? currentWOLEndpoint?.networkConfiguration ?? networkConfiguration).quality
+        let isLocalQuality = quality == .localNetwork
+        let verifiedLAN = hasVerifiedOnLinkLANRoute(for: host, isLocalNetworkQuality: isLocalQuality)
         return WOLReadinessPolicy.Input(
             failure: eligibility,
             configuredMAC: mac,
             host: host,
-            isLocalNetworkQuality: quality == .localNetwork,
-            isProxyTunnel: local.isProxyTunnel
+            isLocalNetworkQuality: isLocalQuality,
+            isProxyTunnel: local.isProxyTunnel,
+            hasVerifiedOnLinkLANRoute: verifiedLAN
         )
     }
 
@@ -110,14 +198,26 @@ extension SessionController {
     func wakeUnreachableHostWithWOL() {
         guard case .failed(let failure) = phase else { return }
         let input = currentWOLInput(for: failure)
-        guard case .allowed(let mac, let host) = WOLReadinessPolicy.evaluate(input) else {
+        guard case .allowed(_, let host) = WOLReadinessPolicy.evaluate(input) else {
             return
         }
+        let endpointKey = currentWOLEndpointKey
+        if local.isWakeOnLANActive && local.wakeOnLANTask != nil && local.wolActiveEndpointKey == endpointKey {
+            return
+        }
+
         let targetPort = activeAddress.port > 0 ? activeAddress.port : (currentWOLEndpoint?.address.port ?? route.port)
         let targetProtocol = route.remoteProtocol
         let broadcastHosts = WOLReadinessPolicy.isLANHost(host) ? [host] : []
 
         local.wakeOnLANTask?.cancel()
+        local.wolAttemptGeneration &+= 1
+        local.wolActiveEndpointKey = endpointKey
+        let fence = WOLAttemptFence(
+            attemptID: local.wolAttemptGeneration,
+            sessionGeneration: local.biometricSessionGeneration,
+            endpointKey: endpointKey
+        )
         local.isWakeOnLANActive = true
         local.wakeOnLANStatusMessage = String(localized: "Sending Wake-on-LAN…")
 
@@ -151,13 +251,30 @@ extension SessionController {
                 },
                 onStatus: { [weak self] message in
                     await MainActor.run {
-                        guard let self, !Task.isCancelled, self.local.isWakeOnLANActive else { return }
+                        guard let self,
+                              fence.matches(
+                                  currentAttemptID: self.local.wolAttemptGeneration,
+                                  currentSessionGeneration: self.local.biometricSessionGeneration,
+                                  currentEndpointKey: self.currentWOLEndpointKey,
+                                  isCancelled: Task.isCancelled
+                              ),
+                              self.local.isWakeOnLANActive
+                        else { return }
                         self.local.wakeOnLANStatusMessage = message
                     }
                 }
             )
             await MainActor.run {
+                guard fence.matches(
+                    currentAttemptID: self.local.wolAttemptGeneration,
+                    currentSessionGeneration: self.local.biometricSessionGeneration,
+                    currentEndpointKey: self.currentWOLEndpointKey,
+                    isCancelled: Task.isCancelled
+                ) else {
+                    return
+                }
                 self.local.wakeOnLANTask = nil
+                self.local.wolActiveEndpointKey = nil
                 switch outcome {
                 case .ready:
                     Diagnostics.record(category: "biometric", event: "wol_ready", fields: [:])
@@ -177,19 +294,49 @@ extension SessionController {
                     self.local.isWakeOnLANActive = false
                     self.local.wakeOnLANStatusMessage = message
                 }
-                _ = mac
             }
         }
     }
 
     func cancelWakeOnLAN() {
+        local.wolAttemptGeneration &+= 1
         local.wakeOnLANTask?.cancel()
         local.wakeOnLANTask = nil
+        local.wolActiveEndpointKey = nil
         local.isWakeOnLANActive = false
         local.wakeOnLANStatusMessage = nil
     }
 
     // MARK: - Integration Hooks for SessionController
+
+    func handleBiometricSettingsChanged() {
+        let effects = wakeUnlockCoordinator.handle(
+            .settingsChanged(context: currentWakeUnlockContext())
+        )
+        applyWakeUnlockEffects(effects)
+    }
+
+    func handleBiometricCredentialsChanged() {
+        refreshCredentialRevision(forceIncrement: true)
+        let effects = wakeUnlockCoordinator.handle(
+            .credentialsChanged(context: currentWakeUnlockContext())
+        )
+        applyWakeUnlockEffects(effects)
+    }
+
+    func handleBiometricFreshFrameDisplayed() {
+        guard local.biometricSessionGeneration > 0 else { return }
+        let isFirstFrameInGeneration = local.biometricFrameGeneration != local.biometricSessionGeneration
+        local.biometricFrameGeneration = local.biometricSessionGeneration
+        guard isFirstFrameInGeneration else { return }
+        let effects = wakeUnlockCoordinator.handle(
+            .displayedFrameReceived(
+                sessionGeneration: local.biometricSessionGeneration,
+                context: currentWakeUnlockContext()
+            )
+        )
+        applyWakeUnlockEffects(effects)
+    }
 
     func handleBiometricModeChanged() {
         let effects = wakeUnlockCoordinator.handle(
@@ -199,7 +346,9 @@ extension SessionController {
     }
 
     func handleBiometricSessionGenerationAdvanced() {
+        cancelWakeOnLAN()
         local.biometricSessionGeneration &+= 1
+        local.biometricFrameGeneration = 0
         local.lastDisplayLayoutTime = 0
         local.hasKnownScreenLockState = false
         local.isRemoteScreenLocked = false
@@ -227,13 +376,11 @@ extension SessionController {
     }
 
     func teardownBiometricState() {
-        local.wakeOnLANTask?.cancel()
-        local.wakeOnLANTask = nil
-        local.isWakeOnLANActive = false
-        local.wakeOnLANStatusMessage = nil
+        cancelWakeOnLAN()
         local.connectBannerWindowTask?.cancel()
         local.connectBannerWindowTask = nil
         local.biometricSessionGeneration &+= 1
+        local.biometricFrameGeneration = 0
         local.connectedRecently = false
         local.lastDisplayLayoutTime = 0
         local.secureInputExitedAt = 0
@@ -297,6 +444,9 @@ extension SessionController {
 
     func cancelBiometricAuth() {
         local.biometricAuthGeneration &+= 1
+        local.biometricAuthTask?.cancel()
+        local.biometricAuthTask = nil
+        local.biometricAuthAllowsUnverified = false
         let effects = wakeUnlockCoordinator.handle(.userCancelled)
         applyWakeUnlockEffects(effects)
     }
@@ -306,9 +456,38 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    func refreshUnlockPasswordState() {
+    private func currentCredentialDigest() -> String {
+        var hasher = SHA256()
+        if let id = computerID?.uuidString {
+            hasher.update(data: Data("id:\(id)|".utf8))
+        }
+        if let accountPassword = credentials?.account?.password, !accountPassword.isEmpty {
+            hasher.update(data: Data("acct:".utf8))
+            hasher.update(data: Data(accountPassword.utf8))
+            hasher.update(data: Data("|".utf8))
+        }
+        if let computerID, let storedPassword = store.stored(computerID)?.password, !storedPassword.isEmpty {
+            hasher.update(data: Data("store:".utf8))
+            hasher.update(data: Data(storedPassword.utf8))
+            hasher.update(data: Data("|".utf8))
+        }
+        hasher.update(data: Data((local.hasKeychainUnlockPassword ? "kc:present" : "kc:absent").utf8))
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func refreshCredentialRevision(forceIncrement: Bool = false) {
         local.hasStoredAccountPassword = computerID.flatMap { store.stored($0)?.password }.map { !$0.isEmpty } ?? false
         local.hasKeychainUnlockPassword = computerID.map { BiometricUnlock.hasSavedUnlockPassword(for: $0) } ?? false
+        let digest = currentCredentialDigest()
+        if forceIncrement || (!local.biometricLastCredentialDigest.isEmpty && digest != local.biometricLastCredentialDigest) {
+            local.biometricCredentialRevision &+= 1
+        }
+        local.biometricLastCredentialDigest = digest
+    }
+
+    func refreshUnlockPasswordState() {
+        refreshCredentialRevision(forceIncrement: false)
     }
 
     func startConnectLockScreenWindow() {
@@ -354,18 +533,18 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
+    /// Never sends a saved Keychain password or blind Return when lock screen / secure input is unverified.
+    /// Redirects to the explicit manual password entry sheet so the user only submits when they see the field.
     func confirmUnverifiedBiometricUnlock() {
         local.isConfirmingUnverifiedBiometricUnlock = false
-        guard canUnlockWithBiometrics, !local.isUnlockingWithBiometrics else { return }
-        guard hasUnlockPassword else {
-            isPromptingUnlockPassword = true
-            return
-        }
-        Diagnostics.record(category: "biometric", event: "unverified_confirmed", fields: [:])
-        let effects = wakeUnlockCoordinator.handle(
-            .unverifiedManualUnlockConfirmed(context: currentWakeUnlockContext())
-        )
-        applyWakeUnlockEffects(effects)
+        guard canUnlockWithBiometrics,
+              !local.isUnlockingWithBiometrics,
+              !local.biometricPasswordSubmitted,
+              !sceneInBackground,
+              screenVisible
+        else { return }
+        Diagnostics.record(category: "biometric", event: "manual_sheet_redirect_unverified", fields: [:])
+        isPromptingUnlockPassword = true
     }
 
     func cancelUnverifiedBiometricUnlock() {
@@ -379,7 +558,7 @@ extension SessionController {
         if remember, let computerID {
             do {
                 try BiometricUnlock.saveUnlockPassword(password, for: computerID)
-                local.hasKeychainUnlockPassword = true
+                refreshCredentialRevision(forceIncrement: true)
             } catch {
                 alert = AlertState(String(localized: "Save Failed"), error: error)
             }
@@ -394,12 +573,9 @@ extension SessionController {
             Diagnostics.record(category: "biometric", event: "sheet_send_aborted_inactive", fields: [:])
             return
         }
-        guard secureInput else {
-            if hasUnlockPassword {
-                local.isConfirmingUnverifiedBiometricUnlock = true
-            } else {
-                setBiometricStatus(String(localized: "Lock screen not detected."))
-            }
+        guard context.secureInput else {
+            Diagnostics.record(category: "biometric", event: "sheet_send_aborted_no_secure_input", fields: [:])
+            setBiometricStatus(String(localized: "Lock screen not detected."))
             return
         }
         sendUnlockPasswordDirect(
@@ -430,8 +606,11 @@ extension SessionController {
             || credentialPrompt != nil
             || alert != nil
             || local.isConfirmingUnverifiedBiometricUnlock
+        let hasFreshFrame = local.biometricSessionGeneration > 0
+            && local.biometricFrameGeneration == local.biometricSessionGeneration
+            && hasPicture
         return WakeUnlockContext(
-            isTrustedAppleSession: info.dialect == .apple && info.platform == .mac,
+            isTrustedAppleSession: isPeerAuthenticatedForBiometricUnlock,
             isConnected: !isHeadlessFileTransfer && phase == .connected,
             isControlling: isControlling,
             isVisible: screenVisible && !sceneInBackground,
@@ -439,10 +618,11 @@ extension SessionController {
             sessionID: currentWakeUnlockSessionID(),
             sessionGeneration: local.biometricSessionGeneration,
             lockKnowledge: wakeUnlockCoordinator.lockKnowledge,
-            hasFreshDisplayedState: local.lastDisplayLayoutTime > 0 || local.hasKnownScreenLockState,
+            hasFreshDisplayedFrame: hasFreshFrame,
             secureInput: secureInput,
             hasCompetingPrompt: hasCompeting,
             hasUnlockPassword: hasUnlockPassword,
+            credentialRevision: local.biometricCredentialRevision,
             biometricUnlockEnabled: AppSettings.shared.biometricUnlock,
             biometricAutoUnlockEnabled: AppSettings.shared.biometricAutoUnlock,
             biometricHardwareAvailable: BiometricUnlock.canAuthenticate
@@ -567,26 +747,42 @@ extension SessionController {
                     clearBiometricStatus()
                 }
 
-            case .requestUnverifiedManualConfirmation:
-                local.isConfirmingUnverifiedBiometricUnlock = true
+            case .openManualUnlockPasswordSheet:
+                if canUnlockWithBiometrics && !sceneInBackground && screenVisible {
+                    isPromptingUnlockPassword = true
+                }
             }
         }
         syncLocalBiometricMirror()
     }
 
     private func executeBiometricAuth(lease: AuthLease, isAuto: Bool, delayBeforePrompt: TimeInterval) {
+        let source = isAuto ? "auto_locked_epoch" : "manual_verified"
+
+        // Re-validation Gate 0: right before starting biometric prompt.
+        refreshCredentialRevision(forceIncrement: false)
+        let promptContext = currentWakeUnlockContext()
+        guard wakeUnlockCoordinator.canBeginBiometricPrompt(for: lease, context: promptContext) else {
+            let reasonCode = wakeUnlockCoordinator.validationFailureReason(for: lease, context: promptContext) ?? "unknown"
+            Diagnostics.record(category: "biometric", event: "prompt_aborted_revalidation", fields: [
+                "source": source,
+                "reason": reasonCode,
+            ])
+            let cancelEffects = wakeUnlockCoordinator.handle(.userCancelled)
+            applyWakeUnlockEffects(cancelEffects)
+            return
+        }
+
         local.biometricAuthGeneration &+= 1
         let authGen = local.biometricAuthGeneration
-        local.biometricAuthAllowsUnverified = lease.isManualUnverified
+        local.biometricAuthAllowsUnverified = false
         let reason = String(localized: "Unlock “\(title)”")
-        let source = isAuto ? "auto_locked_epoch" : (lease.isManualUnverified ? "manual_unverified_confirmed" : "manual_verified")
 
         Diagnostics.record(category: "biometric", event: "unlock_begin", fields: [
             "source": source,
             "epoch": "\(lease.epoch)",
             "leaseID": "\(lease.leaseID)",
             "secureInput": secureInput ? "true" : "false",
-            "allowUnverified": lease.isManualUnverified ? "true" : "false",
         ])
 
         local.biometricAuthTask?.cancel()
@@ -609,6 +805,7 @@ extension SessionController {
                 self.applyWakeUnlockEffects(okEffects)
 
                 // Re-validation Gate 1: right before reading Keychain secret.
+                self.refreshCredentialRevision(forceIncrement: false)
                 let readContext = self.currentWakeUnlockContext()
                 guard self.wakeUnlockCoordinator.canReadSecret(for: lease, context: readContext) else {
                     let reasonCode = self.wakeUnlockCoordinator.validationFailureReason(for: lease, context: readContext) ?? "unknown"
@@ -633,6 +830,7 @@ extension SessionController {
                 }
 
                 // Re-validation Gate 2: right before typing/sending password.
+                self.refreshCredentialRevision(forceIncrement: false)
                 let submitContext = self.currentWakeUnlockContext()
                 guard self.wakeUnlockCoordinator.canSubmitSecret(for: lease, context: submitContext) else {
                     let reasonCode = self.wakeUnlockCoordinator.validationFailureReason(for: lease, context: submitContext) ?? "unknown"

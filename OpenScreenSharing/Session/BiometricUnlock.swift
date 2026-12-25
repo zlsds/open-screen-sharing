@@ -61,6 +61,14 @@ nonisolated enum BiometricAuthResult: Equatable, Sendable {
 }
 
 nonisolated enum BiometricUnlock {
+    /// Posted whenever saved unlock password entries in Keychain are added, updated, or deleted.
+    /// Never contains any password or secret material in `userInfo`.
+    static let credentialsDidChangeNotification = Notification.Name("BiometricUnlock.credentialsDidChange")
+
+    private static func postCredentialsDidChange() {
+        NotificationCenter.default.post(name: credentialsDidChangeNotification, object: nil)
+    }
+
     private static var keychainService: String {
         let base = Bundle.main.bundleIdentifier ?? "io.nekohasekai.screensharing"
         return "\(base).unlock-password"
@@ -452,17 +460,26 @@ nonisolated enum BiometricUnlock {
         if status != errSecSuccess {
             throw MessageError("Keychain save", status: status)
         }
+        postCredentialsDidChange()
     }
 
     static func deleteUnlockPassword(for computerID: UUID) {
+        var deleted = false
         let status = SecItemDelete(baseQuery(for: computerID, dataProtection: true) as CFDictionary)
+        if status == errSecSuccess {
+            deleted = true
+        }
         #if os(macOS)
         if status == errSecMissingEntitlement || status == errSecItemNotFound {
-            SecItemDelete(baseQuery(for: computerID, dataProtection: false) as CFDictionary)
+            let legacyStatus = SecItemDelete(baseQuery(for: computerID, dataProtection: false) as CFDictionary)
+            if legacyStatus == errSecSuccess {
+                deleted = true
+            }
         }
-        #else
-        _ = status
         #endif
+        if deleted {
+            postCredentialsDidChange()
+        }
     }
 
     static func savedUnlockPasswordCount() -> Int {
@@ -495,14 +512,22 @@ nonisolated enum BiometricUnlock {
     }
 
     static func deleteAllSavedUnlockPasswords() {
+        var deleted = false
         let status = SecItemDelete(serviceQuery(dataProtection: true) as CFDictionary)
+        if status == errSecSuccess {
+            deleted = true
+        }
         #if os(macOS)
         if status == errSecMissingEntitlement || status == errSecItemNotFound {
-            SecItemDelete(serviceQuery(dataProtection: false) as CFDictionary)
+            let legacyStatus = SecItemDelete(serviceQuery(dataProtection: false) as CFDictionary)
+            if legacyStatus == errSecSuccess {
+                deleted = true
+            }
         }
-        #else
-        _ = status
         #endif
         recordDiagnostic(event: "clear_all_saved", fields: [:])
+        if deleted {
+            postCredentialsDidChange()
+        }
     }
 }

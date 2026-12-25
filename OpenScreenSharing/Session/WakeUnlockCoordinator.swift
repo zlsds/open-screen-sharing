@@ -2,9 +2,30 @@ import Foundation
 
 // MARK: - Host Unreachable (Wake-on-LAN) Policy
 
+nonisolated struct WOLAttemptFence: Equatable, Sendable {
+    let attemptID: UInt64
+    let sessionGeneration: UInt64
+    let endpointKey: String
+
+    func matches(
+        currentAttemptID: UInt64,
+        currentSessionGeneration: UInt64,
+        currentEndpointKey: String,
+        isCancelled: Bool
+    ) -> Bool {
+        !isCancelled
+            && attemptID == currentAttemptID
+            && sessionGeneration == currentSessionGeneration
+            && !endpointKey.isEmpty
+            && endpointKey == currentEndpointKey
+    }
+}
+
 nonisolated enum WOLReadinessPolicy {
-    /// Bounded same-endpoint readiness probe backoff (total 13.5s, within 10–15s cap).
+    /// Bounded same-endpoint readiness probe backoff (total 13.5s, within 15s absolute budget).
     static let retryBackoffSchedule: [TimeInterval] = [0.5, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+    static let maxTotalBudgetSeconds: TimeInterval = 15.0
+    static let maxSingleProbeTimeoutSeconds: TimeInterval = 3.0
 
     static var totalTimeout: TimeInterval {
         retryBackoffSchedule.reduce(0, +)
@@ -22,19 +43,22 @@ nonisolated enum WOLReadinessPolicy {
         var host: String
         var isLocalNetworkQuality: Bool
         var isProxyTunnel: Bool
+        var hasVerifiedOnLinkLANRoute: Bool
 
         init(
             failure: FailureEligibility,
             configuredMAC: String?,
             host: String,
             isLocalNetworkQuality: Bool,
-            isProxyTunnel: Bool = false
+            isProxyTunnel: Bool = false,
+            hasVerifiedOnLinkLANRoute: Bool = false
         ) {
             self.failure = failure
             self.configuredMAC = configuredMAC
             self.host = host
             self.isLocalNetworkQuality = isLocalNetworkQuality
             self.isProxyTunnel = isProxyTunnel
+            self.hasVerifiedOnLinkLANRoute = hasVerifiedOnLinkLANRoute
         }
     }
 
@@ -117,6 +141,10 @@ nonisolated enum WOLReadinessPolicy {
             return .disallowed(reason: "Wake-on-LAN is unavailable over a proxy tunnel.")
         }
 
+        guard input.hasVerifiedOnLinkLANRoute else {
+            return .disallowed(reason: "Wake-on-LAN requires a verified on-link local network route.")
+        }
+
         let host = sanitizeHost(input.host)
         guard !host.isEmpty else {
             return .disallowed(reason: "Target host is empty.")
@@ -148,26 +176,40 @@ nonisolated enum WOLReadinessPolicy {
         return false
     }
 
-    /// Sends exactly one Wake-on-LAN magic packet and performs bounded same-endpoint readiness probes.
+    /// Sends exactly one Wake-on-LAN magic packet and performs bounded same-endpoint readiness probes
+    /// under a monotonic absolute deadline and per-probe timeout cap.
     /// Zero credentials are sent during WOL or readiness polling.
     static func runReadinessLoop(
         input: Input,
         schedule: [TimeInterval] = retryBackoffSchedule,
+        maxBudget: TimeInterval = maxTotalBudgetSeconds,
+        perProbeTimeout: TimeInterval = maxSingleProbeTimeoutSeconds,
+        now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         isCancelled: @Sendable () -> Bool = { Task.isCancelled },
         sendMagicPacket: @Sendable (_ normalizedMAC: String, _ host: String) async throws -> Void,
-        probeReady: @Sendable () async -> Bool,
+        probeReady: @escaping @Sendable () async -> Bool,
+        runWithTimeout: (@Sendable (_ timeout: TimeInterval, _ operation: @escaping @Sendable () async -> Bool) async -> Bool?)? = nil,
         sleep: @Sendable (TimeInterval) async throws -> Void,
         onStatus: @Sendable (String) async -> Void = { _ in }
     ) async -> Outcome {
-        guard case .allowed(let mac, let host) = evaluate(input) else {
-            if case .disallowed(let reason) = evaluate(input) {
+        let decision = evaluate(input)
+        guard case .allowed(let mac, let host) = decision else {
+            if case .disallowed(let reason) = decision {
                 return .disallowed(reason)
             }
             return .disallowed("Wake-on-LAN is not allowed.")
         }
         if isCancelled() { return .cancelled }
 
+        let deadline = now() + max(0, maxBudget)
+        let cappedPerProbe = max(0, perProbeTimeout)
+        if deadline - now() <= 0 {
+            return .timedOut
+        }
+
         await onStatus("Sending Wake-on-LAN…")
+        if isCancelled() { return .cancelled }
+
         do {
             try await sendMagicPacket(mac, host)
         } catch {
@@ -178,21 +220,72 @@ nonisolated enum WOLReadinessPolicy {
 
         let totalAttempts = schedule.count
         for (index, delay) in schedule.enumerated() {
+            if isCancelled() { return .cancelled }
+            let remainingBeforeSleep = deadline - now()
+            guard remainingBeforeSleep > 0 else {
+                return .timedOut
+            }
             await onStatus("Waiting for Mac to wake… (\(index + 1)/\(totalAttempts))")
-            do {
-                try await sleep(delay)
-            } catch {
-                return .cancelled
+            if isCancelled() { return .cancelled }
+
+            let clampedDelay = min(max(0, delay), deadline - now())
+            if clampedDelay > 0 {
+                do {
+                    try await sleep(clampedDelay)
+                } catch {
+                    return .cancelled
+                }
             }
             if isCancelled() { return .cancelled }
 
-            let ready = await probeReady()
+            let remainingBeforeProbe = deadline - now()
+            guard remainingBeforeProbe > 0 else {
+                return .timedOut
+            }
+            let probeTimeout = min(cappedPerProbe, remainingBeforeProbe)
+            guard probeTimeout > 0 else {
+                return .timedOut
+            }
+
+            let probeResult: Bool?
+            if let runWithTimeout {
+                probeResult = await runWithTimeout(probeTimeout, probeReady)
+            } else {
+                probeResult = await defaultRunWithTimeout(timeout: probeTimeout, operation: probeReady)
+            }
             if isCancelled() { return .cancelled }
-            if ready {
+            if probeResult == true {
                 return .ready
+            }
+            if deadline - now() <= 0 {
+                return .timedOut
             }
         }
         return .timedOut
+    }
+
+    private static func defaultRunWithTimeout(
+        timeout: TimeInterval,
+        operation: @escaping @Sendable () async -> Bool
+    ) async -> Bool? {
+        guard timeout > 0 else { return nil }
+        let nanoseconds = UInt64(min(timeout, 60.0) * 1_000_000_000)
+        return await withTaskGroup(of: Bool?.self) { group in
+            group.addTask {
+                await operation()
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: nanoseconds)
+                } catch {
+                    return nil
+                }
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 
     private static func sanitizeHost(_ rawHost: String) -> String {
@@ -258,6 +351,11 @@ nonisolated enum WOLReadinessPolicy {
 
 // MARK: - Connected Display Sleep & Biometric Unlock State Machine
 
+nonisolated enum AuthProvenance: Equatable, Sendable {
+    case automatic
+    case explicitManual
+}
+
 nonisolated enum RemoteLockKnowledge: Equatable, Sendable {
     case unknown
     case unlocked
@@ -292,10 +390,11 @@ nonisolated struct WakeUnlockContext: Equatable, Sendable {
     var sessionID: UInt64
     var sessionGeneration: UInt64
     var lockKnowledge: RemoteLockKnowledge
-    var hasFreshDisplayedState: Bool
+    var hasFreshDisplayedFrame: Bool
     var secureInput: Bool
     var hasCompetingPrompt: Bool
     var hasUnlockPassword: Bool
+    var credentialRevision: UInt64
     var biometricUnlockEnabled: Bool
     var biometricAutoUnlockEnabled: Bool
     var biometricHardwareAvailable: Bool
@@ -309,10 +408,11 @@ nonisolated struct WakeUnlockContext: Equatable, Sendable {
         sessionID: UInt64 = 0,
         sessionGeneration: UInt64 = 0,
         lockKnowledge: RemoteLockKnowledge = .unknown,
-        hasFreshDisplayedState: Bool = false,
+        hasFreshDisplayedFrame: Bool = false,
         secureInput: Bool = false,
         hasCompetingPrompt: Bool = false,
         hasUnlockPassword: Bool = false,
+        credentialRevision: UInt64 = 0,
         biometricUnlockEnabled: Bool = false,
         biometricAutoUnlockEnabled: Bool = false,
         biometricHardwareAvailable: Bool = false
@@ -325,10 +425,11 @@ nonisolated struct WakeUnlockContext: Equatable, Sendable {
         self.sessionID = sessionID
         self.sessionGeneration = sessionGeneration
         self.lockKnowledge = lockKnowledge
-        self.hasFreshDisplayedState = hasFreshDisplayedState
+        self.hasFreshDisplayedFrame = hasFreshDisplayedFrame
         self.secureInput = secureInput
         self.hasCompetingPrompt = hasCompetingPrompt
         self.hasUnlockPassword = hasUnlockPassword
+        self.credentialRevision = credentialRevision
         self.biometricUnlockEnabled = biometricUnlockEnabled
         self.biometricAutoUnlockEnabled = biometricAutoUnlockEnabled
         self.biometricHardwareAvailable = biometricHardwareAvailable
@@ -341,7 +442,8 @@ nonisolated struct AuthLease: Equatable, Sendable {
     let sessionGeneration: UInt64
     let hostIdentity: String
     let leaseID: UInt64
-    let isManualUnverified: Bool
+    let provenance: AuthProvenance
+    let credentialRevision: UInt64
 
     init(
         epoch: UInt64,
@@ -349,14 +451,16 @@ nonisolated struct AuthLease: Equatable, Sendable {
         sessionGeneration: UInt64,
         hostIdentity: String,
         leaseID: UInt64,
-        isManualUnverified: Bool = false
+        provenance: AuthProvenance = .automatic,
+        credentialRevision: UInt64 = 0
     ) {
         self.epoch = epoch
         self.sessionID = sessionID
         self.sessionGeneration = sessionGeneration
         self.hostIdentity = hostIdentity
         self.leaseID = leaseID
-        self.isManualUnverified = isManualUnverified
+        self.provenance = provenance
+        self.credentialRevision = credentialRevision
     }
 }
 
@@ -373,12 +477,15 @@ nonisolated enum WakeUnlockEffect: Equatable, Sendable {
     case startUnlockConfirmTimer(epoch: UInt64, timeout: TimeInterval)
     case cancelUnlockConfirmTimer
     case setStatus(String?, autoClear: Bool)
-    case requestUnverifiedManualConfirmation
+    case openManualUnlockPasswordSheet
 }
 
 nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case contextUpdated(WakeUnlockContext)
+    case settingsChanged(context: WakeUnlockContext)
+    case credentialsChanged(context: WakeUnlockContext)
     case screenLockChanged(locked: Bool, context: WakeUnlockContext)
+    case displayedFrameReceived(sessionGeneration: UInt64, context: WakeUnlockContext)
     case displayedStateReceived(clientInitiated: Bool, context: WakeUnlockContext)
     case secureInputChanged(Bool, context: WakeUnlockContext)
     case secureExitDebounceExpired(context: WakeUnlockContext)
@@ -389,7 +496,6 @@ nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case autoUnlockDebounceExpired(epoch: UInt64, context: WakeUnlockContext)
     case wakeWaitTimeoutExpired(epoch: UInt64, context: WakeUnlockContext)
     case manualUnlockRequested(fromMenu: Bool, context: WakeUnlockContext)
-    case unverifiedManualUnlockConfirmed(context: WakeUnlockContext)
     case userCancelled
     case bannerDismissed
     case biometricAuthSucceeded(leaseID: UInt64)
@@ -416,6 +522,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
 
     private(set) var lockEpoch: UInt64 = 0
     private(set) var lockKnowledge: RemoteLockKnowledge = .unknown
+    private(set) var secureInputConfirmedEpoch: UInt64?
+    private(set) var displayedFrameSessionGeneration: UInt64?
     private(set) var phase: WakeUnlockPhase = .idle
     private(set) var activeLease: AuthLease?
     private(set) var statusMessage: String?
@@ -451,26 +559,32 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         return false
     }
 
-    // MARK: - Double Re-validation Gates
+    // MARK: - Pre-Prompt, Pre-Read & Pre-Send Re-validation Gates
 
     func validationFailureReason(for lease: AuthLease, context: WakeUnlockContext) -> String? {
         guard activeLease == lease else { return "lease_mismatch" }
+        guard context.biometricUnlockEnabled else { return "biometric_disabled" }
+        if lease.provenance == .automatic {
+            guard context.biometricAutoUnlockEnabled else { return "auto_unlock_disabled" }
+        }
+        guard context.hasUnlockPassword else { return "missing_password" }
+        guard context.credentialRevision == lease.credentialRevision else { return "credential_revision_changed" }
         guard context.isTrustedAppleSession else { return "untrusted_session" }
-        guard context.hostIdentity == lease.hostIdentity else { return "host_changed" }
-        guard context.sessionID == lease.sessionID else { return "session_changed" }
-        guard context.sessionGeneration == lease.sessionGeneration else { return "generation_changed" }
         guard context.isConnected && context.isControlling else { return "not_controlling" }
         guard context.isVisible else { return "not_visible" }
         guard !context.hasCompetingPrompt else { return "competing_prompt" }
-        if lease.isManualUnverified {
-            guard context.lockKnowledge != .unlocked else { return "already_unlocked" }
-            guard lease.epoch == lockEpoch else { return "epoch_changed" }
-            return nil
-        }
+        guard context.hostIdentity == lease.hostIdentity else { return "host_changed" }
+        guard context.sessionID == lease.sessionID else { return "session_changed" }
+        guard context.sessionGeneration == lease.sessionGeneration else { return "generation_changed" }
         guard context.lockKnowledge == .locked(epoch: lease.epoch) else { return "not_positively_locked" }
-        guard context.hasFreshDisplayedState else { return "stale_display_state" }
+        guard context.hasFreshDisplayedFrame else { return "stale_display_frame" }
+        guard secureInputConfirmedEpoch == lease.epoch else { return "secure_input_epoch_unconfirmed" }
         guard context.secureInput else { return "secure_input_lost" }
         return nil
+    }
+
+    func canBeginBiometricPrompt(for lease: AuthLease, context: WakeUnlockContext) -> Bool {
+        validationFailureReason(for: lease, context: context) == nil
     }
 
     func canReadSecret(for lease: AuthLease, context: WakeUnlockContext) -> Bool {
@@ -508,6 +622,24 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
             evaluateAutoFlow(context: context, effects: &effects)
 
+        case .settingsChanged(let rawContext):
+            let context = aligned(rawContext)
+            if invalidateIfSettingsOrCredentialsRevoked(context: context, effects: &effects) {
+                return effects
+            }
+            if !invalidateIfNeeded(context: context, effects: &effects) {
+                evaluateAutoFlow(context: context, effects: &effects)
+            }
+
+        case .credentialsChanged(let rawContext):
+            let context = aligned(rawContext)
+            if invalidateIfSettingsOrCredentialsRevoked(context: context, effects: &effects) {
+                return effects
+            }
+            if !invalidateIfNeeded(context: context, effects: &effects) {
+                evaluateAutoFlow(context: context, effects: &effects)
+            }
+
         case .screenLockChanged(let locked, let rawContext):
             if locked {
                 let wasSameLocked: Bool
@@ -519,6 +651,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 if !wasSameLocked {
                     lockEpoch &+= 1
                     lockKnowledge = .locked(epoch: lockEpoch)
+                    // Require a fresh secure-input callback arriving during THIS lock epoch.
+                    secureInputConfirmedEpoch = nil
                     isBannerDismissed = false
                     pendingWakeForEpoch = lockEpoch
                     pendingSecureExit = false
@@ -539,6 +673,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 let previousEpoch = lockKnowledge.lockedEpoch ?? lockEpoch
                 let wasLockedOrSubmitted = lockKnowledge.isLocked || isPasswordSubmitted || isWaitingForWake || isAuthenticating
                 lockKnowledge = .unlocked
+                secureInputConfirmedEpoch = nil
                 pendingWakeForEpoch = nil
                 isBannerDismissed = false
                 pendingSecureExit = false
@@ -553,7 +688,39 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 setStatus(nil, autoClear: false, effects: &effects)
             }
 
+        case .displayedFrameReceived(let sessionGeneration, let rawContext):
+            guard sessionGeneration > 0, sessionGeneration == rawContext.sessionGeneration else {
+                return []
+            }
+            displayedFrameSessionGeneration = sessionGeneration
+            let context = aligned(rawContext)
+            if invalidateIfNeeded(context: context, effects: &effects) {
+                return effects
+            }
+            if case .waitingForSecureLoginReady(let epoch, _) = phase,
+               isManualWakeWait,
+               lockKnowledge == .locked(epoch: epoch),
+               context.hasFreshDisplayedFrame,
+               secureInputConfirmedEpoch == epoch,
+               context.secureInput,
+               context.biometricUnlockEnabled,
+               context.biometricHardwareAvailable,
+               context.hasUnlockPassword,
+               activeLease == nil
+            {
+                effects.append(.cancelWakeWaitTimer)
+                isManualWakeWait = false
+                phase = .idle
+                setStatus(nil, autoClear: false, effects: &effects)
+                authAttemptedEpochs.insert(epoch)
+                autoAttemptedEpochs.insert(epoch)
+                beginBiometricAuth(epoch: epoch, context: context, provenance: .explicitManual, delay: 0, effects: &effects)
+                return effects
+            }
+            evaluateAutoFlow(context: context, effects: &effects)
+
         case .displayedStateReceived(let clientInitiated, let rawContext):
+            // Display layout alone does NOT establish a fresh displayed frame.
             guard !clientInitiated else { return [] }
             let context = aligned(rawContext)
             if invalidateIfNeeded(context: context, effects: &effects) {
@@ -570,6 +737,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                     pendingSecureExit = false
                     effects.append(.cancelSecureExitDebounce)
                 }
+                if case .locked(let epoch) = lockKnowledge {
+                    secureInputConfirmedEpoch = epoch
+                }
                 if !wasFlicker, !isPasswordSubmitted {
                     isBannerDismissed = false
                 }
@@ -580,17 +750,28 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                     return effects
                 }
                 if case .waitingForSecureLoginReady(let epoch, _) = phase {
-                    effects.append(.cancelWakeWaitTimer)
-                    let manualWake = isManualWakeWait
-                    isManualWakeWait = false
-                    phase = .idle
-                    setStatus(nil, autoClear: false, effects: &effects)
-                    if manualWake {
-                        if lockKnowledge == .locked(epoch: epoch) {
-                            beginBiometricAuth(epoch: epoch, context: context, isAuto: false, isManualUnverified: false, delay: 0, effects: &effects)
-                        } else if context.isTrustedAppleSession, context.isConnected, context.isControlling, context.isVisible, !context.hasCompetingPrompt {
-                            effects.append(.requestUnverifiedManualConfirmation)
+                    let readyForAuth = lockKnowledge == .locked(epoch: epoch)
+                        && context.hasFreshDisplayedFrame
+                        && secureInputConfirmedEpoch == epoch
+                    if readyForAuth {
+                        effects.append(.cancelWakeWaitTimer)
+                        let manualWake = isManualWakeWait
+                        isManualWakeWait = false
+                        phase = .idle
+                        setStatus(nil, autoClear: false, effects: &effects)
+                        if manualWake {
+                            if context.biometricUnlockEnabled,
+                               context.biometricHardwareAvailable,
+                               context.hasUnlockPassword
+                            {
+                                authAttemptedEpochs.insert(epoch)
+                                autoAttemptedEpochs.insert(epoch)
+                                beginBiometricAuth(epoch: epoch, context: context, provenance: .explicitManual, delay: 0, effects: &effects)
+                            }
+                            return effects
                         }
+                    } else {
+                        // Still waiting for an independent fresh displayed frame in the current session generation.
                         return effects
                     }
                 }
@@ -614,7 +795,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             pendingSecureExit = false
             let context = aligned(rawContext)
             guard !context.secureInput else { return [] }
-            if let lease = activeLease, !lease.isManualUnverified {
+            secureInputConfirmedEpoch = nil
+            if activeLease != nil {
                 invalidateActiveLease(effects: &effects)
                 phase = .idle
                 setStatus(Self.statusLockScreenClosed, autoClear: true, effects: &effects)
@@ -626,6 +808,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             if !visible {
                 cancelAutoDebounce(effects: &effects)
                 cancelWakeWait(effects: &effects)
+                isManualWakeWait = false
                 if pendingSecureExit {
                     pendingSecureExit = false
                     effects.append(.cancelSecureExitDebounce)
@@ -652,6 +835,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             context.isControlling = isControlling
             if !isControlling {
                 cancelAllNonConfirmTimers(effects: &effects)
+                isManualWakeWait = false
                 invalidateActiveLease(effects: &effects)
                 if !isPasswordSubmitted {
                     phase = .idle
@@ -668,6 +852,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             context.hasCompetingPrompt = hasCompeting
             if hasCompeting {
                 cancelAllNonConfirmTimers(effects: &effects)
+                isManualWakeWait = false
                 invalidateActiveLease(effects: &effects)
                 if isWaitingForWake || isAuthenticating {
                     phase = .idle
@@ -689,7 +874,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             guard canAutoUnlock(epoch: epoch, context: context) else { return [] }
             autoAttemptedEpochs.insert(epoch)
             authAttemptedEpochs.insert(epoch)
-            beginBiometricAuth(epoch: epoch, context: context, isAuto: true, isManualUnverified: false, delay: 0, effects: &effects)
+            beginBiometricAuth(epoch: epoch, context: context, provenance: .automatic, delay: 0, effects: &effects)
 
         case .wakeWaitTimeoutExpired(let epoch, let rawContext):
             guard case .waitingForSecureLoginReady(let waitingEpoch, _) = phase, waitingEpoch == epoch else {
@@ -699,15 +884,25 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             isManualWakeWait = false
             pendingWakeForEpoch = nil
             let context = aligned(rawContext)
-            if context.secureInput {
+            let verifiedReady = lockKnowledge == .locked(epoch: epoch)
+                && context.hasFreshDisplayedFrame
+                && secureInputConfirmedEpoch == epoch
+                && context.secureInput
+                && context.isTrustedAppleSession
+                && context.isConnected
+                && context.isControlling
+                && context.isVisible
+                && !context.hasCompetingPrompt
+                && context.biometricUnlockEnabled
+                && context.biometricHardwareAvailable
+                && context.hasUnlockPassword
+            if verifiedReady {
                 phase = .idle
                 setStatus(nil, autoClear: false, effects: &effects)
                 if manualWake {
-                    if lockKnowledge == .locked(epoch: epoch) {
-                        beginBiometricAuth(epoch: epoch, context: context, isAuto: false, isManualUnverified: false, delay: 0, effects: &effects)
-                    } else if context.isTrustedAppleSession, context.isConnected, context.isControlling, context.isVisible, !context.hasCompetingPrompt {
-                        effects.append(.requestUnverifiedManualConfirmation)
-                    }
+                    authAttemptedEpochs.insert(epoch)
+                    autoAttemptedEpochs.insert(epoch)
+                    beginBiometricAuth(epoch: epoch, context: context, provenance: .explicitManual, delay: 0, effects: &effects)
                 } else {
                     evaluateAutoFlow(context: context, effects: &effects)
                 }
@@ -715,12 +910,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
             autoAttemptedEpochs.insert(epoch)
             phase = .failed(reason: Self.statusWakeTimedOut, epoch: epoch)
-            if manualWake && context.isTrustedAppleSession && context.isConnected && context.isControlling && context.isVisible && !context.hasCompetingPrompt {
-                setStatus(nil, autoClear: false, effects: &effects)
-                effects.append(.requestUnverifiedManualConfirmation)
-            } else {
-                setStatus(Self.statusWakeTimedOut, autoClear: false, effects: &effects)
-            }
+            setStatus(Self.statusWakeTimedOut, autoClear: false, effects: &effects)
 
         case .manualUnlockRequested(let fromMenu, let rawContext):
             let context = aligned(rawContext)
@@ -739,26 +929,26 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             isBannerDismissed = false
             setStatus(nil, autoClear: false, effects: &effects)
 
-            if context.secureInput {
-                if case .locked(let epoch) = lockKnowledge, context.hasFreshDisplayedState {
-                    authAttemptedEpochs.insert(epoch)
-                    autoAttemptedEpochs.insert(epoch)
-                    beginBiometricAuth(
-                        epoch: epoch,
-                        context: context,
-                        isAuto: false,
-                        isManualUnverified: false,
-                        delay: fromMenu ? 0.15 : 0,
-                        effects: &effects
-                    )
-                } else {
-                    effects.append(.requestUnverifiedManualConfirmation)
-                }
+            guard case .locked(let epoch) = lockKnowledge else {
+                // Lock screen is not positively verified: never read/send saved Keychain secrets or blind Return.
+                effects.append(.openManualUnlockPasswordSheet)
                 return effects
             }
 
-            let targetEpoch = lockKnowledge.lockedEpoch ?? lockEpoch
-            if case .locked(let epoch) = lockKnowledge, !wakeSentEpochs.contains(epoch) {
+            if context.hasFreshDisplayedFrame && context.secureInput && secureInputConfirmedEpoch == epoch {
+                authAttemptedEpochs.insert(epoch)
+                autoAttemptedEpochs.insert(epoch)
+                beginBiometricAuth(
+                    epoch: epoch,
+                    context: context,
+                    provenance: .explicitManual,
+                    delay: fromMenu ? 0.15 : 0,
+                    effects: &effects
+                )
+                return effects
+            }
+
+            if !wakeSentEpochs.contains(epoch) {
                 wakeSentEpochs.insert(epoch)
                 pendingWakeForEpoch = nil
                 isManualWakeWait = true
@@ -766,43 +956,12 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 setStatus(Self.statusWakingDisplay, autoClear: false, effects: &effects)
                 effects.append(.sendDisplayWakeShift(epoch: epoch))
                 effects.append(.startWakeWaitTimer(epoch: epoch, timeout: Self.displayWakeWaitTimeout))
-            } else if !lockKnowledge.isLocked {
-                isManualWakeWait = true
-                phase = .waitingForSecureLoginReady(epoch: targetEpoch, wakeSent: true)
-                setStatus(Self.statusWakingDisplay, autoClear: false, effects: &effects)
-                effects.append(.sendDisplayWakeShift(epoch: targetEpoch))
-                effects.append(.startWakeWaitTimer(epoch: targetEpoch, timeout: Self.displayWakeWaitTimeout))
-            } else {
-                // Already sent wake for this locked epoch; wait or let user confirm manually.
-                effects.append(.requestUnverifiedManualConfirmation)
+                return effects
             }
 
-        case .unverifiedManualUnlockConfirmed(let rawContext):
-            let context = aligned(rawContext)
-            guard context.isTrustedAppleSession,
-                  context.isConnected,
-                  context.isControlling,
-                  context.isVisible,
-                  context.biometricUnlockEnabled,
-                  context.biometricHardwareAvailable,
-                  context.hasUnlockPassword,
-                  !context.hasCompetingPrompt,
-                  activeLease == nil,
-                  !isPasswordSubmitted
-            else { return [] }
-            cancelAutoDebounce(effects: &effects)
-            cancelWakeWait(effects: &effects)
-            isManualWakeWait = false
-            setStatus(nil, autoClear: false, effects: &effects)
-            let epoch = lockKnowledge.lockedEpoch ?? lockEpoch
-            beginBiometricAuth(
-                epoch: epoch,
-                context: context,
-                isAuto: false,
-                isManualUnverified: true,
-                delay: 0.15,
-                effects: &effects
-            )
+            // Positively locked and wake was already sent, but fresh frame/secure input is still missing.
+            // Open the explicit manual entry sheet rather than sending any saved Keychain password blindly.
+            effects.append(.openManualUnlockPasswordSheet)
 
         case .userCancelled:
             cancelAllNonConfirmTimers(effects: &effects)
@@ -915,7 +1074,62 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         return copy
     }
 
+    private mutating func invalidateIfSettingsOrCredentialsRevoked(
+        context: WakeUnlockContext,
+        effects: inout [WakeUnlockEffect]
+    ) -> Bool {
+        if !context.biometricUnlockEnabled {
+            cancelAllNonConfirmTimers(effects: &effects)
+            isManualWakeWait = false
+            invalidateActiveLease(effects: &effects)
+            if !isPasswordSubmitted {
+                phase = .idle
+            }
+            setStatus(nil, autoClear: false, effects: &effects)
+            return true
+        }
+        if let lease = activeLease {
+            let autoDisabled = lease.provenance == .automatic && !context.biometricAutoUnlockEnabled
+            let credsInvalid = !context.hasUnlockPassword || lease.credentialRevision != context.credentialRevision
+            if autoDisabled || credsInvalid {
+                cancelAllNonConfirmTimers(effects: &effects)
+                isManualWakeWait = false
+                invalidateActiveLease(effects: &effects)
+                if !isPasswordSubmitted {
+                    phase = .idle
+                }
+                setStatus(nil, autoClear: false, effects: &effects)
+                return true
+            }
+        }
+        if !context.biometricAutoUnlockEnabled {
+            cancelAutoDebounce(effects: &effects)
+            if isWaitingForWake && !isManualWakeWait {
+                cancelWakeWait(effects: &effects)
+                phase = .idle
+                if let epoch = lockKnowledge.lockedEpoch, !wakeSentEpochs.contains(epoch) {
+                    pendingWakeForEpoch = epoch
+                }
+                setStatus(nil, autoClear: false, effects: &effects)
+            }
+        }
+        if !context.hasUnlockPassword {
+            cancelAutoDebounce(effects: &effects)
+            if isWaitingForWake {
+                cancelWakeWait(effects: &effects)
+                isManualWakeWait = false
+                phase = .idle
+                setStatus(nil, autoClear: false, effects: &effects)
+            }
+            return true
+        }
+        return false
+    }
+
     private mutating func invalidateIfNeeded(context: WakeUnlockContext, effects: inout [WakeUnlockEffect]) -> Bool {
+        if invalidateIfSettingsOrCredentialsRevoked(context: context, effects: &effects) {
+            return true
+        }
         if let lease = activeLease {
             if context.hostIdentity != lease.hostIdentity
                 || context.sessionID != lease.sessionID
@@ -925,10 +1139,10 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 || !context.isControlling
                 || !context.isVisible
                 || context.hasCompetingPrompt
-                || (lease.isManualUnverified && context.lockKnowledge == .unlocked)
-                || (!lease.isManualUnverified && context.lockKnowledge != .locked(epoch: lease.epoch))
+                || context.lockKnowledge != .locked(epoch: lease.epoch)
             {
                 cancelAllNonConfirmTimers(effects: &effects)
+                isManualWakeWait = false
                 invalidateActiveLease(effects: &effects)
                 if !isPasswordSubmitted {
                     phase = .idle
@@ -939,6 +1153,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         }
         if !context.isTrustedAppleSession || !context.isConnected || !context.isControlling || !context.isVisible || context.hasCompetingPrompt {
             cancelAllNonConfirmTimers(effects: &effects)
+            isManualWakeWait = false
             if isWaitingForWake {
                 phase = .idle
                 if let epoch = lockKnowledge.lockedEpoch, !wakeSentEpochs.contains(epoch) {
@@ -958,7 +1173,6 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
               context.isConnected,
               context.isControlling,
               context.isVisible,
-              context.hasFreshDisplayedState,
               !context.hasCompetingPrompt,
               context.biometricUnlockEnabled,
               context.biometricAutoUnlockEnabled,
@@ -971,7 +1185,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
               !isPasswordSubmitted
         else { return }
 
-        if context.secureInput {
+        if context.hasFreshDisplayedFrame && context.secureInput && secureInputConfirmedEpoch == epoch {
             if case .waitingForSecureLoginReady(let waitingEpoch, _) = phase, waitingEpoch == epoch {
                 effects.append(.cancelWakeWaitTimer)
                 isManualWakeWait = false
@@ -984,7 +1198,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             return
         }
 
-        // Positively locked, visible, fresh state, no secure input yet: send at most ONE display wake Shift per lock epoch.
+        // Positively locked, visible, trusted Apple peer: may send at most ONE display wake Shift per lock epoch
+        // even before a fresh login frame / secure-input callback arrives. Never authorizes reading/sending a secret.
         guard pendingWakeForEpoch == epoch,
               !wakeSentEpochs.contains(epoch),
               !isWaitingForWake
@@ -1004,7 +1219,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             && context.isConnected
             && context.isControlling
             && context.isVisible
-            && context.hasFreshDisplayedState
+            && context.hasFreshDisplayedFrame
+            && secureInputConfirmedEpoch == epoch
             && context.secureInput
             && !context.hasCompetingPrompt
             && context.biometricUnlockEnabled
@@ -1021,8 +1237,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     private mutating func beginBiometricAuth(
         epoch: UInt64,
         context: WakeUnlockContext,
-        isAuto: Bool,
-        isManualUnverified: Bool,
+        provenance: AuthProvenance,
         delay: TimeInterval,
         effects: inout [WakeUnlockEffect]
     ) {
@@ -1033,11 +1248,12 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             sessionGeneration: context.sessionGeneration,
             hostIdentity: context.hostIdentity,
             leaseID: nextLeaseID,
-            isManualUnverified: isManualUnverified
+            provenance: provenance,
+            credentialRevision: context.credentialRevision
         )
         activeLease = lease
         phase = .authenticatingBiometrics(epoch: epoch, leaseID: lease.leaseID)
-        effects.append(.startBiometricAuth(lease: lease, isAuto: isAuto, delayBeforePrompt: delay))
+        effects.append(.startBiometricAuth(lease: lease, isAuto: provenance == .automatic, delayBeforePrompt: delay))
     }
 
     private mutating func invalidateActiveLease(effects: inout [WakeUnlockEffect]) {
@@ -1086,6 +1302,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         invalidateActiveLease(effects: &effects)
         lockEpoch &+= 1
         lockKnowledge = .unknown
+        secureInputConfirmedEpoch = nil
+        displayedFrameSessionGeneration = nil
         phase = .idle
         statusMessage = nil
         isBannerDismissed = false
@@ -1108,6 +1326,8 @@ nonisolated final class WakeUnlockCoordinator: @unchecked Sendable {
 
     var lockEpoch: UInt64 { withLock { $0.lockEpoch } }
     var lockKnowledge: RemoteLockKnowledge { withLock { $0.lockKnowledge } }
+    var secureInputConfirmedEpoch: UInt64? { withLock { $0.secureInputConfirmedEpoch } }
+    var displayedFrameSessionGeneration: UInt64? { withLock { $0.displayedFrameSessionGeneration } }
     var phase: WakeUnlockPhase { withLock { $0.phase } }
     var activeLease: AuthLease? { withLock { $0.activeLease } }
     var statusMessage: String? { withLock { $0.statusMessage } }
@@ -1119,6 +1339,10 @@ nonisolated final class WakeUnlockCoordinator: @unchecked Sendable {
 
     func handle(_ event: WakeUnlockEvent) -> [WakeUnlockEffect] {
         withLock { $0.handle(event) }
+    }
+
+    func canBeginBiometricPrompt(for lease: AuthLease, context: WakeUnlockContext) -> Bool {
+        withLock { $0.canBeginBiometricPrompt(for: lease, context: context) }
     }
 
     func canReadSecret(for lease: AuthLease, context: WakeUnlockContext) -> Bool {
