@@ -85,6 +85,11 @@ type Client struct {
 	dynamicAudio *audioChannel
 	microphone   *microphoneChannel
 
+	// processAccess serializes state shared between TCP readOne() and the UDP
+	// multitransport tunnel (drdynvc, tunnel install/clear, graphics frame/resize
+	// bookkeeping, and audio callbacks). TCP pointer/cursor, autodetect RTT,
+	// clipboard, device, and non-graphics session control PDUs bypass this lock
+	// so UDP rdpgfx decoding never stalls interactive cursor or control latency.
 	processAccess sync.Mutex
 	roundTrip     atomic.Pointer[time.Duration]
 	tunnel        atomic.Pointer[tunnel]
@@ -295,12 +300,15 @@ func (c *Client) readOne() error {
 	if err != nil {
 		return err
 	}
-	c.processAccess.Lock()
-	defer c.processAccess.Unlock()
 	if fastPath {
 		if header&fastPathEncryptionMask != 0 {
 			return E.New("rdp: encrypted fast-path packet in TLS session")
 		}
+		if c.fastPathPointerOnly(payload) {
+			return c.processFastPathPointerUpdates(payload)
+		}
+		c.processAccess.Lock()
+		defer c.processAccess.Unlock()
 		return c.graphics.processFastPathUpdates(payload)
 	}
 	channel, data, err := c.mcs.receive(payload)
@@ -309,6 +317,10 @@ func (c *Client) readOne() error {
 	}
 	switch channel {
 	case c.mcs.global:
+		if c.sessionNeedsProcessLock(data) {
+			c.processAccess.Lock()
+			defer c.processAccess.Unlock()
+		}
 		return c.session.receive(data)
 	case c.mcs.message:
 		r := &reader{data: data}
@@ -327,7 +339,121 @@ func (c *Client) readOne() error {
 		return nil
 	}
 	c.received += uint64(len(data))
+	if c.channelNeedsProcessLock(channel) {
+		c.processAccess.Lock()
+		defer c.processAccess.Unlock()
+	}
 	return c.channels.receive(channel, data)
+}
+
+func isFastPathPointerCode(code byte) bool {
+	switch code {
+	case fastPathUpdateSynchronize,
+		fastPathUpdatePointerHidden, fastPathUpdatePointerDefault, fastPathUpdatePointerPosition,
+		fastPathUpdateColorPointer, fastPathUpdateCachedPointer, fastPathUpdatePointer, fastPathUpdateLargePointer:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) fastPathPointerOnly(data []byte) bool {
+	if c.graphics.fragmenting || len(data) == 0 {
+		return false
+	}
+	r := reader{data: data}
+	for r.remaining() != 0 {
+		header := r.u8()
+		code := header & fastPathUpdateCodeMask
+		fragment := header >> fastPathFragmentShift & fastPathFragmentMask
+		compression := header >> fastPathCompressionShift
+		if fragment != fastPathFragmentSingle || !isFastPathPointerCode(code) {
+			return false
+		}
+		switch compression {
+		case 0:
+		case fastPathCompressionUsed:
+			r.u8()
+		default:
+			return false
+		}
+		r.take(int(r.u16()))
+		if r.err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) processFastPathPointerUpdates(data []byte) error {
+	r := reader{data: data}
+	for r.remaining() != 0 {
+		header := r.u8()
+		code := header & fastPathUpdateCodeMask
+		var flags byte
+		if header>>fastPathCompressionShift == fastPathCompressionUsed {
+			flags = r.u8()
+		}
+		payload := r.take(int(r.u16()))
+		if r.err != nil {
+			return r.err
+		}
+		payload, err := c.graphics.bulk.Decompress(payload, flags)
+		if err != nil {
+			return E.Cause(err, "rdp: decompress fast-path update")
+		}
+		if code != fastPathUpdateSynchronize {
+			c.graphics.updatePointer(code, payload)
+		}
+	}
+	return nil
+}
+
+func (c *Client) sessionNeedsProcessLock(payload []byte) bool {
+	if len(payload) < 4 {
+		return true
+	}
+	flags := binary.LittleEndian.Uint16(payload)
+	if c.session.license.phase != licenseCompleted || binary.LittleEndian.Uint16(payload[2:]) == 0 {
+		if flags&(securityLicensePacket|securityRedirectionPacket) != 0 {
+			return false
+		}
+	}
+	r := reader{data: payload}
+	for r.remaining() > 0 && r.err == nil {
+		length := int(r.u16())
+		if length == shareFlowMarker {
+			r.take(shareFlowPDULength)
+			continue
+		}
+		if length < shareControlHeaderLength {
+			return true
+		}
+		kind := r.u16() & shareTypeMask
+		r.u16()
+		body := r.take(length - shareControlHeaderLength)
+		if r.err != nil {
+			return true
+		}
+		switch kind {
+		case shareDemandActive:
+			return true
+		case shareData:
+			if len(body) < 9 || body[8] == pduUpdate {
+				return true
+			}
+		}
+	}
+	return r.err != nil
+}
+
+func (c *Client) channelNeedsProcessLock(id uint16) bool {
+	for _, ch := range c.channels.channels {
+		if ch.id == id {
+			return ch.name != staticChannelClipboard && ch.name != staticChannelDevice
+		}
+	}
+	return false
 }
 
 func (c *Client) Run() error {

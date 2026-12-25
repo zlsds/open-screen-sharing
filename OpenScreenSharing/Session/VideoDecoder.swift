@@ -19,6 +19,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var isHDR = false
     private var suspended = false
     private let suspendedFlag = ManagedAtomic<Bool>(false)
+    private let usingHardwareDecoderFlag = ManagedAtomic<Bool>(false)
     private var generation: UInt64 = 0
     private var invalidationEpoch: UInt64 = 0
     private let formatGeneration = ManagedAtomic<UInt64>(0)
@@ -37,7 +38,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var reportedUnsupported = false
     private var reportedUnsupportedOnTransient = false
     private var stallDetector = DecodeStallDetector()
-    private let completions = LockedState(initialState: [Completion]())
+    private var stallWatchdog: DispatchWorkItem?
+    private var stallWatchdogToken: UInt64 = 0
+    private var lastDeliveryTime: CFTimeInterval = 0
+    private let completions = LockedState(initialState: CompletionQueueState())
     private var completionBatch: [Completion] = []
     private let inputQueue = LockedState(initialState: InputQueueState())
     private var inputBatch: [QueuedUnit] = []
@@ -45,12 +49,17 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private let failure: @Sendable () -> Void
     private let unsupported: @Sendable (_ hdr: Bool, _ error: any Error) -> Void
 
+    var usingHardwareDecoder: Bool {
+        usingHardwareDecoderFlag.load(ordering: .acquiring)
+    }
+
     private static let maxInFlight = 16
     private static let maxPendingFrames = 8
     private static let rejectionLimit = 10
     private static let transientResetLimit = 20
     private static let partialRefreshTimeout: CFTimeInterval = 0.25
     private static let syncRetryInterval: CFTimeInterval = 0.35
+    private static let stallWatchdogInterval: CFTimeInterval = 1.2
 
     private struct DecodeStallDetector {
         static let stallThreshold: CFTimeInterval = 1.0
@@ -108,14 +117,25 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             stallSince = now
             return false
         }
+
+        mutating func triggerWatchdogRecovery(now: CFTimeInterval) -> Bool {
+            guard now - lastRecoveryTime >= Self.cooldownInterval else {
+                return false
+            }
+            lastRecoveryTime = now
+            lastCheckSubmitted = submittedCount
+            lastCheckDelivered = deliveredCount
+            stallSince = nil
+            return true
+        }
     }
 
     private final class CallbackContext: @unchecked Sendable {
         private(set) weak var decoder: VideoDecoder?
-        let completions: LockedState<[Completion]>
+        let completions: LockedState<CompletionQueueState>
         let queue: DispatchQueue
 
-        init(decoder: VideoDecoder, completions: LockedState<[Completion]>, queue: DispatchQueue) {
+        init(decoder: VideoDecoder, completions: LockedState<CompletionQueueState>, queue: DispatchQueue) {
             self.decoder = decoder
             self.completions = completions
             self.queue = queue
@@ -128,14 +148,15 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         let context = Unmanaged<CallbackContext>.fromOpaque(decompressionOutputRefCon).takeUnretainedValue()
         let ticket = UInt64(UInt(bitPattern: sourceFrameRefCon))
         let completion = Completion(ticket: ticket, status: status, pixelBuffer: imageBuffer)
-        let needsDrain = context.completions.withLock { values in
-            let wasEmpty = values.isEmpty
-            values.append(completion)
-            return wasEmpty
+        let shouldSchedule = context.completions.withLock { state -> Bool in
+            state.items.append(completion)
+            guard !state.drainScheduled else { return false }
+            state.drainScheduled = true
+            return true
         }
-        if needsDrain {
+        if shouldSchedule {
             context.queue.async { [context] in
-                context.decoder?.drainCompletions()
+                context.decoder?.drainCompletions(fromScheduledDrain: true)
             }
         }
     }
@@ -198,6 +219,11 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         var pixelBuffer: CVPixelBuffer?
     }
 
+    private struct CompletionQueueState {
+        var items: [Completion] = []
+        var drainScheduled = false
+    }
+
     private struct QueuedUnit: @unchecked Sendable {
         var unit: VideoAccessUnit
         var formatGeneration: UInt64
@@ -219,6 +245,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     deinit {
+        cancelStallWatchdog()
         clearQueuedUnits()
         destroySession()
     }
@@ -572,40 +599,162 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             rejected(status)
         } else {
             stallDetector.recordSubmit()
+            armStallWatchdogIfNeeded()
         }
     }
 
-    private func drainCompletions() {
-        completions.withLock { swap(&$0, &completionBatch) }
-        defer { completionBatch.removeAll(keepingCapacity: true) }
-        guard !isSuspendedNow else { return }
-        guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
-            if !completionBatch.isEmpty {
-                discardedForFormatChange = true
-            }
+    private func armStallWatchdogIfNeeded() {
+        guard stallWatchdog == nil, !inFlight.isEmpty, !isSuspendedNow, !waitingForSync else { return }
+        scheduleStallWatchdog(delay: Self.stallWatchdogInterval)
+    }
+
+    private func scheduleStallWatchdog(delay: CFTimeInterval) {
+        cancelStallWatchdog()
+        let token = stallWatchdogToken
+        let baselineDelivered = stallDetector.deliveredCount
+        let expectedGeneration = generation
+        let clampedDelay = max(0.05, delay)
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.stallWatchdogToken == token else { return }
+            self.stallWatchdog = nil
+            self.handleStallWatchdog(
+                expectedGeneration: expectedGeneration,
+                baselineDelivered: baselineDelivered
+            )
+        }
+        stallWatchdog = workItem
+        queue.asyncAfter(deadline: .now() + clampedDelay, execute: workItem)
+    }
+
+    private func cancelStallWatchdog() {
+        stallWatchdogToken &+= 1
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
+    }
+
+    private func handleStallWatchdog(expectedGeneration: UInt64, baselineDelivered: UInt64) {
+        guard !isSuspendedNow, !waitingForSync, generation == expectedGeneration, !inFlight.isEmpty else {
             return
         }
-        for completion in completionBatch {
-            guard !isSuspendedNow else { return }
-            guard appliedFormatGeneration == formatGeneration.load(ordering: .acquiring) else {
-                discardedForFormatChange = true
+        drainCompletions()
+        guard !isSuspendedNow, !waitingForSync, generation == expectedGeneration, !inFlight.isEmpty else {
+            return
+        }
+        let now = CACurrentMediaTime()
+        if stallDetector.deliveredCount != baselineDelivered {
+            let elapsedSinceDelivery = max(0, now - lastDeliveryTime)
+            if elapsedSinceDelivery < Self.stallWatchdogInterval {
+                scheduleStallWatchdog(delay: Self.stallWatchdogInterval - elapsedSinceDelivery)
                 return
             }
-            guard let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
-            guard completion.status == noErr else {
-                rejected(completion.status)
-                continue
+        }
+        if stallDetector.triggerWatchdogRecovery(now: now) {
+            LibsharingLog.logger.error("VideoToolbox burst-tail decode stall detected; rebuilding decoder")
+            recover(invalidate: true)
+        } else {
+            scheduleStallWatchdog(delay: Self.stallWatchdogInterval)
+        }
+    }
+
+    private func drainCompletions(fromScheduledDrain: Bool = false) {
+        var releaseSchedule = fromScheduledDrain
+        while true {
+            if isSuspendedNow {
+                completions.withLock { state in
+                    state.items.removeAll(keepingCapacity: true)
+                    if releaseSchedule {
+                        state.drainScheduled = false
+                    }
+                }
+                if inFlight.isEmpty {
+                    cancelStallWatchdog()
+                }
+                return
             }
-            guard let pixelBuffer = completion.pixelBuffer, let index = pending.firstIndex(where: { $0.id == submission.frameID }) else {
-                recover()
-                continue
+            if appliedFormatGeneration != formatGeneration.load(ordering: .acquiring) {
+                let hadPending = completions.withLock { state -> Bool in
+                    let nonEmpty = !state.items.isEmpty
+                    state.items.removeAll(keepingCapacity: true)
+                    if releaseSchedule {
+                        state.drainScheduled = false
+                    }
+                    return nonEmpty
+                }
+                if hadPending {
+                    discardedForFormatChange = true
+                }
+                if inFlight.isEmpty {
+                    cancelStallWatchdog()
+                }
+                return
             }
-            stallDetector.recordDelivery()
-            pending[index].remaining -= 1
-            if pending[index].latestTickets[submission.band] == completion.ticket {
-                pending[index].strips[submission.band] = pixelBuffer
+            let hasBatch = completions.withLock { state -> Bool in
+                guard !state.items.isEmpty else {
+                    if releaseSchedule {
+                        state.drainScheduled = false
+                    }
+                    return false
+                }
+                if !state.drainScheduled {
+                    state.drainScheduled = true
+                    releaseSchedule = true
+                }
+                swap(&state.items, &completionBatch)
+                return true
             }
-            publishCompletedFrames()
+            guard hasBatch else {
+                if inFlight.isEmpty {
+                    cancelStallWatchdog()
+                }
+                return
+            }
+            for completion in completionBatch {
+                if isSuspendedNow {
+                    completionBatch.removeAll(keepingCapacity: true)
+                    completions.withLock { state in
+                        state.items.removeAll(keepingCapacity: true)
+                        if releaseSchedule {
+                            state.drainScheduled = false
+                        }
+                    }
+                    if inFlight.isEmpty {
+                        cancelStallWatchdog()
+                    }
+                    return
+                }
+                if appliedFormatGeneration != formatGeneration.load(ordering: .acquiring) {
+                    discardedForFormatChange = true
+                    completionBatch.removeAll(keepingCapacity: true)
+                    completions.withLock { state in
+                        state.items.removeAll(keepingCapacity: true)
+                        if releaseSchedule {
+                            state.drainScheduled = false
+                        }
+                    }
+                    if inFlight.isEmpty {
+                        cancelStallWatchdog()
+                    }
+                    return
+                }
+                guard let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
+                guard completion.status == noErr else {
+                    rejected(completion.status)
+                    continue
+                }
+                guard let pixelBuffer = completion.pixelBuffer, let index = pending.firstIndex(where: { $0.id == submission.frameID }) else {
+                    recover()
+                    continue
+                }
+                lastDeliveryTime = CACurrentMediaTime()
+                stallDetector.recordDelivery()
+                pending[index].remaining -= 1
+                if pending[index].latestTickets[submission.band] == completion.ticket {
+                    pending[index].strips[submission.band] = pixelBuffer
+                }
+                publishCompletedFrames()
+            }
+            completionBatch.removeAll(keepingCapacity: true)
         }
     }
 
@@ -723,18 +872,20 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     private func resetPipelineState() {
         generation &+= 1
+        cancelStallWatchdog()
         pending.removeAll(keepingCapacity: true)
         base = []
         incompleteBaseSince = nil
         lastSubmittedFrameID = nil
         lastSubmissionEnded = true
         inFlight.removeAll(keepingCapacity: true)
-        completions.withLock { $0.removeAll(keepingCapacity: true) }
+        completions.withLock { $0.items.removeAll(keepingCapacity: true) }
         stallDetector.reset()
         waitingForSync = true
     }
 
     private func destroySession() {
+        usingHardwareDecoderFlag.store(false, ordering: .releasing)
         if let session {
             VTDecompressionSessionInvalidate(session)
             self.session = nil
@@ -750,7 +901,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         resetPipelineState()
         guard let session, hadInFlight else { return }
         let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
-        completions.withLock { $0.removeAll(keepingCapacity: true) }
+        completions.withLock { $0.items.removeAll(keepingCapacity: true) }
         if status != noErr {
             destroySession()
         }
@@ -827,6 +978,30 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             throw SessionCreateError.status(status)
         }
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        var hwAccelerated = false
+        if #available(iOS 17, *) {
+            var value: Unmanaged<CFTypeRef>?
+            let queryStatus = VTSessionCopyProperty(
+                created,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: nil,
+                valueOut: &value
+            )
+            if queryStatus == noErr, let flag = value?.takeRetainedValue() as? Bool {
+                hwAccelerated = flag
+            }
+        }
+        usingHardwareDecoderFlag.store(hwAccelerated, ordering: .releasing)
+        let codecName = codec?.rawValue.uppercased() ?? "UNKNOWN"
+        if hwAccelerated {
+            LibsharingLog.logger.info(
+                "VideoToolbox session using hardware decoder (codec: \(codecName, privacy: .public), hdr: \(self.isHDR, privacy: .public), bands: \(self.bands, privacy: .public))"
+            )
+        } else {
+            LibsharingLog.logger.warning(
+                "VideoToolbox session fell back to software decoder (codec: \(codecName, privacy: .public), hdr: \(self.isHDR, privacy: .public), bands: \(self.bands, privacy: .public))"
+            )
+        }
         session = created
         sessionCallbackContext = retainedContext
     }

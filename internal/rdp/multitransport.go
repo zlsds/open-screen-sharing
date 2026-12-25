@@ -162,6 +162,10 @@ func (c *Client) clearTunnel(t *tunnel) bool {
 }
 
 func (c *Client) processTunnelPayload(t *tunnel, payload tunnelPayload) (owned bool, err error) {
+	if c.tunnel.Load() != t {
+		_ = buf.Put(payload.buffer)
+		return false, nil
+	}
 	c.processAccess.Lock()
 	if c.tunnel.Load() != t {
 		c.processAccess.Unlock()

@@ -36,10 +36,15 @@ type picture struct {
 type Decoder struct {
 	session  videoSession
 	units    [][]byte
+	auxUnits [][]byte
 	rects    []image.Rectangle
 	auxRects []image.Rectangle
 	combined []image.Rectangle
 	frame    frame444
+}
+
+type pairVideoSession interface {
+	decodePair(mainUnits [][]byte, splitAux func() ([][]byte, error), width, height int) (mainPic picture, hasMain bool, auxPic picture, hasAux bool, err error)
 }
 
 func (d *Decoder) Close() {
@@ -114,6 +119,22 @@ func (d *Decoder) DecodeAVC444(src []byte, version2 bool, dst *bgra.Image) ([]im
 	}
 	defer d.session.release()
 	var updated []image.Rectangle
+	combineAux := combineAuxV1
+	if version2 {
+		combineAux = combineAuxV2
+	}
+	if mainStream != nil && auxStream != nil {
+		if pair, ok := any(&d.session).(pairVideoSession); ok {
+			updated, err = d.combinePair(pair, mainBitstream, mainRects, auxBitstream, auxRects, dst, combineAux)
+			if err != nil {
+				return nil, err
+			}
+			forEachBand(updated, func(r image.Rectangle) {
+				convertYUV444(dst, r, &d.frame)
+			})
+			return updated, nil
+		}
+	}
 	if mainStream != nil {
 		updated, err = d.combine(updated, mainBitstream, mainRects, dst, true, combineMain)
 		if err != nil {
@@ -121,10 +142,6 @@ func (d *Decoder) DecodeAVC444(src []byte, version2 bool, dst *bgra.Image) ([]im
 		}
 	}
 	if auxStream != nil {
-		combineAux := combineAuxV1
-		if version2 {
-			combineAux = combineAuxV2
-		}
 		updated, err = d.combine(updated, auxBitstream, auxRects, dst, false, combineAux)
 		if err != nil {
 			return nil, err
@@ -136,11 +153,61 @@ func (d *Decoder) DecodeAVC444(src []byte, version2 bool, dst *bgra.Image) ([]im
 	return updated, nil
 }
 
+func (d *Decoder) combinePair(
+	pair pairVideoSession,
+	mainBitstream []byte,
+	mainRects []image.Rectangle,
+	auxBitstream []byte,
+	auxRects []image.Rectangle,
+	dst *bgra.Image,
+	combineAux func(*frame444, *picture, image.Rectangle),
+) ([]image.Rectangle, error) {
+	mainUnits, err := splitAnnexB(mainBitstream, d.units)
+	if err != nil {
+		return nil, err
+	}
+	d.units = mainUnits
+	var auxUnits [][]byte
+	splitAux := func() ([][]byte, error) {
+		var splitErr error
+		auxUnits, splitErr = splitAnnexB(auxBitstream, d.auxUnits)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		d.auxUnits = auxUnits
+		return auxUnits, nil
+	}
+	mainPic, hasMain, auxPic, hasAux, err := pair.decodePair(mainUnits, splitAux, dst.Width, dst.Height)
+	clear(mainUnits)
+	clear(auxUnits)
+	if err != nil {
+		return nil, err
+	}
+	var updated []image.Rectangle
+	if hasMain {
+		updated, err = d.combinePicture(updated, mainPic, mainRects, dst, true, combineMain)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hasAux {
+		updated, err = d.combinePicture(updated, auxPic, auxRects, dst, false, combineAux)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return updated, nil
+}
+
 func (d *Decoder) combine(updated []image.Rectangle, bitstream []byte, rects []image.Rectangle, dst *bgra.Image, main bool, combine func(*frame444, *picture, image.Rectangle)) ([]image.Rectangle, error) {
 	decoded, ok, err := d.decodePicture(bitstream, dst)
 	if err != nil || !ok {
 		return updated, err
 	}
+	return d.combinePicture(updated, decoded, rects, dst, main, combine)
+}
+
+func (d *Decoder) combinePicture(updated []image.Rectangle, decoded picture, rects []image.Rectangle, dst *bgra.Image, main bool, combine func(*frame444, *picture, image.Rectangle)) ([]image.Rectangle, error) {
 	if decoded.width%2 != 0 || decoded.height%2 != 0 {
 		return updated, E.New("h264: odd AVC444 picture size ", decoded.width, "x", decoded.height)
 	}
