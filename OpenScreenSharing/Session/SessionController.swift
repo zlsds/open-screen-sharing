@@ -2310,7 +2310,7 @@ final class SessionController: Identifiable {
         let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         virtualDisplayDebounceTask = Task { [weak self] in
             if delay > 0 {
-                try? await Task.sleep(for: .seconds(delay))
+                try? await Task.sleep(seconds: delay)
             }
             guard !Task.isCancelled, let self else { return }
             self.virtualDisplayDebounceTask = nil
