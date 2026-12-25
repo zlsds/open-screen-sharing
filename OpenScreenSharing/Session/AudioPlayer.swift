@@ -88,6 +88,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private var concealBuffer: AVAudioPCMBuffer?
     private var needsConverterReset = false
     private var undecoded = 0
+    private var silentPacketBytes: Data?
+    private var consecutiveSilentAACFrames = 0
     private var origin: CFTimeInterval?
     private var lastTimestamp: Int64 = 0
     private var lastArrival: CFTimeInterval = 0
@@ -117,9 +119,12 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private static let minimumPause = 0.05
     private static let maximumPause = 600.0
     private static let restartJump = 1.0
-    private static let quietLimit = 15.0
+    static let quietLimit = 5.0
     private static let maxDrainBatchSize = 32
-    private static let audibleLevel: Float = 1 / 32768
+    private static let wakeAudibleLevel: Float = 16 / 32768
+    private static let holdAudibleLevel: Float = 4 / 32768
+    private static let silentAACConfirmFrames = 4
+    private static let maxCachedSilentPacketBytes = 64
     private static let int16ToFloatScale: Float = 1 / 32768
 
     init(
@@ -704,6 +709,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             hasPrevious = false
             undecoded = 0
             needsConverterReset = true
+            silentPacketBytes = nil
+            consecutiveSilentAACFrames = 0
             return
         }
         if isPCM && !started {
@@ -719,12 +726,28 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             }
         }
         let lost = unit.lost + undecoded
-        if lost > 0, !shouldFillLoss(lost) {
-            needsConverterReset = true
+        if !isPCM && !started && lost == 0 && !needsConverterReset
+            && consecutiveSilentAACFrames >= Self.silentAACConfirmFrames
+            && unit.data == silentPacketBytes
+        {
+            hasPrevious = false
+            #if DEBUG
+            testTraceHook?("aac-skip:\(unit.timestamp)")
+            #endif
+            return
+        }
+        if lost > 0 {
+            silentPacketBytes = nil
+            consecutiveSilentAACFrames = 0
+            if !shouldFillLoss(lost) {
+                needsConverterReset = true
+            }
         }
         guard let pcm = decode(unit.data) else {
             undecoded = lost + 1
             needsConverterReset = true
+            silentPacketBytes = nil
+            consecutiveSilentAACFrames = 0
             return
         }
         undecoded = 0
@@ -732,7 +755,22 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             decodeIndex = 1 - decodeIndex
             hasPrevious = true
         }
-        if isAudible(pcm) {
+        let peak = peakLevel(of: pcm)
+        if !isPCM {
+            if !started && lost == 0 && unit.data.count <= Self.maxCachedSilentPacketBytes && peak <= Self.holdAudibleLevel {
+                if silentPacketBytes == unit.data {
+                    consecutiveSilentAACFrames += 1
+                } else {
+                    silentPacketBytes = unit.data
+                    consecutiveSilentAACFrames = 1
+                }
+            } else {
+                silentPacketBytes = nil
+                consecutiveSilentAACFrames = 0
+            }
+        }
+        let threshold = started ? Self.holdAudibleLevel : Self.wakeAudibleLevel
+        if peak > threshold {
             lastSound = arrival
             if foreground, !blocked, !interrupted, retryWork == nil {
                 play()
@@ -745,12 +783,14 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         write(pcm, frames: Int(pcm.frameLength))
     }
 
-    static func isInt16PCMAudible(_ data: Data, bytesPerFrame: Int, channelCount: Int) -> Bool {
-        guard bytesPerFrame > 0, channelCount > 0 else { return false }
+    static func isInt16PCMAudible(_ data: Data, bytesPerFrame: Int, channelCount: Int, threshold: Int16 = 16) -> Bool {
+        guard bytesPerFrame > 0, channelCount > 0, threshold >= 0 else { return false }
         let frames = data.count / bytesPerFrame
         let sampleCount = frames * channelCount
         let byteCount = sampleCount * MemoryLayout<Int16>.size
         guard byteCount > 0, byteCount <= data.count else { return false }
+        let limit = UInt16(bitPattern: threshold)
+        let span = limit &* 2
         return data.withUnsafeBytes { raw in
             guard raw.baseAddress != nil else { return false }
             var offset = 0
@@ -758,19 +798,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
             while offset < wordEnd {
                 let word = raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
                 if word != 0 {
-                    let s0 = UInt16(truncatingIfNeeded: word) &+ 1
-                    let s1 = UInt16(truncatingIfNeeded: word >> 16) &+ 1
-                    let s2 = UInt16(truncatingIfNeeded: word >> 32) &+ 1
-                    let s3 = UInt16(truncatingIfNeeded: word >> 48) &+ 1
-                    if s0 > 2 || s1 > 2 || s2 > 2 || s3 > 2 {
+                    let s0 = UInt16(truncatingIfNeeded: word) &+ limit
+                    let s1 = UInt16(truncatingIfNeeded: word >> 16) &+ limit
+                    let s2 = UInt16(truncatingIfNeeded: word >> 32) &+ limit
+                    let s3 = UInt16(truncatingIfNeeded: word >> 48) &+ limit
+                    if s0 > span || s1 > span || s2 > span || s3 > span {
                         return true
                     }
                 }
                 offset += 8
             }
             while offset < byteCount {
-                let sample = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self) &+ 1
-                if sample > 2 {
+                let sample = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self) &+ limit
+                if sample > span {
                     return true
                 }
                 offset += 2
@@ -779,18 +819,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func isAudible(_ buffer: AVAudioPCMBuffer) -> Bool {
-        guard let channels = buffer.floatChannelData else { return false }
+    private func peakLevel(of buffer: AVAudioPCMBuffer) -> Float {
+        guard let channels = buffer.floatChannelData else { return 0 }
         let frames = vDSP_Length(buffer.frameLength)
-        guard frames > 0 else { return false }
+        guard frames > 0 else { return 0 }
+        var maxPeak: Float = 0
         for channel in 0..<channelCount {
             var peak: Float = 0
             vDSP_maxmgv(channels[channel], 1, &peak, frames)
-            if peak > Self.audibleLevel {
-                return true
+            if peak > maxPeak {
+                maxPeak = peak
             }
         }
-        return false
+        return maxPeak
     }
 
     private func measure(_ arrival: CFTimeInterval, timestamp: Int64, lost: Int) {

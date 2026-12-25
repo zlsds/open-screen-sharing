@@ -563,6 +563,10 @@ final class AvailabilityMonitor {
         }
         // Returning to foreground always triggers a fresh cycle while keeping unexpired cached samples until replaced.
         lastLatencySample.removeAll()
+        if !samples.isEmpty {
+            expiryTick &+= 1
+            scheduleNextExpiry()
+        }
         for address in servers.keys {
             probe(address, allowNonAppleProbe: false)
         }
@@ -579,8 +583,9 @@ final class AvailabilityMonitor {
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
         lastLatencySample.removeAll()
-        // Keep cached samples with timestamps on focus loss; schedule one-shot expiry notification so stale values flip to "—".
-        scheduleNextExpiry()
+        // Keep cached samples with timestamps on focus loss; cancel expiry wake-ups until Home returns.
+        expiryTask?.cancel()
+        expiryTask = nil
     }
 
     func refreshNow() {
@@ -648,14 +653,14 @@ final class AvailabilityMonitor {
     private func scheduleNextExpiry() {
         expiryTask?.cancel()
         expiryTask = nil
+        guard activeClients > 0 else { return }
         let now = nowUptime()
         var earliestRemaining: TimeInterval?
         for (address, sample) in samples {
             guard sample.pathGeneration == pathGeneration else { continue }
             let remaining = sampleTTL(for: address) - (now - sample.sampledAtUptime)
             if remaining <= 0 {
-                expiryTick &+= 1
-                return
+                continue
             }
             earliestRemaining = earliestRemaining.map { min($0, remaining) } ?? remaining
         }
@@ -663,7 +668,7 @@ final class AvailabilityMonitor {
         let expectedRunGen = runGeneration
         expiryTask = Task { [weak self] in
             try? await Task.sleep(seconds: max(0.05, delay + 0.02))
-            guard let self, !Task.isCancelled, self.runGeneration == expectedRunGen else { return }
+            guard let self, !Task.isCancelled, self.activeClients > 0, self.runGeneration == expectedRunGen else { return }
             self.expiryTick &+= 1
             self.scheduleNextExpiry()
         }

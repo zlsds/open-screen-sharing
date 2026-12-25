@@ -262,7 +262,7 @@ struct HomeView: View {
             || !tabs.sessions.isEmpty
             || fileTransferSession != nil
             || sessionActivity.hasActiveSessions
-        let isWindowActive = true
+        let isWindowActive = scenePhase == .active
         #else
         let showsSession = activeSession != nil || fileTransferSession != nil
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
