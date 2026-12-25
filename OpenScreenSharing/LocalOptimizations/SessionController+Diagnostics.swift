@@ -40,16 +40,18 @@ extension SessionController {
                 }
             }
         } else {
-            stopDebugSampling()
+            stopDebugSampling(finalizeSession: false)
         }
     }
 
-    func stopDebugSampling() {
+    func stopDebugSampling(finalizeSession: Bool = false) {
         local.diagnosticsSamplingTask?.cancel()
         local.diagnosticsSamplingTask = nil
         local.diagnosticsSamplingInterval = 0
         if debugInfo.isRunning.load(ordering: .relaxed) {
-            debugInfo.stop()
+            debugInfo.stop(finalizeSession: finalizeSession)
+        } else if finalizeSession {
+            Diagnostics.finalizeSessionMetrics(sessionID: debugInfo.sessionID)
         }
     }
 
@@ -86,6 +88,7 @@ extension SessionController {
             : nil
         let audio = sink?.audioTelemetry
         let presentation = isVideo ? pipeline.presentationSample : nil
+        let enrichment = Diagnostics.shared.isEnabled ? makeDiagnosticSessionEnrichment(statistics) : nil
         let context = DebugInfoMonitor.SampleContext(
             videoCodec: isVideo ? info.videoCodec : nil,
             pixelFormat: isVideo ? pipeline.pixelFormatFourCC : nil,
@@ -103,15 +106,19 @@ extension SessionController {
             audioUnderruns: audio?.underrunCount,
             audioSkips: audio?.skipCount,
             audioConceals: audio?.concealCount,
-            audioLostPackets: audio?.lostPackets
+            audioLostPackets: audio?.lostPackets,
+            viewportWidth: enrichment?.viewportWidth,
+            viewportHeight: enrichment?.viewportHeight,
+            negotiatedWidth: enrichment?.negotiatedWidth,
+            negotiatedHeight: enrichment?.negotiatedHeight,
+            negotiatedDensity: enrichment?.negotiatedDensity,
+            connectionMode: enrichment?.connectionMode,
+            remoteProtocol: enrichment?.remoteProtocol,
+            rttProxyMs: enrichment?.rttProxyMs,
+            wakeUnlockPhase: enrichment?.wakeUnlockPhase,
+            portraitDockMode: enrichment?.portraitDockMode
         )
         debugInfo.sample(statistics, context: context)
-        guard Diagnostics.shared.isEnabled else { return }
-        Diagnostics.enrichSessionMetrics(
-            makeDiagnosticSessionEnrichment(statistics),
-            sessionID: debugInfo.sessionID,
-            title: debugInfo.sessionTitle
-        )
     }
 
     private func makeDiagnosticSessionEnrichment(_ statistics: SessionStatistics?) -> DiagnosticSessionEnrichment {
@@ -179,7 +186,7 @@ extension SessionController {
             negotiatedDensity: negotiatedDensity,
             connectionMode: connectionMode,
             remoteProtocol: remoteProtocol,
-            activeMaxStallMs: debugInfo.figures?.activeMaxStallMilliseconds,
+            activeMaxStallMs: debugInfo.latestActiveMaxStallMilliseconds,
             rttProxyMs: statistics?.roundTripMilliseconds ?? local.lastKnownRoundTripMilliseconds,
             wakeUnlockPhase: wakeUnlockPhase,
             portraitDockMode: portraitDockMode
@@ -212,6 +219,7 @@ extension SessionController {
         Diagnostics.record(category: "session", event: "phase", fields: fields)
         switch phase {
         case .disconnected, .failed:
+            stopDebugSampling(finalizeSession: true)
             Diagnostics.shared.flushPersistenceAsync()
         default:
             break

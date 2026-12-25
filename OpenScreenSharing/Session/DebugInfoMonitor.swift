@@ -40,6 +40,16 @@ final class DebugInfoMonitor {
         var audioSkips: Int? = nil
         var audioConceals: Int? = nil
         var audioLostPackets: Int? = nil
+        var viewportWidth: Double? = nil
+        var viewportHeight: Double? = nil
+        var negotiatedWidth: Int? = nil
+        var negotiatedHeight: Int? = nil
+        var negotiatedDensity: Double? = nil
+        var connectionMode: String? = nil
+        var remoteProtocol: String? = nil
+        var rttProxyMs: Double? = nil
+        var wakeUnlockPhase: String? = nil
+        var portraitDockMode: String? = nil
     }
 
     struct Span: Equatable {
@@ -146,6 +156,7 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private(set) var presentationRun: Int?
 
     var latestLoss: Double? { latestFigures?.loss }
+    var latestActiveMaxStallMilliseconds: Double? { latestFigures?.activeMaxStallMilliseconds }
 
     init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
         self.sessionID = sessionID
@@ -171,12 +182,16 @@ final class DebugInfoMonitor {
         }
     }
 
-    func configureDiagnostics(sessionID: String, title: String) {
-        if self.sessionID != sessionID {
-            Diagnostics.removeSessionMetrics(sessionID: self.sessionID)
+    func configureDiagnostics(sessionID: String, title: String, finalizePrevious: Bool = true) {
+        if finalizePrevious && self.sessionID != sessionID {
+            Diagnostics.finalizeSessionMetrics(sessionID: self.sessionID)
         }
         self.sessionID = sessionID
         self.sessionTitle = title
+    }
+
+    func beginNewConnectionDiagnostics(sessionID: String = UUID().uuidString, title: String) {
+        configureDiagnostics(sessionID: sessionID, title: title, finalizePrevious: true)
     }
 
     func start() {
@@ -243,7 +258,7 @@ final class DebugInfoMonitor {
         isRunning.store(true, ordering: .releasing)
     }
 
-    func stop() {
+    func stop(finalizeSession: Bool = false) {
         presentationRun = nil
         isRunning.store(false, ordering: .releasing)
         timingState.withLock { state in
@@ -276,7 +291,11 @@ final class DebugInfoMonitor {
         latestFigures = nil
         activeStallHistory.removeAll(keepingCapacity: false)
         previous = nil
-        Diagnostics.removeSessionMetrics(sessionID: sessionID)
+        if finalizeSession {
+            Diagnostics.finalizeSessionMetrics(sessionID: sessionID)
+        } else {
+            Diagnostics.shared.flushPersistenceAsync()
+        }
     }
 
     nonisolated func pictureReady(_ picture: Int, arrival: CFTimeInterval, capture: CFTimeInterval?, composed: CFTimeInterval?) {
@@ -637,7 +656,17 @@ final class DebugInfoMonitor {
                 audioSkips: context?.audioSkips,
                 audioConceals: context?.audioConceals,
                 audioLostPackets: context?.audioLostPackets,
-                activeMaxStallMs: figures.activeMaxStallMilliseconds
+                viewportWidth: context?.viewportWidth,
+                viewportHeight: context?.viewportHeight,
+                negotiatedWidth: context?.negotiatedWidth,
+                negotiatedHeight: context?.negotiatedHeight,
+                negotiatedDensity: context?.negotiatedDensity,
+                connectionMode: context?.connectionMode,
+                remoteProtocol: context?.remoteProtocol,
+                activeMaxStallMs: figures.activeMaxStallMilliseconds,
+                rttProxyMs: context?.rttProxyMs,
+                wakeUnlockPhase: context?.wakeUnlockPhase,
+                portraitDockMode: context?.portraitDockMode
             )
         )
     }

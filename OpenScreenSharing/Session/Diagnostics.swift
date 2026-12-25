@@ -128,6 +128,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     private static let maxEvents = 512
     private static let maxLogs = 512
+    private static let maxFinalizedSessionIDs = 256
     private static let maxFieldLength = 512
     private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
     static let defaultMaxSessionsFileBytes: UInt64 = 512 * 1024
@@ -248,6 +249,18 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         var events = RingBuffer<DiagnosticEvent>(capacity: Diagnostics.maxEvents)
         var logs = RingBuffer<DiagnosticLogEntry>(capacity: Diagnostics.maxLogs)
         var sessions: [String: DiagnosticSessionMetrics] = [:]
+        var finalizedSessionIDs: Set<String> = []
+        var finalizedSessionOrder: [String] = []
+
+        mutating func markSessionFinalized(_ key: String) -> Bool {
+            guard finalizedSessionIDs.insert(key).inserted else { return false }
+            finalizedSessionOrder.append(key)
+            if finalizedSessionOrder.count > Diagnostics.maxFinalizedSessionIDs {
+                let evicted = finalizedSessionOrder.removeFirst()
+                finalizedSessionIDs.remove(evicted)
+            }
+            return true
+        }
     }
 
     private nonisolated struct PersistedEventLine: Encodable, Sendable {
@@ -377,8 +390,12 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         shared.applySessionEnrichment(enrichment, sessionID: sessionID, title: title)
     }
 
-    static func removeSessionMetrics(sessionID: String) {
+    static func finalizeSessionMetrics(sessionID: String) {
         shared.deleteSessionMetrics(sessionID: sessionID)
+    }
+
+    static func removeSessionMetrics(sessionID: String) {
+        finalizeSessionMetrics(sessionID: sessionID)
     }
 
     func snapshot() -> DiagnosticSnapshot {
@@ -638,6 +655,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.events.removeAll()
             state.logs.removeAll()
             state.sessions.removeAll()
+            state.finalizedSessionIDs.removeAll()
+            state.finalizedSessionOrder.removeAll()
         }
         ioQueue.async { [self] in
             self.ioFlushWorkItem?.cancel()
@@ -748,7 +767,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     func storeSessionMetrics(_ metrics: DiagnosticSessionMetrics) {
         guard isEnabled else { return }
         let key = Self.sanitizeText(metrics.sessionID, maxLength: 128)
-        let (stored, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics, UInt64) in
+        let result = state.withLock { state -> (DiagnosticSessionMetrics, UInt64)? in
+            guard !state.finalizedSessionIDs.contains(key) else { return nil }
             let previous = state.sessions[key]
             let sanitized = DiagnosticSessionMetrics(
                 sessionID: key,
@@ -793,7 +813,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 negotiatedDensity: Self.finite(metrics.negotiatedDensity) ?? previous?.negotiatedDensity,
                 connectionMode: Self.sanitizeAllowed(metrics.connectionMode, in: Self.allowedConnectionModes) ?? previous?.connectionMode,
                 remoteProtocol: Self.sanitizeAllowed(metrics.remoteProtocol, in: Self.allowedRemoteProtocols) ?? previous?.remoteProtocol,
-                activeMaxStallMs: Self.finite(metrics.activeMaxStallMs) ?? previous?.activeMaxStallMs,
+                activeMaxStallMs: Self.finite(metrics.activeMaxStallMs),
                 rttProxyMs: Self.finite(metrics.rttProxyMs) ?? previous?.rttProxyMs,
                 wakeUnlockPhase: Self.sanitizeAllowed(metrics.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases) ?? previous?.wakeUnlockPhase,
                 portraitDockMode: Self.sanitizeAllowed(metrics.portraitDockMode, in: Self.allowedPortraitDockModes) ?? previous?.portraitDockMode
@@ -801,6 +821,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.sessions[key] = sanitized
             return (sanitized, state.clearGeneration)
         }
+        guard let (stored, clearGeneration) = result else { return }
         enqueueLatestSessionSummary(stored, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
     }
 
@@ -809,7 +830,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let key = Self.sanitizeText(sessionID, maxLength: 128)
         let safeTitle = Self.sanitizeText(title, maxLength: 256)
         let now = Date()
-        let (updated, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics, UInt64) in
+        let result = state.withLock { state -> (DiagnosticSessionMetrics, UInt64)? in
+            guard !state.finalizedSessionIDs.contains(key) else { return nil }
             var entry = state.sessions[key] ?? DiagnosticSessionMetrics(
                 sessionID: key,
                 title: safeTitle,
@@ -834,17 +856,19 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.sessions[key] = entry
             return (entry, state.clearGeneration)
         }
+        guard let (updated, clearGeneration) = result else { return }
         enqueueLatestSessionSummary(updated, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
     }
 
     func deleteSessionMetrics(sessionID: String) {
         let key = Self.sanitizeText(sessionID, maxLength: 128)
         let shouldPersist = isEnabled
-        let (removed, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics?, UInt64) in
+        let (removed, didFinalize, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics?, Bool, UInt64) in
             let item = state.sessions.removeValue(forKey: key)
-            return (item, state.clearGeneration)
+            let didFinalize = state.markSessionFinalized(key)
+            return (item, didFinalize, state.clearGeneration)
         }
-        if shouldPersist, let removed {
+        if shouldPersist, didFinalize, let removed {
             let endedAt = Date()
             enqueueEndedSessionSummary(removed, endedAt: endedAt, clearGeneration: clearGeneration)
         }

@@ -389,7 +389,7 @@ final class SessionController: Identifiable {
         device = route.model.map { DeviceInfo(model: $0, enclosureColor: "") }
         usesHighPerformance = !headlessFileTransfer && route.remoteProtocol == .vnc && route.usesHighPerformance
         windowSize = route.computerID.flatMap { store.stored($0) }?.memory.windowSize
-        debugInfo.configureDiagnostics(sessionID: route.computerID?.uuidString ?? UUID().uuidString, title: route.name)
+        debugInfo.configureDiagnostics(sessionID: UUID().uuidString, title: route.name)
         local.diagnosticsSettingsObserver = NotificationCenter.default.addObserver(
             forName: AppSettings.diagnosticsSettingsDidChange, object: nil, queue: .main
         ) { [weak self] _ in
@@ -840,6 +840,7 @@ final class SessionController: Identifiable {
             cacheName: computerID?.uuidString ?? ""
         )
         let sessionGeneration = pipeline.advanceSessionGeneration()
+        debugInfo.beginNewConnectionDiagnostics(title: title)
         let sink = SessionEventSink(controller: self, pipeline: pipeline, sessionGeneration: sessionGeneration)
         sink.setAudioJitterProfile(resolvedAudioJitterProfile)
         let session = Demo.current?.makeSession(self, sink) ?? LibsharingRemoteSession(configuration: configuration, delegate: sink)
@@ -985,7 +986,7 @@ final class SessionController: Identifiable {
         probeTask?.cancel()
         probeTask = nil
         teardownBiometricState()
-        stopDebugSampling()
+        stopDebugSampling(finalizeSession: true)
         local.lastKnownRoundTripMilliseconds = nil
         secureInput = false
         teardownAutoKeyboardState()
@@ -1247,7 +1248,7 @@ final class SessionController: Identifiable {
             startHighPerformanceIfDisplayReady()
             closeIfSuspending()
         case .failed(let failure):
-            stopDebugSampling()
+            stopDebugSampling(finalizeSession: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
             cancelRemoteSwitcherChordIfActive()
@@ -1259,7 +1260,7 @@ final class SessionController: Identifiable {
                 }
             }
         case .disconnected:
-            stopDebugSampling()
+            stopDebugSampling(finalizeSession: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
             cancelRemoteSwitcherChordIfActive()
