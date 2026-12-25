@@ -636,7 +636,8 @@ final class DebugInfoMonitor {
                 audioUnderruns: context?.audioUnderruns,
                 audioSkips: context?.audioSkips,
                 audioConceals: context?.audioConceals,
-                audioLostPackets: context?.audioLostPackets
+                audioLostPackets: context?.audioLostPackets,
+                activeMaxStallMs: figures.activeMaxStallMilliseconds
             )
         )
     }

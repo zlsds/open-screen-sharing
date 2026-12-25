@@ -1,4 +1,5 @@
 import Atomics
+import CoreGraphics
 import Foundation
 
 extension SessionController {
@@ -105,6 +106,84 @@ extension SessionController {
             audioLostPackets: audio?.lostPackets
         )
         debugInfo.sample(statistics, context: context)
+        guard Diagnostics.shared.isEnabled else { return }
+        Diagnostics.enrichSessionMetrics(
+            makeDiagnosticSessionEnrichment(statistics),
+            sessionID: debugInfo.sessionID,
+            title: debugInfo.sessionTitle
+        )
+    }
+
+    private func makeDiagnosticSessionEnrichment(_ statistics: SessionStatistics?) -> DiagnosticSessionEnrichment {
+        #if os(iOS)
+        let rawViewport = sessionGeometry.size
+        #else
+        let rawViewport = windowSize ?? .zero
+        #endif
+        let viewportWidth = rawViewport.width > 0 && rawViewport.width.isFinite ? Double(rawViewport.width) : nil
+        let viewportHeight = rawViewport.height > 0 && rawViewport.height.isFinite ? Double(rawViewport.height) : nil
+
+        let negotiatedWidth = info.framebufferWidth > 0 ? info.framebufferWidth : nil
+        let negotiatedHeight = info.framebufferHeight > 0 ? info.framebufferHeight : nil
+        let negotiatedDensity: Double? = (info.framebufferWidth > 0
+            && info.framebufferPixelsPerCursorPixel > 0
+            && info.framebufferPixelsPerCursorPixel.isFinite)
+            ? info.framebufferPixelsPerCursorPixel
+            : nil
+
+        let connectionMode: String = {
+            if local.isProxyTunnel || info.viaProxyTunnel {
+                return "proxyTunnel"
+            }
+            switch activeAddress.kind {
+            case .privateNetwork: return "lan"
+            case .tailscale: return "tailscale"
+            case .publicNetwork: return "remote"
+            }
+        }()
+
+        let remoteProtocol: String = {
+            switch route.remoteProtocol {
+            case .vnc: return info.dialect == .apple ? "apple_vnc" : "vnc"
+            case .rdp: return "rdp"
+            }
+        }()
+
+        // Sanitized phase label only — never copy failure reason text or credentials.
+        let wakeUnlockPhase: String? = (local.wakeUnlockCoordinatorStorage as? WakeUnlockCoordinator).map { coordinator in
+            switch coordinator.phase {
+            case .idle: "idle"
+            case .waitingForSecureLoginReady: "waitingForSecureLoginReady"
+            case .authenticatingBiometrics: "authenticatingBiometrics"
+            case .passwordSubmitted: "passwordSubmitted"
+            case .unlockedConfirmed: "unlockedConfirmed"
+            case .failed: "failed"
+            }
+        }
+
+        #if os(iOS)
+        let portraitDockMode: String? = {
+            guard isUnfoldedPhonePortrait else { return "other" }
+            if isKeyboardVisible { return "keyboard" }
+            return AppSettings.shared.portraitDockExpanded ? "expanded" : "collapsed"
+        }()
+        #else
+        let portraitDockMode: String? = nil
+        #endif
+
+        return DiagnosticSessionEnrichment(
+            viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight,
+            negotiatedWidth: negotiatedWidth,
+            negotiatedHeight: negotiatedHeight,
+            negotiatedDensity: negotiatedDensity,
+            connectionMode: connectionMode,
+            remoteProtocol: remoteProtocol,
+            activeMaxStallMs: debugInfo.figures?.activeMaxStallMilliseconds,
+            rttProxyMs: statistics?.roundTripMilliseconds ?? local.lastKnownRoundTripMilliseconds,
+            wakeUnlockPhase: wakeUnlockPhase,
+            portraitDockMode: portraitDockMode
+        )
     }
 
     func recordPhaseTransition(_ phase: SessionPhase) {
@@ -131,6 +210,12 @@ extension SessionController {
         }
         fields["phase"] = name
         Diagnostics.record(category: "session", event: "phase", fields: fields)
+        switch phase {
+        case .disconnected, .failed:
+            Diagnostics.shared.flushPersistenceAsync()
+        default:
+            break
+        }
     }
 
     static func clipboardDiagnosticFields(_ content: ClipboardContent) -> [String: String] {

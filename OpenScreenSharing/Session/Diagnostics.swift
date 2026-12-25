@@ -60,6 +60,54 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var audioSkips: Int? = nil
     var audioConceals: Int? = nil
     var audioLostPackets: Int? = nil
+    var viewportWidth: Double? = nil
+    var viewportHeight: Double? = nil
+    var negotiatedWidth: Int? = nil
+    var negotiatedHeight: Int? = nil
+    var negotiatedDensity: Double? = nil
+    var connectionMode: String? = nil
+    var remoteProtocol: String? = nil
+    var activeMaxStallMs: Double? = nil
+    var rttProxyMs: Double? = nil
+    var wakeUnlockPhase: String? = nil
+    var portraitDockMode: String? = nil
+}
+
+nonisolated struct DiagnosticSessionEnrichment: Sendable, Equatable {
+    var viewportWidth: Double? = nil
+    var viewportHeight: Double? = nil
+    var negotiatedWidth: Int? = nil
+    var negotiatedHeight: Int? = nil
+    var negotiatedDensity: Double? = nil
+    var connectionMode: String? = nil
+    var remoteProtocol: String? = nil
+    var activeMaxStallMs: Double? = nil
+    var rttProxyMs: Double? = nil
+    var wakeUnlockPhase: String? = nil
+    var portraitDockMode: String? = nil
+}
+
+nonisolated struct PersistedLatestSessionSummary: Codable, Sendable, Equatable {
+    let generatedAt: Date
+    let appVersion: String
+    let appBuild: String
+    let deviceModel: String
+    let osVersion: String
+    let collectEnabled: Bool
+    let isActive: Bool
+    let endedAt: Date?
+    let session: DiagnosticSessionMetrics
+}
+
+nonisolated struct PersistedSessionSummaryLine: Codable, Sendable, Equatable {
+    let kind: String
+    let generatedAt: Date
+    let appVersion: String
+    let appBuild: String
+    let deviceModel: String
+    let osVersion: String
+    let endedAt: Date
+    let session: DiagnosticSessionMetrics
 }
 
 nonisolated struct DiagnosticSnapshot: Codable, Sendable {
@@ -82,29 +130,71 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static let maxLogs = 512
     private static let maxFieldLength = 512
     private static let maxFileBytes: UInt64 = 2 * 1024 * 1024
+    static let defaultMaxSessionsFileBytes: UInt64 = 512 * 1024
+    static let defaultMaxRolledSessions = 64
+    static let defaultSessionSummaryPersistInterval: TimeInterval = 15.0
     private static let maxQueuedPersistenceLines = 2048
     private static let persistenceFlushThresholdBytes = 32 * 1024
     static let calmPersistenceFlushInterval: DispatchTimeInterval = .seconds(8)
     static let liveServerPersistenceFlushInterval: DispatchTimeInterval = .seconds(2)
     private static let sensitiveKeyFragments = [
         "password",
+        "passwd",
+        "pwd",
         "secret",
         "token",
         "credential",
+        "authorization",
+        "api_key",
+        "apikey",
+        "api-key",
+        "cookie",
+        "set-cookie",
         "clipboardtext",
         "clipboard_text",
+        "clipboarddata",
+        "clipboard_data",
+        "clipboardcontent",
+        "clipboard_content",
+        "clipboardpayload",
+        "clipboard_payload",
+        "screenshot",
+        "imagedata",
+        "image_data",
         "plaintext",
         "plain_text",
     ]
+    private static let allowedConnectionModes: Set<String> = ["lan", "tailscale", "remote", "proxyTunnel"]
+    private static let allowedRemoteProtocols: Set<String> = ["apple_vnc", "vnc", "rdp"]
+    private static let allowedWakeUnlockPhases: Set<String> = [
+        "idle",
+        "waitingForSecureLoginReady",
+        "authenticatingBiometrics",
+        "passwordSubmitted",
+        "unlockedConfirmed",
+        "failed",
+    ]
+    private static let allowedPortraitDockModes: Set<String> = ["collapsed", "expanded", "keyboard", "other"]
+
+    private static let bearerValueRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"#
+    )
+    private static let credentialPairValueRegex = try! NSRegularExpression(
+        pattern: #"(?i)(["']?\b(?:password|passwd|pwd|secret|token|authorization|api[_-]?key|credential|x-oss-token|cookie|set-cookie)\b["']?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#
+    )
+    private static let userInfoURLValueRegex = try! NSRegularExpression(
+        pattern: #"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+(?::[^/\s@]*)?)@"#
+    )
+    private static let dataImageValueRegex = try! NSRegularExpression(
+        pattern: #"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]*"#
+    )
 
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "OpenScreenSharing",
         category: "diagnostics"
     )
 
-    private static let directoryURL = AppDirectory.caches.appendingPathComponent("Diagnostics", isDirectory: true)
-    private static let currentLogURL = directoryURL.appendingPathComponent("session.jsonl", isDirectory: false)
-    private static let backupLogURL = directoryURL.appendingPathComponent("session.1.jsonl", isDirectory: false)
+    private static let defaultDirectoryURL = AppDirectory.caches.appendingPathComponent("Diagnostics", isDirectory: true)
 
     private nonisolated struct RingBuffer<Element> {
         private let capacity: Int
@@ -178,6 +268,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let message: String
     }
 
+    private let directoryURL: URL
+    private let currentLogURL: URL
+    private let backupLogURL: URL
+    private let latestSessionURL: URL
+    private let sessionsLogURL: URL
+    private let maxSessionsFileBytes: UInt64
+    private let maxRolledSessions: Int
+    private let sessionSummaryPersistInterval: TimeInterval
     private let enabledFlag = ManagedAtomic<Bool>(false)
     private let liveServerFlag = ManagedAtomic<Bool>(false)
     private let queuedPersistenceLines = ManagedAtomic<Int>(0)
@@ -190,9 +288,31 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private var ioDirectoryCreated = false
     private var ioBuffer = Data()
     private var ioFlushWorkItem: DispatchWorkItem?
+    private var ioLastSessionSummaryWriteAt: TimeInterval = -.infinity
+    private var ioPendingLatestSummary: PersistedLatestSessionSummary?
     private var ioLifecycleObservers: [any NSObjectProtocol] = []
 
-    private init() {
+    convenience init() {
+        self.init(directoryURL: Self.defaultDirectoryURL)
+    }
+
+    init(
+        directoryURL: URL,
+        sessionSummaryPersistInterval: TimeInterval = Diagnostics.defaultSessionSummaryPersistInterval,
+        maxSessionsFileBytes: UInt64 = Diagnostics.defaultMaxSessionsFileBytes,
+        maxRolledSessions: Int = Diagnostics.defaultMaxRolledSessions,
+        registersLifecycleObservers: Bool = true
+    ) {
+        self.directoryURL = directoryURL
+        currentLogURL = directoryURL.appendingPathComponent("session.jsonl", isDirectory: false)
+        backupLogURL = directoryURL.appendingPathComponent("session.1.jsonl", isDirectory: false)
+        latestSessionURL = directoryURL.appendingPathComponent("latest-session.json", isDirectory: false)
+        sessionsLogURL = directoryURL.appendingPathComponent("sessions.jsonl", isDirectory: false)
+        self.sessionSummaryPersistInterval = max(0, sessionSummaryPersistInterval)
+        self.maxSessionsFileBytes = max(256, maxSessionsFileBytes)
+        self.maxRolledSessions = max(1, maxRolledSessions)
+
+        guard registersLifecycleObservers else { return }
         let center = NotificationCenter.default
         #if os(iOS)
         let names: [Notification.Name] = [
@@ -251,6 +371,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     static func updateSessionMetrics(_ metrics: DiagnosticSessionMetrics) {
         shared.storeSessionMetrics(metrics)
+    }
+
+    static func enrichSessionMetrics(_ enrichment: DiagnosticSessionEnrichment, sessionID: String, title: String) {
+        shared.applySessionEnrichment(enrichment, sessionID: sessionID, title: title)
     }
 
     static func removeSessionMetrics(sessionID: String) {
@@ -407,6 +531,34 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let audioLostPackets = session.audioLostPackets {
                     parts.append("alost=\(audioLostPackets)")
                 }
+                if let vpW = session.viewportWidth, let vpH = session.viewportHeight {
+                    parts.append(String(format: "vp=%.0fx%.0f", vpW, vpH))
+                }
+                if let negW = session.negotiatedWidth, let negH = session.negotiatedHeight {
+                    if let density = session.negotiatedDensity {
+                        parts.append(String(format: "neg=%dx%d@%.2gx", negW, negH, density))
+                    } else {
+                        parts.append("neg=\(negW)x\(negH)")
+                    }
+                }
+                if let connectionMode = session.connectionMode, !connectionMode.isEmpty {
+                    parts.append("conn=\(connectionMode)")
+                }
+                if let remoteProtocol = session.remoteProtocol, !remoteProtocol.isEmpty {
+                    parts.append("proto=\(remoteProtocol)")
+                }
+                if let activeMaxStallMs = session.activeMaxStallMs {
+                    parts.append(String(format: "stall=%.1fms", activeMaxStallMs))
+                }
+                if let rttProxyMs = session.rttProxyMs {
+                    parts.append(String(format: "rtt=%.1fms", rttProxyMs))
+                }
+                if let wakeUnlockPhase = session.wakeUnlockPhase, !wakeUnlockPhase.isEmpty {
+                    parts.append("wake=\(wakeUnlockPhase)")
+                }
+                if let portraitDockMode = session.portraitDockMode, !portraitDockMode.isEmpty {
+                    parts.append("dock=\(portraitDockMode)")
+                }
                 parts.append("updated=\(formatter.string(from: session.updatedAt))")
                 lines.append(parts.joined(separator: " "))
             }
@@ -453,18 +605,30 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     func logFileURL() -> URL {
         flushPersistenceSync()
-        return Self.currentLogURL
+        return currentLogURL
+    }
+
+    func latestSessionFileURL() -> URL {
+        flushPersistenceSync()
+        return latestSessionURL
+    }
+
+    func sessionsLogFileURL() -> URL {
+        flushPersistenceSync()
+        return sessionsLogURL
     }
 
     func flushPersistenceAsync() {
         ioQueue.async { [self] in
             self.flushBufferOnIOQueue()
+            self.flushPendingLatestSessionOnIOQueue(force: true)
         }
     }
 
     func flushPersistenceSync() {
         ioQueue.sync { [self] in
             self.flushBufferOnIOQueue()
+            self.flushPendingLatestSessionOnIOQueue(force: true)
         }
     }
 
@@ -473,15 +637,20 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.clearGeneration &+= 1
             state.events.removeAll()
             state.logs.removeAll()
+            state.sessions.removeAll()
         }
         ioQueue.async { [self] in
             self.ioFlushWorkItem?.cancel()
             self.ioFlushWorkItem = nil
             self.ioBuffer.removeAll(keepingCapacity: true)
+            self.ioPendingLatestSummary = nil
+            self.ioLastSessionSummaryWriteAt = -.infinity
             self.closeIOFileHandle(flush: false)
             let fileManager = FileManager.default
-            try? fileManager.removeItem(at: Self.currentLogURL)
-            try? fileManager.removeItem(at: Self.backupLogURL)
+            try? fileManager.removeItem(at: self.currentLogURL)
+            try? fileManager.removeItem(at: self.backupLogURL)
+            try? fileManager.removeItem(at: self.latestSessionURL)
+            try? fileManager.removeItem(at: self.sessionsLogURL)
         }
     }
 
@@ -533,7 +702,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     private func recordLogEntry(level: Int32, message: String) {
         guard isEnabled else { return }
-        let safeMessage = Self.truncate(message)
+        let safeMessage = Self.sanitizeText(message, maxLength: Self.maxFieldLength)
         let now = Date()
 
         let (entry, clearGeneration) = state.withLock { state -> (DiagnosticLogEntry, UInt64) in
@@ -576,56 +745,262 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         }
     }
 
-    private func storeSessionMetrics(_ metrics: DiagnosticSessionMetrics) {
+    func storeSessionMetrics(_ metrics: DiagnosticSessionMetrics) {
         guard isEnabled else { return }
-        let sanitized = DiagnosticSessionMetrics(
-            sessionID: Self.truncate(metrics.sessionID, maxLength: 128),
-            title: Self.truncate(metrics.title, maxLength: 256),
-            updatedAt: metrics.updatedAt,
-            readyFPS: Self.finite(metrics.readyFPS),
-            shownFPS: Self.finite(metrics.shownFPS),
-            bitsPerSecond: Self.finite(metrics.bitsPerSecond),
-            encoding: metrics.encoding.map { Self.truncate($0, maxLength: 128) },
-            videoCodec: metrics.videoCodec.map { Self.truncate($0, maxLength: 128) },
-            pixelFormat: metrics.pixelFormat.map { Self.truncate($0, maxLength: 32) },
-            networkQuality: metrics.networkQuality.map { Self.truncate($0, maxLength: 64) },
-            videoMode: metrics.videoMode.map { Self.truncate($0, maxLength: 64) },
-            bands: metrics.bands,
-            networkMs: Self.finite(metrics.networkMs),
-            remoteMs: Self.finite(metrics.remoteMs),
-            deviceMs: Self.finite(metrics.deviceMs),
-            loss: Self.finite(metrics.loss),
-            stutters: metrics.stutters,
-            firCount: metrics.firCount,
-            videoLosses: metrics.videoLosses,
-            videoLatePackets: metrics.videoLatePackets,
-            owrdMs: Self.finite(metrics.owrdMs),
-            jitterHoldMs: Self.finite(metrics.jitterHoldMs),
-            baselineDriftMs: Self.finite(metrics.baselineDriftMs),
-            jitterQuantileMs: Self.finite(metrics.jitterQuantileMs),
-            scheduledQueueDepth: metrics.scheduledQueueDepth,
-            drawableWaitMs: Self.finite(metrics.drawableWaitMs),
-            droppedFrames: metrics.droppedFrames,
-            judderCount: metrics.judderCount,
-            cadenceHitPercent: Self.finite(metrics.cadenceHitPercent),
-            audioTargetMs: Self.finite(metrics.audioTargetMs),
-            audioSlackMs: Self.finite(metrics.audioSlackMs),
-            audioUnderruns: metrics.audioUnderruns,
-            audioSkips: metrics.audioSkips,
-            audioConceals: metrics.audioConceals,
-            audioLostPackets: metrics.audioLostPackets
+        let key = Self.sanitizeText(metrics.sessionID, maxLength: 128)
+        let (stored, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics, UInt64) in
+            let previous = state.sessions[key]
+            let sanitized = DiagnosticSessionMetrics(
+                sessionID: key,
+                title: Self.sanitizeText(metrics.title, maxLength: 256),
+                updatedAt: metrics.updatedAt,
+                readyFPS: Self.finite(metrics.readyFPS),
+                shownFPS: Self.finite(metrics.shownFPS),
+                bitsPerSecond: Self.finite(metrics.bitsPerSecond),
+                encoding: metrics.encoding.map { Self.sanitizeText($0, maxLength: 128) },
+                videoCodec: metrics.videoCodec.map { Self.sanitizeText($0, maxLength: 128) },
+                pixelFormat: metrics.pixelFormat.map { Self.sanitizeText($0, maxLength: 32) },
+                networkQuality: metrics.networkQuality.map { Self.sanitizeText($0, maxLength: 64) },
+                videoMode: metrics.videoMode.map { Self.sanitizeText($0, maxLength: 64) },
+                bands: metrics.bands,
+                networkMs: Self.finite(metrics.networkMs),
+                remoteMs: Self.finite(metrics.remoteMs),
+                deviceMs: Self.finite(metrics.deviceMs),
+                loss: Self.finite(metrics.loss),
+                stutters: metrics.stutters,
+                firCount: metrics.firCount,
+                videoLosses: metrics.videoLosses,
+                videoLatePackets: metrics.videoLatePackets,
+                owrdMs: Self.finite(metrics.owrdMs),
+                jitterHoldMs: Self.finite(metrics.jitterHoldMs),
+                baselineDriftMs: Self.finite(metrics.baselineDriftMs),
+                jitterQuantileMs: Self.finite(metrics.jitterQuantileMs),
+                scheduledQueueDepth: metrics.scheduledQueueDepth,
+                drawableWaitMs: Self.finite(metrics.drawableWaitMs),
+                droppedFrames: metrics.droppedFrames,
+                judderCount: metrics.judderCount,
+                cadenceHitPercent: Self.finite(metrics.cadenceHitPercent),
+                audioTargetMs: Self.finite(metrics.audioTargetMs),
+                audioSlackMs: Self.finite(metrics.audioSlackMs),
+                audioUnderruns: metrics.audioUnderruns,
+                audioSkips: metrics.audioSkips,
+                audioConceals: metrics.audioConceals,
+                audioLostPackets: metrics.audioLostPackets,
+                viewportWidth: Self.finite(metrics.viewportWidth) ?? previous?.viewportWidth,
+                viewportHeight: Self.finite(metrics.viewportHeight) ?? previous?.viewportHeight,
+                negotiatedWidth: metrics.negotiatedWidth ?? previous?.negotiatedWidth,
+                negotiatedHeight: metrics.negotiatedHeight ?? previous?.negotiatedHeight,
+                negotiatedDensity: Self.finite(metrics.negotiatedDensity) ?? previous?.negotiatedDensity,
+                connectionMode: Self.sanitizeAllowed(metrics.connectionMode, in: Self.allowedConnectionModes) ?? previous?.connectionMode,
+                remoteProtocol: Self.sanitizeAllowed(metrics.remoteProtocol, in: Self.allowedRemoteProtocols) ?? previous?.remoteProtocol,
+                activeMaxStallMs: Self.finite(metrics.activeMaxStallMs) ?? previous?.activeMaxStallMs,
+                rttProxyMs: Self.finite(metrics.rttProxyMs) ?? previous?.rttProxyMs,
+                wakeUnlockPhase: Self.sanitizeAllowed(metrics.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases) ?? previous?.wakeUnlockPhase,
+                portraitDockMode: Self.sanitizeAllowed(metrics.portraitDockMode, in: Self.allowedPortraitDockModes) ?? previous?.portraitDockMode
+            )
+            state.sessions[key] = sanitized
+            return (sanitized, state.clearGeneration)
+        }
+        enqueueLatestSessionSummary(stored, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
+    }
+
+    func applySessionEnrichment(_ enrichment: DiagnosticSessionEnrichment, sessionID: String, title: String) {
+        guard isEnabled else { return }
+        let key = Self.sanitizeText(sessionID, maxLength: 128)
+        let safeTitle = Self.sanitizeText(title, maxLength: 256)
+        let now = Date()
+        let (updated, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics, UInt64) in
+            var entry = state.sessions[key] ?? DiagnosticSessionMetrics(
+                sessionID: key,
+                title: safeTitle,
+                updatedAt: now,
+                stutters: 0
+            )
+            if !safeTitle.isEmpty {
+                entry.title = safeTitle
+            }
+            entry.updatedAt = now
+            entry.viewportWidth = Self.finite(enrichment.viewportWidth)
+            entry.viewportHeight = Self.finite(enrichment.viewportHeight)
+            entry.negotiatedWidth = enrichment.negotiatedWidth
+            entry.negotiatedHeight = enrichment.negotiatedHeight
+            entry.negotiatedDensity = Self.finite(enrichment.negotiatedDensity)
+            entry.connectionMode = Self.sanitizeAllowed(enrichment.connectionMode, in: Self.allowedConnectionModes)
+            entry.remoteProtocol = Self.sanitizeAllowed(enrichment.remoteProtocol, in: Self.allowedRemoteProtocols)
+            entry.activeMaxStallMs = Self.finite(enrichment.activeMaxStallMs)
+            entry.rttProxyMs = Self.finite(enrichment.rttProxyMs)
+            entry.wakeUnlockPhase = Self.sanitizeAllowed(enrichment.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases)
+            entry.portraitDockMode = Self.sanitizeAllowed(enrichment.portraitDockMode, in: Self.allowedPortraitDockModes)
+            state.sessions[key] = entry
+            return (entry, state.clearGeneration)
+        }
+        enqueueLatestSessionSummary(updated, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
+    }
+
+    func deleteSessionMetrics(sessionID: String) {
+        let key = Self.sanitizeText(sessionID, maxLength: 128)
+        let shouldPersist = isEnabled
+        let (removed, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics?, UInt64) in
+            let item = state.sessions.removeValue(forKey: key)
+            return (item, state.clearGeneration)
+        }
+        if shouldPersist, let removed {
+            let endedAt = Date()
+            enqueueEndedSessionSummary(removed, endedAt: endedAt, clearGeneration: clearGeneration)
+        }
+        flushPersistenceAsync()
+    }
+
+    private func enqueueLatestSessionSummary(
+        _ session: DiagnosticSessionMetrics,
+        isActive: Bool,
+        endedAt: Date?,
+        clearGeneration: UInt64,
+        force: Bool
+    ) {
+        let summary = PersistedLatestSessionSummary(
+            generatedAt: Date(),
+            appVersion: Self.appVersion,
+            appBuild: Self.appBuild,
+            deviceModel: DeviceModel.identifier,
+            osVersion: Self.osVersion,
+            collectEnabled: isEnabled,
+            isActive: isActive,
+            endedAt: endedAt,
+            session: session
         )
-        state.withLock { state in
-            state.sessions[sanitized.sessionID] = sanitized
+        ioQueue.async { [self] in
+            guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
+            self.ioPendingLatestSummary = summary
+            self.flushPendingLatestSessionOnIOQueue(force: force)
         }
     }
 
-    private func deleteSessionMetrics(sessionID: String) {
-        let key = Self.truncate(sessionID, maxLength: 128)
-        state.withLock { state in
-            _ = state.sessions.removeValue(forKey: key)
+    private func enqueueEndedSessionSummary(
+        _ session: DiagnosticSessionMetrics,
+        endedAt: Date,
+        clearGeneration: UInt64
+    ) {
+        let latest = PersistedLatestSessionSummary(
+            generatedAt: endedAt,
+            appVersion: Self.appVersion,
+            appBuild: Self.appBuild,
+            deviceModel: DeviceModel.identifier,
+            osVersion: Self.osVersion,
+            collectEnabled: isEnabled,
+            isActive: false,
+            endedAt: endedAt,
+            session: session
+        )
+        let line = PersistedSessionSummaryLine(
+            kind: "session",
+            generatedAt: endedAt,
+            appVersion: Self.appVersion,
+            appBuild: Self.appBuild,
+            deviceModel: DeviceModel.identifier,
+            osVersion: Self.osVersion,
+            endedAt: endedAt,
+            session: session
+        )
+        ioQueue.async { [self] in
+            guard self.state.withLock({ $0.clearGeneration }) == clearGeneration else { return }
+            self.ioPendingLatestSummary = latest
+            self.flushPendingLatestSessionOnIOQueue(force: true)
+            self.appendRolledSessionLineOnIOQueue(line)
         }
-        flushPersistenceAsync()
+    }
+
+    private func ensureIODirectoryOnIOQueue() -> Bool {
+        let fileManager = FileManager.default
+        if !ioDirectoryCreated {
+            do {
+                if !fileManager.fileExists(atPath: directoryURL.path) {
+                    try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                }
+                ioDirectoryCreated = true
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func makeEncoder() -> JSONEncoder {
+        if let existing = ioEncoder {
+            return existing
+        }
+        let created = JSONEncoder()
+        created.dateEncodingStrategy = .iso8601
+        ioEncoder = created
+        return created
+    }
+
+    private func flushPendingLatestSessionOnIOQueue(force: Bool) {
+        guard let summary = ioPendingLatestSummary else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && (now - ioLastSessionSummaryWriteAt) < sessionSummaryPersistInterval {
+            return
+        }
+        guard ensureIODirectoryOnIOQueue() else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(summary) else { return }
+        do {
+            try data.write(to: latestSessionURL, options: .atomic)
+            ioLastSessionSummaryWriteAt = now
+            ioPendingLatestSummary = nil
+        } catch {
+            ioDirectoryCreated = false
+        }
+    }
+
+    private func appendRolledSessionLineOnIOQueue(_ line: PersistedSessionSummaryLine) {
+        guard ensureIODirectoryOnIOQueue() else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        guard var encoded = try? encoder.encode(line) else { return }
+        encoded.append(0x0A)
+
+        // Single line itself must never exceed maxSessionsFileBytes.
+        if UInt64(encoded.count) > maxSessionsFileBytes {
+            return
+        }
+
+        let fileManager = FileManager.default
+        var existingLines: [Data] = []
+        if fileManager.fileExists(atPath: sessionsLogURL.path),
+            let existing = try? Data(contentsOf: sessionsLogURL)
+        {
+            existingLines = existing.split(separator: 0x0A, omittingEmptySubsequences: true).map { Data($0) }
+        }
+
+        var nextLines: [Data] = existingLines
+        nextLines.append(Data(encoded.dropLast(1)))
+
+        if nextLines.count > maxRolledSessions {
+            nextLines.removeFirst(nextLines.count - maxRolledSessions)
+        }
+
+        var totalBytes: UInt64 = nextLines.reduce(0) { $0 + UInt64($1.count + 1) }
+        while nextLines.count > 1 && totalBytes > maxSessionsFileBytes {
+            let dropped = nextLines.removeFirst()
+            totalBytes -= UInt64(dropped.count + 1)
+        }
+
+        var payload = Data()
+        payload.reserveCapacity(Int(totalBytes))
+        for item in nextLines {
+            payload.append(item)
+            payload.append(0x0A)
+        }
+
+        do {
+            try payload.write(to: sessionsLogURL, options: .atomic)
+        } catch {
+            ioDirectoryCreated = false
+        }
     }
 
     private func closeIOFileHandle(flush: Bool = true) {
@@ -640,15 +1015,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     private func appendJSONLineOnIOQueue<T: Encodable>(_ value: T, flushImmediately: Bool) {
-        let encoder: JSONEncoder
-        if let existing = ioEncoder {
-            encoder = existing
-        } else {
-            let created = JSONEncoder()
-            created.dateEncodingStrategy = .iso8601
-            ioEncoder = created
-            encoder = created
-        }
+        let encoder = makeEncoder()
         guard let data = try? encoder.encode(value) else { return }
         if ioBuffer.isEmpty {
             ioBuffer.reserveCapacity(Self.persistenceFlushThresholdBytes)
@@ -676,18 +1043,16 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         guard !ioBuffer.isEmpty else { return }
 
         let fileManager = FileManager.default
-        if !ioDirectoryCreated {
-            if !fileManager.fileExists(atPath: Self.directoryURL.path) {
-                try? fileManager.createDirectory(at: Self.directoryURL, withIntermediateDirectories: true)
-            }
-            ioDirectoryCreated = true
+        guard ensureIODirectoryOnIOQueue() else {
+            ioBuffer.removeAll(keepingCapacity: false)
+            return
         }
 
         if ioFileHandle == nil {
-            if !fileManager.fileExists(atPath: Self.currentLogURL.path) {
-                fileManager.createFile(atPath: Self.currentLogURL.path, contents: nil)
+            if !fileManager.fileExists(atPath: currentLogURL.path) {
+                fileManager.createFile(atPath: currentLogURL.path, contents: nil)
             }
-            guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
+            guard let handle = try? FileHandle(forWritingTo: currentLogURL) else {
                 ioDirectoryCreated = false
                 ioBuffer.removeAll(keepingCapacity: false)
                 return
@@ -705,10 +1070,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let batchBytes = UInt64(ioBuffer.count)
         if ioFileSize + batchBytes > Self.maxFileBytes {
             closeIOFileHandle(flush: false)
-            try? fileManager.removeItem(at: Self.backupLogURL)
-            try? fileManager.moveItem(at: Self.currentLogURL, to: Self.backupLogURL)
-            fileManager.createFile(atPath: Self.currentLogURL.path, contents: nil)
-            guard let handle = try? FileHandle(forWritingTo: Self.currentLogURL) else {
+            try? fileManager.removeItem(at: backupLogURL)
+            try? fileManager.moveItem(at: currentLogURL, to: backupLogURL)
+            fileManager.createFile(atPath: currentLogURL.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: currentLogURL) else {
                 ioDirectoryCreated = false
                 ioBuffer.removeAll(keepingCapacity: false)
                 return
@@ -746,10 +1111,48 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             if sensitiveKeyFragments.contains(where: { lowered.contains($0) }) {
                 result[key] = "<redacted>"
             } else {
-                result[key] = truncate(rawValue)
+                result[key] = sanitizeText(rawValue, maxLength: maxFieldLength)
             }
         }
         return result
+    }
+
+    private static func sanitizeText(_ text: String, maxLength: Int) -> String {
+        guard !text.isEmpty else { return text }
+        let redacted = redactSensitiveValue(text)
+        return truncate(redacted, maxLength: maxLength)
+    }
+
+    private static func sanitizeAllowed(_ value: String?, in allowlist: Set<String>) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return allowlist.contains(value) ? value : nil
+    }
+
+    private static func redactSensitiveValue(_ text: String) -> String {
+        var output = text
+        output = dataImageValueRegex.stringByReplacingMatches(
+            in: output,
+            range: NSRange(output.startIndex..., in: output),
+            withTemplate: "<redacted-image>"
+        )
+        output = bearerValueRegex.stringByReplacingMatches(
+            in: output,
+            range: NSRange(output.startIndex..., in: output),
+            withTemplate: "$1 <redacted>"
+        )
+        output = credentialPairValueRegex.stringByReplacingMatches(
+            in: output,
+            range: NSRange(output.startIndex..., in: output),
+            withTemplate: "$1$2<redacted>"
+        )
+        output = userInfoURLValueRegex.stringByReplacingMatches(
+            in: output,
+            range: NSRange(output.startIndex..., in: output),
+            withTemplate: "$1<redacted>@"
+        )
+        return output
     }
 
     private static func truncate(_ text: String, maxLength: Int = maxFieldLength) -> String {
