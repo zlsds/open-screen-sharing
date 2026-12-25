@@ -7,7 +7,7 @@ import QuartzCore
 import UIKit
 #endif
 
-private nonisolated final class ScreenMetalContext: @unchecked Sendable {
+nonisolated final class ScreenMetalContext: @unchecked Sendable {
     nonisolated struct Pipelines: @unchecked Sendable {
         var screen1Tap: MTLRenderPipelineState
         var screen1TapSharpen: MTLRenderPipelineState
@@ -31,11 +31,6 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         var isSharpened: Bool
     }
 
-    private struct PipelineCache {
-        var hdrPipelines: Pipelines?
-        var ycbcrPipelines: [YCbCrPipelineKey: MTLRenderPipelineState] = [:]
-    }
-
     private static let sharedState = LockedState<ScreenMetalContext?>(initialState: nil)
     private static let prewarmQueue = DispatchQueue(label: "io.nekohasekai.screensharing.metal-prewarm", qos: .utility)
 
@@ -54,7 +49,14 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
     private let screen4TapFunction: MTLFunction
     private let screen4TapSharpenFunction: MTLFunction
     private let defaultYCbCrFunction: MTLFunction
-    private let pipelineCache: LockedState<PipelineCache>
+    private let pipelineCondition = NSCondition()
+    private var hdrPipelinesResult: Result<Pipelines, any Error>?
+    private var hdrBuildInFlight = false
+    private var ycbcrPipelines: [YCbCrPipelineKey: MTLRenderPipelineState] = [:]
+    private var ycbcrInFlight: Set<YCbCrPipelineKey> = []
+    private var ycbcrFailedKeys: Set<YCbCrPipelineKey> = []
+    private var testHDRPipelineBuilder: (@Sendable () throws -> Pipelines)?
+    private var testYCbCrPipelineBuilder: (@Sendable (YCbCrPipelineKey) throws -> MTLRenderPipelineState)?
     private let hdrPrewarmed = ManagedAtomic<Bool>(false)
 
     static func shared() throws -> ScreenMetalContext {
@@ -69,7 +71,7 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         }
     }
 
-    private init() throws {
+    init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw MessageError("MTLCreateSystemDefaultDevice returned no device") }
         guard let commandQueue = device.makeCommandQueue() else { throw MessageError("MTLDevice returned no command queue") }
         let library = try device.makeLibrary(source: ScreenRenderer.shaderSource, options: nil)
@@ -136,8 +138,7 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         )
         self.standardPipelines = standardPipelines
 
-        var initialCache = PipelineCache()
-        initialCache.ycbcrPipelines[
+        self.ycbcrPipelines[
             YCbCrPipelineKey(
                 isHDR: false,
                 is4Tap: false,
@@ -147,7 +148,6 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
                 isSharpened: false
             )
         ] = standardPipelines.defaultScreenYCbCr
-        self.pipelineCache = LockedState(initialState: initialCache)
 
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
@@ -235,45 +235,100 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         return pipelines
     }
 
-    func hdrPipelines() -> Pipelines? {
-        if let cached = pipelineCache.withLock({ $0.hdrPipelines }) {
+    func setTestPipelineBuilders(
+        hdr: (@Sendable () throws -> Pipelines)? = nil,
+        ycbcr: (@Sendable (YCbCrPipelineKey) throws -> MTLRenderPipelineState)? = nil,
+        clearCache: Bool = false
+    ) {
+        pipelineCondition.lock()
+        while hdrBuildInFlight || !ycbcrInFlight.isEmpty {
+            pipelineCondition.wait()
+        }
+        testHDRPipelineBuilder = hdr
+        testYCbCrPipelineBuilder = ycbcr
+        if clearCache {
+            hdrPipelinesResult = nil
+            ycbcrPipelines.removeAll(keepingCapacity: true)
+            ycbcrFailedKeys.removeAll(keepingCapacity: true)
+            ycbcrPipelines[
+                YCbCrPipelineKey(
+                    isHDR: false,
+                    is4Tap: false,
+                    is4TapChroma: false,
+                    isSubsampledChroma: false,
+                    transferMode: 0,
+                    isSharpened: false
+                )
+            ] = standardPipelines.defaultScreenYCbCr
+        }
+        pipelineCondition.unlock()
+    }
+
+    func hdrPipelines() -> Result<Pipelines, any Error> {
+        pipelineCondition.lock()
+        while hdrPipelinesResult == nil && hdrBuildInFlight {
+            pipelineCondition.wait()
+        }
+        if let cached = hdrPipelinesResult {
+            pipelineCondition.unlock()
             return cached
         }
-        guard
-            let built = try? Self.makePipelines(
-                device: device,
-                library: library,
-                pointerLibrary: pointerLibrary,
-                quadVertexFunction: quadVertexFunction,
-                screen1TapFunction: screen1TapFunction,
-                screen1TapSharpenFunction: screen1TapSharpenFunction,
-                screen4TapFunction: screen4TapFunction,
-                screen4TapSharpenFunction: screen4TapSharpenFunction,
-                defaultYCbCrFunction: defaultYCbCrFunction,
-                pixelFormat: .rgba16Float,
-                cursorFunction: "cursorFragmentPQ",
-                pointerFunction: "pointerFragmentPQ",
-                invertsCursor: false
-            )
-        else { return nil }
-        return pipelineCache.withLock { cache in
-            if let existing = cache.hdrPipelines {
-                return existing
+        hdrBuildInFlight = true
+        let customBuilder = testHDRPipelineBuilder
+        pipelineCondition.unlock()
+
+        let result: Result<Pipelines, any Error>
+        do {
+            let built: Pipelines
+            if let customBuilder {
+                built = try customBuilder()
+            } else {
+                built = try Self.makePipelines(
+                    device: device,
+                    library: library,
+                    pointerLibrary: pointerLibrary,
+                    quadVertexFunction: quadVertexFunction,
+                    screen1TapFunction: screen1TapFunction,
+                    screen1TapSharpenFunction: screen1TapSharpenFunction,
+                    screen4TapFunction: screen4TapFunction,
+                    screen4TapSharpenFunction: screen4TapSharpenFunction,
+                    defaultYCbCrFunction: defaultYCbCrFunction,
+                    pixelFormat: .rgba16Float,
+                    cursorFunction: "cursorFragmentPQ",
+                    pointerFunction: "pointerFragmentPQ",
+                    invertsCursor: false
+                )
             }
-            cache.hdrPipelines = built
-            let defaultKey = YCbCrPipelineKey(
-                isHDR: true,
-                is4Tap: false,
-                is4TapChroma: false,
-                isSubsampledChroma: false,
-                transferMode: 0,
-                isSharpened: false
-            )
-            if cache.ycbcrPipelines[defaultKey] == nil {
-                cache.ycbcrPipelines[defaultKey] = built.defaultScreenYCbCr
-            }
-            return built
+            result = .success(built)
+        } catch {
+            result = .failure(error)
         }
+
+        pipelineCondition.lock()
+        let published: Result<Pipelines, any Error>
+        if let existing = hdrPipelinesResult {
+            published = existing
+        } else {
+            hdrPipelinesResult = result
+            published = result
+            if case .success(let built) = result {
+                let defaultKey = YCbCrPipelineKey(
+                    isHDR: true,
+                    is4Tap: false,
+                    is4TapChroma: false,
+                    isSubsampledChroma: false,
+                    transferMode: 0,
+                    isSharpened: false
+                )
+                if ycbcrPipelines[defaultKey] == nil {
+                    ycbcrPipelines[defaultKey] = built.defaultScreenYCbCr
+                }
+            }
+        }
+        hdrBuildInFlight = false
+        pipelineCondition.broadcast()
+        pipelineCondition.unlock()
+        return published
     }
 
     func prewarmHDRIfNeeded() {
@@ -308,7 +363,7 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         isSubsampledChroma: Bool,
         transferMode: UInt32,
         isSharpened: Bool
-    ) -> MTLRenderPipelineState {
+    ) -> MTLRenderPipelineState? {
         let key = YCbCrPipelineKey(
             isHDR: isHDR,
             is4Tap: is4Tap,
@@ -320,38 +375,76 @@ private nonisolated final class ScreenMetalContext: @unchecked Sendable {
         return ycbcrPipeline(for: key)
     }
 
-    private func ycbcrPipeline(for key: YCbCrPipelineKey) -> MTLRenderPipelineState {
-        if let cached = pipelineCache.withLock({ $0.ycbcrPipelines[key] }) {
+    func ycbcrPipeline(for key: YCbCrPipelineKey) -> MTLRenderPipelineState? {
+        pipelineCondition.lock()
+        while ycbcrPipelines[key] == nil && ycbcrInFlight.contains(key) {
+            pipelineCondition.wait()
+        }
+        if let cached = ycbcrPipelines[key] {
+            pipelineCondition.unlock()
             return cached
         }
-        let constants = MTLFunctionConstantValues()
-        var is4TapValue = key.is4Tap
-        var isSubsampledValue = key.isSubsampledChroma
-        var transferModeValue = key.transferMode
-        var isSharpenedValue = key.isSharpened
-        var is4TapChromaValue = key.is4TapChroma
-        constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
-        constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
-        constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
-        constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
-        constants.setConstantValue(&is4TapChromaValue, type: .bool, index: 4)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = quadVertexFunction
-        descriptor.colorAttachments[0].pixelFormat = key.isHDR ? .rgba16Float : .bgra8Unorm
-        if let function = try? library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants) {
-            descriptor.fragmentFunction = function
-            if let state = try? device.makeRenderPipelineState(descriptor: descriptor) {
-                return pipelineCache.withLock { cache in
-                    if let existing = cache.ycbcrPipelines[key] {
-                        return existing
-                    }
-                    cache.ycbcrPipelines[key] = state
-                    return state
-                }
+        if ycbcrFailedKeys.contains(key) {
+            pipelineCondition.unlock()
+            return fallbackYCbCrPipeline(isHDR: key.isHDR)
+        }
+        ycbcrInFlight.insert(key)
+        let customBuilder = testYCbCrPipelineBuilder
+        pipelineCondition.unlock()
+
+        let built: MTLRenderPipelineState?
+        if let customBuilder {
+            built = try? customBuilder(key)
+        } else {
+            let constants = MTLFunctionConstantValues()
+            var is4TapValue = key.is4Tap
+            var isSubsampledValue = key.isSubsampledChroma
+            var transferModeValue = key.transferMode
+            var isSharpenedValue = key.isSharpened
+            var is4TapChromaValue = key.is4TapChroma
+            constants.setConstantValue(&is4TapValue, type: .bool, index: 0)
+            constants.setConstantValue(&isSubsampledValue, type: .bool, index: 1)
+            constants.setConstantValue(&transferModeValue, type: .uint, index: 2)
+            constants.setConstantValue(&isSharpenedValue, type: .bool, index: 3)
+            constants.setConstantValue(&is4TapChromaValue, type: .bool, index: 4)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = quadVertexFunction
+            descriptor.colorAttachments[0].pixelFormat = key.isHDR ? .rgba16Float : .bgra8Unorm
+            if let function = try? library.makeFunction(name: "screenFragmentYCbCr", constantValues: constants) {
+                descriptor.fragmentFunction = function
+                built = try? device.makeRenderPipelineState(descriptor: descriptor)
+            } else {
+                built = nil
             }
         }
-        if key.isHDR, let hdr = hdrPipelines() {
-            return hdr.defaultScreenYCbCr
+
+        pipelineCondition.lock()
+        let published: MTLRenderPipelineState?
+        if let existing = ycbcrPipelines[key] {
+            published = existing
+        } else if let built {
+            ycbcrPipelines[key] = built
+            published = built
+        } else {
+            ycbcrFailedKeys.insert(key)
+            published = nil
+        }
+        ycbcrInFlight.remove(key)
+        pipelineCondition.broadcast()
+        pipelineCondition.unlock()
+
+        if let published {
+            return published
+        }
+        return fallbackYCbCrPipeline(isHDR: key.isHDR)
+    }
+
+    private func fallbackYCbCrPipeline(isHDR: Bool) -> MTLRenderPipelineState? {
+        if isHDR {
+            if case .success(let hdr) = hdrPipelines() {
+                return hdr.defaultScreenYCbCr
+            }
+            return nil
         }
         return standardPipelines.defaultScreenYCbCr
     }
@@ -835,6 +928,9 @@ final class ScreenRenderer {
     private let commandQueue: MTLCommandQueue
     private let inFlightSemaphore = DispatchSemaphore(value: 2)
     private var isHDR = false
+    private var didReportHDRPipelineFailure = false
+    private(set) var lastRenderAbortedForHDRFailure = false
+    var isHDRForTesting: Bool { isHDR }
     private var colorSpaceName: CFString?
     private var colorSpaceBuffer: CVPixelBuffer?
     private var cachedColorAttachments: ColorAttachments?
@@ -861,8 +957,8 @@ final class ScreenRenderer {
     private var pointerUniforms: (material: CursorMaterial, lightBody: Bool, bytes: [SIMD4<Float>])?
     private var cursorTextures: [(image: CGImage, texture: MTLTexture, mipmapsGenerated: Bool)] = []
 
-    init(layer: CAMetalLayer) throws {
-        let context = try ScreenMetalContext.shared()
+    init(layer: CAMetalLayer, context: ScreenMetalContext? = nil) throws {
+        let context = try context ?? ScreenMetalContext.shared()
         self.context = context
         self.device = context.device
         self.commandQueue = context.commandQueue
@@ -935,7 +1031,7 @@ final class ScreenRenderer {
         isSubsampledChroma: Bool,
         transferMode: UInt32,
         isSharpened: Bool
-    ) -> MTLRenderPipelineState {
+    ) -> MTLRenderPipelineState? {
         context.ycbcrPipeline(
             isHDR: isHDR,
             is4Tap: is4Tap,
@@ -944,6 +1040,20 @@ final class ScreenRenderer {
             transferMode: transferMode,
             isSharpened: isSharpened
         )
+    }
+
+    private func reportHDRPipelineFailureOnce(
+        _ error: any Error,
+        onFailure: ((_ error: any Error) -> Void)?,
+        failed: @escaping @Sendable (_ error: (any Error)?) -> Void
+    ) {
+        guard !didReportHDRPipelineFailure else { return }
+        didReportHDRPipelineFailure = true
+        if let onFailure {
+            onFailure(error)
+        } else {
+            failed(error)
+        }
     }
 
     private static func clampedUVBounds(textureRect: SIMD4<Float>, width: Int, height: Int) -> SIMD4<Float> {
@@ -975,8 +1085,10 @@ final class ScreenRenderer {
         presented: (@Sendable (_ time: CFTimeInterval, _ composited: Bool) -> Void)?,
         succeeded: (@Sendable () -> Void)? = nil,
         failed: @escaping @Sendable (_ error: (any Error)?) -> Void,
+        onFailure: ((_ error: any Error) -> Void)? = nil,
         onDrawableWait: ((_ milliseconds: Double) -> Void)? = nil
     ) -> Bool {
+        lastRenderAbortedForHDRFailure = false
         guard frame.viewSize.width > 0, frame.viewSize.height > 0 else { return false }
         let primaryBuffer = frame.pixelBuffer ?? frame.strips.first
         var primaryAttachments: ColorAttachments?
@@ -1009,16 +1121,35 @@ final class ScreenRenderer {
         let screenTexture = self.screenTexture
         let stripTextures = self.stripTextures
         if shouldConfigureLayer {
-            configure(
+            switch configure(
                 layer,
                 for: screenTexture?.buffer ?? stripTextures.first?.buffer,
                 epoch: frame.presentationEpoch,
                 attachments: primaryAttachments
-            )
+            ) {
+            case .success:
+                break
+            case .failure(let error):
+                lastRenderAbortedForHDRFailure = true
+                reportHDRPipelineFailureOnce(error, onFailure: onFailure, failed: failed)
+                return false
+            }
         } else if let primaryBuffer {
             colorSpaceBuffer = primaryBuffer
         }
-        let pipelines = (isHDR ? context.hdrPipelines() : nil) ?? context.standardPipelines
+        let pipelines: ScreenMetalContext.Pipelines
+        if isHDR {
+            switch context.hdrPipelines() {
+            case .success(let hdr):
+                pipelines = hdr
+            case .failure(let error):
+                lastRenderAbortedForHDRFailure = true
+                reportHDRPipelineFailureOnce(error, onFailure: onFailure, failed: failed)
+                return false
+            }
+        } else {
+            pipelines = context.standardPipelines
+        }
         var drawnCursor: (texture: MTLTexture, inversion: MTLTexture?, rect: CGRect, sampler: MTLSamplerState, material: CursorMaterial?)?
         var pendingMipmapTexture: MTLTexture?
         if let cursor = frame.cursor, let cursorRect = frame.cursorRect, !frame.cursorShownBySystem || frame.loupe != nil {
@@ -1081,6 +1212,7 @@ final class ScreenRenderer {
         var boundYCbCr: YCbCrUniforms?
         var boundScreen4Tap: Screen4TapUniforms?
         var boundSharpen: ScreenSharpenUniforms?
+        var drawAborted = false
         func setQuad(_ rect: CGRect, textureRect: SIMD4<Float> = ScreenRenderer.fullTexture) {
             var quad = QuadUniforms(rect: ndc(rect, in: frame.viewSize), textureRect: textureRect)
             encoder.setVertexBytes(&quad, length: MemoryLayout<QuadUniforms>.size, index: 0)
@@ -1106,14 +1238,17 @@ final class ScreenRenderer {
                 let chromaFootprintX = du * CGFloat(chromaTexture.width) / quadPixelWidth
                 let chromaFootprintY = dv * CGFloat(chromaTexture.height) / quadPixelHeight
                 let is4TapChroma = is4Tap && max(chromaFootprintX, chromaFootprintY) > 1.25
-                let pso = ycbcrPipeline(
+                guard let pso = ycbcrPipeline(
                     isHDR: isHDR,
                     is4Tap: is4Tap,
                     is4TapChroma: is4TapChroma,
                     isSubsampledChroma: image.isSubsampledChroma,
                     transferMode: ycbcrParams.transferMode,
                     isSharpened: shouldSharpenYCbCr
-                )
+                ) else {
+                    drawAborted = true
+                    return
+                }
                 let psoID = ObjectIdentifier(pso)
                 if boundPipeline != psoID {
                     encoder.setRenderPipelineState(pso)
@@ -1247,9 +1382,10 @@ final class ScreenRenderer {
                         height: frame.imageRect.height * visible / canvasHeight
                     )
                     drawImage(strip, rect: rect, textureRect: SIMD4<Float>(0, 0, 1, Float(visible / stripHeight)))
+                    if drawAborted { return }
                 }
             }
-            guard drawsCursor, let drawnCursor else { return }
+            guard !drawAborted, drawsCursor, let drawnCursor else { return }
             boundPipeline = nil
             boundLumaSampler = nil
             boundYCbCr = nil
@@ -1284,7 +1420,7 @@ final class ScreenRenderer {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         drawContent(dx: 0, dy: 0, drawsCursor: !frame.cursorShownBySystem)
-        if let loupe = frame.loupe {
+        if !drawAborted, let loupe = frame.loupe {
             let texW = drawable.texture.width
             let texH = drawable.texture.height
             let rawX0 = loupe.frame.minX * drawableScaleX
@@ -1310,6 +1446,13 @@ final class ScreenRenderer {
             }
         }
         encoder.endEncoding()
+        if drawAborted {
+            if isHDR, case .failure(let error) = context.hdrPipelines() {
+                lastRenderAbortedForHDRFailure = true
+                reportHDRPipelineFailureOnce(error, onFailure: onFailure, failed: failed)
+            }
+            return false
+        }
         let containsImage = screenTexture != nil || !stripTextures.isEmpty
         let semaphore = inFlightSemaphore
         commandBuffer.addCompletedHandler { [screenTexture, stripTextures, framebuffer = frame.framebuffer, semaphore] buffer in
@@ -1435,7 +1578,22 @@ final class ScreenRenderer {
         for pixelBuffer: CVPixelBuffer?,
         epoch: Int,
         attachments preloadedAttachments: ColorAttachments?
-    ) {
+    ) -> Result<Void, any Error> {
+        let attachments = preloadedAttachments ?? pixelBuffer.map(Self.readColorAttachments)
+        let hdr = attachments.map(Self.isHDR) ?? false
+        if hdr {
+            if case .failure(let error) = context.hdrPipelines() {
+                if isHDR {
+                    isHDR = false
+                    layer.pixelFormat = .bgra8Unorm
+                    if #available(iOS 16, *) {
+                        layer.wantsExtendedDynamicRangeContent = false
+                        layer.edrMetadata = nil
+                    }
+                }
+                return .failure(error)
+            }
+        }
         if let pixelBuffer {
             lastColorConfigEpoch = epoch
             lastColorConfigFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
@@ -1447,16 +1605,14 @@ final class ScreenRenderer {
             lastColorConfigWidth = 0
             lastColorConfigHeight = 0
         }
-        guard !didConfigureColorSpace || colorSpaceBuffer !== pixelBuffer else { return }
+        guard !didConfigureColorSpace || colorSpaceBuffer !== pixelBuffer else { return .success(()) }
         let attachedColorSpace = pixelBuffer.flatMap { CVImageBufferGetColorSpace($0)?.takeUnretainedValue() }
-        let attachments = preloadedAttachments ?? pixelBuffer.map(Self.readColorAttachments)
         if didConfigureColorSpace, let pixelBuffer, let attachments, matchesCachedColorConfig(pixelBuffer, attachments: attachments) {
             colorSpaceBuffer = pixelBuffer
-            return
+            return .success(())
         }
         didConfigureColorSpace = true
         colorSpaceBuffer = pixelBuffer
-        let hdr = attachments.map(Self.isHDR) ?? false
         if let attachments, !attachments.hasCustomColorAttachments {
             if hdr || attachedColorSpace == nil {
                 cachedColorAttachments = attachments
@@ -1498,10 +1654,11 @@ final class ScreenRenderer {
             colorSpace = Self.sRGB
         }
         let name = colorSpace?.name
-        if let name, name == colorSpaceName { return }
-        if name == nil, layer.colorspace == colorSpace { return }
+        if let name, name == colorSpaceName { return .success(()) }
+        if name == nil, layer.colorspace == colorSpace { return .success(()) }
         colorSpaceName = name
         layer.colorspace = colorSpace
+        return .success(())
     }
 
     private func updateImageTextures(
@@ -1880,6 +2037,9 @@ final class ScreenPresenter {
     private var refreshRate = 0
     private var frameRateTier: FrameRateTier = .high
     private var lastRenderTime: CFTimeInterval = 0
+    private var lastArrivalTime: CFTimeInterval = 0
+    private var lastArrivalInterval: CFTimeInterval = .infinity
+    private var lastPictureGeneration: Int?
     private var lowCadenceStreak = 0
     private var cursorOverDarkBackdrop: Bool?
     private nonisolated(unsafe) var sharpenTextObserver: (any NSObjectProtocol)?
@@ -1891,19 +2051,24 @@ final class ScreenPresenter {
     private var lastBackdropCursorPosition = CGPoint.zero
     #endif
     private nonisolated let displayLinkRunning = ManagedAtomic<Bool>(false)
+    private nonisolated let lowFrameRateTier = ManagedAtomic<Bool>(false)
     private nonisolated let wakePending = ManagedAtomic<Bool>(false)
     private nonisolated let pausedForOcclusion = ManagedAtomic<Bool>(false)
     private nonisolated let gpuErrorPendingReset = ManagedAtomic<Bool>(false)
     private var consecutiveCommandBufferErrors = 0
     private var lastGPUErrorEpoch = -1
 
-    init(screen: any RemoteScreen, controller: SessionController, layer: CAMetalLayer) {
+    var isLowFrameRateTierForTesting: Bool {
+        frameRateTier == .low
+    }
+
+    init(screen: any RemoteScreen, controller: SessionController, layer: CAMetalLayer, context: ScreenMetalContext? = nil) {
         self.screen = screen
         self.controller = controller
         pipeline = controller.pipeline
         self.layer = layer
         do {
-            renderer = try ScreenRenderer(layer: layer)
+            renderer = try ScreenRenderer(layer: layer, context: context)
             if controller.displaySupportsHDR {
                 renderer?.prewarmHDRIfNeeded()
             }
@@ -1911,10 +2076,12 @@ final class ScreenPresenter {
             DispatchQueue.main.async { [controller] in controller.drawingFailed(error) }
         }
         let displayLinkRunning = self.displayLinkRunning
+        let lowFrameRateTier = self.lowFrameRateTier
         let wakePending = self.wakePending
         let pausedForOcclusion = self.pausedForOcclusion
         pipeline.setWakeHandler { [weak self] in
-            guard !displayLinkRunning.load(ordering: .sequentiallyConsistent),
+            let isLowTier = lowFrameRateTier.load(ordering: .acquiring)
+            guard isLowTier || !displayLinkRunning.load(ordering: .sequentiallyConsistent),
                 !pausedForOcclusion.load(ordering: .acquiring)
             else { return }
             guard wakePending.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
@@ -1957,7 +2124,11 @@ final class ScreenPresenter {
         commitsSinceWake = 0
         refreshRate = 0
         frameRateTier = .high
+        lowFrameRateTier.store(false, ordering: .releasing)
         lastRenderTime = 0
+        lastArrivalTime = 0
+        lastArrivalInterval = .infinity
+        lastPictureGeneration = nil
         lowCadenceStreak = 0
         if controller.displaySupportsHDR {
             renderer?.prewarmHDRIfNeeded()
@@ -1978,7 +2149,11 @@ final class ScreenPresenter {
         presentationTimer = nil
         lastSnapshot = nil
         frameRateTier = .high
+        lowFrameRateTier.store(false, ordering: .releasing)
         lastRenderTime = 0
+        lastArrivalTime = 0
+        lastArrivalInterval = .infinity
+        lastPictureGeneration = nil
         lowCadenceStreak = 0
         consecutiveCommandBufferErrors = 0
         lastGPUErrorEpoch = -1
@@ -2011,11 +2186,42 @@ final class ScreenPresenter {
     private func setFrameRateTier(_ tier: FrameRateTier) {
         guard tier != frameRateTier else { return }
         frameRateTier = tier
+        lowFrameRateTier.store(tier == .low, ordering: .releasing)
         applyFrameRateRange()
     }
 
-    private func updateCadence(at time: CFTimeInterval) {
-        if pipeline.isSmoothPursuitActive {
+    private func recordArrival(at time: CFTimeInterval = CACurrentMediaTime()) {
+        if lastArrivalTime > 0, time >= lastArrivalTime {
+            lastArrivalInterval = time - lastArrivalTime
+        }
+        lastArrivalTime = time
+        if pipeline.isSmoothPursuitActive
+            || pipeline.hasPendingWork
+            || lastArrivalInterval <= Self.lowCadenceInterval
+        {
+            lowCadenceStreak = 0
+            setFrameRateTier(.high)
+        }
+    }
+
+    private func updateCadence(at time: CFTimeInterval, pictureGeneration: Int? = nil) {
+        let generationDelta: Int
+        if let pictureGeneration {
+            if let lastPictureGeneration, pictureGeneration >= lastPictureGeneration {
+                generationDelta = max(pictureGeneration - lastPictureGeneration, 1)
+            } else {
+                generationDelta = 1
+            }
+            lastPictureGeneration = pictureGeneration
+        } else {
+            generationDelta = 1
+        }
+        let hasRecentFastArrival =
+            lastArrivalTime > 0
+            && time >= lastArrivalTime
+            && (time - lastArrivalTime) <= Self.lowCadenceInterval
+            && lastArrivalInterval <= Self.lowCadenceInterval
+        if pipeline.isSmoothPursuitActive || pipeline.hasPendingWork || hasRecentFastArrival {
             lowCadenceStreak = 0
             setFrameRateTier(.high)
             lastRenderTime = time
@@ -2023,7 +2229,8 @@ final class ScreenPresenter {
         }
         if lastRenderTime > 0 {
             let interval = time - lastRenderTime
-            if interval <= Self.lowCadenceInterval {
+            let effectiveInterval = interval / Double(generationDelta)
+            if interval <= Self.lowCadenceInterval || effectiveInterval <= Self.lowCadenceInterval {
                 lowCadenceStreak = 0
                 setFrameRateTier(.high)
             } else {
@@ -2034,6 +2241,21 @@ final class ScreenPresenter {
             }
         }
         lastRenderTime = time
+    }
+
+    func recordArrivalForTesting(at time: CFTimeInterval) {
+        recordArrival(at: time)
+    }
+
+    func updateCadenceForTesting(at time: CFTimeInterval, pictureGeneration: Int? = nil) {
+        updateCadence(at: time, pictureGeneration: pictureGeneration)
+    }
+
+    func renderOnceForTesting() -> Bool {
+        if case .rendered = render() {
+            return true
+        }
+        return false
     }
 
     func pause() {
@@ -2195,20 +2417,21 @@ final class ScreenPresenter {
         presentationTimer?.schedule(deadline: .distantFuture)
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
         if pipeline.hasPendingWork {
-            wake()
+            wake(recordArrival: false)
         }
     }
 
     private func contentChanged() {
-        wake()
+        let now = CACurrentMediaTime()
+        recordArrival(at: now)
+        wake(recordArrival: false)
         wakePending.store(false, ordering: .sequentiallyConsistent)
         if !displayLinkRunning.load(ordering: .relaxed), !pausedForOcclusion.load(ordering: .relaxed),
             displayLink != nil, !screen.isOccluded, pipeline.hasPendingWork
         {
-            wake()
+            wake(recordArrival: false)
         }
         guard !renderedThisFrame, !screen.isOccluded else { return }
-        let now = CACurrentMediaTime()
         if pipeline.isSchedulingPresentation {
             guard pipeline.hasDueFrame(through: now) else { return }
         }
@@ -2237,14 +2460,16 @@ final class ScreenPresenter {
         performRender()
     }
 
-    private func wake() {
+    private func wake(recordArrival shouldRecordArrival: Bool = true) {
         guard !screen.isOccluded else {
             pausedForOcclusion.store(true, ordering: .releasing)
             return
         }
         pausedForOcclusion.store(false, ordering: .releasing)
         idleFrames = 0
-        if pipeline.isSmoothPursuitActive {
+        if shouldRecordArrival {
+            recordArrival()
+        } else if pipeline.isSmoothPursuitActive || pipeline.hasPendingWork {
             lowCadenceStreak = 0
             setFrameRateTier(.high)
         }
@@ -2479,6 +2704,7 @@ final class ScreenPresenter {
         } else {
             presentedHandler = nil
         }
+        var fatalPipelineError: (any Error)?
         let rendered = renderer.render(
             ScreenRenderer.Frame(
                 pixelBuffer: snapshot.pixelBuffer,
@@ -2529,16 +2755,27 @@ final class ScreenPresenter {
                     self.setNeedsRender()
                 }
             },
+            onFailure: { error in
+                fatalPipelineError = error
+            },
             onDrawableWait: { [pipeline] milliseconds in
                 pipeline.recordDrawableWait(milliseconds: milliseconds)
             }
         )
+        if let fatalPipelineError {
+            pause()
+            controller.drawingFailed(fatalPipelineError)
+            return .deferUntilChanged
+        }
         if rendered {
             commits = commit
             commitsSinceWake &+= 1
             lastCommitTime = committed
-            updateCadence(at: committed)
+            updateCadence(at: committed, pictureGeneration: generation)
             return .rendered
+        }
+        if renderer.lastRenderAbortedForHDRFailure {
+            return .deferUntilChanged
         }
         return .retry
     }

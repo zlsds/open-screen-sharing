@@ -784,22 +784,42 @@ func (s *Stream) receiveVideo(video *leg) {
 	var hasWakeup bool
 	var transientSince time.Time
 	var batch [readBatchSize]receivedRTP
-	onDeliver := func(output videoOutput) {
-		item := videoDeliveryItem{
-			format:    output.format,
-			unit:      output.unit,
-			assembler: assembler,
+	var pendingFormat *VideoFormat
+	flushPendingFormat := func() bool {
+		if pendingFormat == nil {
+			return true
 		}
+		select {
+		case deliveryCh <- videoDeliveryItem{format: pendingFormat, assembler: assembler}:
+			pendingFormat = nil
+			return true
+		default:
+			return false
+		}
+	}
+	onDeliver := func(output videoOutput) {
 		if output.format != nil {
-			select {
-			case deliveryCh <- item:
-			case <-s.done:
+			formatCopy := *output.format
+			pendingFormat = &formatCopy
+			if !flushPendingFormat() && assembler != nil {
+				assembler.requestSync()
 			}
 			return
 		}
-		if assembler != nil && assembler.awaitingSync && !output.unit.Sync {
+		if !flushPendingFormat() {
+			if assembler != nil {
+				assembler.recycleUnitBuffer(output.unit.Data)
+				assembler.requestSync()
+			}
+			return
+		}
+		if assembler != nil && assembler.awaitingSync {
 			assembler.recycleUnitBuffer(output.unit.Data)
 			return
+		}
+		item := videoDeliveryItem{
+			unit:      output.unit,
+			assembler: assembler,
 		}
 		select {
 		case deliveryCh <- item:
@@ -875,6 +895,7 @@ func (s *Stream) receiveVideo(video *leg) {
 			return
 		}
 		nowMono := s.monoNano(now)
+		flushPendingFormat()
 		if assembler != nil {
 			assembler.tick(nowMono)
 			if assembler.err != nil {
@@ -912,6 +933,13 @@ func (s *Stream) receiveVideo(video *leg) {
 		} else {
 			nextWakeup = time.Time{}
 			hasWakeup = false
+		}
+		if pendingFormat != nil {
+			retryAt := now.Add(receiveTick)
+			if !hasWakeup || retryAt.Before(nextWakeup) {
+				nextWakeup = retryAt
+				hasWakeup = true
+			}
 		}
 	}
 }

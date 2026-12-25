@@ -1,7 +1,6 @@
 package rfb
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -14,9 +13,7 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"reflect"
 	"slices"
-	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -37,90 +34,6 @@ const rsaAESClientKeyBits = 2048
 
 var errRSAAESMessage = E.New("rfb: RSA-AES message authentication failed")
 
-// For AES blocks, cipher.NewCTR returns an aesCtrWrapper holding *aes.CTR
-// whose counter state lives in uint64 fields ivlo, ivhi, and offset.
-// Reusing a single CTR instance per eax direction avoids 2 allocations (528 B)
-// on every seal/open record while falling back cleanly to cipher.NewCTR if the
-// runtime layout ever changes.
-type eaxKeyStream struct {
-	stream cipher.Stream
-	low    *uint64
-	high   *uint64
-	offset *uint64
-}
-
-func newEAXKeyStream(block cipher.Block) *eaxKeyStream {
-	var iv [aes.BlockSize]byte
-	stream := cipher.NewCTR(block, iv[:])
-	wrapper := reflect.ValueOf(stream)
-	if wrapper.Kind() != reflect.Struct || wrapper.NumField() != 1 || wrapper.Field(0).Kind() != reflect.Pointer {
-		return nil
-	}
-	ctr := wrapper.Field(0).Elem()
-	if ctr.Kind() != reflect.Struct {
-		return nil
-	}
-	s := &eaxKeyStream{
-		stream: stream,
-		low:    eaxCounterField(ctr, "ivlo"),
-		high:   eaxCounterField(ctr, "ivhi"),
-		offset: eaxCounterField(ctr, "offset"),
-	}
-	if s.low == nil || s.high == nil || s.offset == nil || !s.matches(block) {
-		return nil
-	}
-	return s
-}
-
-func eaxCounterField(ctr reflect.Value, name string) *uint64 {
-	field := ctr.FieldByName(name)
-	if !field.IsValid() || field.Kind() != reflect.Uint64 {
-		return nil
-	}
-	return (*uint64)(unsafe.Pointer(field.UnsafeAddr()))
-}
-
-func (s *eaxKeyStream) xorKeyStream(high, low uint64, dst, src []byte) {
-	if len(src) == 0 {
-		return
-	}
-	*s.high = high
-	*s.low = low
-	*s.offset = 0
-	s.stream.XORKeyStream(dst, src)
-}
-
-func (s *eaxKeyStream) matches(block cipher.Block) bool {
-	ivs := [][aes.BlockSize]byte{
-		{15: 1},
-		{0: 0x5a, 7: 0x01, 8: 0xff, 9: 0xff, 10: 0xff, 11: 0xff, 12: 0xff, 13: 0xff, 14: 0xff, 15: 0xf0},
-		{0: 0xff, 1: 0xff, 2: 0xff, 3: 0xff, 4: 0xff, 5: 0xff, 6: 0xff, 7: 0xff, 8: 0xff, 9: 0xff, 10: 0xff, 11: 0xff, 12: 0xff, 13: 0xff, 14: 0xff, 15: 0xfe},
-	}
-	src := make([]byte, 1300)
-	for i := range src {
-		src[i] = byte(i*31 + 7)
-	}
-	want := make([]byte, len(src))
-	got := make([]byte, len(src))
-	for _, iv := range ivs {
-		high := binary.BigEndian.Uint64(iv[:8])
-		low := binary.BigEndian.Uint64(iv[8:])
-		for _, length := range []int{1, 15, 16, 17, 100, len(src)} {
-			cipher.NewCTR(block, iv[:]).XORKeyStream(want[:length], src[:length])
-			s.xorKeyStream(high, low, got[:length], src[:length])
-			if !bytes.Equal(got[:length], want[:length]) {
-				return false
-			}
-			copy(got[:length], src[:length])
-			s.xorKeyStream(high, low, got[:length], got[:length])
-			if !bytes.Equal(got[:length], want[:length]) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func xorBlock16(dst, src *[16]byte) {
 	d0 := binary.LittleEndian.Uint64(dst[:8]) ^ binary.LittleEndian.Uint64(src[:8])
 	d1 := binary.LittleEndian.Uint64(dst[8:]) ^ binary.LittleEndian.Uint64(src[8:])
@@ -138,7 +51,6 @@ func xorBlock16Slice(dst *[16]byte, src []byte) {
 
 type eax struct {
 	block  cipher.Block
-	stream *eaxKeyStream
 	double [2][16]byte
 	prefix [3][16]byte
 	mac    [16]byte
@@ -149,10 +61,7 @@ func newEAX(key []byte) (*eax, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode := &eax{
-		block:  block,
-		stream: newEAXKeyStream(block),
-	}
+	mode := &eax{block: block}
 	var value [16]byte
 	block.Encrypt(value[:], value[:])
 	mode.prefix[0] = value
@@ -170,18 +79,6 @@ func newEAX(key []byte) (*eax, error) {
 		mode.double[i] = value
 	}
 	return mode, nil
-}
-
-func (e *eax) xorCTR(counter [16]byte, dst, src []byte) {
-	if len(src) == 0 {
-		return
-	}
-	if e.stream != nil {
-		e.stream.xorKeyStream(binary.BigEndian.Uint64(counter[:8]), binary.BigEndian.Uint64(counter[8:]), dst, src)
-		return
-	}
-	fallback := counter
-	cipher.NewCTR(e.block, fallback[:]).XORKeyStream(dst, src)
 }
 
 func (e *eax) omac(tag byte, data []byte) [16]byte {
@@ -216,7 +113,7 @@ func (e *eax) seal(dst, nonce, plaintext, header []byte) []byte {
 	tag := e.omac(1, header)
 	start := len(dst)
 	dst = slices.Grow(dst, len(plaintext)+16)[:start+len(plaintext)]
-	e.xorCTR(counter, dst[start:], plaintext)
+	cipher.NewCTR(e.block, counter[:]).XORKeyStream(dst[start:], plaintext)
 	mac := e.omac(2, dst[start:])
 	xorBlock16(&tag, &counter)
 	xorBlock16(&tag, &mac)
@@ -238,7 +135,7 @@ func (e *eax) open(dst, nonce, sealed, header []byte) ([]byte, error) {
 	}
 	start := len(dst)
 	dst = slices.Grow(dst, len(ciphertext))[:start+len(ciphertext)]
-	e.xorCTR(counter, dst[start:], ciphertext)
+	cipher.NewCTR(e.block, counter[:]).XORKeyStream(dst[start:], ciphertext)
 	return dst, nil
 }
 

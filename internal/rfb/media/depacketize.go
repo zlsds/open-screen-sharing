@@ -343,41 +343,35 @@ func (d *ssrcDepacketizer) stalled() (timestamp uint32, since int64, newer bool,
 	return 0, 0, false, false
 }
 
-// stalledOnNonSyncWithNewer reports whether the depacketizer is stalled on an
-// incomplete non-sync/non-parameter-set frame while a strictly newer frame is
-// already buffered in d.held. Callers use this only during awaitingSync to
-// fast-advance past dead P-frames without waiting out the reorder window.
+// stalledOnNonSyncWithNewer reports whether the depacketizer is stalled on a gap
+// strictly bounded on BOTH sides by the same identified disposable non-sync AU
+// (same timestamp in d.unit and lowest held packet), while a strictly newer frame
+// is also buffered in d.held. Bounding both sides by the same AU guarantees the
+// missing sequence number cannot be a delayed standalone IDR frame.
 func (d *ssrcDepacketizer) stalledOnNonSyncWithNewer() bool {
-	if d.heldCount == 0 {
+	if d.heldCount == 0 || !d.haveUnit {
 		return false
 	}
-	if d.haveUnit {
-		if d.unit.sync || d.haveParams || d.fragmentInParam {
-			return false
-		}
-		if !timestampNewer(d.newestHeld, d.unit.timestamp) {
-			return false
-		}
-		if d.damaged {
-			return true
-		}
-		if d.inFragment {
-			if d.fragmentStart+4 >= len(d.nalUnits) {
-				return false
-			}
-			return isNonSyncVCLByte(d.codec, d.nalUnits[d.fragmentStart+4])
-		}
-		return d.unit.hasPicture
+	if d.unit.sync || d.haveParams || d.fragmentInParam {
+		return false
+	}
+	if !timestampNewer(d.newestHeld, d.unit.timestamp) {
+		return false
 	}
 	idx := d.lowestHeldIndex()
-	if idx < 0 {
+	if idx < 0 || d.held[idx].packet.timestamp != d.unit.timestamp {
 		return false
 	}
-	pkt := d.held[idx].packet
-	if !timestampNewer(d.newestHeld, pkt.timestamp) {
-		return false
+	if d.damaged {
+		return true
 	}
-	return isNonSyncVCLPayload(d.codec, pkt.payload)
+	if d.inFragment {
+		if d.fragmentStart+4 >= len(d.nalUnits) {
+			return false
+		}
+		return isNonSyncVCLByte(d.codec, d.nalUnits[d.fragmentStart+4])
+	}
+	return d.unit.hasPicture
 }
 
 func (d *ssrcDepacketizer) giveUp(now int64) {

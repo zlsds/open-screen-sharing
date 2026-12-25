@@ -567,6 +567,8 @@ func (s *Session) Disconnect() {
 	}
 }
 
+const abortCloseTimeout = 5 * time.Second
+
 func (s *Session) Abort() {
 	s.access.Lock()
 	s.disconnecting = true
@@ -581,7 +583,13 @@ func (s *Session) Abort() {
 		cancel()
 	}
 	if connected != nil {
-		_ = connected.Abort()
+		go func() {
+			timer := time.AfterFunc(abortCloseTimeout, func() {
+				_ = connected.Abort()
+			})
+			_ = connected.Close()
+			timer.Stop()
+		}()
 	}
 }
 

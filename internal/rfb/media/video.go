@@ -469,11 +469,16 @@ func (a *videoAssembler) requestSync() {
 	a.recovering = true
 	a.hasStalled = false
 	a.stalledSince = 0
-	for _, held := range a.held {
-		a.recycleUnitBuffer(held.data)
+	// Preserve bounded a.held candidates (e.g., already-complete non-base bands
+	// waiting for an incoming IDR base band) across soft loss; startChain filters
+	// them by SSRC/timestamp/order and recycles stale entries.
+	if !a.decodeOrders && len(a.held) > 0 {
+		for _, held := range a.held {
+			a.recycleUnitBuffer(held.data)
+		}
+		clear(a.held)
+		a.held = a.held[:0]
 	}
-	clear(a.held)
-	a.held = a.held[:0]
 	a.frameActive = false
 	a.frameBands = 0
 	a.discontinuity = true
@@ -482,6 +487,11 @@ func (a *videoAssembler) requestSync() {
 
 func (a *videoAssembler) resetStream() {
 	a.requestSync()
+	for _, held := range a.held {
+		a.recycleUnitBuffer(held.data)
+	}
+	clear(a.held)
+	a.held = a.held[:0]
 	if a.inDepacketize {
 		a.pendingReset = true
 		return

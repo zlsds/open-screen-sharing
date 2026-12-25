@@ -44,10 +44,9 @@ const (
 	receivePacketSize = 2 * mtu
 
 	initialRTO       = time.Second
-	minimumRTO       = 80 * time.Millisecond
-	minimumRTO1      = 150 * time.Millisecond
+	minimumRTO       = 300 * time.Millisecond
+	minimumRTO1      = 500 * time.Millisecond
 	maximumRTO       = 16 * time.Second
-	rackMinThreshold = 25 * time.Millisecond
 	handshakeRetries = 5
 	keepAlive        = 4 * time.Second
 	idleTimeout      = 65 * time.Second
@@ -627,32 +626,16 @@ func (c *Conn) acknowledge(received func(p *outgoing) bool) *outgoing {
 	return newest
 }
 
-func (c *Conn) rackLossDelay() time.Duration {
-	rtt := max(c.srtt, c.latestRTT)
-	if rtt == 0 {
-		return c.rto
-	}
-	return max(rtt*9/8, rackMinThreshold)
-}
-
 func (c *Conn) detectLoss(now time.Time) {
-	lossDelay := c.rackLossDelay()
-	rtoThreshold := c.rto * 5 / 4
+	threshold := c.rto * 5 / 4
 	lastLost := -1
 	for i, p := range c.inflight {
-		if c.highestAckedOrder >= p.order+reorderThreshold ||
-			(p.order < c.highestAckedOrder && now.Sub(p.sent) >= lossDelay) ||
-			now.Sub(p.sent) > rtoThreshold {
+		if c.highestAckedOrder >= p.order+reorderThreshold || now.Sub(p.sent) > threshold {
 			lastLost = i
 		}
 	}
 	if lastLost >= 0 {
 		c.declareLost(lastLost + 1)
-	}
-	if len(c.inflight) > 0 && c.inflight[0].order < c.highestAckedOrder {
-		c.lossAt = c.inflight[0].sent.Add(lossDelay)
-	} else {
-		c.lossAt = time.Time{}
 	}
 	c.updateRetransmit(now)
 }
@@ -774,7 +757,8 @@ func (c *Conn) sample(rtt time.Duration) {
 		c.rttvar = (3*c.rttvar + (c.srtt - rtt).Abs()) / 4
 		c.srtt = (7*c.srtt + rtt) / 8
 	}
-	c.rto = min(max(c.srtt+4*c.rttvar, c.floorRTO), maximumRTO)
+	// MS-RDPEUDP §3.1.6.1: Retransmit Timeout is max(2 * RTT, negotiated floor).
+	c.rto = min(max(c.srtt+4*c.rttvar, 2*c.srtt, c.floorRTO), maximumRTO)
 }
 
 func (c *Conn) ackDelay() time.Duration {

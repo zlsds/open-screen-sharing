@@ -273,14 +273,12 @@ func (c *Conn) receiveDataPayload(wireSeq uint16, wireChannelSeq uint16, payload
 		return
 	}
 	if want := int(index) + 1; want > len(c.receiveState) {
-		if want <= cap(c.receiveState) {
-			clear(c.receiveState[len(c.receiveState):want])
-			c.receiveState = c.receiveState[:want]
-		} else {
-			grown := make([]bool, want)
-			copy(grown, c.receiveState)
-			c.receiveState = grown
+		oldLen := len(c.receiveState)
+		if want > cap(c.receiveState) {
+			c.receiveState = slices.Grow(c.receiveState, want-oldLen)
 		}
+		c.receiveState = c.receiveState[:want]
+		clear(c.receiveState[oldLen:want])
 	}
 	c.receiveState[index] = true
 	if seq != c.receiveHighest+1 {
