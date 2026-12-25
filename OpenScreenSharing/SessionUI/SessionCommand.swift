@@ -33,7 +33,8 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .quickInput: "Quick Input"
         case .remoteApps: "Apps"
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
-        case .missionControl, .appWindows, .showDesktop, .launchpad: systemCommand!.title
+        case .launchpad: "Launchpad"
+        case .missionControl, .appWindows, .showDesktop: systemCommand!.title
         case .clipboard: "Clipboard"
         case .files: "Files"
         case .screenshot: "Screenshot"
@@ -82,10 +83,11 @@ enum SessionCommand: String, CaseIterable, Identifiable {
 
     var category: SessionCommandCategory {
         switch self {
-        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .fullChroma, .screenshot: .view
+        case .remoteApps, .files, .screenshot, .unlockWithBiometrics: .quickActions
+        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad: .control
+        case .zoomMode, .scale, .displays, .quality, .resolution, .hdr, .sharpenText, .streamMode, .fullChroma: .view
         case .audio, .sendAudio: .sound
-        case .observe, .pointerLock, .nativeTouch, .keyboard, .quickInput, .remoteApps, .unlockWithBiometrics, .missionControl, .appWindows, .showDesktop, .launchpad: .control
-        case .clipboard, .files: .clipboard
+        case .clipboard: .clipboard
         case .debugInfo, .diagnostics: .debug
         }
     }
@@ -182,33 +184,89 @@ enum SessionCommand: String, CaseIterable, Identifiable {
     }
 }
 
-enum SessionCommandCategory: CaseIterable, Identifiable {
-    case view, sound, control, clipboard, debug
+enum SessionCommandCategory: String, CaseIterable, Identifiable, Sendable {
+    case quickActions, control, view, sound, clipboard, debug
 
     var id: Self { self }
 
     var title: String.LocalizationValue {
         switch self {
+        case .quickActions: "Quick Actions"
+        case .control: "Control"
         case .view: "View"
         case .sound: "Sound"
-        case .control: "Control"
         case .clipboard: "Clipboard"
-        case .debug: "Debug"
+        case .debug: "Diagnostics"
         }
     }
 
     var systemImage: String {
         switch self {
+        case .quickActions: "bolt"
+        case .control: "cursorarrow.rays"
         case .view: "display"
         case .sound: "speaker.wave.2"
-        case .control: "cursorarrow.rays"
         case .clipboard: if #available(iOS 16, *) { "list.clipboard" } else { "doc.on.clipboard" }
-        case .debug: "ladybug"
+        case .debug: "waveform.path.ecg"
         }
     }
 
     var commands: [SessionCommand] {
         SessionCommand.allCases.filter { $0.category == self }
+    }
+}
+
+nonisolated struct SessionMenuGroupDescriptor: Equatable, Identifiable, Sendable {
+    let id: String
+    let commandIDs: [String]
+}
+
+nonisolated enum SessionMenuHierarchy {
+    /// Canonical single-source-of-truth menu grouping ensuring each command ID appears once.
+    static let canonicalGroups: [SessionMenuGroupDescriptor] = [
+        SessionMenuGroupDescriptor(
+            id: "quickActions",
+            commandIDs: ["remoteApps", "files", "screenshot", "unlockWithBiometrics"]
+        ),
+        SessionMenuGroupDescriptor(
+            id: "control",
+            commandIDs: ["control", "pointerLock", "nativeTouch", "keyboard", "quickInput", "missionControl", "appWindows", "showDesktop", "launchpad"]
+        ),
+        SessionMenuGroupDescriptor(
+            id: "view",
+            commandIDs: ["zoomMode", "scale", "displays", "quality", "resolution", "hdr", "sharpenText", "streamMode", "fullChroma"]
+        ),
+        SessionMenuGroupDescriptor(
+            id: "sound",
+            commandIDs: ["audio", "sendAudio"]
+        ),
+        SessionMenuGroupDescriptor(
+            id: "clipboard",
+            commandIDs: ["clipboard"]
+        ),
+        SessionMenuGroupDescriptor(
+            id: "debug",
+            commandIDs: ["debugInfo", "diagnostics"]
+        ),
+    ]
+
+    static func allCommandIDs(in groups: [SessionMenuGroupDescriptor] = canonicalGroups) -> [String] {
+        groups.flatMap(\.commandIDs)
+    }
+
+    static func duplicateCommandIDs(in groups: [SessionMenuGroupDescriptor] = canonicalGroups) -> [String] {
+        var seen = Set<String>()
+        var duplicates: [String] = []
+        for id in allCommandIDs(in: groups) {
+            if !seen.insert(id).inserted && !duplicates.contains(id) {
+                duplicates.append(id)
+            }
+        }
+        return duplicates
+    }
+
+    static func group(forCommandID id: String, in groups: [SessionMenuGroupDescriptor] = canonicalGroups) -> String? {
+        groups.first(where: { $0.commandIDs.contains(id) })?.id
     }
 }
 

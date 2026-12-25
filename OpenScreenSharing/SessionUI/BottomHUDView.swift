@@ -81,6 +81,7 @@ struct BottomHUDView: View {
     var isCompactIconOnly: Bool = false
     var availableWidth: CGFloat? = nil
     var presentsPopover: Bool = true
+    var popoverArrowEdge: Edge = .bottom
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     // Stable columns: values do not resize the rail when milliseconds change from 9 ms to 1000 ms.
@@ -127,38 +128,49 @@ struct BottomHUDView: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "gauge.with.dots.needle.67percent")
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
+                            .foregroundStyle(.white.opacity(0.92))
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
                             .offset(x: 4, y: -3)
                     }
                     .frame(minWidth: 44, minHeight: 44)
-                    .shadow(color: .black.opacity(0.6), radius: 1.5, x: 0, y: 0.5)
-                    .contentShape(Rectangle())
+                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .environment(\.colorScheme, .dark)
+                    .contentShape(Capsule())
                 } else {
                     HStack(spacing: 5) {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
-                        metricColumn("Delay", value: display.latencyText, color: .white.opacity(0.92))
+                        metricColumn("Delay", value: display.latencyText, color: .white.opacity(0.94))
                         metricColumn("Max stall", value: display.stallText, color: stallColor)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 8)
                     .frame(minHeight: 44)
-                    .shadow(color: .black.opacity(0.6), radius: 1.5, x: 0, y: 0.5)
-                    .contentShape(Rectangle())
+                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .environment(\.colorScheme, .dark)
+                    .contentShape(Capsule())
                 }
             }
             .buttonStyle(.plain)
-            .environment(\.colorScheme, .dark)
             .accessibilityLabel(Text(isExpanded ? "Collapse Debug Panel" : "Expand Debug Panel"))
             .accessibilityValue(Text(verbatim: display.accessibilitySummary))
 
             if presentsPopover {
                 button
-                    .popover(isPresented: $isExpanded, arrowEdge: .bottom) {
+                    .popover(isPresented: $isExpanded, arrowEdge: popoverArrowEdge) {
                         DebugInfoView(
                             controller: controller,
                             externalExpanded: $isExpanded,
@@ -166,7 +178,6 @@ struct BottomHUDView: View {
                             showsCompactPill: false
                         )
                         .padding(6)
-                        .background(Color.black)
                         .popoverOnCompact()
                     }
             } else {

@@ -53,11 +53,6 @@ struct AppCommands: Commands {
         CommandGroup(after: .appInfo) {
             CheckForUpdatesButton()
         }
-
-        CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { openHome(.settings) }
-                .keyboardShortcut(",")
-        }
         #endif
 
         CommandGroup(after: .newItem) {
@@ -94,7 +89,10 @@ struct AppCommands: Commands {
         }
 
         #if os(macOS)
-        CommandGroup(replacing: .help) {}
+        CommandGroup(replacing: .help) {
+            Link("Open Screen Sharing Help", destination: URL(string: "https://github.com/zlsds/open-screen-sharing#readme")!)
+            Link("Report an Issue…", destination: URL(string: "https://github.com/zlsds/open-screen-sharing/issues")!)
+        }
         #endif
     }
 }

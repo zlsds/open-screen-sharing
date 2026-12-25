@@ -24,6 +24,8 @@ final class AppSettings {
         static let sharpenText = "sharpenText"
         static let usesTabBar = "usesTabBar"
         static let floatingToolbarAnchor = "floatingToolbarAnchor"
+        static let floatingToolbarConfigMac = "floatingToolbarConfigMac.v1"
+        static let floatingToolbarConfigPC = "floatingToolbarConfigPC.v1"
         static let computerLayout = "computerLayout"
         static let computerOrder = "computerOrder"
         static let favoriteComputerIDs = "favoriteComputerIDs"
@@ -104,6 +106,55 @@ final class AppSettings {
 
     var floatingToolbarAnchor: FloatingToolbarAnchor {
         didSet { store.set(floatingToolbarAnchor, for: Key.floatingToolbarAnchor) }
+    }
+
+    var floatingToolbarConfigMac: FloatingToolbarConfiguration {
+        didSet {
+            let normalized = FloatingToolbarConfiguration.normalized(floatingToolbarConfigMac)
+            if normalized != floatingToolbarConfigMac {
+                floatingToolbarConfigMac = normalized
+                return
+            }
+            if let data = normalized.encodedData() {
+                store.set(data, for: Key.floatingToolbarConfigMac)
+            }
+        }
+    }
+
+    var floatingToolbarConfigPC: FloatingToolbarConfiguration {
+        didSet {
+            let normalized = FloatingToolbarConfiguration.normalized(floatingToolbarConfigPC)
+            if normalized != floatingToolbarConfigPC {
+                floatingToolbarConfigPC = normalized
+                return
+            }
+            if let data = normalized.encodedData() {
+                store.set(data, for: Key.floatingToolbarConfigPC)
+            }
+        }
+    }
+
+    func floatingToolbarConfiguration(for platform: RemotePlatform) -> FloatingToolbarConfiguration {
+        let config = platform == .pc ? floatingToolbarConfigPC : floatingToolbarConfigMac
+        return FloatingToolbarConfiguration.normalized(config)
+    }
+
+    func setFloatingToolbarConfiguration(_ config: FloatingToolbarConfiguration, for platform: RemotePlatform) {
+        let normalized = FloatingToolbarConfiguration.normalized(config)
+        if platform == .pc {
+            floatingToolbarConfigPC = normalized
+        } else {
+            floatingToolbarConfigMac = normalized
+        }
+    }
+
+    func resetFloatingToolbarConfiguration(for platform: RemotePlatform) {
+        let defaults = FloatingToolbarConfiguration.defaultConfiguration()
+        if platform == .pc {
+            floatingToolbarConfigPC = defaults
+        } else {
+            floatingToolbarConfigMac = defaults
+        }
     }
 
     static let defaultDiagnosticsPort: UInt16 = 19847
@@ -308,6 +359,24 @@ final class AppSettings {
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
         floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
+        let savedToolbarMacData = store.value(Data.self, for: Key.floatingToolbarConfigMac)
+        if let savedToolbarMacData {
+            floatingToolbarConfigMac = FloatingToolbarConfiguration.decode(from: savedToolbarMacData)
+        } else if let legacyMac = store.value([String].self, for: "SessionToolbar"),
+                  let legacyData = try? JSONEncoder().encode(legacyMac) {
+            floatingToolbarConfigMac = FloatingToolbarConfiguration.decode(from: legacyData)
+        } else {
+            floatingToolbarConfigMac = FloatingToolbarConfiguration.defaultConfiguration()
+        }
+        let savedToolbarPCData = store.value(Data.self, for: Key.floatingToolbarConfigPC)
+        if let savedToolbarPCData {
+            floatingToolbarConfigPC = FloatingToolbarConfiguration.decode(from: savedToolbarPCData)
+        } else if let legacyPC = store.value([String].self, for: "SessionToolbar.PC"),
+                  let legacyData = try? JSONEncoder().encode(legacyPC) {
+            floatingToolbarConfigPC = FloatingToolbarConfiguration.decode(from: legacyData)
+        } else {
+            floatingToolbarConfigPC = FloatingToolbarConfiguration.defaultConfiguration()
+        }
         biometricUnlock = store.value(Bool.self, for: Key.biometricUnlock) ?? true
         biometricAutoUnlock = store.value(Bool.self, for: Key.biometricAutoUnlock) ?? true
         collectDiagnostics = store.value(Bool.self, for: Key.collectDiagnostics) ?? true

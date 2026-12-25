@@ -23,8 +23,10 @@ struct SessionView: View {
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tabBarWidth: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
+    @State private var safeAreaInsets = DiagnosticEdgeInsets()
     @State private var toolbarArea = CGSize.zero
 
     private enum PortraitDeckMode: Hashable {
@@ -60,6 +62,28 @@ struct SessionView: View {
     }
 
     private var isToolbarDocked: Bool { usesPortraitDock || showsInputToolbar || dock != nil || isSelectedTab != nil }
+
+    private var isFloatingRailActive: Bool {
+        !usesPortraitDock && isSelectedTab == nil && !showsInputToolbar && dock == nil
+    }
+
+    private var usesLandscapeDiagnosticOverlay: Bool {
+        let size = controller.sessionGeometry.size
+        return !usesPortraitDock && size.width > 0 && size.height > 0 && size.width > size.height
+    }
+
+    private func unifiedToolbarPlan(slots: Int, excluding: Set<SessionCommand>) -> ToolbarPlan {
+        if isFloatingRailActive {
+            let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
+            let excludedIDs = Set(excluding.map(\.rawValue))
+            let offered = config.visibleCommandIDs(excluding: excludedIDs)
+                .compactMap(SessionCommand.init(rawValue:))
+                .filter { $0.isOffered(by: controller) && $0.isEnabled(in: controller) }
+            let count = min(max(slots, 0), offered.count)
+            return ToolbarPlan(inBar: Array(offered.prefix(count)), overflow: Array(offered.dropFirst(count)))
+        }
+        return ToolbarLayout.layout(for: controller).plan(for: controller, slots: slots, excluding: excluding)
+    }
 
     private var toolbarSlots: Int {
         if isSelectedTab != nil {
@@ -175,9 +199,33 @@ struct SessionView: View {
         let portraitLayout = portraitDockLayout
         let split = portraitLayout == nil ? inputLayout : nil
         let inputToolbar = portraitLayout == nil && showsInputToolbar
-        let plan = ToolbarLayout.layout(for: controller).plan(for: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
+        let plan = unifiedToolbarPlan(slots: toolbarSlots, excluding: controller.inputBarCommands)
         let screenHeight: CGFloat? = portraitLayout?.screenHeight ?? split?.screenHeight
         let stableVirtualArea: CGSize? = portraitLayout != nil ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize : nil
+        let landscapeDiagnostics = usesLandscapeDiagnosticOverlay
+        let containerSize = controller.sessionGeometry.size
+        let landscapeDiagnosticPlacement = landscapeDiagnostics
+            ? DiagnosticPanelLayout.resolve(
+                DiagnosticPanelPlacementInput(
+                    containerSize: containerSize,
+                    safeAreaInsets: safeAreaInsets,
+                    panelSize: CGSize(
+                        width: containerSize.width < 700
+                            ? DiagnosticPanelLayout.defaultPanelWidthCompact
+                            : DiagnosticPanelLayout.defaultPanelWidthLandscape,
+                        height: min(390, max(DiagnosticPanelLayout.minimumPanelHeight, containerSize.height - 64))
+                    ),
+                    isPortrait: false,
+                    isRemoteMac: controller.info.platform == .mac,
+                    topRightCornerRadius: controller.screenObstructions.topRight,
+                    bottomRightCornerRadius: controller.screenObstructions.bottomRight,
+                    occlusions: controller.screenObstructions.occlusions,
+                    toolbarHandleFrame: controller.toolbarHandleFrame,
+                    toolbarBarFrame: controller.isToolbarVisible ? controller.toolbarBarFrame : nil,
+                    bottomInset: 0
+                )
+            )
+            : nil
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
@@ -219,27 +267,62 @@ struct SessionView: View {
                     .overlay(alignment: .bottomTrailing) {
                         if portraitLayout == nil, showsDebugHUD {
                             let width = controller.sessionGeometry.size.width
+                            let rightOffset: CGFloat = (landscapeDiagnostics && settings.floatingToolbarAnchor.edge == .right)
+                                ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
+                                : 0
                             BottomHUDView(
                                 controller: controller,
                                 isExpanded: $isHUDExpanded,
                                 isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
-                                availableWidth: width
+                                availableWidth: width,
+                                presentsPopover: !landscapeDiagnostics
                             )
-                            .padding(.trailing, 12)
+                            .padding(.trailing, 12 + rightOffset)
                             .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        if let placement = landscapeDiagnosticPlacement, showsDebugHUD, isHUDExpanded {
+                            let transition: AnyTransition = reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.92, anchor: UnitPoint(x: placement.anchorUnitPoint.x, y: placement.anchorUnitPoint.y))
+                                    .combined(with: .opacity)
+                            DebugInfoView(
+                                controller: controller,
+                                externalExpanded: $isHUDExpanded,
+                                managesVisibility: false,
+                                showsCompactPill: false,
+                                maxWidth: placement.frame.width,
+                                maxHeight: placement.frame.height
+                            )
+                            .offset(x: placement.frame.minX, y: placement.frame.minY)
+                            .transition(transition)
+                        }
+                    }
+                    .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22), value: isHUDExpanded)
                     .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
                     .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
                     .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
                         if portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
-                            FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
-                                .onGeometryChangeCompat(for: CGSize.self) { $0.size } action: { toolbarArea = $0 }
-                                .ignoresSafeArea(
-                                    controller.isFullScreen && split == nil ? .container : [],
-                                    edges: showsKeyboardBar ? [.top, .horizontal] : .all
-                                )
+                            Group {
+                                if dock == nil {
+                                    AnchoredFloatingRailView(
+                                        controller: controller,
+                                        plan: plan,
+                                        slots: toolbarSlots,
+                                        onClose: controller.close,
+                                        safeAreaInsets: safeAreaInsets
+                                    )
+                                } else {
+                                    FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
+                                }
+                            }
+                            .onGeometryChangeCompat(for: CGSize.self) { $0.size } action: { toolbarArea = $0 }
+                            .ignoresSafeArea(
+                                controller.isFullScreen && split == nil ? .container : [],
+                                edges: showsKeyboardBar ? [.top, .horizontal] : .all
+                            )
                         }
                     }
                     .frame(height: screenHeight)
@@ -818,6 +901,16 @@ struct SessionView: View {
                 } action: { inset in
                     bottomSafeArea = inset
                 }
+                .onGeometryChangeCompat(for: DiagnosticEdgeInsets.self) { proxy in
+                    DiagnosticEdgeInsets(
+                        top: proxy.safeAreaInsets.top,
+                        leading: proxy.safeAreaInsets.leading,
+                        bottom: proxy.safeAreaInsets.bottom,
+                        trailing: proxy.safeAreaInsets.trailing
+                    )
+                } action: { insets in
+                    safeAreaInsets = insets
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if showsKeyboardBar {
                         KeyboardAccessoryBar(controller: controller)
@@ -910,7 +1003,15 @@ struct SessionView: View {
                 }
                 .sheet(isPresented: $controller.isCustomizingToolbar) {
                     WithPerceptionTracking {
-                        CustomizeToolbarView(controller: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
+                        if isFloatingRailActive {
+                            FloatingToolbarCustomizationSheet(
+                                controller: controller,
+                                slots: toolbarSlots,
+                                excluding: controller.inputBarCommands
+                            )
+                        } else {
+                            CustomizeToolbarView(controller: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
+                        }
                     }
                 }
                 .sheet(isPresented: $controller.isShowingFileTransfers) {
@@ -1034,7 +1135,8 @@ struct SessionView: View {
                         controller: controller,
                         externalExpanded: $isDebugInfoExpanded,
                         managesVisibility: false,
-                        showsCompactPill: !inTitlebar
+                        showsCompactPill: !inTitlebar,
+                        maxHeight: max(180, toolbarArea.height > 0 ? toolbarArea.height - 44 : 460)
                     )
                     .padding(8)
                 }

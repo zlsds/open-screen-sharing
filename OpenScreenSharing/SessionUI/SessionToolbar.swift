@@ -73,6 +73,7 @@ struct FloatingToolbar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
     #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @GestureState private var isDragging = false
     @State private var dragStart: CGPoint?
@@ -189,15 +190,20 @@ struct FloatingToolbar: View {
     private func floatingContent(in size: CGSize, touchesEdges: EdgeTouches) -> some View {
         let anchor = settings.floatingToolbarAnchor
         let obstructions = controller.isFullScreen ? controller.screenObstructions : ScreenObstructions()
+        let allCommands = plan.inBar + plan.overflow
         let placement = FloatingToolbarPlacement(
             size: size,
             anchor: anchor,
             itemWidth: itemSize,
             closes: closes,
-            commandCount: plan.inBar.count + plan.overflow.count,
+            commandCount: allCommands.count,
             obstructions: obstructions
         )
-        let floatingPlan = ToolbarLayout.layout(for: controller).plan(for: controller, slots: placement.slots)
+        let floatingCount = min(max(placement.slots, 0), allCommands.count)
+        let floatingPlan = ToolbarPlan(
+            inBar: Array(allCommands.prefix(floatingCount)),
+            overflow: Array(allCommands.dropFirst(floatingCount))
+        )
         let center = dragPoint ?? placement.ballCenter
         let half = itemSize / 2
         let gap = ToolbarLayout.capsuleGroupSpacing
@@ -376,7 +382,11 @@ struct FloatingToolbar: View {
         .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
             if controller.isToolbarVisible { controller.toolbarBarFrame = frame }
         }
-        .transition(.scale(scale: 0.85, anchor: direction.transitionAnchor).combined(with: .opacity))
+        .transition(
+            reduceMotion
+                ? .opacity
+                : .scale(scale: 0.85, anchor: direction.transitionAnchor).combined(with: .opacity)
+        )
 
         switch direction {
         case .right:
@@ -524,7 +534,7 @@ struct SessionCommandBar: View {
                     }
                     backdrop(
                         Menu {
-                            SessionMoreMenuContent(controller: controller)
+                            SessionMoreMenuView(controller: controller)
                         } label: {
                             Label("More", systemImage: "ellipsis")
                         }

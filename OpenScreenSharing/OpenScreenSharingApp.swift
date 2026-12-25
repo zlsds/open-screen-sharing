@@ -143,6 +143,13 @@ struct MacApp: App {
             }
         }
         .defaultSize(width: 1280, height: 800)
+
+        Settings {
+            NavigationStack {
+                SettingsView()
+            }
+            .frame(minWidth: 520, minHeight: 460)
+        }
     }
 }
 
