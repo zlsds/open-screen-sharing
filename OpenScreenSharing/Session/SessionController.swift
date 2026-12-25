@@ -202,6 +202,10 @@ final class SessionController: Identifiable {
 
     var softwareKeyboard: SoftwareKeyboard?
     var softwareKeyboardHeight: CGFloat = 0
+    var keyboardPresentation = KeyboardPresentationState.hidden
+    var keyboardDockMode: KeyboardDockMode {
+        keyboardPresentation.effectiveDockMode(usesHardwareKeyboard: usesHardwareKeyboard)
+    }
     #if DEBUG
     var isComposing = false
     #endif

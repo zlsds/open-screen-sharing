@@ -51,9 +51,53 @@ extension SessionController {
             local.keyboardManualDismiss = nil
             cancelAutoKeyboardPending()
         }
+        if visible {
+            keyboardPresentation.beginFirstResponder()
+        } else {
+            keyboardPresentation.endFirstResponder()
+        }
         #endif
         isKeyboardVisible = visible
     }
+
+    #if os(iOS)
+    func wouldChangeKeyboardFrame(isUp: Bool, layout: SoftwareKeyboard?, dockedHeight: CGFloat) -> Bool {
+        var next = keyboardPresentation
+        next.applyFrame(isUp: isUp, dockedHeight: dockedHeight, usesHardwareKeyboard: usesHardwareKeyboard)
+        let nextHeight = next.effectiveDockedHeight(usesHardwareKeyboard: usesHardwareKeyboard)
+        return next != keyboardPresentation
+            || layout != softwareKeyboard
+            || nextHeight != softwareKeyboardHeight
+            || (isUp && !isKeyboardVisible)
+    }
+
+    func applyKeyboardFrame(isUp: Bool, layout: SoftwareKeyboard?, dockedHeight: CGFloat) {
+        var next = keyboardPresentation
+        next.applyFrame(isUp: isUp, dockedHeight: dockedHeight, usesHardwareKeyboard: usesHardwareKeyboard)
+        let nextHeight = next.effectiveDockedHeight(usesHardwareKeyboard: usesHardwareKeyboard)
+        guard next != keyboardPresentation
+            || layout != softwareKeyboard
+            || nextHeight != softwareKeyboardHeight
+            || (isUp && !isKeyboardVisible)
+        else { return }
+        keyboardPresentation = next
+        softwareKeyboard = layout
+        softwareKeyboardHeight = nextHeight
+        if isUp, !isKeyboardVisible {
+            keyboardVisibilityDidChange(true)
+        }
+    }
+
+    func endKeyboardSession() {
+        if softwareKeyboard != nil {
+            softwareKeyboard = nil
+        }
+        if softwareKeyboardHeight != 0 {
+            softwareKeyboardHeight = 0
+        }
+        keyboardVisibilityDidChange(false)
+    }
+    #endif
 
     func handle(cursorKind kind: StandardCursor?) {
         let updateTime = CACurrentMediaTime()
@@ -143,6 +187,9 @@ extension SessionController {
         local.lastTouchImagePoint = nil
         local.recentNativeTapTimes.removeAll()
         local.isAutoDismissingKeyboard = false
+        softwareKeyboard = nil
+        softwareKeyboardHeight = 0
+        keyboardPresentation = .hidden
         #endif
     }
 

@@ -6,6 +6,119 @@ import SwiftUI
 import UIKit
 #endif
 
+nonisolated enum KeyboardDockMode: Equatable, Sendable {
+    /// Keyboard is dismissed, or waiting for the first real frame notification on open.
+    case hidden
+    /// Software keyboard is docked to the bottom edge with confirmed overlap height (> 0).
+    case docked(height: CGFloat)
+    /// Confirmed floating/split software keyboard (0 docked overlap) or hardware keyboard.
+    case floatingOrHardware
+}
+
+/// Atomic keyboard presentation state shared between UIKit responder/frame notifications and
+/// SwiftUI layout so open/close transitions perform a single step with zero -56pt intermediate flash.
+nonisolated struct KeyboardPresentationState: Equatable, Sendable {
+    var isVisible: Bool = false
+    var hasReceivedFrame: Bool = false
+    var dockedHeight: CGFloat = 0
+
+    static let hidden = KeyboardPresentationState()
+
+    func effectiveDockMode(usesHardwareKeyboard: Bool) -> KeyboardDockMode {
+        guard isVisible else { return .hidden }
+        let safeHeight = dockedHeight.isFinite ? max(0, dockedHeight) : 0
+        if safeHeight > 0 {
+            return .docked(height: safeHeight)
+        }
+        if usesHardwareKeyboard {
+            return .floatingOrHardware
+        }
+        // Only treat zero docked overlap as floating/hardware when a real software keyboard frame
+        // confirmed `isUp == true` without bottom edge docking. Otherwise remain `.hidden` so the
+        // pre-frame transient on becomeFirstResponder and software dismiss frames never flash -56pt.
+        return hasReceivedFrame ? .floatingOrHardware : .hidden
+    }
+
+    func effectiveDockedHeight(usesHardwareKeyboard: Bool) -> CGFloat {
+        if case .docked(let height) = effectiveDockMode(usesHardwareKeyboard: usesHardwareKeyboard) {
+            return height
+        }
+        return 0
+    }
+
+    mutating func beginFirstResponder() {
+        isVisible = true
+        if !hasReceivedFrame {
+            dockedHeight = 0
+        }
+    }
+
+    mutating func applyFrame(isUp: Bool, dockedHeight rawHeight: CGFloat, usesHardwareKeyboard: Bool) {
+        let safeHeight = rawHeight.isFinite ? max(0, rawHeight) : 0
+        if isUp {
+            isVisible = true
+            hasReceivedFrame = true
+            dockedHeight = safeHeight
+        } else if isVisible && usesHardwareKeyboard {
+            // Hardware keyboard connected while input proxy holds focus: keep accessory bar mode.
+            hasReceivedFrame = true
+            dockedHeight = 0
+        } else {
+            // Software keyboard dismissing/hidden: collapse immediately to avoid -56pt flash.
+            hasReceivedFrame = false
+            dockedHeight = 0
+        }
+    }
+
+    mutating func endFirstResponder() {
+        self = .hidden
+    }
+}
+
+nonisolated enum KeyboardViewportGeometry {
+    /// Computes the vertical top edge of the region obscured by the keyboard (and optional
+    /// in-session accessory bar) in the screen view's coordinate space.
+    ///
+    /// Anchors strictly to `keyboardLayoutMinY` when docked (or `viewMaxY - bottomSafeArea` when
+    /// floating/hardware) so an already-inset `safeAreaLayoutGuide.maxY` never double-subtracts
+    /// `accessoryBarHeight`.
+    static func coveredKeyboardTop(
+        isFirstResponder: Bool,
+        hasInputArea: Bool,
+        usesPortraitDock: Bool,
+        keyboardDockMode: KeyboardDockMode,
+        keyboardLayoutMinY: CGFloat,
+        viewMaxY: CGFloat,
+        bottomSafeArea: CGFloat,
+        fitArea: CGRect,
+        showsAccessoryBarInSession: Bool,
+        accessoryBarHeight: CGFloat
+    ) -> CGFloat? {
+        guard isFirstResponder, !hasInputArea, !usesPortraitDock, keyboardDockMode != .hidden else {
+            return nil
+        }
+        let safeKeyboardMinY = keyboardLayoutMinY.isFinite ? keyboardLayoutMinY : viewMaxY
+        let safeBottomInset = bottomSafeArea.isFinite ? max(0, bottomSafeArea) : 0
+        let safeAccessoryHeight = accessoryBarHeight.isFinite ? max(0, accessoryBarHeight) : 0
+        let top: CGFloat
+        if showsAccessoryBarInSession {
+            let base: CGFloat
+            switch keyboardDockMode {
+            case .docked:
+                base = min(safeKeyboardMinY, viewMaxY)
+            case .floatingOrHardware:
+                base = safeKeyboardMinY < viewMaxY - 1 ? safeKeyboardMinY : (viewMaxY - safeBottomInset)
+            case .hidden:
+                return nil
+            }
+            top = base - safeAccessoryHeight
+        } else {
+            top = safeKeyboardMinY
+        }
+        return top > fitArea.minY && top < fitArea.maxY ? top : nil
+    }
+}
+
 nonisolated struct PortraitDockMetrics: Equatable, Sendable {
     static let collapsedRailHeight: CGFloat = 48
     static let expandedRailHeight: CGFloat = 44
@@ -53,7 +166,8 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
         isExpanded: Bool,
         isKeyboardVisible: Bool,
         softwareKeyboardHeight: CGFloat,
-        isControlling: Bool
+        isControlling: Bool,
+        keyboardDockMode: KeyboardDockMode? = nil
     ) -> PortraitDockLayoutState {
         let safeWidth = totalSize.width.isFinite ? max(0, totalSize.width) : 0
         let safeTotalHeight = totalSize.height.isFinite ? max(0, totalSize.height) : 0
@@ -63,46 +177,57 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
         let tileH = tileHeight(bottomSafeArea: safeBottom)
         let bodyH = bodyHeight(bottomSafeArea: safeBottom)
 
-        if isKeyboardVisible {
-            if safeKeyboardHeight > 0 {
-                let bottomChrome = safeKeyboardHeight + keyboardAccessoryHeight
-                let screenH = max(0, safeTotalHeight - bottomChrome)
-                return PortraitDockLayoutState(
-                    mode: .keyboardDocked,
-                    totalSize: CGSize(width: safeWidth, height: safeTotalHeight),
-                    bottomSafeArea: safeBottom,
-                    effectiveBottomInset: 0,
-                    railHeight: 0,
-                    switcherHeight: 0,
-                    tileHeight: tileH,
-                    bodyHeight: 0,
-                    dockHeight: keyboardAccessoryHeight,
-                    screenHeight: screenH,
-                    showsDockDrawer: false,
-                    showsKeyboardAccessoryBar: true,
-                    showsCompactModifiers: false,
-                    bottomChromeHeight: bottomChrome
-                )
-            } else {
-                let bottomChrome = keyboardAccessoryHeight + safeBottom
-                let screenH = max(0, safeTotalHeight - bottomChrome)
-                return PortraitDockLayoutState(
-                    mode: .keyboardFloatingOrHardware,
-                    totalSize: CGSize(width: safeWidth, height: safeTotalHeight),
-                    bottomSafeArea: safeBottom,
-                    effectiveBottomInset: safeBottom,
-                    railHeight: 0,
-                    switcherHeight: 0,
-                    tileHeight: tileH,
-                    bodyHeight: 0,
-                    dockHeight: bottomChrome,
-                    screenHeight: screenH,
-                    showsDockDrawer: false,
-                    showsKeyboardAccessoryBar: true,
-                    showsCompactModifiers: false,
-                    bottomChromeHeight: bottomChrome
-                )
-            }
+        let resolvedKeyboardMode: KeyboardDockMode
+        if let keyboardDockMode {
+            resolvedKeyboardMode = keyboardDockMode
+        } else if isKeyboardVisible {
+            resolvedKeyboardMode = safeKeyboardHeight > 0 ? .docked(height: safeKeyboardHeight) : .floatingOrHardware
+        } else {
+            resolvedKeyboardMode = .hidden
+        }
+
+        switch resolvedKeyboardMode {
+        case .docked(let height):
+            let dockedHeight = height.isFinite ? max(0, height) : 0
+            let bottomChrome = dockedHeight + keyboardAccessoryHeight
+            let screenH = max(0, safeTotalHeight - bottomChrome)
+            return PortraitDockLayoutState(
+                mode: .keyboardDocked,
+                totalSize: CGSize(width: safeWidth, height: safeTotalHeight),
+                bottomSafeArea: safeBottom,
+                effectiveBottomInset: 0,
+                railHeight: 0,
+                switcherHeight: 0,
+                tileHeight: tileH,
+                bodyHeight: 0,
+                dockHeight: keyboardAccessoryHeight,
+                screenHeight: screenH,
+                showsDockDrawer: false,
+                showsKeyboardAccessoryBar: true,
+                showsCompactModifiers: false,
+                bottomChromeHeight: bottomChrome
+            )
+        case .floatingOrHardware:
+            let bottomChrome = keyboardAccessoryHeight + safeBottom
+            let screenH = max(0, safeTotalHeight - bottomChrome)
+            return PortraitDockLayoutState(
+                mode: .keyboardFloatingOrHardware,
+                totalSize: CGSize(width: safeWidth, height: safeTotalHeight),
+                bottomSafeArea: safeBottom,
+                effectiveBottomInset: safeBottom,
+                railHeight: 0,
+                switcherHeight: 0,
+                tileHeight: tileH,
+                bodyHeight: 0,
+                dockHeight: bottomChrome,
+                screenHeight: screenH,
+                showsDockDrawer: false,
+                showsKeyboardAccessoryBar: true,
+                showsCompactModifiers: false,
+                bottomChromeHeight: bottomChrome
+            )
+        case .hidden:
+            break
         }
 
         if isExpanded {
@@ -225,7 +350,8 @@ struct PortraitBottomDockView<
             isExpanded: isExpanded,
             isKeyboardVisible: controller.isKeyboardVisible,
             softwareKeyboardHeight: controller.softwareKeyboardHeight,
-            isControlling: controller.isControlling
+            isControlling: controller.isControlling,
+            keyboardDockMode: controller.keyboardDockMode
         )
     }
 
@@ -236,7 +362,7 @@ struct PortraitBottomDockView<
     private var showsCompactModifiersInRail: Bool {
         !isExpanded
             && controller.isControlling
-            && !controller.isKeyboardVisible
+            && controller.keyboardDockMode == .hidden
             && railWidth >= PortraitDockMetrics.narrowWidthThreshold
     }
 

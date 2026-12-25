@@ -9,6 +9,7 @@ struct RemoteScreenView: UIViewRepresentable {
     let matchesWindow: Bool
     let fillsScreen: Bool
     let mode: SessionMode
+    let keyboardDockMode: KeyboardDockMode
     let virtualDisplayHeight: CGFloat?
     let stableVirtualDisplayArea: CGSize?
 
@@ -23,6 +24,7 @@ struct RemoteScreenView: UIViewRepresentable {
         matchesWindow = controller.wantsVirtualDisplay
         fillsScreen = AppSettings.shared.pictureFillsScreen
         mode = controller.mode
+        keyboardDockMode = controller.keyboardDockMode
         self.virtualDisplayHeight = virtualDisplayHeight
         if let stableVirtualDisplayArea {
             self.stableVirtualDisplayArea = stableVirtualDisplayArea
@@ -40,6 +42,10 @@ struct RemoteScreenView: UIViewRepresentable {
     func updateUIView(_ view: RemoteScreenUIView, context: Context) {
         view.hasInputArea = hasInputArea
         view.usesPortraitDock = usesPortraitDock
+        if view.lastKeyboardDockMode != keyboardDockMode {
+            view.lastKeyboardDockMode = keyboardDockMode
+            view.setNeedsLayout()
+        }
         view.windowTracker.setMatchesWindow(matchesWindow)
         view.windowTracker.setFillsScreen(fillsScreen)
         view.windowTracker.setVirtualDisplayHeight(virtualDisplayHeight)
@@ -77,6 +83,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         }
     }
     fileprivate(set) var usesPortraitDock = false
+    fileprivate var lastKeyboardDockMode: KeyboardDockMode = .hidden
 
     private var keyboardVisible = false
     private var keyboardVisibilityGeneration: UInt64 = 0
@@ -354,13 +361,18 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var coveredKeyboardTop: CGFloat? {
-        guard keyInput.isFirstResponder, !hasInputArea, !usesPortraitDock else { return nil }
-        var top = keyboardLayoutGuide.layoutFrame.minY
-        if KeyboardAccessoryBar.showsInSession {
-            top = min(top, safeAreaLayoutGuide.layoutFrame.maxY) - KeyboardAccessoryBar.height
-        }
-        let area = fitArea
-        return top > area.minY && top < area.maxY ? top : nil
+        KeyboardViewportGeometry.coveredKeyboardTop(
+            isFirstResponder: keyInput.isFirstResponder,
+            hasInputArea: hasInputArea,
+            usesPortraitDock: usesPortraitDock,
+            keyboardDockMode: controller.keyboardDockMode,
+            keyboardLayoutMinY: keyboardLayoutGuide.layoutFrame.minY,
+            viewMaxY: bounds.maxY,
+            bottomSafeArea: window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom,
+            fitArea: fitArea,
+            showsAccessoryBarInSession: KeyboardAccessoryBar.showsInSession,
+            accessoryBarHeight: KeyboardAccessoryBar.height
+        )
     }
 
     var textInputPosition: CGPoint {

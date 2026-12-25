@@ -25,9 +25,10 @@ struct SessionView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tabBarWidth: CGFloat = 0
-    @State private var bottomSafeArea: CGFloat = 0
     @State private var safeAreaInsets = DiagnosticEdgeInsets()
     @State private var toolbarArea = CGSize.zero
+
+    private var bottomSafeArea: CGFloat { safeAreaInsets.bottom }
 
     private enum PortraitDeckMode: Hashable {
         case controls
@@ -177,7 +178,7 @@ struct SessionView: View {
 
     #if os(iOS)
     private var showsKeyboardBar: Bool {
-        !controller.hasInputArea && !usesPortraitDock && KeyboardAccessoryBar.showsInSession && controller.isKeyboardVisible
+        !controller.hasInputArea && !usesPortraitDock && KeyboardAccessoryBar.showsInSession && controller.keyboardDockMode != .hidden
     }
 
     private var showsDebugHUD: Bool {
@@ -187,7 +188,7 @@ struct SessionView: View {
     private var portraitDockUsesInlineHUD: Bool {
         let width = controller.sessionGeometry.size.width
         if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
-        if settings.portraitDockExpanded || !controller.isControlling || controller.isKeyboardVisible { return true }
+        if settings.portraitDockExpanded || !controller.isControlling || controller.keyboardDockMode != .hidden { return true }
         return width >= 448
     }
 
@@ -199,7 +200,8 @@ struct SessionView: View {
             isExpanded: settings.portraitDockExpanded,
             isKeyboardVisible: controller.isKeyboardVisible,
             softwareKeyboardHeight: controller.softwareKeyboardHeight,
-            isControlling: controller.isControlling
+            isControlling: controller.isControlling,
+            keyboardDockMode: controller.keyboardDockMode
         )
     }
 
@@ -362,9 +364,9 @@ struct SessionView: View {
                         .padding(.top, split.screenHeight)
                 }
             }
-            .ignoresSafeArea(portraitLayout == nil && split == nil ? [] : .all)
+            .ignoresSafeArea(.all)
             .background {
-                FullScreenReader(isFullScreen: $controller.isFullScreen)
+                FullScreenReader(isFullScreen: $controller.isFullScreen, safeAreaInsets: $safeAreaInsets)
                     .onGeometryChangeCompat(for: SessionGeometry.self) { proxy in
                         var geometry = SessionGeometry(size: proxy.size)
                         if #available(iOS 27.1, *) {
@@ -922,21 +924,6 @@ struct SessionView: View {
                 } action: { width in
                     tabBarWidth = width
                 }
-                .onGeometryChangeCompat(for: CGFloat.self) { proxy in
-                    proxy.safeAreaInsets.bottom
-                } action: { inset in
-                    bottomSafeArea = inset
-                }
-                .onGeometryChangeCompat(for: DiagnosticEdgeInsets.self) { proxy in
-                    DiagnosticEdgeInsets(
-                        top: proxy.safeAreaInsets.top,
-                        leading: proxy.safeAreaInsets.leading,
-                        bottom: proxy.safeAreaInsets.bottom,
-                        trailing: proxy.safeAreaInsets.trailing
-                    )
-                } action: { insets in
-                    safeAreaInsets = insets
-                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if showsKeyboardBar {
                         KeyboardAccessoryBar(controller: controller)
@@ -1434,6 +1421,7 @@ nonisolated struct SessionGeometry: Equatable {
 
 private struct FullScreenReader: UIViewRepresentable {
     @Binding var isFullScreen: Bool
+    @Binding var safeAreaInsets: DiagnosticEdgeInsets
 
     func makeUIView(context: Context) -> ReaderView {
         ReaderView()
@@ -1445,12 +1433,19 @@ private struct FullScreenReader: UIViewRepresentable {
                 isFullScreen = value
             }
         }
+        view.onSafeAreaChange = { insets in
+            if safeAreaInsets != insets {
+                safeAreaInsets = insets
+            }
+        }
         view.report()
     }
 
     final class ReaderView: UIView {
         var onChange: ((Bool) -> Void)?
+        var onSafeAreaChange: ((DiagnosticEdgeInsets) -> Void)?
         private var lastReportedValue: Bool?
+        private var lastReportedSafeAreaInsets: DiagnosticEdgeInsets?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1471,6 +1466,11 @@ private struct FullScreenReader: UIViewRepresentable {
             report()
         }
 
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            report()
+        }
+
         func report() {
             guard let window, let screen = window.windowScene?.screen else { return }
             let windowSize = window.bounds.size
@@ -1481,10 +1481,25 @@ private struct FullScreenReader: UIViewRepresentable {
             let value =
                 traitCollection.userInterfaceIdiom == .phone || fills(screenSize.width, screenSize.height)
                 || fills(screenSize.height, screenSize.width)
-            guard value != lastReportedValue else { return }
-            lastReportedValue = value
-            DispatchQueue.main.async { [weak self] in
-                self?.onChange?(value)
+            if value != lastReportedValue {
+                lastReportedValue = value
+                DispatchQueue.main.async { [weak self] in
+                    self?.onChange?(value)
+                }
+            }
+            let windowInsets = window.safeAreaInsets
+            let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
+            let insets = DiagnosticEdgeInsets(
+                top: windowInsets.top,
+                leading: isRTL ? windowInsets.right : windowInsets.left,
+                bottom: windowInsets.bottom,
+                trailing: isRTL ? windowInsets.left : windowInsets.right
+            )
+            if insets != lastReportedSafeAreaInsets {
+                lastReportedSafeAreaInsets = insets
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSafeAreaChange?(insets)
+                }
             }
         }
     }

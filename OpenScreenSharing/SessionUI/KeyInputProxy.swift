@@ -140,10 +140,33 @@ final class KeyInputProxy: UIView, UITextInput {
             controller.setUsesHardwareKeyboard(false)
             updateKeyboardType()
         }
-        controller.softwareKeyboard = isUp ? keyboardLayout : nil
         let localFrame = window.convert(frame, from: screen.coordinateSpace)
-        let dockedHeight = isUp && localFrame.maxY >= window.bounds.maxY ? localFrame.intersection(window.bounds).height : 0
-        controller.softwareKeyboardHeight = dockedHeight
+        let isDocked = isUp && localFrame.maxY >= window.bounds.maxY - 1
+        let dockedHeight = isDocked ? localFrame.intersection(window.bounds).height : 0
+        let nextLayout: SoftwareKeyboard? = isUp ? keyboardLayout : nil
+        guard controller.wouldChangeKeyboardFrame(isUp: isUp, layout: nextLayout, dockedHeight: dockedHeight) else {
+            return
+        }
+        if let animation = Self.keyboardAnimation(from: notification.userInfo) {
+            withAnimation(animation) {
+                controller.applyKeyboardFrame(isUp: isUp, layout: nextLayout, dockedHeight: dockedHeight)
+            }
+        } else {
+            controller.applyKeyboardFrame(isUp: isUp, layout: nextLayout, dockedHeight: dockedHeight)
+        }
+    }
+
+    private static func keyboardAnimation(from userInfo: [AnyHashable: Any]?) -> Animation? {
+        let duration = (userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0
+        guard duration.isFinite, duration > 0 else { return nil }
+        let rawCurve = (userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.intValue
+        switch rawCurve.flatMap(UIView.AnimationCurve.init(rawValue:)) {
+        case .linear: return .linear(duration: duration)
+        case .easeIn: return .easeIn(duration: duration)
+        case .easeOut: return .easeOut(duration: duration)
+        case .easeInOut: return .easeInOut(duration: duration)
+        default: return .smoothCompat(duration: duration)
+        }
     }
 
     @objc private func hardwareKeyboardDidConnect() {
@@ -575,9 +598,7 @@ final class KeyInputProxy: UIView, UITextInput {
                 systemInputEnd?.cancel()
                 systemInputEnd = nil
             } else {
-                controller?.softwareKeyboard = nil
-                controller?.softwareKeyboardHeight = 0
-                controller?.keyboardVisibilityDidChange(false)
+                controller?.endKeyboardSession()
             }
         }
         return resigned
