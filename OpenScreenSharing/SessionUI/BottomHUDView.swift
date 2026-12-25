@@ -4,13 +4,15 @@ import SwiftUI
 struct BottomHUDDisplay: Equatable, Sendable {
     enum StallState: Equatable, Sendable {
         case active(milliseconds: Double)
-        case staticScreen
+        case noRecentUpdates
         case unmeasured
     }
 
     var latencyText: String
     var stallText: String
+    var detailStallText: String
     var stallState: StallState
+    var hasRecentFrameUpdates: Bool
     var accessibilitySummary: String
 }
 
@@ -27,32 +29,47 @@ enum BottomHUDFormatter {
     ) -> BottomHUDDisplay {
         let latencyText: String
         if let latency = DebugInfoView.estimatedLatency(from: figures), latency.isFinite, latency >= 0 {
-            latencyText = (0..<1).contains(latency) ? "~<1ms" : String(format: "~%.0fms", latency)
+            latencyText = (0..<1).contains(latency) ? "~<1 ms" : String(format: "~%.0f ms", latency)
         } else {
             latencyText = "--"
         }
 
-        let effectiveStatic = isStatic ?? figures?.isPictureStatic ?? false
+        let hasRecentUpdates: Bool
+        if let isStatic {
+            hasRecentUpdates = !isStatic
+        } else {
+            hasRecentUpdates = figures?.hasRecentFrameUpdates ?? false
+        }
+        let noRecentUpdatesObserved = isStatic ?? (figures?.isPictureStatic ?? false)
+
         let stallState: BottomHUDDisplay.StallState
         let stallText: String
-        if effectiveStatic {
-            stallState = .staticScreen
-            stallText = String(localized: "Static")
-        } else if let stallMs = figures?.activeMaxStallMilliseconds, stallMs.isFinite, stallMs >= 0 {
+        let detailStallText: String
+        // Preserve recent 8s active stall window even when no new frames arrived in the last 1.5s.
+        if let stallMs = figures?.activeMaxStallMilliseconds, stallMs.isFinite, stallMs >= 0 {
             stallState = .active(milliseconds: stallMs)
-            stallText = (0..<1).contains(stallMs) ? "<1ms" : String(format: "%.0fms", stallMs)
+            let formatted = (0..<1).contains(stallMs) ? "<1 ms" : String(format: "%.0f ms", stallMs)
+            stallText = formatted
+            detailStallText = formatted
+        } else if noRecentUpdatesObserved {
+            stallState = .noRecentUpdates
+            stallText = "--"
+            detailStallText = String(localized: "No recent updates")
         } else {
             stallState = .unmeasured
             stallText = "--"
+            detailStallText = "--"
         }
 
         let accessibilitySummary = String(
-            localized: "Est. Frame Delay \(latencyText), Active Max Stall \(stallText)"
+            localized: "Est. Frame Delay \(latencyText), Active Max Stall \(detailStallText)"
         )
         return BottomHUDDisplay(
             latencyText: latencyText,
             stallText: stallText,
+            detailStallText: detailStallText,
             stallState: stallState,
+            hasRecentFrameUpdates: hasRecentUpdates,
             accessibilitySummary: accessibilitySummary
         )
     }
@@ -65,6 +82,13 @@ struct BottomHUDView: View {
     var availableWidth: CGFloat? = nil
     var presentsPopover: Bool = true
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    // Stable columns: values do not resize the rail when milliseconds change from 9 ms to 1000 ms.
+    // Intrinsic labeled width = 6 + 7 + 5 + 64 + 5 + 64 + 6 = 157 pt.
+    private static let labelWidth: CGFloat = 64
+    static let labeledMinimumWidth: CGFloat = 160
+
     private static let latencyWarning = 100.0
     private static let latencySevere = 200.0
     private static let stallWarning = 2000.0 / 60.0
@@ -75,9 +99,9 @@ struct BottomHUDView: View {
 
     private var effectiveCompactIconOnly: Bool {
         if let availableWidth {
-            return isCompactIconOnly || BottomHUDFormatter.usesCompactIconOnly(availableWidth: availableWidth)
+            return isCompactIconOnly || dynamicTypeSize.isAccessibilitySize || availableWidth < Self.labeledMinimumWidth
         }
-        return isCompactIconOnly
+        return isCompactIconOnly || dynamicTypeSize.isAccessibilitySize
     }
 
     var body: some View {
@@ -90,6 +114,7 @@ struct BottomHUDView: View {
                 figures: figures,
                 latency: latency,
                 stallState: display.stallState,
+                hasRecentUpdates: display.hasRecentFrameUpdates,
                 stutters: monitor.stutters
             )
             let stallColor = stallTextColor(for: display.stallState)
@@ -110,41 +135,25 @@ struct BottomHUDView: View {
                             .offset(x: 4, y: -3)
                     }
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.black.opacity(0.76), in: Circle())
-                    .overlay {
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .contentShape(Circle())
+                    .glassEffectCompat(tint: Color.black.opacity(0.4), in: shape)
+                    .contentShape(Rectangle())
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
-                        Text(verbatim: display.latencyText)
-                            .foregroundStyle(.white)
-                        Text(verbatim: "·")
-                            .foregroundStyle(.white.opacity(0.4))
-                        Text(verbatim: display.stallText)
-                            .foregroundStyle(stallColor)
+                            .accessibilityHidden(true)
+                        metricColumn("Delay", value: display.latencyText, color: .white)
+                        metricColumn("Stall", value: display.stallText, color: stallColor)
                     }
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.black.opacity(0.76), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .contentShape(Capsule())
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 44)
+                    .glassEffectCompat(tint: Color.black.opacity(0.4), in: shape)
+                    .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
+            .environment(\.colorScheme, .dark)
             .accessibilityLabel(Text(isExpanded ? "Collapse Debug Panel" : "Expand Debug Panel"))
             .accessibilityValue(Text(verbatim: display.accessibilitySummary))
 
@@ -167,10 +176,26 @@ struct BottomHUDView: View {
         }
     }
 
+    private func metricColumn(_ label: LocalizedStringKey, value: String, color: Color) -> some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text(label)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.white.opacity(0.72))
+            Text(verbatim: value)
+                .font(.system(size: 12, weight: .semibold))
+                .monospacedDigit()
+                .minimumScaleFactor(0.85)
+                .foregroundStyle(color)
+        }
+        .lineLimit(1)
+        .frame(width: Self.labelWidth, alignment: .trailing)
+    }
+
     private func healthColor(
         figures: DebugInfoMonitor.Figures?,
         latency: Double?,
         stallState: BottomHUDDisplay.StallState,
+        hasRecentUpdates: Bool,
         stutters: Int
     ) -> Color {
         let loss = figures?.lossy == true ? figures?.loss : nil
@@ -193,7 +218,8 @@ struct BottomHUDView: View {
         {
             return .orange
         }
-        if figures == nil, latency == nil {
+        // 1.5s without frames is neutral (could be static OR stalled/disconnected) — never fake-green.
+        if figures == nil || !hasRecentUpdates {
             return .secondary
         }
         return .green
@@ -205,7 +231,7 @@ struct BottomHUDView: View {
             if ms >= Self.stallSevere { return .red }
             if ms >= Self.stallWarning { return .orange }
             return .white.opacity(0.9)
-        case .staticScreen, .unmeasured:
+        case .noRecentUpdates, .unmeasured:
             return .white.opacity(0.65)
         }
     }

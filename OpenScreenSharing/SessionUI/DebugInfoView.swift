@@ -25,7 +25,6 @@ struct DebugInfoView: View {
         }
     }
 
-    private static let columns = 27
     private static let dropWarning = 1.0
     private static let latencyWarning = 100.0
     private static let latencySevere = 200.0
@@ -54,12 +53,8 @@ struct DebugInfoView: View {
     private var fontSize: CGFloat { horizontalSizeClass == .compact ? 11 : 12 }
 
     private var width: CGFloat {
-        #if os(iOS)
-        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        #else
-        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        #endif
-        return ("0" as NSString).size(withAttributes: [.font: font]).width * CGFloat(Self.columns)
+        // Keep the narrow popover readable without relying on monospaced prose.
+        horizontalSizeClass == .compact ? 236 : 268
     }
 
     private var compactSummaryMinWidth: CGFloat {
@@ -86,7 +81,7 @@ struct DebugInfoView: View {
     }
 
     static func activeStallText(from figures: DebugInfoMonitor.Figures?) -> String {
-        BottomHUDFormatter.format(figures: figures).stallText
+        BottomHUDFormatter.format(figures: figures).detailStallText
     }
 
     private var actionButtonSize: CGFloat {
@@ -171,7 +166,7 @@ struct DebugInfoView: View {
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
                     Text(verbatim: summary)
-                        .font(.system(size: fontSize, weight: .medium, design: .monospaced))
+                        .font(.system(size: fontSize, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -205,9 +200,9 @@ struct DebugInfoView: View {
             .padding(.trailing, 4)
             .accessibilityLabel(Text("Hide Debug Panel"))
         }
-        .background(Color.black.opacity(0.82), in: Capsule())
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            Capsule()
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
@@ -229,7 +224,7 @@ struct DebugInfoView: View {
         let stallColor: Color = switch hudDisplay.stallState {
         case .active(let ms):
             Self.color(ms, warning: Self.deviceWarning, severe: Self.deviceSevere)
-        case .staticScreen, .unmeasured:
+        case .noRecentUpdates, .unmeasured:
             .white.opacity(0.65)
         }
         return VStack(spacing: 0) {
@@ -273,26 +268,31 @@ struct DebugInfoView: View {
             }
             .padding(.bottom, 4)
 
-            VStack(spacing: 0) {
-                pair {
-                    Text(verbatim: imageSize)
-                } trailing: {
-                    Text(verbatim: figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—")
-                        .foregroundStyle(dropsFrames(figures) ? Color.orange : .white)
+            VStack(spacing: 6) {
+                VStack(spacing: 4) {
+                    row(
+                        "Est. Frame Delay", latency.map { "~" + Self.milliseconds($0) },
+                        color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere),
+                        emphasized: true)
+                    row("Active Max Stall", hudDisplay.detailStallText, color: stallColor, emphasized: true)
                 }
-                VStack(spacing: 0) {
+                VStack(spacing: 3) {
+                    pair {
+                        Text(verbatim: imageSize)
+                            .foregroundStyle(.white.opacity(0.68))
+                    } trailing: {
+                        Text(verbatim: figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—")
+                            .monospacedDigit()
+                            .foregroundStyle(dropsFrames(figures) ? Color.orange : .white)
+                    }
                     row(
-                        "Est. Frame Delay", latency.map(Self.milliseconds),
-                        color: Self.color(latency, warning: Self.latencyWarning, severe: Self.latencySevere))
-                    row("Active Max Stall", hudDisplay.stallText, color: stallColor)
-                    row(
-                        "  " + remoteName, remote.map(Self.milliseconds),
+                        remoteName, remote.map(Self.milliseconds),
                         color: Self.color(remote, warning: Self.remoteWarning, severe: Self.remoteSevere))
                     row(
-                        "  Socket RTT/2", network.map(Self.milliseconds),
+                        "Socket RTT/2", network.map(Self.milliseconds),
                         color: Self.color(network, warning: Self.networkWarning, severe: Self.networkSevere))
                     row(
-                        "  " + Self.deviceName, device.map(Self.milliseconds),
+                        Self.deviceName, device.map(Self.milliseconds),
                         color: Self.color(device, warning: Self.deviceWarning, severe: Self.deviceSevere))
                     row("Bitrate", figures?.bitsPerSecond.map(Self.bitrate))
                     if figures?.lossy == true {
@@ -302,7 +302,7 @@ struct DebugInfoView: View {
                     }
                     row("Stutters", "\(stutters)", color: Self.color(Double(stutters), warning: 1, severe: Self.stutterSevere))
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
                 StutterTimeline(monitor: monitor)
                     .frame(height: fontSize * 3)
                     .padding(.top, 2)
@@ -324,7 +324,7 @@ struct DebugInfoView: View {
                         .fill(diagnosticsOn ? Color.green : Color.white.opacity(0.35))
                         .frame(width: 6, height: 6)
                     Text(diagnosticsOn ? "Diagnostics: On" : "Diagnostics: Off")
-                        .font(.system(size: max(10, fontSize - 1), weight: .medium, design: .monospaced))
+                        .font(.system(size: max(10, fontSize - 1), weight: .medium))
                         .foregroundStyle(diagnosticsOn ? .white : .white.opacity(0.65))
                     Spacer(minLength: 0)
                 }
@@ -337,16 +337,14 @@ struct DebugInfoView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(Text(diagnosticsOn ? "Diagnostics On" : "Diagnostics Off"))
         }
-        .font(.system(size: fontSize, weight: .regular, design: .monospaced))
-        .monospacedDigit()
-        .lineLimit(1)
+        .font(.system(size: fontSize, weight: .regular))
         .foregroundStyle(.white)
         .frame(width: width)
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
@@ -366,7 +364,7 @@ struct DebugInfoView: View {
         {
             return .orange
         }
-        if figures == nil, latency == nil {
+        if figures == nil || figures?.hasRecentFrameUpdates == false {
             return .secondary
         }
         return .green
@@ -405,12 +403,17 @@ struct DebugInfoView: View {
         }
     }
 
-    private func row(_ label: String, _ value: String?, color: Color = .white) -> some View {
-        pair {
+    private func row(_ label: String, _ value: String?, color: Color = .white, emphasized: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(verbatim: label)
-        } trailing: {
+                .font(.system(size: emphasized ? fontSize + 1 : fontSize, weight: emphasized ? .medium : .regular))
+                .foregroundStyle(.white.opacity(emphasized ? 0.94 : 0.72))
+            Spacer(minLength: 0)
             Text(verbatim: value ?? "—")
+                .font(.system(size: emphasized ? fontSize + 2 : fontSize, weight: emphasized ? .semibold : .regular))
+                .monospacedDigit()
                 .foregroundStyle(color)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -420,7 +423,7 @@ struct DebugInfoView: View {
     }
 
     private static func bitrate(_ bitsPerSecond: Double) -> String {
-        bitsPerSecond >= 1_000_000 ? String(format: "%.1fMbps", bitsPerSecond / 1_000_000) : String(format: "%.0fkbps", bitsPerSecond / 1000)
+        bitsPerSecond >= 1_000_000 ? String(format: "%.1f Mbps", bitsPerSecond / 1_000_000) : String(format: "%.0f kbps", bitsPerSecond / 1000)
     }
 
     private static func compactBitrate(_ bitsPerSecond: Double) -> String {
@@ -428,7 +431,7 @@ struct DebugInfoView: View {
     }
 
     private static func milliseconds(_ value: Double) -> String {
-        (0..<1).contains(value) ? "<1ms" : String(format: "%.0fms", value)
+        (0..<1).contains(value) ? "<1 ms" : String(format: "%.0f ms", value)
     }
 }
 

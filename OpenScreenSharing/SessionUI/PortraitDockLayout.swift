@@ -215,6 +215,8 @@ struct PortraitBottomDockView<
     @ViewBuilder let hudContent: () -> HUDContent
 
     @State private var railWidth: CGFloat = PortraitDockMetrics.narrowWidthThreshold
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
     private var metrics: PortraitDockLayoutState {
         PortraitDockMetrics.layout(
@@ -267,6 +269,19 @@ struct PortraitBottomDockView<
             .background(Color.black)
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             .onGeometryChangeCompat(for: CGFloat.self) { $0.size.width } action: { railWidth = $0 }
+            .onChangeCompat(of: showsCompactModifiersInRail) { visible in
+                if !visible {
+                    controller.releaseUIHeldModifiers()
+                }
+            }
+            .onChangeCompat(of: controller.isControlling) { controlling in
+                if !controlling {
+                    controller.releaseUIHeldModifiers()
+                }
+            }
+            .onDisappear {
+                controller.releaseUIHeldModifiers()
+            }
             .accessibilityIdentifier("PortraitDock")
         }
     }
@@ -275,9 +290,10 @@ struct PortraitBottomDockView<
         HStack(spacing: 0) {
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -288,18 +304,19 @@ struct PortraitBottomDockView<
                 Group {
                     if isExpanded {
                         Image(systemName: "chevron.down")
-                            .font(.body.weight(.semibold))
+                            .font(.system(size: 16, weight: .semibold))
                     } else {
                         HStack(spacing: 2) {
                             Image(systemName: selectedTab.systemImage)
-                                .font(.footnote.weight(.semibold))
+                                .font(.system(size: 14, weight: .semibold))
                             Image(systemName: "chevron.up")
-                                .font(.caption2.weight(.bold))
+                                .font(.system(size: 10, weight: .bold))
                         }
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
+                .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -314,10 +331,11 @@ struct PortraitBottomDockView<
                             modifier: modifier,
                             height: PortraitDockMetrics.minimumHitTarget
                         )
+                        .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                     }
                 }
                 .labelStyle(.iconOnly)
-                .font(.body.weight(.medium))
+                .font(.system(size: 16, weight: .medium))
                 .environment(\.colorScheme, .dark)
             }
 
@@ -333,9 +351,10 @@ struct PortraitBottomDockView<
                 controller.toggleKeyboard()
             } label: {
                 Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(.body.weight(.medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -346,9 +365,10 @@ struct PortraitBottomDockView<
                 SessionMoreMenuContent(controller: controller)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.body.weight(.semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                    .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("More")
@@ -369,24 +389,25 @@ struct PortraitBottomDockView<
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: tab.systemImage)
-                                .font(.caption.weight(.semibold))
-                            Text(tab.title)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                                .font(.system(size: 15, weight: .medium))
+                            if railWidth >= 375 && !dynamicTypeSize.isAccessibilitySize {
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
                         }
                         .foregroundStyle(.white.opacity(isSelected ? 1 : 0.65))
                         .padding(.horizontal, 8)
                         .frame(minWidth: PortraitDockMetrics.minimumHitTarget, maxWidth: .infinity, minHeight: PortraitDockMetrics.minimumHitTarget)
                         .background {
-                            if isSelected {
-                                Capsule().fill(Color.white.opacity(0.18))
-                                    .padding(.vertical, 5)
-                            }
+                            actionShape.fill(Color.white.opacity(isSelected ? 0.18 : 0.07))
+                                .padding(.vertical, 3)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(tab.title))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                     .accessibilityIdentifier("PortraitDock.Tab.\(tab.rawValue)")
                 }
@@ -399,6 +420,7 @@ struct PortraitBottomDockView<
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.8))
                         .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                        .background { actionShape.fill(Color.white.opacity(0.07)).padding(2) }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

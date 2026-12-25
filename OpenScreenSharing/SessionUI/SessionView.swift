@@ -22,6 +22,7 @@ struct SessionView: View {
     }
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var tabBarWidth: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
     @State private var toolbarArea = CGSize.zero
@@ -137,7 +138,7 @@ struct SessionView: View {
         let width = controller.sessionGeometry.size.width
         if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
         if settings.portraitDockExpanded || !controller.isControlling || controller.isKeyboardVisible { return true }
-        return width >= 420
+        return width >= 432
     }
 
     private var portraitDockLayout: PortraitDockLayoutState? {
@@ -217,10 +218,12 @@ struct SessionView: View {
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if portraitLayout == nil, showsDebugHUD {
+                            let width = controller.sessionGeometry.size.width
                             BottomHUDView(
                                 controller: controller,
                                 isExpanded: $isHUDExpanded,
-                                availableWidth: controller.sessionGeometry.size.width
+                                isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
+                                availableWidth: width
                             )
                             .padding(.trailing, 12)
                             .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
@@ -309,7 +312,10 @@ struct SessionView: View {
                     Self.clickFeedback.impactOccurred()
                     let nextExpanded = !settings.portraitDockExpanded
                     if !nextExpanded {
-                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
+                    } else {
+                        controller.releaseUIHeldModifiers()
                     }
                     withAnimation(.smoothCompat(duration: 0.2)) {
                         settings.portraitDockExpanded = nextExpanded
@@ -319,7 +325,8 @@ struct SessionView: View {
                     guard settings.portraitDockTab != tab else { return }
                     Self.clickFeedback.impactOccurred()
                     if settings.portraitDockTab == .apps && tab != .apps {
-                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
                     }
                     withAnimation(.smoothCompat(duration: 0.18)) {
                         settings.portraitDockTab = tab
@@ -327,6 +334,9 @@ struct SessionView: View {
                 },
                 onCustomize: {
                     Self.clickFeedback.impactOccurred()
+                    controller.invalidatePendingAppSearch()
+                    controller.cancelRemoteSwitcherChordIfActive()
+                    controller.releaseUIHeldModifiers()
                     editingDeckSlot = nil
                     isEditingPortraitDeck = true
                 },
@@ -354,11 +364,14 @@ struct SessionView: View {
                 hudContent: {
                     if showsDebugHUD && portraitDockUsesInlineHUD {
                         let width = controller.sessionGeometry.size.width
+                        let modifiers = !settings.portraitDockExpanded && controller.isControlling
+                            && !controller.isKeyboardVisible && width >= PortraitDockMetrics.narrowWidthThreshold
+                        let occupiedWidth = CGFloat(modifiers ? 6 : 4) * PortraitDockMetrics.minimumHitTarget + 8
                         BottomHUDView(
                             controller: controller,
                             isExpanded: $isHUDExpanded,
-                            isCompactIconOnly: width < BottomHUDFormatter.compactIconOnlyThreshold,
-                            availableWidth: width
+                            isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
+                            availableWidth: max(0, width - occupiedWidth)
                         )
                     }
                 }
@@ -727,19 +740,19 @@ struct SessionView: View {
         fixedHeight: CGFloat? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button {
             Self.clickFeedback.impactOccurred()
             action()
         } label: {
             VStack(spacing: fixedHeight == nil ? 4 : 2) {
                 Image(systemName: systemImage)
-                    .font(.system(size: isSubtleEmpty ? 14 : (fixedHeight == nil ? 16 : 14), weight: .medium))
-                if !title.isEmpty {
+                    .font(.system(size: isSubtleEmpty ? 14 : (fixedHeight == nil ? 16 : 15), weight: .medium))
+                if !title.isEmpty && (fixedHeight == nil || !dynamicTypeSize.isAccessibilitySize) {
                     Text(verbatim: title)
-                        .font(.caption2.weight(.medium))
+                        .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                        .truncationMode(.tail)
                 }
             }
             .foregroundStyle(.white.opacity(isSubtleEmpty ? 0.28 : (disabled ? 0.3 : 0.9)))
@@ -751,7 +764,7 @@ struct SessionView: View {
                     .strokeBorder(Color.white.opacity(isSubtleEmpty ? 0.08 : 0.12), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TrackpadClickButtonStyle())
         .disabled(disabled)
@@ -837,19 +850,32 @@ struct SessionView: View {
                 }
                 .onChangeCompat(of: controller.isKeyboardVisible) { visible in
                     if visible {
-                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
+                        controller.releaseUIHeldModifiers()
                     }
                 }
                 .onChangeCompat(of: usesPortraitDock) { isPortrait in
                     if isPortrait {
                         controller.local.isShowingIPadAppsPopover = false
                     }
-                    controller.releaseRemoteAppSwitcherChordIfNeeded()
+                    controller.invalidatePendingAppSearch()
+                    controller.cancelRemoteSwitcherChordIfActive()
+                    controller.releaseUIHeldModifiers()
+                }
+                .onChangeCompat(of: isEditingPortraitDeck) { editing in
+                    if editing {
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
+                        controller.releaseUIHeldModifiers()
+                    }
                 }
                 .onDisappear {
                     controller.setDebugOverlayVisible(false)
                     controller.debugOverlaySize = .zero
-                    controller.releaseRemoteAppSwitcherChordIfNeeded()
+                    controller.invalidatePendingAppSearch()
+                    controller.cancelRemoteSwitcherChordIfActive()
+                    controller.releaseUIHeldModifiers()
                 }
                 .popover(
                     isPresented: Binding(
@@ -857,7 +883,8 @@ struct SessionView: View {
                         set: { presented in
                             controller.local.isShowingIPadAppsPopover = presented
                             if !presented {
-                                controller.releaseRemoteAppSwitcherChordIfNeeded()
+                                controller.invalidatePendingAppSearch()
+                                controller.cancelRemoteSwitcherChordIfActive()
                             }
                         }
                     )
@@ -865,6 +892,8 @@ struct SessionView: View {
                     RemoteAppsView(
                         controller: controller,
                         onEditDeck: {
+                            controller.invalidatePendingAppSearch()
+                            controller.cancelRemoteSwitcherChordIfActive()
                             controller.local.isShowingIPadAppsPopover = false
                             editingDeckSlot = nil
                             isEditingPortraitDeck = true
@@ -874,7 +903,8 @@ struct SessionView: View {
                     )
                     .popoverOnCompact()
                     .onDisappear {
-                        controller.releaseRemoteAppSwitcherChordIfNeeded()
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
                     }
                 }
                 .sheet(isPresented: $controller.isCustomizingToolbar) {

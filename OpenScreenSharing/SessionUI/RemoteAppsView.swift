@@ -11,6 +11,10 @@ struct RemoteAppsView: View {
     var showsBackground: Bool = false
     var showsHeaderEditButton: Bool = true
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption) private var tileWidth: CGFloat = 78
+    @ScaledMetric(relativeTo: .caption) private var shortcutLabelSize: CGFloat = 12
+    private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     private let settings = AppSettings.shared
     private let quickInputs = QuickInputs.shared
 
@@ -29,21 +33,26 @@ struct RemoteAppsView: View {
 
     var body: some View {
         WithPerceptionTracking {
-            let content = ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 8) {
+            // Keep the irreversible confirmation in view, even when favorites scroll.
+            // While a query is pending, avoid leaving unrelated shortcuts next to its Return action.
+            let content = VStack(alignment: .leading, spacing: 8) {
+                if let pendingName = controller.local.pendingAppSearchName {
+                    pendingSearchBanner(appName: pendingName)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                } else {
                     switcherStrip
-                    if let pendingName = controller.local.pendingAppSearchName {
-                        pendingSearchBanner(appName: pendingName)
-                    } else if let status = controller.local.pendingAppSearchStatus {
+                    if let status = controller.local.pendingAppSearchStatus {
                         Text(verbatim: status)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.6))
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.72))
                             .padding(.horizontal, 4)
                     }
-                    favoritesSection
+                    ScrollView(.vertical, showsIndicators: false) {
+                        favoritesSection
+                    }
                 }
-                .padding(.vertical, 2)
             }
+            .padding(.vertical, 2)
 
             if let bodyHeight {
                 content
@@ -163,43 +172,48 @@ struct RemoteAppsView: View {
     }
 
     private func pendingSearchBanner(appName: String) -> some View {
-        let canConfirm = controller.isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked
+        let canConfirm = controller.isControlling
+            && !controller.secureInput
+            && !controller.local.isRemoteScreenLocked
+            && !controller.pastingClipboard
+            && controller.local.deferredInputsAfterPaste.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             Text(String(localized: "Launch “\(appName)”?"))
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
-                .lineLimit(1)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
                 Button {
                     triggerHaptic()
                     controller.confirmPendingRemoteAppSearch()
                 } label: {
-                    Label("Confirm (Return)", systemImage: "return")
-                        .font(.caption.weight(.semibold))
+                    Label("Confirm", systemImage: "return")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(canConfirm ? Color.green.opacity(0.68) : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(canConfirm ? Color.accentColor.opacity(0.82) : Color.white.opacity(0.12), in: actionShape)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canConfirm)
+                .accessibilityLabel(Text("Confirm (Return)"))
 
                 Button {
                     triggerHaptic()
                     controller.cancelPendingRemoteAppSearch()
                 } label: {
-                    Label("Cancel (Esc)", systemImage: "xmark")
-                        .font(.caption.weight(.semibold))
+                    Label("Cancel", systemImage: "xmark")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Color.white.opacity(0.16), in: actionShape)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text("Cancel (Esc)"))
             }
         }
         .padding(8)
@@ -235,12 +249,16 @@ struct RemoteAppsView: View {
         }
 
         return VStack(alignment: .leading, spacing: 6) {
+            Text("Favorites")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.65))
+                .padding(.leading, 2)
             if !hasConfiguredAppTile {
                 presetSearchRow(isControlling: isControlling)
             }
             if !resolvedTiles.isEmpty {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 72, maximum: 120), spacing: 6)],
+                    columns: [GridItem(.adaptive(minimum: min(tileWidth, 144), maximum: max(120, min(tileWidth, 144))), spacing: 6)],
                     spacing: 6
                 ) {
                     ForEach(resolvedTiles) { tile in
@@ -262,21 +280,21 @@ struct RemoteAppsView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: preset.sfSymbol)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 15, weight: .medium))
                             Text(verbatim: preset.label)
-                                .font(.caption2.weight(.medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1)
                         }
                         .foregroundStyle(.white.opacity(enabled ? 0.92 : 0.35))
                         .padding(.horizontal, 10)
                         .frame(minWidth: 44, minHeight: 44)
-                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .background(Color.white.opacity(0.08), in: actionShape)
                         .overlay {
-                            Capsule()
+                            actionShape
                                 .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                                 .allowsHitTesting(false)
                         }
-                        .contentShape(Capsule())
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!enabled)
@@ -290,19 +308,19 @@ struct RemoteAppsView: View {
                         Image(systemName: "plus")
                             .font(.system(size: 13, weight: .semibold))
                         Text("Edit")
-                            .font(.caption2.weight(.medium))
+                            .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                     }
                     .foregroundStyle(.white.opacity(0.82))
                     .padding(.horizontal, 10)
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.white.opacity(0.05), in: Capsule())
+                    .background(Color.white.opacity(0.05), in: actionShape)
                     .overlay {
-                        Capsule()
+                        actionShape
                             .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                             .allowsHitTesting(false)
                     }
-                    .contentShape(Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Edit App Shortcuts"))
@@ -318,18 +336,32 @@ struct RemoteAppsView: View {
         tint: Color?,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = actionShape
         return Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 12, weight: .semibold))
-                Text(verbatim: title)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+            Group {
+                if controller.local.isRemoteSwitcherChordActive {
+                    VStack(spacing: 3) {
+                        Image(systemName: systemImage)
+                            .font(.system(size: 15, weight: .medium))
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            Text(verbatim: title)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: systemImage)
+                            .font(.system(size: 15, weight: .medium))
+                        Text(verbatim: title)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
             }
             .foregroundStyle(.white.opacity(disabled ? 0.35 : 0.94))
-            .padding(.horizontal, 10)
+            .padding(.horizontal, controller.local.isRemoteSwitcherChordActive ? 4 : 10)
             .frame(minWidth: 44, minHeight: 44)
             .background(tint ?? Color.white.opacity(0.1), in: shape)
             .overlay {
@@ -337,7 +369,7 @@ struct RemoteAppsView: View {
                     .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -345,7 +377,7 @@ struct RemoteAppsView: View {
     }
 
     private func shortcutTileButton(_ tile: ResolvedTile) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = actionShape
         return Button {
             triggerHaptic()
             tile.action()
@@ -354,9 +386,9 @@ struct RemoteAppsView: View {
                 Image(systemName: tile.systemImage)
                     .font(.system(size: 15, weight: .medium))
                 Text(verbatim: tile.title)
-                    .font(.caption2.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
+                    .font(.system(size: shortcutLabelSize, weight: .medium))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .truncationMode(.tail)
             }
             .foregroundStyle(.white.opacity(tile.disabled ? 0.3 : 0.92))
             .padding(.horizontal, 4)
@@ -367,7 +399,7 @@ struct RemoteAppsView: View {
                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(tile.disabled)

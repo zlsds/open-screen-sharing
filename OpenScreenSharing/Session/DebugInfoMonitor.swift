@@ -19,6 +19,7 @@ final class DebugInfoMonitor {
         var cadenceHitPercent: Double = 0
         var activeMaxStallMilliseconds: Double? = nil
         var isPictureStatic: Bool = false
+        var hasRecentFrameUpdates: Bool = false
     }
 
     nonisolated struct SampleContext: Equatable, Sendable {
@@ -106,7 +107,8 @@ final class DebugInfoMonitor {
 
     nonisolated static let stutter = 0.05
     nonisolated static let activeTransitionMaxInterval: TimeInterval = 0.5
-    nonisolated static let staticIdleThreshold: TimeInterval = 1.5
+    nonisolated static let recentFrameUpdateThreshold: TimeInterval = 1.5
+    nonisolated static let staticIdleThreshold: TimeInterval = recentFrameUpdateThreshold
     nonisolated static let activeStallWindowSeconds: TimeInterval = 8.0
     static let spans = 60
     static let spanSeconds = 5
@@ -487,26 +489,29 @@ final class DebugInfoMonitor {
         let cadenceHitPercent = counters.cadenceCount > 0
             ? (Double(counters.cadenceHits) / Double(counters.cadenceCount)) * 100.0
             : 0.0
-        let idleDuration = counters.lastPictureActivityAt.map { max(0, now - $0) } ?? 0
+        let hasRecentFrameUpdates: Bool
+        if counters.ready > 0 || counters.shown > 0 {
+            hasRecentFrameUpdates = true
+        } else if let lastActivityAt = counters.lastPictureActivityAt, lastActivityAt > 0 {
+            hasRecentFrameUpdates = (now - lastActivityAt) < Self.recentFrameUpdateThreshold
+        } else {
+            hasRecentFrameUpdates = false
+        }
+        // Never clear activeStallHistory early on idle; prune strictly by the rolling 8s window.
+        activeStallHistory.removeAll { now - $0.at > Self.activeStallWindowSeconds }
+        if let windowMax = counters.activeMaxStall, windowMax.isFinite, windowMax >= 0 {
+            if activeStallHistory.count >= Self.maxActiveStallHistory {
+                activeStallHistory.removeFirst(activeStallHistory.count - Self.maxActiveStallHistory + 1)
+            }
+            activeStallHistory.append((at: now, stallSeconds: windowMax))
+        }
+        let activeMaxStallMilliseconds: Double? = activeStallHistory
+            .map(\.stallSeconds)
+            .max()
+            .map { $0 * 1000 }
         let isPictureStatic = counters.hasEverReceivedOrPresentedPicture
             && counters.waitingCount == 0
-            && counters.ready == 0
-            && counters.shown == 0
-            && idleDuration >= Self.staticIdleThreshold
-        if isPictureStatic {
-            activeStallHistory.removeAll(keepingCapacity: true)
-        } else {
-            activeStallHistory.removeAll { now - $0.at > Self.activeStallWindowSeconds }
-            if let windowMax = counters.activeMaxStall, windowMax.isFinite, windowMax >= 0 {
-                if activeStallHistory.count >= Self.maxActiveStallHistory {
-                    activeStallHistory.removeFirst(activeStallHistory.count - Self.maxActiveStallHistory + 1)
-                }
-                activeStallHistory.append((at: now, stallSeconds: windowMax))
-            }
-        }
-        let activeMaxStallMilliseconds: Double? = isPictureStatic
-            ? nil
-            : activeStallHistory.map(\.stallSeconds).max().map { $0 * 1000 }
+            && !hasRecentFrameUpdates
         let nextFigures = Figures(
             readyPerSecond: measured ? Double(counters.ready) / elapsed : nil,
             shownPerSecond: measured ? Double(counters.shown) / elapsed : nil,
@@ -520,7 +525,8 @@ final class DebugInfoMonitor {
             judderCount: counters.judderCount,
             cadenceHitPercent: cadenceHitPercent,
             activeMaxStallMilliseconds: activeMaxStallMilliseconds,
-            isPictureStatic: isPictureStatic
+            isPictureStatic: isPictureStatic,
+            hasRecentFrameUpdates: hasRecentFrameUpdates
         )
         latestFigures = nextFigures
         if publishesUIState && figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {

@@ -221,9 +221,8 @@ struct LatencyBadge: View {
 
     private var text: String {
         switch display {
-        case let .measured(milliseconds, _, _, isFastestSampled, isPathUnverified):
-            let value = isPathUnverified ? "~\(milliseconds) ms" : "\(milliseconds) ms"
-            return isFastestSampled ? "Fastest \(value)" : value
+        case let .measured(milliseconds, _, _, _, isPathUnverified):
+            return isPathUnverified ? "~\(milliseconds) ms" : "\(milliseconds) ms"
         case .expired, .unmeasured:
             return "—"
         }
@@ -257,17 +256,23 @@ struct LatencyBadge: View {
     }
 
     var body: some View {
-        Text(verbatim: text)
-            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-            .monospacedDigit()
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-            .fixedSize()
-            .accessibilityLabel(Text(verbatim: accessibilityText))
-            .help(Text(verbatim: accessibilityText))
+        VStack(alignment: .trailing, spacing: 1) {
+            if case .measured(_, _, _, true, _) = display {
+                Text("Fastest sampled")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(verbatim: text)
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: accessibilityText))
+        .help(Text(verbatim: accessibilityText))
     }
 }
 
@@ -282,7 +287,7 @@ private struct ProtocolBadge: View {
             .lineLimit(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(.regularMaterial, in: Capsule())
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize(horizontal: !truncatable, vertical: true)
     }
 }
@@ -299,7 +304,7 @@ private struct LiveBadge: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
-        .background(.regularMaterial, in: Capsule())
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .fixedSize()
     }
 }
@@ -311,7 +316,7 @@ private struct FavoriteBadge: View {
             .foregroundStyle(.yellow)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(.regularMaterial, in: Capsule())
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize()
             .accessibilityLabel(Text("Pinned"))
     }
@@ -330,62 +335,71 @@ private struct ComputerLabel: View {
     var isResolving = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if isFavorite {
                     Image(systemName: "star.fill")
                         .font(.caption2)
                         .foregroundStyle(.yellow)
                         .fixedSize()
-                        .layoutPriority(1)
                         .accessibilityLabel(Text("Pinned"))
                 }
                 Text(name)
-                    .lineLimit(1)
+                    .font(.headline.weight(.semibold))
+                    .lineLimit(2)
                     .layoutPriority(1)
+                Spacer(minLength: 0)
                 if isLiveSession {
                     LiveBadge()
-                        .layoutPriority(1)
                 }
             }
-            if protocolBadge != nil || linkBadge != nil || latencyDisplay != nil || groupBadge != nil {
-                HStack(spacing: 4) {
-                    if let protocolBadge {
-                        ProtocolBadge(text: protocolBadge)
+            if isResolving || detail != nil || latencyDisplay != nil {
+                HStack(alignment: .top, spacing: 8) {
+                    if isResolving {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Resolving…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    } else if let detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    if let linkBadge {
-                        ProtocolBadge(text: linkBadge)
-                    }
+                    Spacer(minLength: 0)
                     if let latencyDisplay {
                         LatencyBadge(display: latencyDisplay)
                     }
-                    if let groupBadge {
-                        ProtocolBadge(text: groupBadge, truncatable: true)
-                            .layoutPriority(-1)
-                    }
                 }
-                .padding(.vertical, 1)
-            }
-            if isResolving {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("Resolving…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            } else if let detail {
-                Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
             if let secondaryDetail, !isResolving {
                 Text(secondaryDetail)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            }
+            if protocolBadge != nil || linkBadge != nil || groupBadge != nil {
+                HStack(spacing: 5) {
+                    if let protocolBadge {
+                        Text(verbatim: protocolBadge)
+                            .lineLimit(1)
+                    }
+                    if let linkBadge {
+                        Text(verbatim: linkBadge)
+                            .lineLimit(1)
+                    }
+                    if let groupBadge {
+                        Text(verbatim: groupBadge)
+                            .lineLimit(1)
+                            .layoutPriority(-1)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
         }
     }
