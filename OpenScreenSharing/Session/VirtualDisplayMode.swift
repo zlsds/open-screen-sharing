@@ -9,10 +9,24 @@ import AppKit
 nonisolated struct VirtualDisplayMode: Hashable, Sendable {
     var width: Int
     var height: Int
+    /// Protocol density sent to the remote host (`1` or `2` per RFB `CheckVirtualDisplay`).
     var density: Int
+    /// Actual client screen native scale (e.g. `1`, `2`, `3`). Excluded from equality/hashing so
+    /// identical wire modes never trigger duplicate renegotiations.
+    var nativeScale: CGFloat
 
     var pixelWidth: Int { width * density }
     var pixelHeight: Int { height * density }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.width == rhs.width && lhs.height == rhs.height && lhs.density == rhs.density
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(width)
+        hasher.combine(height)
+        hasher.combine(density)
+    }
 
     static let minimumLongSide: CGFloat = 800
     static let minimumShortSide: CGFloat = 525
@@ -25,32 +39,53 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
         stride(from: resolutionScaleRange.lowerBound, through: resolutionScaleRange.upperBound, by: resolutionScaleStep))
     static let defaultResolutionScale: Double = 1
 
-    init(width: Int, height: Int, density: Int) {
+    init(width: Int, height: Int, density: Int, nativeScale: CGFloat? = nil) {
         self.width = width
         self.height = height
         self.density = density
+        if let nativeScale, nativeScale.isFinite, nativeScale > 0 {
+            self.nativeScale = nativeScale
+        } else {
+            self.nativeScale = CGFloat(max(1, density))
+        }
     }
 
     init?(matching area: CGSize, screenScale: CGFloat, resolutionScale: CGFloat = 1) {
         guard area.width.isFinite, area.height.isFinite, area.width >= 1, area.height >= 1,
-            screenScale.isFinite, resolutionScale.isFinite, resolutionScale > 0
+            screenScale.isFinite, screenScale > 0, resolutionScale.isFinite, resolutionScale > 0
         else { return nil }
+        // RFB / macOS virtual displays only accept density 1 or 2 (`internal/rfb/messages.go:130`).
         // ScreenSharing's -[SSSessionView setDynamicSize:] requests two pixels per point (ScreenSharing 776.27,
         // macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50, -[SSSessionView setDynamicSize:]
         // 0x1cc0a3788..0x1cc0a37f0).
+        // In landscape on @3x devices, preserve true native physical pixels by scaling logical points by
+        // `screenScale / density` while keeping wire density at `2` and recording actual `nativeScale`.
         let density = screenScale >= 2 ? 2 : 1
-        let points = CGSize(width: area.width * resolutionScale, height: area.height * resolutionScale)
+        let isLandscape = area.width > area.height
+        let pixelScale: CGFloat = (isLandscape && screenScale > CGFloat(density)) ? screenScale / CGFloat(density) : 1
+        let points = CGSize(
+            width: area.width * pixelScale * resolutionScale,
+            height: area.height * pixelScale * resolutionScale
+        )
         let grow = max(
             1, Self.minimumLongSide / max(points.width, points.height), Self.minimumShortSide / min(points.width, points.height))
-        let rawWidth = (points.width * grow + 0.001).rounded(.down)
-        let rawHeight = (points.height * grow + 0.001).rounded(.down)
+        var rawWidth = (points.width * grow + 0.001).rounded(.down)
+        var rawHeight = (points.height * grow + 0.001).rounded(.down)
+        let maxPoints = CGFloat(NativeDisplayResolutionPlanner.protocolMaximumSide) / CGFloat(density)
+        let rawMaxPoints = max(rawWidth, rawHeight)
+        if rawMaxPoints > maxPoints {
+            let shrink = maxPoints / rawMaxPoints
+            rawWidth = max(1, (rawWidth * shrink).rounded(.down))
+            rawHeight = max(1, (rawHeight * shrink).rounded(.down))
+        }
         guard rawWidth.isFinite, rawHeight.isFinite, rawWidth >= 1, rawHeight >= 1,
             rawWidth < CGFloat(Int.max), rawHeight < CGFloat(Int.max)
         else { return nil }
         self.init(
             width: Int(rawWidth),
             height: Int(rawHeight),
-            density: density
+            density: density,
+            nativeScale: screenScale
         )
     }
 
@@ -82,8 +117,21 @@ nonisolated struct VirtualDisplayMode: Hashable, Sendable {
             {
                 largest = max(largest, mode.pixelWidth, mode.pixelHeight)
             }
+            if let landscape = NativeDisplayResolutionPlanner.plan(
+                NativeDisplayResolutionInput(
+                    viewportSize: CGSize(
+                        width: max(display.size.width, display.size.height),
+                        height: min(display.size.width, display.size.height)
+                    ),
+                    screenSize: display.size,
+                    screenScale: display.scale,
+                    resolutionScale: resolutionScaleRange.upperBound
+                )
+            ) {
+                largest = max(largest, landscape.mode.pixelWidth, landscape.mode.pixelHeight)
+            }
         }
-        return largest
+        return min(largest, NativeDisplayResolutionPlanner.protocolMaximumSide)
     }
 
     func aligned(toWidthMultiple multiple: Int) -> VirtualDisplayMode {
@@ -250,5 +298,320 @@ final class VirtualDisplayRequests {
 
     private func reportIdle() {
         if isIdle { onIdle?() }
+    }
+}
+
+nonisolated enum DisplaySizingSource: Equatable, Sendable {
+    /// Automatic virtual display sizing (client may adjust the virtual display mode).
+    case automatic
+    /// User explicitly selected a physical display or All Displays; never override or mutate.
+    case manualSelection
+}
+
+nonisolated struct NativeDisplayResolutionInput: Equatable, Sendable {
+    var viewportSize: CGSize
+    var screenSize: CGSize = .zero
+    var screenScale: CGFloat
+    var resolutionScale: CGFloat = 1
+    var isUnfoldedPhonePortrait: Bool = false
+    var isPhone: Bool = false
+    var wantsVirtualDisplay: Bool = true
+    var hostSupportsHiDPI: Bool = true
+    var sizingSource: DisplaySizingSource = .automatic
+    var widthMultiple: Int = 1
+    var protocolMaximumSide: Int = NativeDisplayResolutionPlanner.protocolMaximumSide
+    var preservesFullChroma: Bool = false
+
+    init(
+        viewportSize: CGSize,
+        screenSize: CGSize = .zero,
+        screenScale: CGFloat,
+        resolutionScale: CGFloat = 1,
+        isUnfoldedPhonePortrait: Bool = false,
+        isPhone: Bool = false,
+        wantsVirtualDisplay: Bool = true,
+        hostSupportsHiDPI: Bool = true,
+        sizingSource: DisplaySizingSource = .automatic,
+        widthMultiple: Int = 1,
+        protocolMaximumSide: Int = NativeDisplayResolutionPlanner.protocolMaximumSide,
+        preservesFullChroma: Bool = false
+    ) {
+        self.viewportSize = viewportSize
+        self.screenSize = screenSize
+        self.screenScale = screenScale
+        self.resolutionScale = resolutionScale
+        self.isUnfoldedPhonePortrait = isUnfoldedPhonePortrait
+        self.isPhone = isPhone
+        self.wantsVirtualDisplay = wantsVirtualDisplay
+        self.hostSupportsHiDPI = hostSupportsHiDPI
+        self.sizingSource = sizingSource
+        self.widthMultiple = widthMultiple
+        self.protocolMaximumSide = protocolMaximumSide
+        self.preservesFullChroma = preservesFullChroma
+    }
+}
+
+nonisolated struct PlannedVirtualDisplayResolution: Equatable, Sendable {
+    var mode: VirtualDisplayMode
+    var isLandscape: Bool
+    var isHiDPI: Bool
+    var preservesFullChroma: Bool
+
+    var logicalSize: CGSize { CGSize(width: mode.width, height: mode.height) }
+    var pixelSize: CGSize { CGSize(width: mode.pixelWidth, height: mode.pixelHeight) }
+    var density: Int { mode.density }
+    var nativeScale: CGFloat { mode.nativeScale }
+}
+
+/// Pure, UIKit/SwiftUI-free planner for virtual display resolution matching.
+///
+/// - Preserves the approved unfolded iPhone portrait `2000×2500` (`1000×1250@2` HiDPI / `2000×2500@1`) rule.
+/// - In landscape on iPhone/iPad, matches actual native physical pixels using RFB-valid density (`2` for HiDPI, `1` fallback)
+///   with even-pixel alignment and protocol maximum clamping (`16384`).
+/// - Never overrides manual physical display or All Displays selection.
+/// - Preserves caller `preservesFullChroma` (4:4:4) intent without downgrade.
+nonisolated enum NativeDisplayResolutionPlanner {
+    /// Matches `rfb.VirtualDisplayLargestSide` / SkyLight `IOSurfaceGetPropertyMaximum`.
+    static let protocolMaximumSide = 16384
+    /// Maximum vertical inset (e.g. home indicator) tolerated when treating an iPhone landscape viewport as full-screen.
+    static let phoneLandscapeSafeAreaTolerance: CGFloat = 24
+
+    static func plan(_ input: NativeDisplayResolutionInput) -> PlannedVirtualDisplayResolution? {
+        guard input.wantsVirtualDisplay, input.sizingSource == .automatic else { return nil }
+        let viewport = input.viewportSize
+        guard viewport.width.isFinite, viewport.height.isFinite, viewport.width >= 1, viewport.height >= 1,
+            input.screenScale.isFinite, input.screenScale > 0,
+            input.resolutionScale.isFinite, input.resolutionScale > 0
+        else { return nil }
+
+        let maxSide = max(1, min(input.protocolMaximumSide, protocolMaximumSide))
+        let isLandscape = viewport.width > viewport.height
+        // Guard against stale portrait geometry during rotation: once viewport is landscape, never apply portrait 2000×2500.
+        let effectiveUnfoldedPhonePortrait = input.isUnfoldedPhonePortrait && !isLandscape
+        let useHiDPI = input.hostSupportsHiDPI && input.screenScale >= 2
+        let rfbDensity = useHiDPI ? 2 : 1
+        let effectiveScale: CGFloat = useHiDPI ? input.screenScale : 1
+
+        if effectiveUnfoldedPhonePortrait {
+            let targetScale: CGFloat = useHiDPI ? input.screenScale : 1
+            let target = SmartVirtualDisplayPolicy.portraitLogicalSize(forScreenScale: targetScale)
+            guard var mode = VirtualDisplayMode(
+                matching: target,
+                screenScale: targetScale,
+                resolutionScale: input.resolutionScale
+            ) else { return nil }
+            mode.nativeScale = input.screenScale
+            mode = clamp(mode, maxSide: maxSide)
+            mode = align(mode, widthMultiple: input.widthMultiple, ensureEvenPixels: true)
+            guard mode.width >= 1, mode.height >= 1 else { return nil }
+            return PlannedVirtualDisplayResolution(
+                mode: mode,
+                isLandscape: false,
+                isHiDPI: mode.density >= 2,
+                preservesFullChroma: input.preservesFullChroma
+            )
+        }
+
+        if isLandscape {
+            let basePoints = resolvedLandscapePoints(
+                viewport: viewport,
+                screenSize: input.screenSize,
+                isPhone: input.isPhone
+            )
+            var rawPixelWidth = basePoints.width * effectiveScale * input.resolutionScale
+            var rawPixelHeight = basePoints.height * effectiveScale * input.resolutionScale
+            let rawMaxPixel = max(rawPixelWidth, rawPixelHeight)
+            if rawMaxPixel > CGFloat(maxSide) {
+                let shrink = CGFloat(maxSide) / rawMaxPixel
+                rawPixelWidth *= shrink
+                rawPixelHeight *= shrink
+            }
+
+            let densityCG = CGFloat(rfbDensity)
+            var logicalWidth = rawPixelWidth / densityCG
+            var logicalHeight = rawPixelHeight / densityCG
+            let grow = max(
+                1,
+                VirtualDisplayMode.minimumLongSide / max(logicalWidth, logicalHeight),
+                VirtualDisplayMode.minimumShortSide / min(logicalWidth, logicalHeight)
+            )
+            logicalWidth *= grow
+            logicalHeight *= grow
+
+            let grownMaxPixel = max(logicalWidth, logicalHeight) * densityCG
+            if grownMaxPixel > CGFloat(maxSide) {
+                let shrink = CGFloat(maxSide) / grownMaxPixel
+                logicalWidth *= shrink
+                logicalHeight *= shrink
+            }
+
+            let rawWidth = (logicalWidth + 0.001).rounded(.down)
+            let rawHeight = (logicalHeight + 0.001).rounded(.down)
+            guard rawWidth.isFinite, rawHeight.isFinite, rawWidth >= 1, rawHeight >= 1,
+                rawWidth < CGFloat(Int.max), rawHeight < CGFloat(Int.max)
+            else { return nil }
+
+            var mode = VirtualDisplayMode(
+                width: Int(rawWidth),
+                height: Int(rawHeight),
+                density: rfbDensity,
+                nativeScale: input.screenScale
+            )
+            mode = align(mode, widthMultiple: input.widthMultiple, ensureEvenPixels: true)
+            guard mode.width >= 1, mode.height >= 1 else { return nil }
+            return PlannedVirtualDisplayResolution(
+                mode: mode,
+                isLandscape: true,
+                isHiDPI: mode.density >= 2,
+                preservesFullChroma: input.preservesFullChroma
+            )
+        }
+
+        // Non-unfolded portrait (e.g. iPad portrait, resizable window).
+        guard var mode = VirtualDisplayMode(
+            matching: viewport,
+            screenScale: effectiveScale,
+            resolutionScale: input.resolutionScale
+        ) else { return nil }
+        mode.nativeScale = input.screenScale
+        mode = clamp(mode, maxSide: maxSide)
+        mode = align(mode, widthMultiple: input.widthMultiple, ensureEvenPixels: true)
+        guard mode.width >= 1, mode.height >= 1 else { return nil }
+        return PlannedVirtualDisplayResolution(
+            mode: mode,
+            isLandscape: false,
+            isHiDPI: mode.density >= 2,
+            preservesFullChroma: input.preservesFullChroma
+        )
+    }
+
+    private static func resolvedLandscapePoints(
+        viewport: CGSize,
+        screenSize: CGSize,
+        isPhone: Bool
+    ) -> CGSize {
+        guard screenSize.width.isFinite, screenSize.height.isFinite,
+            screenSize.width >= 1, screenSize.height >= 1
+        else { return viewport }
+        let screenLandscape = CGSize(
+            width: max(screenSize.width, screenSize.height),
+            height: min(screenSize.width, screenSize.height)
+        )
+        let matchesFullScreen =
+            abs(viewport.width - screenLandscape.width) <= 1
+            && abs(viewport.height - screenLandscape.height) <= 1
+        if matchesFullScreen {
+            return screenLandscape
+        }
+        // Full-screen iPhone landscape reports horizontal safe-area insets (Dynamic Island / rounded corners)
+        // while keeping height within home-indicator tolerance; match actual physical screen pixels.
+        let matchesFullScreenPhone =
+            isPhone
+            && viewport.width <= screenLandscape.width + 1
+            && abs(viewport.height - screenLandscape.height) <= phoneLandscapeSafeAreaTolerance
+        if matchesFullScreenPhone {
+            return screenLandscape
+        }
+        return viewport
+    }
+
+    private static func clamp(_ mode: VirtualDisplayMode, maxSide: Int) -> VirtualDisplayMode {
+        let currentMax = max(mode.pixelWidth, mode.pixelHeight)
+        guard currentMax > maxSide, currentMax > 0, mode.density > 0 else { return mode }
+        let shrink = CGFloat(maxSide) / CGFloat(currentMax)
+        let width = max(1, Int((CGFloat(mode.width) * shrink).rounded(.down)))
+        let height = max(1, Int((CGFloat(mode.height) * shrink).rounded(.down)))
+        return VirtualDisplayMode(width: width, height: height, density: mode.density, nativeScale: mode.nativeScale)
+    }
+
+    private static func align(
+        _ mode: VirtualDisplayMode,
+        widthMultiple: Int,
+        ensureEvenPixels: Bool
+    ) -> VirtualDisplayMode {
+        var result = mode
+        if ensureEvenPixels && result.density == 1 {
+            if result.width > 1 { result.width -= result.width % 2 }
+            if result.height > 1 { result.height -= result.height % 2 }
+        }
+        if widthMultiple > 1 {
+            result = result.aligned(toWidthMultiple: widthMultiple)
+        }
+        return result
+    }
+}
+
+nonisolated enum VirtualDisplayRenegotiationDecision: Equatable, Sendable {
+    case send(VirtualDisplayMode)
+    case debounce(mode: VirtualDisplayMode, deadline: TimeInterval)
+    case skip
+}
+
+/// Deterministic rotation-settle debounce and duplicate renegotiation guard.
+/// Ensures rapid intermediate geometry callbacks during one rotation trigger at most one renegotiation
+/// and identical dimensions are never re-sent.
+nonisolated struct VirtualDisplayRenegotiationPlanner: Sendable {
+    static let defaultRotationDebounceSeconds: TimeInterval = 0.25
+
+    let debounceSeconds: TimeInterval
+    private(set) var activeMode: VirtualDisplayMode?
+    private(set) var pendingMode: VirtualDisplayMode?
+    private(set) var pendingDeadline: TimeInterval?
+
+    init(debounceSeconds: TimeInterval = Self.defaultRotationDebounceSeconds) {
+        self.debounceSeconds = max(0, debounceSeconds)
+    }
+
+    mutating func reset(activeMode: VirtualDisplayMode? = nil) {
+        self.activeMode = activeMode
+        pendingMode = nil
+        pendingDeadline = nil
+    }
+
+    mutating func evaluate(
+        _ requested: VirtualDisplayMode?,
+        at now: TimeInterval,
+        immediate: Bool = false
+    ) -> VirtualDisplayRenegotiationDecision {
+        guard let requested else {
+            pendingMode = nil
+            pendingDeadline = nil
+            return .skip
+        }
+        if requested == activeMode {
+            pendingMode = nil
+            pendingDeadline = nil
+            return .skip
+        }
+        if immediate || debounceSeconds == 0 {
+            activeMode = requested
+            pendingMode = nil
+            pendingDeadline = nil
+            return .send(requested)
+        }
+        if pendingMode == requested, let deadline = pendingDeadline {
+            if now >= deadline {
+                activeMode = requested
+                pendingMode = nil
+                pendingDeadline = nil
+                return .send(requested)
+            }
+            return .debounce(mode: requested, deadline: deadline)
+        }
+        let deadline = now + debounceSeconds
+        pendingMode = requested
+        pendingDeadline = deadline
+        return .debounce(mode: requested, deadline: deadline)
+    }
+
+    mutating func flush(at now: TimeInterval) -> VirtualDisplayMode? {
+        guard let mode = pendingMode, let deadline = pendingDeadline, now >= deadline else {
+            return nil
+        }
+        pendingMode = nil
+        pendingDeadline = nil
+        guard mode != activeMode else { return nil }
+        activeMode = mode
+        return mode
     }
 }

@@ -331,6 +331,9 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var screenSize = CGSize.zero
     @PerceptionIgnored private var screenRefreshRate = 60
     private let virtualDisplayRequests = VirtualDisplayRequests()
+    @PerceptionIgnored private var virtualDisplayRenegotiationPlanner = VirtualDisplayRenegotiationPlanner()
+    @PerceptionIgnored private var virtualDisplayDebounceTask: Task<Void, Never>?
+    @PerceptionIgnored private var virtualDisplayWidthMultiple = 1
     @PerceptionIgnored private(set) var sceneInBackground = false
     @PerceptionIgnored private var keepsAlive = false
     @PerceptionIgnored private var reversesScrolling = false
@@ -855,7 +858,11 @@ final class SessionController: Identifiable {
         self.session = session
         self.sink = sink
         updateRemoteWakefulness()
-        virtualDisplayRequests.reset(widthMultiple: session.displayWidthMultiple, sizedByConnection: route.remoteProtocol == .rdp) {
+        virtualDisplayDebounceTask?.cancel()
+        virtualDisplayDebounceTask = nil
+        virtualDisplayRenegotiationPlanner.reset()
+        virtualDisplayWidthMultiple = max(1, session.displayWidthMultiple)
+        virtualDisplayRequests.reset(widthMultiple: virtualDisplayWidthMultiple, sizedByConnection: route.remoteProtocol == .rdp) {
             [weak self, weak session] mode in
             guard let self else { return }
             session?.setVirtualDisplay(
@@ -875,7 +882,7 @@ final class SessionController: Identifiable {
             }
             awaitsVirtualDisplay = wantsVirtualDisplay
             virtualDisplayRequests.open()
-            requestVirtualDisplay()
+            requestVirtualDisplay(immediate: true)
             if usesHighPerformance {
                 session.startHighPerformanceWithConnection()
             }
@@ -1019,6 +1026,10 @@ final class SessionController: Identifiable {
         local.serverNegotiatedSingleBand = false
         local.isProxyTunnel = false
         sink = nil
+        virtualDisplayDebounceTask?.cancel()
+        virtualDisplayDebounceTask = nil
+        virtualDisplayRenegotiationPlanner.reset()
+        virtualDisplayWidthMultiple = 1
         virtualDisplayRequests.reset(sender: nil)
         awaitsVirtualDisplay = false
         holdsPointer = false
@@ -1243,8 +1254,11 @@ final class SessionController: Identifiable {
             virtualDisplayRequests.connectionDidOpen(offersVirtualDisplay: offersVirtualDisplay)
             if !offersVirtualDisplay {
                 awaitsVirtualDisplay = false
+                virtualDisplayDebounceTask?.cancel()
+                virtualDisplayDebounceTask = nil
+                virtualDisplayRenegotiationPlanner.reset()
             }
-            requestVirtualDisplay()
+            requestVirtualDisplay(immediate: true)
             startHighPerformanceIfDisplayReady()
             closeIfSuspending()
         case .failed(let failure):
@@ -1377,6 +1391,11 @@ final class SessionController: Identifiable {
             displaySelection = chosen
             session?.selectDisplay(chosen)
         }
+        if virtualDisplaySizingSource == .manualSelection {
+            virtualDisplayDebounceTask?.cancel()
+            virtualDisplayDebounceTask = nil
+            _ = virtualDisplayRenegotiationPlanner.evaluate(nil, at: ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     fileprivate func handle(mode: SessionMode) {
@@ -1401,7 +1420,7 @@ final class SessionController: Identifiable {
             mode = .control
         }
         if gained.contains(.virtualDisplay), phase == .connected {
-            requestVirtualDisplay()
+            requestVirtualDisplay(immediate: true)
         }
     }
 
@@ -2029,6 +2048,11 @@ final class SessionController: Identifiable {
     func selectDisplay(_ selection: DisplaySelection) {
         displaySelection = selection
         chosenDisplay = selection
+        if virtualDisplaySizingSource == .manualSelection {
+            virtualDisplayDebounceTask?.cancel()
+            virtualDisplayDebounceTask = nil
+            _ = virtualDisplayRenegotiationPlanner.evaluate(nil, at: ProcessInfo.processInfo.systemUptime)
+        }
         session?.selectDisplay(selection)
         rememberState()
     }
@@ -2197,7 +2221,7 @@ final class SessionController: Identifiable {
         guard scale != resolutionScale else { return }
         resolutionScale = scale
         rememberState()
-        requestVirtualDisplay(holdingPicture: true)
+        requestVirtualDisplay(holdingPicture: true, immediate: true)
     }
 
     var wantsVirtualDisplay: Bool {
@@ -2208,12 +2232,24 @@ final class SessionController: Identifiable {
         wantsVirtualDisplay && capabilities.contains(.virtualDisplay)
     }
 
+    private var virtualDisplaySizingSource: DisplaySizingSource {
+        if displaySelection == .all {
+            return .manualSelection
+        }
+        if case .display(let id) = displaySelection,
+            displays.contains(where: { $0.id == id && !$0.isVirtual })
+        {
+            return .manualSelection
+        }
+        return .automatic
+    }
+
     func displayAreaDidChange(_ area: CGSize, scale: CGFloat, screen: CGSize) {
         guard area.width > 0, area.height > 0 else { return }
         displayArea = area
         displayScale = scale
         screenSize = screen
-        requestVirtualDisplay(holdingPicture: true)
+        requestVirtualDisplay(holdingPicture: true, immediate: virtualDisplayRenegotiationPlanner.activeMode == nil)
     }
 
     func windowSizeDidChange(_ size: CGSize) {
@@ -2228,17 +2264,66 @@ final class SessionController: Identifiable {
         session?.setUpdateRate(rate)
     }
 
-    private func requestVirtualDisplay(holdingPicture: Bool = false) {
+    private func requestVirtualDisplay(holdingPicture: Bool = false, immediate: Bool = false) {
         guard virtualDisplayRequests.isOpening || phase == .connected && capabilities.contains(.virtualDisplay),
-            wantsVirtualDisplay,
-            let mode = SmartVirtualDisplayPolicy.mode(
-                matching: displayArea,
+            wantsVirtualDisplay
+        else { return }
+        #if os(iOS)
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        let isPhone = false
+        #endif
+        let preservesFullChroma = (local.sessionNetworkConfiguration ?? networkConfiguration).chroma == .yuv444
+        let planned = NativeDisplayResolutionPlanner.plan(
+            NativeDisplayResolutionInput(
+                viewportSize: displayArea,
+                screenSize: screenSize,
                 screenScale: displayScale,
                 resolutionScale: resolutionScale,
                 isUnfoldedPhonePortrait: isUnfoldedPhonePortrait,
-                wantsVirtualDisplay: wantsVirtualDisplay
+                isPhone: isPhone,
+                wantsVirtualDisplay: wantsVirtualDisplay,
+                hostSupportsHiDPI: true,
+                sizingSource: virtualDisplaySizingSource,
+                widthMultiple: virtualDisplayWidthMultiple,
+                preservesFullChroma: preservesFullChroma
             )
-        else { return }
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        switch virtualDisplayRenegotiationPlanner.evaluate(planned?.mode, at: now, immediate: immediate) {
+        case .send(let mode):
+            virtualDisplayDebounceTask?.cancel()
+            virtualDisplayDebounceTask = nil
+            sendPlannedVirtualDisplay(mode, holdingPicture: holdingPicture)
+        case .debounce(_, let deadline):
+            scheduleVirtualDisplayDebounce(until: deadline, holdingPicture: holdingPicture)
+        case .skip:
+            if virtualDisplayRenegotiationPlanner.pendingMode == nil {
+                virtualDisplayDebounceTask?.cancel()
+                virtualDisplayDebounceTask = nil
+            }
+        }
+    }
+
+    private func scheduleVirtualDisplayDebounce(until deadline: TimeInterval, holdingPicture: Bool) {
+        virtualDisplayDebounceTask?.cancel()
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        virtualDisplayDebounceTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.virtualDisplayDebounceTask = nil
+            guard self.virtualDisplayRequests.isOpening || self.phase == .connected && self.capabilities.contains(.virtualDisplay),
+                self.wantsVirtualDisplay,
+                self.virtualDisplaySizingSource == .automatic,
+                let mode = self.virtualDisplayRenegotiationPlanner.flush(at: ProcessInfo.processInfo.systemUptime)
+            else { return }
+            self.sendPlannedVirtualDisplay(mode, holdingPicture: holdingPicture)
+        }
+    }
+
+    private func sendPlannedVirtualDisplay(_ mode: VirtualDisplayMode, holdingPicture: Bool) {
         virtualDisplayRequests.request(mode)
         if holdingPicture, phase == .connected, !virtualDisplayRequests.isIdle {
             awaitsResolutionChange = true
