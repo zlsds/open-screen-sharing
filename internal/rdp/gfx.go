@@ -111,6 +111,7 @@ type rdpgfx struct {
 	frame         uint64
 	framesDecoded uint32
 	inFrame       bool
+	ackBuf        [gfxHeaderSize + 12]byte
 }
 
 func (p *rdpgfx) OnOpen(send func([]byte) error) error {
@@ -353,10 +354,13 @@ func (p *rdpgfx) process(command uint16, r *reader) error {
 		p.inFrame = false
 		p.g.endFrame()
 		p.framesDecoded++
-		ack := binary.LittleEndian.AppendUint32(nil, gfxQueueDepthUnavailable)
-		ack = binary.LittleEndian.AppendUint32(ack, frameID)
-		ack = binary.LittleEndian.AppendUint32(ack, p.framesDecoded)
-		return p.send(gfxPacket(gfxFrameAcknowledge, ack))
+		binary.LittleEndian.PutUint16(p.ackBuf[0:2], gfxFrameAcknowledge)
+		binary.LittleEndian.PutUint16(p.ackBuf[2:4], 0)
+		binary.LittleEndian.PutUint32(p.ackBuf[4:8], gfxHeaderSize+12)
+		binary.LittleEndian.PutUint32(p.ackBuf[8:12], gfxQueueDepthUnavailable)
+		binary.LittleEndian.PutUint32(p.ackBuf[12:16], frameID)
+		binary.LittleEndian.PutUint32(p.ackBuf[16:20], p.framesDecoded)
+		return p.send(p.ackBuf[:])
 	case gfxCacheImportReply:
 		return p.importCache(r)
 	default:
@@ -482,12 +486,6 @@ func (p *rdpgfx) updatedBatch(s *gfxSurface, rects []image.Rectangle, origin ima
 	}
 }
 
-func (p *rdpgfx) blit(dst *gfxSurface, at image.Point, src *bgra.Image, format byte, rect image.Rectangle) {
-	p.syncSurface(dst)
-	dst.image.Copy(at, src, rect)
-	p.updated(dst, rect.Sub(rect.Min).Add(at), format == gfxARGB && dst.format == gfxXRGB)
-}
-
 func (p *rdpgfx) solidFill(r *reader) error {
 	id := r.u16()
 	blue, green, red := r.u8(), r.u8(), r.u8()
@@ -503,17 +501,25 @@ func (p *rdpgfx) solidFill(r *reader) error {
 	if err != nil {
 		return err
 	}
-	// FreeRDP and IronRDP fill with an opaque color and ignore the XA byte.
-	color := uint32(blue) | uint32(green)<<8 | uint32(red)<<16 | opaqueAlpha
-	p.syncSurface(s)
+	var rectsBuf [32]image.Rectangle
+	rects := rectsBuf[:0]
+	if count > len(rectsBuf) {
+		rects = make([]image.Rectangle, 0, count)
+	}
 	for range count {
 		rect := gfxReadRect(r)
 		if r.err != nil {
 			return r.err
 		}
-		s.image.Fill(rect, color)
-		p.updated(s, rect, false)
+		rects = append(rects, rect)
 	}
+	// FreeRDP and IronRDP fill with an opaque color and ignore the XA byte.
+	color := uint32(blue) | uint32(green)<<8 | uint32(red)<<16 | opaqueAlpha
+	p.syncSurface(s)
+	for _, rect := range rects {
+		s.image.Fill(rect, color)
+	}
+	p.updatedBatch(s, rects, image.Point{}, false)
 	return nil
 }
 
@@ -539,10 +545,25 @@ func (p *rdpgfx) surfaceToSurface(r *reader) error {
 		return E.New("copy rectangle ", rect, " outside source surface ", src.image.Bounds())
 	}
 	p.syncSurface(src)
-	for range count {
-		p.blit(dst, image.Pt(int(r.u16()), int(r.u16())), src.image, src.format, rect)
+	if dst != src {
+		p.syncSurface(dst)
 	}
-	return r.err
+	var rectsBuf [32]image.Rectangle
+	rects := rectsBuf[:0]
+	if count > len(rectsBuf) {
+		rects = make([]image.Rectangle, 0, count)
+	}
+	size := rect.Sub(rect.Min)
+	for range count {
+		at := image.Pt(int(r.u16()), int(r.u16()))
+		if r.err != nil {
+			return r.err
+		}
+		dst.image.Copy(at, src.image, rect)
+		rects = append(rects, size.Add(at))
+	}
+	p.updatedBatch(dst, rects, image.Point{}, src.format == gfxARGB && dst.format == gfxXRGB)
+	return nil
 }
 
 func (p *rdpgfx) surfaceToCache(r *reader) error {
@@ -584,8 +605,21 @@ func (p *rdpgfx) cacheToSurface(r *reader) error {
 		return err
 	}
 	cached.used = p.frame
-	for range count {
-		p.blit(s, image.Pt(int(r.u16()), int(r.u16())), cached.image, cached.format, cached.image.Bounds())
+	p.syncSurface(s)
+	var rectsBuf [32]image.Rectangle
+	rects := rectsBuf[:0]
+	if count > len(rectsBuf) {
+		rects = make([]image.Rectangle, 0, count)
 	}
-	return r.err
+	bounds := cached.image.Bounds()
+	for range count {
+		at := image.Pt(int(r.u16()), int(r.u16()))
+		if r.err != nil {
+			return r.err
+		}
+		s.image.Copy(at, cached.image, bounds)
+		rects = append(rects, bounds.Add(at))
+	}
+	p.updatedBatch(s, rects, image.Point{}, cached.format == gfxARGB && s.format == gfxXRGB)
+	return nil
 }

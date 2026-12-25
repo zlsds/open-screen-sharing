@@ -25,11 +25,12 @@ const (
 	dynvcSoftSyncRequest     = 0x08
 	dynvcSoftSyncResponse    = 0x09
 
-	dynvcVersion          = 3
-	dynvcChunkLength      = 1590
-	dynvcMaximumName      = 255
-	dynvcCreateOK         = 0
-	dynvcCreateNoListener = 0xc0000225
+	dynvcVersion           = 3
+	dynvcChunkLength       = 1590
+	dynvcMaximumName       = 255
+	dynvcCreateOK          = 0
+	dynvcCreateNoListener  = 0xc0000225
+	maxReusableFragmentCap = 1 << 20
 
 	softSyncChannelListPresent = 0x0002
 	softSyncTunnelReliable     = 0x00000001
@@ -42,11 +43,13 @@ type dynamicListener struct {
 }
 
 type dynamicChannel struct {
-	id       uint32
-	listener *dynamicListener
-	fragment *channelFragment
-	zgfx     *zgfx.Decompressor
-	tunnel   bool
+	id            uint32
+	listener      *dynamicListener
+	fragmenting   bool
+	fragmentTotal uint32
+	fragmentBuf   []byte
+	zgfx          *zgfx.Decompressor
+	tunnel        bool
 }
 
 type drdynvc struct {
@@ -83,6 +86,17 @@ func dynamicUintSize(value uint32) byte {
 	}
 }
 
+func dynamicUintBytes(size byte) int {
+	switch size {
+	case 0:
+		return 1
+	case 1:
+		return 2
+	default:
+		return 4
+	}
+}
+
 func appendDynamicUint(dst []byte, value uint32, size byte) []byte {
 	switch size {
 	case 0:
@@ -112,6 +126,7 @@ func (d *drdynvc) OnClose() {
 	d.send, d.channels = nil, nil
 	d.access.Unlock()
 	for _, channel := range channels {
+		channel.resetFragment()
 		channel.listener.handler.OnClose()
 	}
 }
@@ -161,7 +176,10 @@ func (d *drdynvc) receive(data []byte, tunneled bool) error {
 			return E.New("rdp: dynamic channel capabilities request version 0")
 		}
 		d.capabilitiesSent = true
-		return d.respond(false, binary.LittleEndian.AppendUint16([]byte{dynamicHeader(dynvcCapabilities, 0, 0), 0}, min(version, dynvcVersion)))
+		var resp [4]byte
+		resp[0] = dynamicHeader(dynvcCapabilities, 0, 0)
+		binary.LittleEndian.PutUint16(resp[2:4], min(version, dynvcVersion))
+		return d.respond(false, resp[:])
 	}
 	id := readDynamicUint(r, idSize)
 	if r.err != nil {
@@ -187,8 +205,11 @@ func (d *drdynvc) receive(data []byte, tunneled bool) error {
 		d.access.Lock()
 		delete(d.channels, id)
 		d.access.Unlock()
+		channel.resetFragment()
 		channel.listener.handler.OnClose()
-		return d.respond(tunneled, appendDynamicUint([]byte{dynamicHeader(dynvcClose, idSize, 0)}, id, idSize))
+		var resp [8]byte
+		b := appendDynamicUint(append(resp[:0], dynamicHeader(dynvcClose, idSize, 0)), id, idSize)
+		return d.respond(tunneled, b)
 	default:
 		return nil
 	}
@@ -259,6 +280,12 @@ func (d *drdynvc) softSync(r *reader) error {
 	return nil
 }
 
+func (c *dynamicChannel) resetFragment() {
+	c.fragmenting = false
+	c.fragmentTotal = 0
+	c.fragmentBuf = nil
+}
+
 func (c *dynamicChannel) receive(command byte, lengthSize byte, r *reader) error {
 	first := command == dynvcDataFirst || command == dynvcDataFirstCompressed
 	var total uint32
@@ -286,21 +313,44 @@ func (c *dynamicChannel) receive(command byte, lengthSize byte, r *reader) error
 		return E.New("rdp: dynamic channel ", c.listener.name, " chunk of ", len(payload), " bytes exceeds ", maxChannelMessage, " bytes")
 	}
 	if first {
-		if f := c.fragment; f != nil {
-			return E.New("rdp: dynamic channel ", c.listener.name, " message interrupted at ", len(f.data), " of ", f.total, " bytes")
+		if c.fragmenting {
+			return E.New("rdp: dynamic channel ", c.listener.name, " message interrupted at ", len(c.fragmentBuf), " of ", c.fragmentTotal, " bytes")
 		}
-		c.fragment = &channelFragment{total: total}
+		if len(payload) > int(total) {
+			return E.New("rdp: dynamic channel ", c.listener.name, " chunk of ", len(payload), " bytes overruns its ", total, "-byte message at 0")
+		}
+		if len(payload) == int(total) {
+			return c.listener.handler.OnData(payload)
+		}
+		want := min(int(total), maxReusableFragmentCap)
+		if cap(c.fragmentBuf) < want {
+			c.fragmentBuf = make([]byte, 0, want)
+		} else {
+			c.fragmentBuf = c.fragmentBuf[:0]
+		}
+		c.fragmentBuf = append(c.fragmentBuf, payload...)
+		c.fragmenting = true
+		c.fragmentTotal = total
+		return nil
 	}
-	if f := c.fragment; f != nil {
-		if len(payload) > int(f.total)-len(f.data) {
-			return E.New("rdp: dynamic channel ", c.listener.name, " chunk of ", len(payload), " bytes overruns its ", f.total, "-byte message at ", len(f.data))
+	if c.fragmenting {
+		if len(payload) > int(c.fragmentTotal)-len(c.fragmentBuf) {
+			return E.New("rdp: dynamic channel ", c.listener.name, " chunk of ", len(payload), " bytes overruns its ", c.fragmentTotal, "-byte message at ", len(c.fragmentBuf))
 		}
-		f.data = append(f.data, payload...)
-		if len(f.data) != int(f.total) {
+		c.fragmentBuf = append(c.fragmentBuf, payload...)
+		if len(c.fragmentBuf) != int(c.fragmentTotal) {
 			return nil
 		}
-		payload = f.data
-		c.fragment = nil
+		payload = c.fragmentBuf
+		c.fragmenting = false
+		c.fragmentTotal = 0
+		err := c.listener.handler.OnData(payload)
+		if cap(c.fragmentBuf) > maxReusableFragmentCap {
+			c.fragmentBuf = nil
+		} else {
+			c.fragmentBuf = c.fragmentBuf[:0]
+		}
+		return err
 	}
 	return c.listener.handler.OnData(payload)
 }
@@ -317,7 +367,10 @@ func (d *drdynvc) create(id uint32, idSize byte, nameData []byte, tunneled bool)
 	listener := common.Find(d.listeners, func(listener *dynamicListener) bool { return listener.name == name })
 	if !d.capabilitiesSent {
 		d.capabilitiesSent = true
-		err := d.respond(false, binary.LittleEndian.AppendUint16([]byte{dynamicHeader(dynvcCapabilities, 0, 0), 0}, dynvcVersion))
+		var caps [4]byte
+		caps[0] = dynamicHeader(dynvcCapabilities, 0, 0)
+		binary.LittleEndian.PutUint16(caps[2:4], dynvcVersion)
+		err := d.respond(false, caps[:])
 		if err != nil {
 			return err
 		}
@@ -332,7 +385,10 @@ func (d *drdynvc) create(id uint32, idSize byte, nameData []byte, tunneled bool)
 	if listener == nil || duplicate {
 		status = dynvcCreateNoListener
 	}
-	err := d.respond(tunneled, binary.LittleEndian.AppendUint32(appendDynamicUint([]byte{dynamicHeader(dynvcCreate, idSize, 0)}, id, idSize), status))
+	var resp [12]byte
+	b := appendDynamicUint(append(resp[:0], dynamicHeader(dynvcCreate, idSize, 0)), id, idSize)
+	b = binary.LittleEndian.AppendUint32(b, status)
+	err := d.respond(tunneled, b)
 	if err != nil || status != dynvcCreateOK {
 		return err
 	}
@@ -355,9 +411,12 @@ func (d *drdynvc) fail(channel *dynamicChannel, err error) error {
 	d.access.Lock()
 	delete(d.channels, channel.id)
 	d.access.Unlock()
+	channel.resetFragment()
 	channel.listener.handler.OnClose()
 	idSize := dynamicUintSize(channel.id)
-	return d.respond(channel.tunnel, appendDynamicUint([]byte{dynamicHeader(dynvcClose, idSize, 0)}, channel.id, idSize))
+	var resp [8]byte
+	b := appendDynamicUint(append(resp[:0], dynamicHeader(dynvcClose, idSize, 0)), channel.id, idSize)
+	return d.respond(channel.tunnel, b)
 }
 
 func (d *drdynvc) sendData(channel *dynamicChannel, data []byte) error {
@@ -375,17 +434,23 @@ func (d *drdynvc) sendData(channel *dynamicChannel, data []byte) error {
 		return E.New("rdp: dynamic channel ", channel.listener.name, " is closed")
 	}
 	idSize := dynamicUintSize(channel.id)
+	idBytes := dynamicUintBytes(idSize)
 	for first := true; first || len(data) > 0; first = false {
+		count := min(len(data), dynvcChunkLength)
 		var packet []byte
 		if first && len(data) > dynvcChunkLength {
 			lengthSize := dynamicUintSize(uint32(len(data)))
-			packet = appendDynamicUint([]byte{dynamicHeader(dynvcDataFirst, idSize, lengthSize)}, channel.id, idSize)
+			packet = make([]byte, 0, 1+idBytes+dynamicUintBytes(lengthSize)+count)
+			packet = append(packet, dynamicHeader(dynvcDataFirst, idSize, lengthSize))
+			packet = appendDynamicUint(packet, channel.id, idSize)
 			packet = appendDynamicUint(packet, uint32(len(data)), lengthSize)
 		} else {
-			packet = appendDynamicUint([]byte{dynamicHeader(dynvcData, idSize, 0)}, channel.id, idSize)
+			packet = make([]byte, 0, 1+idBytes+count)
+			packet = append(packet, dynamicHeader(dynvcData, idSize, 0))
+			packet = appendDynamicUint(packet, channel.id, idSize)
 		}
-		count := min(len(data), dynvcChunkLength)
-		err := send(append(packet, data[:count]...))
+		packet = append(packet, data[:count]...)
+		err := send(packet)
 		if err != nil {
 			return err
 		}

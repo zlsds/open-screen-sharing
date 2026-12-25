@@ -109,12 +109,39 @@ type inputEvent struct {
 }
 
 type inputGroup struct {
+	inline              [2]inputEvent
+	inlineCount         uint8
 	events              []inputEvent
 	paced               bool
 	motion              bool
 	gate                <-chan error
 	clipboard           *clipboardChannel
 	clipboardGeneration uint64
+}
+
+func (g *inputGroup) slice() []inputEvent {
+	if g.inlineCount > 0 {
+		return g.inline[:g.inlineCount]
+	}
+	return g.events
+}
+
+func (g *inputGroup) hasUnicode() bool {
+	for _, e := range g.slice() {
+		if e.kind == inputUnicode {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *inputGroup) hasMouseButton() bool {
+	for _, e := range g.slice() {
+		if e.kind == inputMouse && e.flags&(pointerLeft|pointerRight|pointerMiddle) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type inputQueue struct {
@@ -124,20 +151,21 @@ type inputQueue struct {
 	logger    *slog.Logger
 	keepAlive bool
 
-	access      sync.Mutex
-	pending     []inputGroup
-	pendingHead int
-	next        time.Time
-	last      time.Time
-	pointer   bool
-	unicode   bool
-	locks     lockKeys
-	locksDown lockKeys
-	pressed   map[uint16]bool
-	typed     map[uint32]bool
-	buttons   uint8
-	scrollX   float64
-	scrollY   float64
+	access         sync.Mutex
+	pending        []inputGroup
+	pendingHead    int
+	next           time.Time
+	last           time.Time
+	lastButton     time.Time
+	deliverScratch [2]inputEvent
+	unicode        bool
+	locks          lockKeys
+	locksDown      lockKeys
+	pressed        map[uint16]bool
+	typed          map[uint32]bool
+	buttons        uint8
+	scrollX        float64
+	scrollY        float64
 }
 
 func newInputQueue(send func([]inputEvent, bool) error, done <-chan struct{}, logger *slog.Logger, keepAlive bool) *inputQueue {
@@ -227,7 +255,8 @@ func appendUnicodeEvents(events []inputEvent, character rune, down bool) []input
 	if !down {
 		flags = keyRelease
 	}
-	for _, unit := range utf16.AppendRune(nil, character) {
+	var units [2]uint16
+	for _, unit := range utf16.AppendRune(units[:0], character) {
 		events = append(events, inputEvent{kind: inputUnicode, flags: flags, a: unit})
 	}
 	return events
@@ -242,17 +271,17 @@ func appendWheelEvents(events []inputEvent, flag uint16, units int, x, y uint16)
 	return events
 }
 
-func (q *inputQueue) delay(group inputGroup) time.Duration {
+func (q *inputQueue) delay(group *inputGroup) time.Duration {
 	ready := q.next
-	if pointer := group.events[0].kind == inputMouse; pointer != q.pointer {
-		if switched := q.last.Add(switchInterval); switched.After(ready) {
+	if !q.lastButton.IsZero() && group.hasUnicode() {
+		if switched := q.lastButton.Add(switchInterval); switched.After(ready) {
 			ready = switched
 		}
 	}
 	return time.Until(ready)
 }
 
-func (q *inputQueue) deliver(group inputGroup) error {
+func (q *inputQueue) deliver(group *inputGroup) error {
 	if clipboard := group.clipboard; clipboard != nil {
 		clipboard.access.Lock()
 		defer clipboard.access.Unlock()
@@ -261,11 +290,20 @@ func (q *inputQueue) deliver(group inputGroup) error {
 			return nil
 		}
 	}
-	err := q.send(group.events, group.motion)
+	events := group.events
+	if group.inlineCount > 0 {
+		n := int(group.inlineCount)
+		copy(q.deliverScratch[:n], group.inline[:n])
+		events = q.deliverScratch[:n]
+	}
+	err := q.send(events, group.motion)
 	if err != nil {
 		return err
 	}
-	q.last, q.pointer = time.Now(), group.events[0].kind == inputMouse
+	q.last = time.Now()
+	if group.hasMouseButton() {
+		q.lastButton = q.last
+	}
 	if group.paced {
 		q.next = q.last.Add(typingInterval)
 	}
@@ -287,12 +325,37 @@ func (q *inputQueue) popPending() inputGroup {
 	return head
 }
 
+func (q *inputQueue) enqueueOne(group inputGroup) error {
+	if q.pendingLen()+1 > maximumPendingInput {
+		return E.New("rdp: 1 input group does not fit behind ", q.pendingLen(), " waiting ones, limit ", maximumPendingInput)
+	}
+	if q.pendingLen() == 0 && group.gate == nil && q.delay(&group) <= 0 {
+		return q.deliver(&group)
+	}
+	if group.motion && q.pendingLen() > 0 && q.pending[len(q.pending)-1].motion {
+		q.pending[len(q.pending)-1] = group
+	} else {
+		if q.pendingHead > 0 && len(q.pending) == cap(q.pending) {
+			remaining := copy(q.pending, q.pending[q.pendingHead:])
+			clear(q.pending[remaining:])
+			q.pending = q.pending[:remaining]
+			q.pendingHead = 0
+		}
+		q.pending = append(q.pending, group)
+	}
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 func (q *inputQueue) enqueue(groups ...inputGroup) error {
 	if q.pendingLen()+len(groups) > maximumPendingInput {
 		return E.New("rdp: ", len(groups), " input groups do not fit behind ", q.pendingLen(), " waiting ones, limit ", maximumPendingInput)
 	}
-	for q.pendingLen() == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(groups[0]) <= 0 {
-		err := q.deliver(groups[0])
+	for q.pendingLen() == 0 && len(groups) > 0 && groups[0].gate == nil && q.delay(&groups[0]) <= 0 {
+		err := q.deliver(&groups[0])
 		if err != nil {
 			return err
 		}
@@ -337,7 +400,11 @@ func (q *inputQueue) run() {
 				if idle >= keepAliveInterval {
 					// Windows 11 26200 resets both the idle session limit and GetLastInputInfo on a synchronize
 					// event that leaves the lock keys unchanged.
-					err := q.deliver(inputGroup{events: []inputEvent{{kind: inputSynchronize, a: uint16(q.locks)}}})
+					syncGroup := inputGroup{
+						inline:      [2]inputEvent{{kind: inputSynchronize, a: uint16(q.locks)}},
+						inlineCount: 1,
+					}
+					err := q.deliver(&syncGroup)
 					q.access.Unlock()
 					if err != nil {
 						return
@@ -347,14 +414,14 @@ func (q *inputQueue) run() {
 				timer.Reset(keepAliveInterval - idle)
 				timerC = timer.C
 			}
-		} else if head := q.pending[q.pendingHead]; head.gate != nil {
+		} else if head := &q.pending[q.pendingHead]; head.gate != nil {
 			gate = head.gate
 		} else if wait := q.delay(head); wait > 0 {
 			timer.Reset(wait)
 			timerC = timer.C
 		} else {
-			head = q.popPending()
-			err := q.deliver(head)
+			popped := q.popPending()
+			err := q.deliver(&popped)
 			q.access.Unlock()
 			if err != nil {
 				return
@@ -436,7 +503,10 @@ func (q *inputQueue) setLock(lock lockKeys, on bool, active bool) error {
 }
 
 func (q *inputQueue) scancode(code uint16, down bool) error {
-	err := q.enqueue(inputGroup{events: []inputEvent{scancodeEvent(code, down)}})
+	err := q.enqueueOne(inputGroup{
+		inline:      [2]inputEvent{scancodeEvent(code, down)},
+		inlineCount: 1,
+	})
 	if err != nil {
 		return err
 	}
@@ -465,9 +535,14 @@ func (q *inputQueue) scancode(code uint16, down bool) error {
 func (q *inputQueue) movePointer(x, y uint16, buttons uint8) error {
 	changed := q.buttons ^ buttons
 	if changed == 0 {
-		return q.enqueue(inputGroup{events: []inputEvent{{kind: inputMouse, flags: pointerMove, a: x, b: y}}, motion: true})
+		return q.enqueueOne(inputGroup{
+			inline:      [2]inputEvent{{kind: inputMouse, flags: pointerMove, a: x, b: y}},
+			inlineCount: 1,
+			motion:      true,
+		})
 	}
-	var events []inputEvent
+	var buf [len(pointerButtons)]inputEvent
+	n := 0
 	for _, button := range pointerButtons {
 		if changed&button.mask == 0 {
 			continue
@@ -476,9 +551,17 @@ func (q *inputQueue) movePointer(x, y uint16, buttons uint8) error {
 		if buttons&button.mask != 0 {
 			flags |= pointerDown
 		}
-		events = append(events, inputEvent{kind: inputMouse, flags: flags, a: x, b: y})
+		buf[n] = inputEvent{kind: inputMouse, flags: flags, a: x, b: y}
+		n++
 	}
-	err := q.enqueue(inputGroup{events: events})
+	var group inputGroup
+	if n <= len(group.inline) {
+		copy(group.inline[:n], buf[:n])
+		group.inlineCount = uint8(n)
+	} else {
+		group.events = append([]inputEvent(nil), buf[:n]...)
+	}
+	err := q.enqueueOne(group)
 	if err != nil {
 		return err
 	}
@@ -553,12 +636,35 @@ func (c *Client) SendText(text string) error {
 			code = scancodeBackspace
 		}
 		if code != 0 {
-			groups = append(groups, inputGroup{events: []inputEvent{scancodeEvent(code, true), scancodeEvent(code, false)}, paced: true})
+			groups = append(groups, inputGroup{
+				inline:      [2]inputEvent{scancodeEvent(code, true), scancodeEvent(code, false)},
+				inlineCount: 2,
+				paced:       true,
+			})
 			continue
 		}
 		if c.input.unicode {
-			events := appendUnicodeEvents(nil, character, true)
-			groups = append(groups, inputGroup{events: appendUnicodeEvents(events, character, false), paced: true})
+			var units [2]uint16
+			encoded := utf16.AppendRune(units[:0], character)
+			if len(encoded) == 1 {
+				groups = append(groups, inputGroup{
+					inline: [2]inputEvent{
+						{kind: inputUnicode, a: encoded[0]},
+						{kind: inputUnicode, flags: keyRelease, a: encoded[0]},
+					},
+					inlineCount: 2,
+					paced:       true,
+				})
+			} else {
+				events := make([]inputEvent, 0, len(encoded)*2)
+				for _, u := range encoded {
+					events = append(events, inputEvent{kind: inputUnicode, a: u})
+				}
+				for _, u := range encoded {
+					events = append(events, inputEvent{kind: inputUnicode, flags: keyRelease, a: u})
+				}
+				groups = append(groups, inputGroup{events: events, paced: true})
+			}
 			continue
 		}
 		events := c.input.keystroke(character)

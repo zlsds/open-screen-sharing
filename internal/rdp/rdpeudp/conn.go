@@ -44,9 +44,10 @@ const (
 	receivePacketSize = 2 * mtu
 
 	initialRTO       = time.Second
-	minimumRTO       = 300 * time.Millisecond
-	minimumRTO1      = 500 * time.Millisecond
+	minimumRTO       = 80 * time.Millisecond
+	minimumRTO1      = 150 * time.Millisecond
 	maximumRTO       = 16 * time.Second
+	rackMinThreshold = 25 * time.Millisecond
 	handshakeRetries = 5
 	keepAlive        = 4 * time.Second
 	idleTimeout      = 65 * time.Second
@@ -95,8 +96,10 @@ type Conn struct {
 
 	srtt         time.Duration
 	rttvar       time.Duration
+	latestRTT    time.Duration
 	rto          time.Duration
 	retransmitAt time.Time
+	lossAt       time.Time
 	keepAliveAt  time.Time
 	idleAt       time.Time
 	ackAt        time.Time
@@ -145,6 +148,13 @@ type Conn struct {
 	missedPackets    uint64
 
 	sendBuf []byte
+
+	writeAccess sync.Mutex
+	txBuffered  bool
+	txBuf       []byte
+	txLens      []int
+	txDrainBuf  []byte
+	txDrainLens []int
 }
 
 func setReadBufferBestEffort(conn *net.UDPConn, target int) {
@@ -206,8 +216,11 @@ func Dial(ctx context.Context, address string, cookie []byte, logger *slog.Logge
 	c.handshakeSent = now
 	c.retransmitAt = now.Add(c.rto)
 	c.idleAt = now.Add(idleTimeout)
+	c.txBuffered = true
 	c.write(c.handshake)
+	c.txBuffered = false
 	c.access.Unlock()
+	c.drainWrites()
 	go c.receive()
 	select {
 	case <-c.established:
@@ -247,15 +260,18 @@ func (c *Conn) Read(b []byte) (int, error) {
 
 func (c *Conn) Write(b []byte) (int, error) {
 	c.access.Lock()
-	defer c.access.Unlock()
 	if len(b) == 0 {
-		return 0, c.err
+		err := c.err
+		c.access.Unlock()
+		return 0, err
 	}
 	for c.err == nil && c.queued >= sendBuffer {
 		c.writable.Wait()
 	}
 	if c.err != nil {
-		return 0, c.err
+		err := c.err
+		c.access.Unlock()
+		return 0, err
 	}
 	for chunk := range slices.Chunk(b, c.maxPayload) {
 		if c.queueHead > 0 && len(c.queue) == cap(c.queue) {
@@ -266,8 +282,15 @@ func (c *Conn) Write(b []byte) (int, error) {
 	}
 	c.queued += len(b)
 	now := time.Now()
+	c.txBuffered = true
 	c.flush(now)
+	c.txBuffered = false
 	c.arm(now)
+	hasTx := len(c.txLens) > 0
+	c.access.Unlock()
+	if hasTx {
+		c.drainWrites()
+	}
 	return len(b), nil
 }
 
@@ -328,6 +351,9 @@ func (c *Conn) fail(err error) {
 		return
 	}
 	c.err = err
+	c.lossAt = time.Time{}
+	c.txBuf = c.txBuf[:0]
+	c.txLens = c.txLens[:0]
 	close(c.done)
 	c.timer.Stop()
 	for _, packet := range c.reorder {
@@ -346,9 +372,47 @@ func (c *Conn) fail(err error) {
 }
 
 func (c *Conn) write(datagram []byte) {
+	if c.txBuffered {
+		c.txBuf = append(c.txBuf, datagram...)
+		c.txLens = append(c.txLens, len(datagram))
+		return
+	}
+	c.writeDirect(datagram)
+}
+
+func (c *Conn) writeDirect(datagram []byte) {
 	_, err := c.socket.Write(datagram)
 	if err != nil {
 		c.logger.Debug("send a UDP datagram", "error", err)
+	}
+}
+
+func (c *Conn) drainWrites() {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	for {
+		c.access.Lock()
+		if len(c.txLens) == 0 || c.err != nil {
+			c.txBuf = c.txBuf[:0]
+			c.txLens = c.txLens[:0]
+			c.access.Unlock()
+			return
+		}
+		c.txDrainBuf, c.txBuf = c.txBuf, c.txDrainBuf[:0]
+		c.txDrainLens, c.txLens = c.txLens, c.txDrainLens[:0]
+		c.access.Unlock()
+
+		offset := 0
+		for _, n := range c.txDrainLens {
+			c.writeDirect(c.txDrainBuf[offset : offset+n])
+			offset += n
+		}
+		if cap(c.txDrainBuf) > 256<<10 {
+			c.txDrainBuf = nil
+		} else {
+			c.txDrainBuf = c.txDrainBuf[:0]
+		}
+		c.txDrainLens = c.txDrainLens[:0]
 	}
 }
 
@@ -374,6 +438,7 @@ func (c *Conn) receive() {
 		now := time.Now()
 		transient := err != nil && isTransientUDPError(err)
 		c.access.Lock()
+		c.txBuffered = true
 		received, flushPending := false, false
 		for _, datagram := range datagrams {
 			if c.err != nil {
@@ -398,9 +463,14 @@ func (c *Conn) receive() {
 			}
 			c.arm(time.Now())
 		}
+		c.txBuffered = false
 		closed := c.err != nil
+		hasTx := len(c.txLens) > 0
 		c.access.Unlock()
 		batch.Release()
+		if hasTx && !closed {
+			c.drainWrites()
+		}
 		if closed {
 			return
 		}
@@ -421,6 +491,7 @@ func (c *Conn) receiveSingle() {
 		now := time.Now()
 		transient := err != nil && isTransientUDPError(err)
 		c.access.Lock()
+		c.txBuffered = true
 		if err != nil && !transient {
 			c.fail(err)
 		}
@@ -428,8 +499,13 @@ func (c *Conn) receiveSingle() {
 			c.flush(now)
 			c.arm(now)
 		}
+		c.txBuffered = false
 		closed := c.err != nil
+		hasTx := len(c.txLens) > 0
 		c.access.Unlock()
+		if hasTx && !closed {
+			c.drainWrites()
+		}
 		if closed {
 			return
 		}
@@ -551,16 +627,32 @@ func (c *Conn) acknowledge(received func(p *outgoing) bool) *outgoing {
 	return newest
 }
 
+func (c *Conn) rackLossDelay() time.Duration {
+	rtt := max(c.srtt, c.latestRTT)
+	if rtt == 0 {
+		return c.rto
+	}
+	return max(rtt*9/8, rackMinThreshold)
+}
+
 func (c *Conn) detectLoss(now time.Time) {
-	threshold := c.rto * 5 / 4
+	lossDelay := c.rackLossDelay()
+	rtoThreshold := c.rto * 5 / 4
 	lastLost := -1
 	for i, p := range c.inflight {
-		if c.highestAckedOrder >= p.order+reorderThreshold || now.Sub(p.sent) > threshold {
+		if c.highestAckedOrder >= p.order+reorderThreshold ||
+			(p.order < c.highestAckedOrder && now.Sub(p.sent) >= lossDelay) ||
+			now.Sub(p.sent) > rtoThreshold {
 			lastLost = i
 		}
 	}
 	if lastLost >= 0 {
 		c.declareLost(lastLost + 1)
+	}
+	if len(c.inflight) > 0 && c.inflight[0].order < c.highestAckedOrder {
+		c.lossAt = c.inflight[0].sent.Add(lossDelay)
+	} else {
+		c.lossAt = time.Time{}
 	}
 	c.updateRetransmit(now)
 }
@@ -602,6 +694,7 @@ func (c *Conn) reduce() {
 func (c *Conn) updateRetransmit(now time.Time) {
 	if len(c.inflight) == 0 && len(c.lost) == 0 {
 		c.retransmitAt = time.Time{}
+		c.lossAt = time.Time{}
 	} else if c.retransmitAt.IsZero() {
 		c.retransmitAt = now.Add(c.rto)
 	}
@@ -673,6 +766,7 @@ func (c *Conn) following(seq uint64) uint64 {
 }
 
 func (c *Conn) sample(rtt time.Duration) {
+	c.latestRTT = rtt
 	if c.srtt == 0 {
 		c.srtt = rtt
 		c.rttvar = rtt / 2
@@ -692,14 +786,20 @@ func (c *Conn) ackDelay() time.Duration {
 
 func (c *Conn) expire() {
 	c.access.Lock()
-	defer c.access.Unlock()
 	if c.err != nil {
+		c.access.Unlock()
 		return
 	}
 	now := time.Now()
 	if !now.Before(c.idleAt) {
 		c.fail(E.New("rdpeudp: no packets received for ", idleTimeout))
+		c.access.Unlock()
 		return
+	}
+	c.txBuffered = true
+	if !c.lossAt.IsZero() && !now.Before(c.lossAt) {
+		c.lossAt = time.Time{}
+		c.detectLoss(now)
 	}
 	if !c.retransmitAt.IsZero() && !now.Before(c.retransmitAt) {
 		c.retransmitAt = time.Time{}
@@ -708,6 +808,8 @@ func (c *Conn) expire() {
 		if !c.connected {
 			if c.handshakeRetries >= handshakeRetries {
 				c.fail(E.New("rdpeudp: the server did not answer the handshake"))
+				c.txBuffered = false
+				c.access.Unlock()
 				return
 			}
 			c.handshakeRetries++
@@ -729,6 +831,13 @@ func (c *Conn) expire() {
 	}
 	c.flush(now)
 	c.arm(now)
+	c.txBuffered = false
+	closed := c.err != nil
+	hasTx := len(c.txLens) > 0
+	c.access.Unlock()
+	if hasTx && !closed {
+		c.drainWrites()
+	}
 }
 
 func (c *Conn) arm(now time.Time) {
@@ -736,7 +845,7 @@ func (c *Conn) arm(now time.Time) {
 		return
 	}
 	deadline := c.idleAt
-	for _, at := range []time.Time{c.retransmitAt, c.keepAliveAt} {
+	for _, at := range []time.Time{c.retransmitAt, c.lossAt, c.keepAliveAt} {
 		if !at.IsZero() && at.Before(deadline) {
 			deadline = at
 		}

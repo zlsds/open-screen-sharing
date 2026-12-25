@@ -192,22 +192,25 @@ func (p *rdpgfx) wireToSurface(command uint16, r *reader) error {
 
 func (p *rdpgfx) decodeAVC(s *gfxSurface, codecID uint16, data []byte) (updates []image.Rectangle, direct bool, err error) {
 	g := p.g
-	g.framebufferAccess.Lock()
-	defer g.framebufferAccess.Unlock()
-	dst := s.image
-	direct = g.framebufferSurface == s
-	if direct {
-		dst = g.framebuffer
+	width, height := s.image.Width, s.image.Height
+	write := func(convert func(dst *bgra.Image) []image.Rectangle) {
+		g.framebufferAccess.Lock()
+		direct = g.framebufferSurface == s && g.framebuffer != nil
+		if direct {
+			updates = convert(g.framebuffer)
+			for _, rect := range updates {
+				g.surfaceDirty = g.surfaceDirty.Union(rect)
+			}
+			g.framebufferAccess.Unlock()
+			return
+		}
+		g.framebufferAccess.Unlock()
+		updates = convert(s.image)
 	}
 	if codecID == gfxCodecAVC420 {
-		updates, err = s.h264.DecodeAVC420(data, dst)
+		err = s.h264.DecodeAVC420Into(data, width, height, write)
 	} else {
-		updates, err = s.h264.DecodeAVC444(data, codecID == gfxCodecAVC444v2, dst)
-	}
-	if direct {
-		for _, rect := range updates {
-			g.surfaceDirty = g.surfaceDirty.Union(rect)
-		}
+		err = s.h264.DecodeAVC444Into(data, codecID == gfxCodecAVC444v2, width, height, write)
 	}
 	return
 }

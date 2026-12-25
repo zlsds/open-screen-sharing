@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const bandPixels = 64 * 1024
@@ -142,6 +144,15 @@ func convertNV12Go(dst *bgra.Image, r image.Rectangle, p *picture) {
 }
 
 func convertYUV444(dst *bgra.Image, r image.Rectangle, f *frame444) {
+	if !r.Empty() && !convertYUV444Native(dst, r, f) {
+		convertYUV444Go(dst, r, f)
+	}
+}
+
+func convertYUV444Go(dst *bgra.Image, r image.Rectangle, f *frame444) {
+	if r.Empty() {
+		return
+	}
 	width := r.Dx()
 	stride := f.width
 	end := min(width+1, stride-r.Min.X)
@@ -185,6 +196,15 @@ func convertYUV444(dst *bgra.Image, r image.Rectangle, f *frame444) {
 }
 
 func combineMain(f *frame444, p *picture, r image.Rectangle) {
+	if !r.Empty() && !combineMainNative(f, p, r) {
+		combineMainGo(f, p, r)
+	}
+}
+
+func combineMainGo(f *frame444, p *picture, r image.Rectangle) {
+	if r.Empty() {
+		return
+	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		offset := y * f.width
 		copy(f.y[offset+r.Min.X:offset+r.Max.X], p.luma[y*p.lumaStride+r.Min.X:])
@@ -224,6 +244,15 @@ func combineAuxV1(f *frame444, p *picture, r image.Rectangle) {
 }
 
 func combineAuxV2(f *frame444, p *picture, r image.Rectangle) {
+	if !r.Empty() && !combineAuxV2Native(f, p, r) {
+		combineAuxV2Go(f, p, r)
+	}
+}
+
+func combineAuxV2Go(f *frame444, p *picture, r image.Rectangle) {
+	if r.Empty() {
+		return
+	}
 	total := min((f.width+31)&^31, p.lumaStride, p.chromaStride)
 	half := total / 2
 	quarter := total / 4
@@ -249,4 +278,123 @@ func combineAuxV2(f *frame444, p *picture, r image.Rectangle) {
 			vRow[x] = chroma[quarter*2+column]
 		}
 	}
+}
+
+// DecodeAVC420Into parses and decodes the AVC420 bitstream before invoking
+// write, allowing the caller to hold framebuffer locks only during pixel
+// conversion into the resolved destination image.
+func (d *Decoder) DecodeAVC420Into(src []byte, width, height int, write func(func(dst *bgra.Image) []image.Rectangle)) error {
+	rects, bitstream, err := parseMetablock(src, d.rects)
+	d.rects = rects
+	if err != nil {
+		return err
+	}
+	defer d.session.release()
+	decoded, ok, err := d.decodePicture(bitstream, &bgra.Image{Width: width, Height: height})
+	if err != nil || !ok {
+		return err
+	}
+	write(func(dst *bgra.Image) []image.Rectangle {
+		if dst == nil {
+			return nil
+		}
+		area := dst.Bounds().Intersect(image.Rect(0, 0, decoded.width, decoded.height))
+		var updated []image.Rectangle
+		for _, r := range rects {
+			r = r.Intersect(area)
+			if !r.Empty() {
+				updated = append(updated, r)
+			}
+		}
+		forEachBand(updated, func(r image.Rectangle) {
+			convertNV12(dst, r, &decoded)
+		})
+		return updated
+	})
+	return nil
+}
+
+// DecodeAVC444Into parses, decodes, and combines AVC444 planes before invoking
+// write, allowing the caller to hold framebuffer locks only during pixel
+// conversion into the resolved destination image.
+func (d *Decoder) DecodeAVC444Into(src []byte, version2 bool, width, height int, write func(func(dst *bgra.Image) []image.Rectangle)) error {
+	if len(src) < avc444InfoSize {
+		return E.New("h264: truncated AVC444 header: ", len(src), " of ", avc444InfoSize, " bytes")
+	}
+	info := binary.LittleEndian.Uint32(src)
+	size := int(info & avc444SizeMask)
+	src = src[avc444InfoSize:]
+	var mainStream, auxStream []byte
+	switch info >> avc444LCShift {
+	case avc444LCBoth:
+		if size > len(src) {
+			return E.New("h264: AVC444 main stream declares ", size, " bytes, ", len(src), " remain")
+		}
+		mainStream, auxStream = src[:size], src[size:]
+	case avc444LCLuma:
+		mainStream = src
+	case avc444LCChroma:
+		auxStream = src
+	case avc444LCInvalid:
+		return E.New("h264: invalid AVC444 LC value ", avc444LCInvalid)
+	}
+	var (
+		mainRects, auxRects         []image.Rectangle
+		mainBitstream, auxBitstream []byte
+		err                         error
+	)
+	if mainStream != nil {
+		mainRects, mainBitstream, err = parseMetablock(mainStream, d.rects)
+		d.rects = mainRects
+		if err != nil {
+			return err
+		}
+	}
+	if auxStream != nil {
+		auxRects, auxBitstream, err = parseMetablock(auxStream, d.auxRects)
+		d.auxRects = auxRects
+		if err != nil {
+			return err
+		}
+	}
+	defer d.session.release()
+	boundsProxy := &bgra.Image{Width: width, Height: height}
+	var updated []image.Rectangle
+	if mainStream != nil {
+		updated, err = d.combine(updated, mainBitstream, mainRects, boundsProxy, true, combineMain)
+		if err != nil {
+			return err
+		}
+	}
+	if auxStream != nil {
+		combineAux := combineAuxV1
+		if version2 {
+			combineAux = combineAuxV2
+		}
+		updated, err = d.combine(updated, auxBitstream, auxRects, boundsProxy, false, combineAux)
+		if err != nil {
+			return err
+		}
+	}
+	if len(updated) == 0 {
+		return nil
+	}
+	write(func(dst *bgra.Image) []image.Rectangle {
+		if dst == nil {
+			return nil
+		}
+		area := dst.Bounds().Intersect(image.Rect(0, 0, d.frame.width, d.frame.height))
+		clipped := updated[:0]
+		for _, r := range updated {
+			r = r.Intersect(area)
+			if !r.Empty() {
+				clipped = append(clipped, r)
+			}
+		}
+		forEachBand(clipped, func(r image.Rectangle) {
+			convertYUV444(dst, r, &d.frame)
+		})
+		return clipped
+	})
+	return nil
 }

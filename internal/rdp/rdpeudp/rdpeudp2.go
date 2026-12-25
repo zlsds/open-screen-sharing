@@ -272,8 +272,15 @@ func (c *Conn) receiveDataPayload(wireSeq uint16, wireChannelSeq uint16, payload
 	if !dummy && channelSeq >= c.nextDelivery+packetWindow {
 		return
 	}
-	for uint64(len(c.receiveState)) <= index {
-		c.receiveState = append(c.receiveState, false)
+	if want := int(index) + 1; want > len(c.receiveState) {
+		if want <= cap(c.receiveState) {
+			clear(c.receiveState[len(c.receiveState):want])
+			c.receiveState = c.receiveState[:want]
+		} else {
+			grown := make([]bool, want)
+			copy(grown, c.receiveState)
+			c.receiveState = grown
+		}
 	}
 	c.receiveState[index] = true
 	if seq != c.receiveHighest+1 {
@@ -357,7 +364,16 @@ func (c *Conn) acknowledgment(now time.Time, ackDst []byte, vecDst []byte) (ack 
 	gap := byte(min(now.Sub(c.highestArrival).Milliseconds(), invalidAckTimeGap-1))
 	missing := slices.Index(c.receiveState, false)
 	if missing < 0 {
-		common.SortBy(c.arrivals, func(a arrival) uint64 { return a.seq })
+		sorted := true
+		for i := 1; i < len(c.arrivals); i++ {
+			if c.arrivals[i].seq < c.arrivals[i-1].seq {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			common.SortBy(c.arrivals, func(a arrival) uint64 { return a.seq })
+		}
 		var gapsBuf [maxDelayedAcks]time.Duration
 		gaps := gapsBuf[:0]
 		if last := len(c.arrivals) - 1; last >= 0 && c.arrivals[last].seq == c.receiveHighest {
