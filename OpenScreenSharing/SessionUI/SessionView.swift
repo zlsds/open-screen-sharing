@@ -297,6 +297,9 @@ struct SessionView: View {
             bottomInset: 0
         )
         let diagnosticPlacement = floatingDiagnostics ? DiagnosticPanelLayout.resolve(diagnosticInput) : nil
+        let canShowFloatingDiagnostic = diagnosticPlacement.map {
+            $0.frame.width >= DiagnosticPanelLayout.minimumPanelWidth && $0.frame.height >= 200
+        } ?? false
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
@@ -338,7 +341,7 @@ struct SessionView: View {
                     .overlay(alignment: .bottomTrailing) {
                         if portraitLayout == nil, showsDebugHUD {
                             let width = controller.sessionGeometry.size.width
-                            let rightOffset: CGFloat = (floatingDiagnostics && settings.floatingToolbarAnchor.edge == .right)
+                            let rightOffset: CGFloat = (canShowFloatingDiagnostic && settings.floatingToolbarAnchor.edge == .right)
                                 ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
                                 : 0
                             BottomHUDView(
@@ -346,16 +349,14 @@ struct SessionView: View {
                                 isExpanded: $isHUDExpanded,
                                 isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
                                 availableWidth: width,
-                                presentsPopover: !floatingDiagnostics
+                                presentsPopover: !canShowFloatingDiagnostic
                             )
                             .padding(.trailing, 12 + rightOffset)
                             .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
                         }
                     }
                     .overlay(alignment: .topLeading) {
-                        if let placement = diagnosticPlacement, showsDebugHUD, isHUDExpanded,
-                           placement.frame.width >= DiagnosticPanelLayout.minimumPanelWidth,
-                           placement.frame.height >= 200 {
+                        if canShowFloatingDiagnostic, let placement = diagnosticPlacement, showsDebugHUD, isHUDExpanded {
                             let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait)
                             let transition: AnyTransition = reduceMotion
                                 ? .opacity
