@@ -704,13 +704,13 @@ final class SessionController: Identifiable {
         }
         let (primaryEndpoints, fallbackEndpoints) = partitionEndpointsForSilentFallback(endpoints)
         if let resolvedEndpoint {
-            openSessionAfterEnsuringLocalSubnets(
+            openSession(
                 endpoint: resolvedEndpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
                 viaProxyTunnel: viaProxyTunnel)
             return
         }
         if endpoints.count <= 1 {
-            openSessionAfterEnsuringLocalSubnets(
+            openSession(
                 endpoint: endpoints[0], credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
                 viaProxyTunnel: viaProxyTunnel)
             return
@@ -724,14 +724,12 @@ final class SessionController: Identifiable {
         let trusted = allowsUnverifiedLogin ? "" : trustedFingerprint
         probeTask?.cancel()
         probeTask = Task { [weak self] in
-            async let subnetsReady: Void = NetworkConfiguration.ensureFreshLocalSubnets()
             var result = await ServerProber.resolveRoute(
                 endpoints: primaryEndpoints, remoteProtocol: remoteProtocol, trustedFingerprint: trusted)
             if case .failure = result, !fallbackEndpoints.isEmpty, !Task.isCancelled {
                 result = await ServerProber.resolveRoute(
                     endpoints: fallbackEndpoints, remoteProtocol: remoteProtocol, trustedFingerprint: trusted)
             }
-            await subnetsReady
             guard let self, !Task.isCancelled else { return }
             probeTask = nil
             switch result {
@@ -743,32 +741,6 @@ final class SessionController: Identifiable {
             case .failure(let failure):
                 handle(phase: .failed(failure))
             }
-        }
-    }
-
-    private func openSessionAfterEnsuringLocalSubnets(
-        endpoint: ComputerEndpoint, credentials: SessionCredentials, keepsAlive: Bool, disablesUDP: Bool,
-        viaProxyTunnel: Bool
-    ) {
-        if NetworkConfiguration.hasFreshLocalSubnets {
-            openSession(
-                endpoint: endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                viaProxyTunnel: viaProxyTunnel)
-            return
-        }
-        hasPicture = false
-        pipeline.holdPicture()
-        if case .reconnecting = phase {} else {
-            phase = .connecting
-        }
-        probeTask?.cancel()
-        probeTask = Task { [weak self] in
-            await NetworkConfiguration.ensureFreshLocalSubnets()
-            guard let self, !Task.isCancelled else { return }
-            probeTask = nil
-            openSession(
-                endpoint: endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                viaProxyTunnel: viaProxyTunnel)
         }
     }
 
@@ -1267,39 +1239,6 @@ final class SessionController: Identifiable {
     private func startHighPerformanceIfDisplayReady() {
         guard highPerformanceStartPending, usesHighPerformance, phase == .connected, virtualDisplayRequests.isIdle
         else { return }
-        if !NetworkConfiguration.hasFreshLocalSubnets {
-            highPerformanceStartPending = false
-            let targetSession = session
-            let targetSessionGeneration = local.clipboardWriteGuard.withLock { $0.sessionGeneration }
-            Task { [weak self] in
-                await NetworkConfiguration.ensureFreshLocalSubnets()
-                guard let self, !Task.isCancelled,
-                    self.phase == .connected,
-                    self.usesHighPerformance,
-                    self.local.clipboardWriteGuard.withLock({ $0.sessionGeneration }) == targetSessionGeneration,
-                    let current = self.session,
-                    let targetSession,
-                    (current as AnyObject) === (targetSession as AnyObject)
-                else { return }
-                var updated = self.networkConfiguration.effectiveConfiguration(
-                    for: self.activeAddress,
-                    viaProxyTunnel: self.local.isProxyTunnel,
-                    isExpensiveOrConstrained: NetworkPathMonitor.shared.isExpensive || NetworkPathMonitor.shared.isConstrained,
-                    isConstrained: NetworkPathMonitor.shared.isConstrained)
-                if self.local.steppedDownToCoreDevice && updated.quality == .internet && updated.internetHighDefinition {
-                    updated.internetHighDefinition = false
-                }
-                self.local.sessionNetworkConfiguration = updated
-                self.local.internetFullChroma = updated.resolvedInternetFullChroma
-                self.pipeline.updatePresentationProfile(quality: updated.quality, lowLatency: updated.isLocalGaming)
-                self.updateAudioJitterProfile()
-                let offerNetwork = self.offerNetworkConfiguration(for: updated)
-                self.local.offeredVideoBands = offerNetwork.bands
-                current.updateNetworkConfiguration(offerNetwork, restart: false)
-                current.startHighPerformance()
-            }
-            return
-        }
         highPerformanceStartPending = false
         session?.startHighPerformance()
     }

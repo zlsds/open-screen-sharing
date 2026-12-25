@@ -234,20 +234,20 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         internetFullChroma ?? Self.defaultInternetFullChroma
     }
 
-    static var hasFreshLocalSubnets: Bool {
-        CachedLocalSubnets.shared.hasFreshSnapshot
-    }
-
     static func refreshActiveLocalSubnetsAsync(invalidate: Bool = false) {
         CachedLocalSubnets.shared.refreshAsync(invalidate: invalidate)
     }
 
-    static func ensureFreshLocalSubnets() async {
-        _ = await CachedLocalSubnets.shared.ensureFreshSubnets()
+    func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
+            return false
+        }
+        return !subnets.contains(where: { $0.contains(target) })
     }
 
-    func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
-        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = CachedLocalSubnets.shared.current() else {
+    /// Non-blocking subnet check for UI menus/toolbar state; never calls `getifaddrs()` on the caller's thread.
+    func isOffSubnetFallbackForUI(for address: ComputerAddress) -> Bool {
+        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = CachedLocalSubnets.shared.currentForUI() else {
             return false
         }
         return !subnets.contains(where: { $0.contains(target) })
@@ -388,105 +388,21 @@ private nonisolated final class CachedLocalSubnets: @unchecked Sendable {
     private var refreshInFlight = false
     private var pendingRefresh = false
     private var lastRefreshUptime: TimeInterval = 0
-    private var waiters: [(requiredGeneration: UInt64, continuation: CheckedContinuation<[IPv4Subnet]?, Never>)] = []
     private static let staleTTL: TimeInterval = 30
 
-    var hasFreshSnapshot: Bool {
+    func currentForUI() -> [IPv4Subnet]? {
         let now = ProcessInfo.processInfo.systemUptime
+        let snapshot: [IPv4Subnet]?
+        let shouldRefresh: Bool
         lock.lock()
-        defer { lock.unlock() }
-        return hasLoaded && lastLoadedGeneration == generation && (now - lastRefreshUptime < Self.staleTTL)
-    }
-
-    func current() -> [IPv4Subnet]? {
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        let loaded = hasLoaded
-        let value = cached
-        let isStale = !loaded || lastLoadedGeneration != generation || (now - lastRefreshUptime >= Self.staleTTL)
+        snapshot = hasLoaded ? cached : nil
+        shouldRefresh = !hasLoaded || lastLoadedGeneration != generation || (now - lastRefreshUptime >= Self.staleTTL)
         lock.unlock()
 
-        if !loaded {
-            if Thread.isMainThread {
-                refreshAsync()
-                return nil
-            }
-            return refreshSync()
-        }
-        if isStale {
+        if shouldRefresh {
             refreshAsync()
         }
-        return value
-    }
-
-    private func freshSnapshot(maxAge: TimeInterval) -> [IPv4Subnet]?? {
-        let now = ProcessInfo.processInfo.systemUptime
-        return lock.withLock {
-            guard hasLoaded, lastLoadedGeneration == generation, now - lastRefreshUptime < maxAge else {
-                return nil
-            }
-            return .some(cached)
-        }
-    }
-
-    func ensureFreshSubnets(maxAge: TimeInterval = staleTTL) async -> [IPv4Subnet]? {
-        if let snapshot = freshSnapshot(maxAge: maxAge) {
-            return snapshot
-        }
-
-        return await withCheckedContinuation { continuation in
-            let outcome: (immediate: [IPv4Subnet]??, shouldStart: Bool) = lock.withLock {
-                let checkNow = ProcessInfo.processInfo.systemUptime
-                let targetGeneration = generation
-                if hasLoaded, lastLoadedGeneration == targetGeneration, checkNow - lastRefreshUptime < maxAge {
-                    return (.some(cached), false)
-                }
-                waiters.append((requiredGeneration: targetGeneration, continuation: continuation))
-                if refreshInFlight {
-                    pendingRefresh = true
-                    return (nil, false)
-                }
-                refreshInFlight = true
-                return (nil, true)
-            }
-            if let immediate = outcome.immediate {
-                continuation.resume(returning: immediate)
-                return
-            }
-            if outcome.shouldStart {
-                refreshQueue.async { [self] in
-                    self.drainRefreshLoop()
-                }
-            }
-        }
-    }
-
-    @discardableResult
-    func refreshSync() -> [IPv4Subnet]? {
-        lock.lock()
-        let capturedGeneration = generation
-        lock.unlock()
-
-        let subnets = IPv4Subnet.active()
-        let now = ProcessInfo.processInfo.systemUptime
-        let readyWaiters: [CheckedContinuation<[IPv4Subnet]?, Never>]
-        let resolvedValue: [IPv4Subnet]?
-        lock.lock()
-        if capturedGeneration >= lastLoadedGeneration {
-            cached = subnets
-            hasLoaded = true
-            lastLoadedGeneration = capturedGeneration
-            lastRefreshUptime = now
-        }
-        resolvedValue = cached
-        let completedGeneration = lastLoadedGeneration
-        readyWaiters = waiters.filter { $0.requiredGeneration <= completedGeneration }.map(\.continuation)
-        waiters = waiters.filter { $0.requiredGeneration > completedGeneration }
-        lock.unlock()
-        for waiter in readyWaiters {
-            waiter.resume(returning: resolvedValue)
-        }
-        return resolvedValue
+        return snapshot
     }
 
     func refreshAsync(invalidate: Bool = false) {
@@ -516,8 +432,6 @@ private nonisolated final class CachedLocalSubnets: @unchecked Sendable {
 
             let subnets = IPv4Subnet.active()
             let now = ProcessInfo.processInfo.systemUptime
-            let readyWaiters: [CheckedContinuation<[IPv4Subnet]?, Never>]
-            let resolvedValue: [IPv4Subnet]?
             lock.lock()
             if capturedGeneration >= lastLoadedGeneration {
                 cached = subnets
@@ -525,23 +439,13 @@ private nonisolated final class CachedLocalSubnets: @unchecked Sendable {
                 lastLoadedGeneration = capturedGeneration
                 lastRefreshUptime = now
             }
-            resolvedValue = cached
-            let completedGeneration = lastLoadedGeneration
-            readyWaiters = waiters.filter { $0.requiredGeneration <= completedGeneration }.map(\.continuation)
-            waiters = waiters.filter { $0.requiredGeneration > completedGeneration }
-            let needsAnotherPass = pendingRefresh || generation > completedGeneration || !waiters.isEmpty
+            let needsAnotherPass = pendingRefresh || generation > lastLoadedGeneration
             if !needsAnotherPass {
                 refreshInFlight = false
                 lock.unlock()
-                for waiter in readyWaiters {
-                    waiter.resume(returning: resolvedValue)
-                }
                 return
             }
             lock.unlock()
-            for waiter in readyWaiters {
-                waiter.resume(returning: resolvedValue)
-            }
         }
     }
 }
