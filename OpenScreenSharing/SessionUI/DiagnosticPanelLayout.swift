@@ -118,6 +118,30 @@ nonisolated enum DiagnosticPanelLayout {
         } ?? defaultFrame
     }
 
+    /// The compact readout is fixed-size; its saved point is relative to its own
+    /// travel range, independent of the expanded card and current display dimensions.
+    static func compactHUDFrame(input: DiagnosticPanelPlacementInput, panelSize: CGSize,
+                                preference: DiagnosticUnitPoint?, translation: CGSize = .zero) -> CGRect {
+        let travel = dragTravel(input: input, panelSize: panelSize)
+        let preferred = dragOrigin(preference ?? .topTrailing, travel: travel)
+        let defaultFrame = CGRect(origin: dragOrigin(.topTrailing, travel: travel), size: panelSize)
+        let current = dragFrame(origin: preferred, input: input, defaultFrame: defaultFrame)
+        guard translation != .zero else { return current }
+        return dragFrame(origin: CGPoint(x: current.minX + translation.width, y: current.minY + translation.height),
+                         input: input, defaultFrame: current)
+    }
+
+    /// Anchor the default expanded card to the same screen edge as the compact readout.
+    /// On the right it grows leftward, on the bottom upward, and stays clear of obstacles.
+    static func expandedHUDFrame(input: DiagnosticPanelPlacementInput, compactFrame: CGRect,
+                                 defaultFrame: CGRect) -> CGRect {
+        let x = compactFrame.midX >= input.containerSize.width / 2
+            ? compactFrame.maxX - defaultFrame.width : compactFrame.minX
+        let y = compactFrame.midY >= input.containerSize.height / 2
+            ? compactFrame.maxY - defaultFrame.height : compactFrame.minY
+        return dragFrame(origin: CGPoint(x: x, y: y), input: input, defaultFrame: defaultFrame)
+    }
+
     /// Computes a safe, unobstructed placement rect for the expanded diagnostic panel.
     /// - Landscape (iPad & iPhone landscape): top-right inside safe area, avoiding the remote macOS
     ///   menu bar, Dynamic Island/camera occlusions, rounded screen corners, and the right-edge toolbar.

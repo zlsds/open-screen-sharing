@@ -43,6 +43,11 @@ struct SessionView: View {
     @AppStorage("diagnosticPanelLandscapeY") private var diagnosticLandscapeY: Double = -1
     @AppStorage("diagnosticPanelPortraitX") private var diagnosticPortraitX: Double = -1
     @AppStorage("diagnosticPanelPortraitY") private var diagnosticPortraitY: Double = -1
+    @AppStorage("compactDiagnosticHUDLandscapeX") private var compactHUDLandscapeX: Double = -1
+    @AppStorage("compactDiagnosticHUDLandscapeY") private var compactHUDLandscapeY: Double = -1
+    @AppStorage("compactDiagnosticHUDPortraitX") private var compactHUDPortraitX: Double = -1
+    @AppStorage("compactDiagnosticHUDPortraitY") private var compactHUDPortraitY: Double = -1
+    @GestureState private var compactHUDTranslation: CGSize = .zero
     @State private var diagnosticDragStart: CGPoint? = nil
     @State private var diagnosticDragOffset: CGSize = .zero
     private let quickInputs = QuickInputs.shared
@@ -87,9 +92,33 @@ struct SessionView: View {
         return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
     }
 
-    private func floatingDiagnosticFrame(input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool) -> CGRect {
+    private func compactHUDPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
+        let x = isPortrait ? compactHUDPortraitX : compactHUDLandscapeX
+        let y = isPortrait ? compactHUDPortraitY : compactHUDLandscapeY
+        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
+        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private func saveCompactHUD(translation: CGSize, input: DiagnosticPanelPlacementInput, size: CGSize, isPortrait: Bool) {
+        let frame = DiagnosticPanelLayout.compactHUDFrame(
+            input: input, panelSize: size, preference: compactHUDPreference(isPortrait: isPortrait), translation: translation
+        )
+        let point = DiagnosticPanelLayout.dragPreference(frame.origin, travel: DiagnosticPanelLayout.dragTravel(input: input, panelSize: size))
+        if isPortrait {
+            compactHUDPortraitX = Double(point.x)
+            compactHUDPortraitY = Double(point.y)
+        } else {
+            compactHUDLandscapeX = Double(point.x)
+            compactHUDLandscapeY = Double(point.y)
+        }
+    }
+
+    private func floatingDiagnosticFrame(input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) -> CGRect {
         let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: placement.frame.size)
         guard let start = diagnosticDragStart ?? diagnosticPreference(isPortrait: isPortrait).map({ DiagnosticPanelLayout.dragOrigin($0, travel: travel) }) else {
+            if let compactHUDFrame {
+                return DiagnosticPanelLayout.expandedHUDFrame(input: input, compactFrame: compactHUDFrame, defaultFrame: placement.frame)
+            }
             return placement.frame
         }
         return DiagnosticPanelLayout.dragFrame(
@@ -98,8 +127,8 @@ struct SessionView: View {
         )
     }
 
-    private func moveDiagnosticPanel(translation: CGSize, ended: Bool, input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool) {
-        let start = diagnosticDragStart ?? floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait).origin
+    private func moveDiagnosticPanel(translation: CGSize, ended: Bool, input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) {
+        let start = diagnosticDragStart ?? floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait, compactHUDFrame: compactHUDFrame).origin
         diagnosticDragStart = start
         diagnosticDragOffset = translation
         if ended {
@@ -300,6 +329,21 @@ struct SessionView: View {
         let canShowFloatingDiagnostic = diagnosticPlacement.map {
             $0.frame.width >= DiagnosticPanelLayout.minimumPanelWidth && $0.frame.height >= 200
         } ?? false
+        let compactHUDIconOnly = BottomHUDFormatter.usesCompactIconOnly(availableWidth: fullSize.width)
+            || dynamicTypeSize.isAccessibilitySize
+        let compactHUDSize = CGSize(width: compactHUDIconOnly ? 44 : BottomHUDView.labeledMinimumWidth, height: 44)
+        let compactHUDTravel = DiagnosticPanelLayout.dragTravel(input: diagnosticInput, panelSize: compactHUDSize)
+        let usesMovableCompactHUD = UIDevice.current.userInterfaceIdiom == .pad && portraitLayout == nil
+            && compactHUDTravel.maxX + compactHUDSize.width + safeAreaInsets.trailing <= containerSize.width + 0.5
+            && compactHUDTravel.maxY + compactHUDSize.height + safeAreaInsets.bottom <= containerSize.height + 0.5
+        let compactHUDFrame = DiagnosticPanelLayout.compactHUDFrame(
+            input: diagnosticInput, panelSize: compactHUDSize,
+            preference: compactHUDPreference(isPortrait: diagnosticPortrait)
+        )
+        let draggedCompactHUDFrame = DiagnosticPanelLayout.compactHUDFrame(
+            input: diagnosticInput, panelSize: compactHUDSize,
+            preference: compactHUDPreference(isPortrait: diagnosticPortrait), translation: compactHUDTranslation
+        )
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
@@ -339,7 +383,7 @@ struct SessionView: View {
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if portraitLayout == nil, showsDebugHUD {
+                        if portraitLayout == nil, showsDebugHUD, !usesMovableCompactHUD {
                             let width = controller.sessionGeometry.size.width
                             let rightOffset: CGFloat = (canShowFloatingDiagnostic && settings.floatingToolbarAnchor.edge == .right)
                                 ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
@@ -356,8 +400,29 @@ struct SessionView: View {
                         }
                     }
                     .overlay(alignment: .topLeading) {
+                        if usesMovableCompactHUD, showsDebugHUD, !(isHUDExpanded && canShowFloatingDiagnostic) {
+                            BottomHUDView(
+                                controller: controller,
+                                isExpanded: $isHUDExpanded,
+                                isCompactIconOnly: compactHUDIconOnly,
+                                availableWidth: fullSize.width,
+                                presentsPopover: !canShowFloatingDiagnostic
+                            )
+                            .frame(width: compactHUDSize.width, height: compactHUDSize.height, alignment: .topLeading)
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                                    .updating($compactHUDTranslation) { value, state, _ in state = value.translation }
+                                    .onEnded { value in
+                                        saveCompactHUD(translation: value.translation, input: diagnosticInput, size: compactHUDSize, isPortrait: diagnosticPortrait)
+                                    }
+                            )
+                            .accessibilityHint(Text("Drag to reposition the diagnostics readout"))
+                            .offset(x: draggedCompactHUDFrame.minX, y: draggedCompactHUDFrame.minY)
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
                         if canShowFloatingDiagnostic, let placement = diagnosticPlacement, showsDebugHUD, isHUDExpanded {
-                            let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait)
+                            let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: usesMovableCompactHUD ? compactHUDFrame : nil)
                             let transition: AnyTransition = reduceMotion
                                 ? .opacity
                                 : .scale(scale: 0.92, anchor: UnitPoint(x: placement.anchorUnitPoint.x, y: placement.anchorUnitPoint.y))
@@ -370,7 +435,7 @@ struct SessionView: View {
                                 maxWidth: max(1, placement.frame.width - 20),
                                 maxHeight: placement.frame.height - 12,
                                 onHeaderDrag: { translation, ended in
-                                    moveDiagnosticPanel(translation: translation, ended: ended, input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait)
+                                    moveDiagnosticPanel(translation: translation, ended: ended, input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: usesMovableCompactHUD ? compactHUDFrame : nil)
                                 }
                             )
                             .offset(x: frame.minX, y: frame.minY)
