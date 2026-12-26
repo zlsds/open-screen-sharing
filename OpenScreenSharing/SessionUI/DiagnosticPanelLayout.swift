@@ -131,6 +131,21 @@ nonisolated enum DiagnosticPanelLayout {
                          input: input, defaultFrame: current)
     }
 
+    /// Persists a normalized compact HUD coordinate without clobbering an axis whose
+    /// temporary travel range collapsed to zero (e.g. narrow Split View or short keyboard).
+    static func savedCompactHUDPreference(
+        origin: CGPoint,
+        travel: CGRect,
+        existing: DiagnosticUnitPoint?
+    ) -> DiagnosticUnitPoint {
+        let fallback = existing ?? .topTrailing
+        let computed = dragPreference(origin, travel: travel)
+        return DiagnosticUnitPoint(
+            x: travel.width > 0 ? computed.x : min(max(fallback.x, 0), 1),
+            y: travel.height > 0 ? computed.y : min(max(fallback.y, 0), 1)
+        )
+    }
+
     /// Anchor the default expanded card to the same screen edge as the compact readout.
     /// On the right it grows leftward, on the bottom upward, and stays clear of obstacles.
     static func expandedHUDFrame(input: DiagnosticPanelPlacementInput, compactFrame: CGRect,

@@ -100,10 +100,12 @@ struct SessionView: View {
     }
 
     private func saveCompactHUD(translation: CGSize, input: DiagnosticPanelPlacementInput, size: CGSize, isPortrait: Bool) {
+        let existing = compactHUDPreference(isPortrait: isPortrait)
         let frame = DiagnosticPanelLayout.compactHUDFrame(
-            input: input, panelSize: size, preference: compactHUDPreference(isPortrait: isPortrait), translation: translation
+            input: input, panelSize: size, preference: existing, translation: translation
         )
-        let point = DiagnosticPanelLayout.dragPreference(frame.origin, travel: DiagnosticPanelLayout.dragTravel(input: input, panelSize: size))
+        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: size)
+        let point = DiagnosticPanelLayout.savedCompactHUDPreference(origin: frame.origin, travel: travel, existing: existing)
         if isPortrait {
             compactHUDPortraitX = Double(point.x)
             compactHUDPortraitY = Double(point.y)
