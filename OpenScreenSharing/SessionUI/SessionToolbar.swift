@@ -1,5 +1,8 @@
 import Perception
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 struct ToolbarDock: Equatable {
     enum Edge {
@@ -75,6 +78,7 @@ struct FloatingToolbar: View {
     #if os(iOS)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Namespace private var floatingGlassNamespace
     @GestureState private var isDragging = false
     @State private var dragStart: CGPoint?
     @State private var dragPoint: CGPoint?
@@ -211,17 +215,18 @@ struct FloatingToolbar: View {
         let barLeading = FloatingToolbarAnchor.clamp(center.x, margin + half, size.width - margin - half) - half
         let barTop = FloatingToolbarAnchor.clamp(center.y, margin + half, size.height - margin - half) - half
 
-        let scale = itemSize / ToolbarLayout.itemSize
-        let stashVisibleThickness = ToolbarLayout.stashVisibleThickness * scale
-        let stashCornerRadius = ToolbarLayout.stashCornerRadius * scale
+        let scale = max(1, itemSize / ToolbarLayout.itemSize)
+        let stashVisibleThickness: CGFloat = 20 * scale
+        let stashCornerRadius: CGFloat = 10 * scale
         let stashOverhang = stashCornerRadius
-        let stashHitThickness = ToolbarLayout.stashHitThickness * scale
+        let stashLength = max(48 * scale, itemSize)
+        let stashHitThickness = max(44, ToolbarLayout.stashHitThickness * scale)
         let stashedAlong =
             touchesEdges.contains(anchor.edge)
             ? anchor.stashedAlong(
                 from: placement.ballCenter,
                 in: size,
-                length: itemSize,
+                length: stashLength,
                 thickness: stashHitThickness,
                 obstructions: obstructions
             )
@@ -229,7 +234,7 @@ struct FloatingToolbar: View {
         let stashed = controller.isToolbarStashed && !controller.isToolbarVisible && dragPoint == nil
         let stashedAsTab = stashed && stashedAlong != nil
         let dimmedAsBall = stashed && stashedAlong == nil
-        let handleOpacity = dimmedAsBall ? (reduceTransparency ? 0.75 : 0.45) : 1.0
+        let handleOpacity = dimmedAsBall ? (reduceTransparency ? 0.80 : 0.50) : 1.0
 
         let hitRect: CGRect
         let glassSize: CGSize
@@ -241,23 +246,23 @@ struct FloatingToolbar: View {
             let chevronShift = stashOverhang / 2
             switch anchor.edge {
             case .left:
-                hitRect = CGRect(x: 0, y: along - half, width: stashHitThickness, height: itemSize)
-                glassSize = CGSize(width: totalThickness, height: itemSize)
+                hitRect = CGRect(x: 0, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
+                glassSize = CGSize(width: totalThickness, height: stashLength)
                 glassOffset = CGSize(width: glassShift, height: 0)
                 chevronOffset = CGSize(width: chevronShift, height: 0)
             case .right:
-                hitRect = CGRect(x: size.width - stashHitThickness, y: along - half, width: stashHitThickness, height: itemSize)
-                glassSize = CGSize(width: totalThickness, height: itemSize)
+                hitRect = CGRect(x: size.width - stashHitThickness, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
+                glassSize = CGSize(width: totalThickness, height: stashLength)
                 glassOffset = CGSize(width: -glassShift, height: 0)
                 chevronOffset = CGSize(width: -chevronShift, height: 0)
             case .top:
-                hitRect = CGRect(x: along - half, y: 0, width: itemSize, height: stashHitThickness)
-                glassSize = CGSize(width: itemSize, height: totalThickness)
+                hitRect = CGRect(x: along - stashLength / 2, y: 0, width: stashLength, height: stashHitThickness)
+                glassSize = CGSize(width: stashLength, height: totalThickness)
                 glassOffset = CGSize(width: 0, height: glassShift)
                 chevronOffset = CGSize(width: 0, height: chevronShift)
             case .bottom:
-                hitRect = CGRect(x: along - half, y: size.height - stashHitThickness, width: itemSize, height: stashHitThickness)
-                glassSize = CGSize(width: itemSize, height: totalThickness)
+                hitRect = CGRect(x: along - stashLength / 2, y: size.height - stashHitThickness, width: stashLength, height: stashHitThickness)
+                glassSize = CGSize(width: stashLength, height: totalThickness)
                 glassOffset = CGSize(width: 0, height: -glassShift)
                 chevronOffset = CGSize(width: 0, height: -chevronShift)
             }
@@ -269,94 +274,95 @@ struct FloatingToolbar: View {
         }
         let shape = RoundedRectangle(cornerRadius: stashedAsTab ? stashCornerRadius : half, style: .continuous)
 
-        return ZStack(alignment: .topLeading) {
-            if controller.isToolbarVisible, dragPoint == nil {
-                floatingBar(
-                    plan: floatingPlan,
-                    direction: placement.direction,
-                    center: center,
-                    barLeading: barLeading,
-                    barTop: barTop,
-                    half: half,
-                    gap: gap,
-                    margin: margin,
-                    size: size
-                )
-            }
-            Button {
-                controller.tapToolbarHandle()
-            } label: {
-                ZStack {
-                    ZStack {
-                        AssistiveBallLabel(size: itemSize, isExpanded: controller.isToolbarVisible, edge: anchor.edge)
-                            .opacity(stashedAsTab ? 0 : 1)
-                            .scaleEffect(stashedAsTab ? 0.6 : 1)
-                        Image(systemName: anchor.edge.stashChevronSymbol)
-                            .font(.system(size: 15 * scale, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.92))
-                            .offset(chevronOffset)
-                            .opacity(stashedAsTab ? 1 : 0)
-                    }
-                    .frame(width: glassSize.width, height: glassSize.height)
-                    .glassEffectCompat(tint: colorScheme.barGlassTint, in: shape)
-                    .overlay {
-                        if stashedAsTab || !controller.isToolbarVisible {
-                            shape
-                                .strokeBorder(.primary.opacity(stashedAsTab ? 0.22 : 0.14), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .contentShape(.hoverEffect, shape)
-                    .hoverEffect(.highlight)
-                    .offset(glassOffset)
+        return GlassEffectContainerCompat(spacing: ToolbarLayout.capsuleGroupSpacing) {
+            ZStack(alignment: .topLeading) {
+                if controller.isToolbarVisible, dragPoint == nil {
+                    floatingBar(
+                        plan: floatingPlan,
+                        direction: placement.direction,
+                        center: center,
+                        barLeading: barLeading,
+                        barTop: barTop,
+                        half: half,
+                        gap: gap,
+                        margin: margin,
+                        size: size
+                    )
                 }
-                .frame(width: hitRect.width, height: hitRect.height)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .opacity(handleOpacity)
-            .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
-            .allowsHitTesting(!controller.isPointerLocked)
-            .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
-                    .updating($isDragging) { _, state, _ in state = true }
-                    .onChanged { value in
-                        let start = dragStart ?? CGPoint(x: hitRect.midX, y: hitRect.midY)
-                        if dragStart == nil {
-                            dragStart = start
-                            if controller.isToolbarStashed {
-                                withAnimation(.smoothCompat(duration: 0.2)) {
-                                    controller.isToolbarStashed = false
+                Button {
+                    controller.tapToolbarHandle()
+                } label: {
+                    ZStack {
+                        ZStack {
+                            AssistiveBallLabel(size: itemSize, isExpanded: controller.isToolbarVisible, edge: anchor.edge)
+                                .opacity(stashedAsTab ? 0 : 1)
+                                .scaleEffect(stashedAsTab ? 0.65 : 1)
+                            Image(systemName: anchor.edge.stashChevronSymbol)
+                                .font(.system(size: 14 * scale, weight: .semibold))
+                                .foregroundStyle(.primary.opacity(0.86))
+                                .offset(chevronOffset)
+                                .opacity(stashedAsTab ? 1 : 0)
+                        }
+                        .frame(width: glassSize.width, height: glassSize.height)
+                        .toolbarGlassSurface(
+                            in: shape,
+                            tint: colorScheme.barGlassTint,
+                            interactive: true,
+                            opaque: reduceTransparency
+                        )
+                        .glassEffectIDCompat("floatingToolbarHandle", in: floatingGlassNamespace)
+                        .contentShape(.hoverEffect, shape)
+                        .hoverEffect(.highlight)
+                        .offset(glassOffset)
+                    }
+                    .frame(width: hitRect.width, height: hitRect.height)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(handleOpacity)
+                .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
+                .allowsHitTesting(!controller.isPointerLocked)
+                .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
+                        .updating($isDragging) { _, state, _ in state = true }
+                        .onChanged { value in
+                            let start = dragStart ?? CGPoint(x: hitRect.midX, y: hitRect.midY)
+                            if dragStart == nil {
+                                dragStart = start
+                                if controller.isToolbarStashed {
+                                    withAnimation(.smoothCompat(duration: 0.2)) {
+                                        controller.isToolbarStashed = false
+                                    }
                                 }
                             }
+                            dragPoint = FloatingToolbarAnchor.clampBall(
+                                CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
+                                in: size,
+                                ballSize: itemSize,
+                                obstructions: obstructions
+                            )
                         }
-                        dragPoint = FloatingToolbarAnchor.clampBall(
-                            CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
-                            in: size,
-                            ballSize: itemSize,
-                            obstructions: obstructions
-                        )
+                        .onEnded { value in
+                            let start = dragStart ?? placement.ballCenter
+                            let projected = CGPoint(
+                                x: start.x + value.translation.width + (value.predictedEndTranslation.width - value.translation.width) * 0.2,
+                                y: start.y + value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.2
+                            )
+                            finishDrag(at: projected, in: size, obstructions: obstructions)
+                        }
+                )
+                .onChangeCompat(of: isDragging) { dragging in
+                    if !dragging, let point = dragPoint {
+                        finishDrag(at: point, in: size, obstructions: obstructions)
                     }
-                    .onEnded { value in
-                        let start = dragStart ?? placement.ballCenter
-                        let projected = CGPoint(
-                            x: start.x + value.translation.width + (value.predictedEndTranslation.width - value.translation.width) * 0.2,
-                            y: start.y + value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.2
-                        )
-                        finishDrag(at: projected, in: size, obstructions: obstructions)
-                    }
-            )
-            .onChangeCompat(of: isDragging) { dragging in
-                if !dragging, let point = dragPoint {
-                    finishDrag(at: point, in: size, obstructions: obstructions)
                 }
+                .position(x: hitRect.midX, y: hitRect.midY)
+                .frame(width: size.width, height: size.height)
+                .clipped()
             }
-            .position(x: hitRect.midX, y: hitRect.midY)
-            .frame(width: size.width, height: size.height)
-            .clipped()
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
         }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -375,7 +381,9 @@ struct FloatingToolbar: View {
             controller: controller,
             plan: plan,
             axis: direction.axis,
-            onClose: closes ? onClose : nil
+            onClose: closes ? onClose : nil,
+            usesGlassContainer: false,
+            glassNamespace: floatingGlassNamespace
         )
         .environment(\.layoutDirection, layoutDirection)
         .simultaneousGesture(TapGesture().onEnded { barInteractionRevision &+= 1 })
@@ -439,15 +447,29 @@ private struct AssistiveBallLabel: View {
     }
 
     var body: some View {
-        ZStack {
-            if isExpanded {
-                Circle()
-                    .fill(Color.accentColor)
-                    .padding(4)
-            }
-            Image(systemName: isExpanded ? collapseSymbol : "line.3.horizontal")
-                .font(.system(size: size * 0.38, weight: .semibold))
-                .foregroundStyle(isExpanded ? Color.white : Color.primary)
+        Image(systemName: isExpanded ? collapseSymbol : "ellipsis")
+            .font(.system(size: size * 0.38, weight: .medium))
+            .foregroundStyle(.primary)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func toolbarGlassSurface<S: InsettableShape>(
+        in shape: S,
+        tint: Color?,
+        interactive: Bool,
+        opaque: Bool
+    ) -> some View {
+        if opaque {
+            background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            glassEffectCompat(tint: tint, interactive: interactive, in: shape)
         }
     }
 }
@@ -469,7 +491,7 @@ enum SessionBarStyle {
 
 private extension ColorScheme {
     var barGlassTint: Color? {
-        self == .dark ? .black.opacity(0.4) : nil
+        self == .dark ? .black.opacity(0.38) : nil
     }
 }
 
@@ -490,64 +512,22 @@ struct SessionCommandBar: View {
     var axis = Axis.horizontal
     var style = SessionBarStyle.glass
     var onClose: (() -> Void)?
+    var usesGlassContainer = true
+    var glassNamespace: Namespace.ID? = nil
 
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         WithPerceptionTracking {
-            GlassEffectContainerCompat(spacing: style == .accessory ? ToolbarLayout.capsuleGroupSpacing : 0) {
-                AxisStack(axis, spacing: style == .glass ? ToolbarLayout.capsuleGroupSpacing : 0) {
-                    #if os(iOS)
-                    if let onClose {
-                        backdrop(
-                            Button(role: .closeCompat, action: onClose) {
-                                Label("Disconnect", systemImage: "xmark")
-                            }
-                            .accessibilityShowsLargeContentViewer(),
-                            in: Circle())
-                    } else if style == .accessory {
-                        Color.clear.frame(width: ToolbarLayout.itemSize, height: ToolbarLayout.itemSize)
+            Group {
+                if usesGlassContainer {
+                    GlassEffectContainerCompat(spacing: style == .flat ? 0 : ToolbarLayout.capsuleGroupSpacing) {
+                        barItems
                     }
-                    if style == .accessory {
-                        Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
-                    }
-                    #endif
-                    if !plan.inBar.isEmpty {
-                        backdrop(
-                            AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
-                                ForEach(plan.inBar) { command in
-                                    SessionCommandView(command: command, controller: controller, style: .barItem)
-                                        #if os(iOS)
-                                        .accessibilityShowsLargeContentViewer()
-                                        #else
-                                        .help(String(localized: command.title))
-                                        #endif
-                                }
-                            }
-                            .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),
-                            in: Capsule())
-                    }
-                    #if os(iOS)
-                    if style == .accessory {
-                        Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
-                    }
-                    backdrop(
-                        Menu {
-                            SessionMoreMenuView(controller: controller)
-                        } label: {
-                            Label("More", systemImage: "ellipsis")
-                        }
-                        .resolutionPopover(
-                            controller: controller,
-                            isPresented: Binding(
-                                get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
-                                set: { controller.isShowingResolution = $0 }))
-                        .accessibilityShowsLargeContentViewer(),
-                        in: Circle())
-                    #else
-                    backdrop(CustomizeToolbarButton(controller: controller).help("Customize Toolbar"), in: Circle())
-                    #endif
+                } else {
+                    barItems
                 }
             }
             .menuOrderFixedCompat()
@@ -565,12 +545,92 @@ struct SessionCommandBar: View {
         }
     }
 
+    private var barItems: some View {
+        AxisStack(axis, spacing: style == .glass ? ToolbarLayout.capsuleGroupSpacing : 0) {
+            #if os(iOS)
+            if let onClose {
+                backdrop(
+                    Button(role: .closeCompat, action: onClose) {
+                        Label("Disconnect", systemImage: "xmark")
+                    }
+                    .accessibilityShowsLargeContentViewer(),
+                    in: Circle(),
+                    glassID: "commandBarDisconnect"
+                )
+            } else if style == .accessory {
+                Color.clear.frame(width: ToolbarLayout.itemSize, height: ToolbarLayout.itemSize)
+            }
+            if style == .accessory {
+                Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
+            }
+            #endif
+            if !plan.inBar.isEmpty {
+                backdrop(
+                    AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
+                        ForEach(plan.inBar) { command in
+                            SessionCommandView(command: command, controller: controller, style: .barItem)
+                                #if os(iOS)
+                                .accessibilityShowsLargeContentViewer()
+                                #else
+                                .help(String(localized: command.title))
+                                #endif
+                        }
+                    }
+                    .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),
+                    in: Capsule(),
+                    glassID: "commandBarCommands"
+                )
+            }
+            #if os(iOS)
+            if style == .accessory {
+                Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
+            }
+            backdrop(
+                Menu {
+                    SessionMoreMenuView(controller: controller)
+                } label: {
+                    Label("More", systemImage: "ellipsis")
+                }
+                .resolutionPopover(
+                    controller: controller,
+                    isPresented: Binding(
+                        get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
+                        set: { controller.isShowingResolution = $0 }))
+                .accessibilityShowsLargeContentViewer(),
+                in: Circle(),
+                glassID: "commandBarMore"
+            )
+            #else
+            backdrop(CustomizeToolbarButton(controller: controller).help("Customize Toolbar"), in: Circle(), glassID: "commandBarCustomize")
+            #endif
+        }
+    }
+
     @ViewBuilder
-    private func backdrop(_ content: some View, in shape: some Shape) -> some View {
+    private func backdrop<S: InsettableShape>(_ content: some View, in shape: S, glassID: String) -> some View {
         switch style {
-        case .glass: content.glassEffectCompat(tint: colorScheme.barGlassTint, in: shape)
-        case .accessory: content.glassEffectCompat(in: shape)
-        case .flat: content
+        case .glass:
+            #if os(iOS)
+            content
+                .toolbarGlassSurface(in: shape, tint: colorScheme.barGlassTint, interactive: true, opaque: reduceTransparency)
+                .optionalGlassEffectID(glassID, in: glassNamespace)
+            #else
+            content
+                .glassEffectCompat(tint: colorScheme.barGlassTint, interactive: true, in: shape)
+                .optionalGlassEffectID(glassID, in: glassNamespace)
+            #endif
+        case .accessory:
+            #if os(iOS)
+            content
+                .toolbarGlassSurface(in: shape, tint: nil, interactive: true, opaque: reduceTransparency)
+                .optionalGlassEffectID(glassID, in: glassNamespace)
+            #else
+            content
+                .glassEffectCompat(interactive: true, in: shape)
+                .optionalGlassEffectID(glassID, in: glassNamespace)
+            #endif
+        case .flat:
+            content
         }
     }
 
@@ -591,6 +651,17 @@ struct SessionCommandBar: View {
             #else
             label
             #endif
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func optionalGlassEffectID(_ id: String, in namespace: Namespace.ID?) -> some View {
+        if let namespace {
+            glassEffectIDCompat(id, in: namespace)
+        } else {
+            self
         }
     }
 }

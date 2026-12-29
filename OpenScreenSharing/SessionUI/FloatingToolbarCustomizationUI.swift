@@ -1,5 +1,8 @@
 import Perception
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Canonical deduplicated session overflow menu driven by `SessionMenuHierarchy`.
 /// Every offered `SessionCommand` appears in exactly one semantic group (zero duplicates).
@@ -219,11 +222,16 @@ struct AnchoredFloatingRailView: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Namespace private var railGlassNamespace
     @GestureState private var isDragging = false
     @State private var dragStart: CGPoint?
     @State private var dragPoint: CGPoint?
     @State private var barInteractionRevision = 0
     private let settings = AppSettings.shared
+
+    private var railGlassTint: Color? {
+        colorScheme == .dark ? .black.opacity(0.38) : nil
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -336,90 +344,163 @@ struct AnchoredFloatingRailView: View {
         }
 
         let stashed = controller.isToolbarStashed && !controller.isToolbarVisible && dragPoint == nil
-        let handleOpacity = stashed ? (reduceTransparency ? 0.78 : 0.48) : 1.0
-        let handleShape = Circle()
+        let scale = max(1, resolvedItemSize / ToolbarLayout.itemSize)
+        let stashVisibleThickness: CGFloat = 20 * scale
+        let stashCornerRadius: CGFloat = 10 * scale
+        let stashOverhang: CGFloat = stashCornerRadius
+        let stashLength: CGFloat = max(48 * scale, resolvedItemSize)
+        let stashHitThickness: CGFloat = max(44, 44 * scale)
+        let stashedAlong = stashed
+            ? anchor.stashedAlong(
+                from: CGPoint(x: resolvedRail.pillFrame.midX, y: resolvedRail.pillFrame.midY),
+                in: size,
+                length: stashLength,
+                thickness: stashHitThickness,
+                obstructions: obstructions
+            )
+            : nil
+        let stashedAsTab = stashed && stashedAlong != nil
+        let dimmedAsOrb = stashed && !stashedAsTab
+        let handleOpacity = dimmedAsOrb ? (reduceTransparency ? 0.80 : 0.50) : 1.0
 
-        return ZStack(alignment: .topLeading) {
-            if controller.isToolbarVisible, dragPoint == nil {
-                expandedRailBar(
-                    plan: resolvedPlan,
-                    resolved: resolvedRail,
-                    axis: axis
-                )
-                .transition(barTransition)
+        let hitRect: CGRect
+        let visualSize: CGSize
+        let visualOffset: CGSize
+        let chevronOffset: CGSize
+        if let along = stashedAlong, stashedAsTab {
+            let totalThickness = stashVisibleThickness + stashOverhang
+            let glassShift = (stashVisibleThickness - stashOverhang - stashHitThickness) / 2
+            let chevronShift = stashOverhang / 2
+            switch anchor.edge {
+            case .left:
+                hitRect = CGRect(x: 0, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
+                visualSize = CGSize(width: totalThickness, height: stashLength)
+                visualOffset = CGSize(width: glassShift, height: 0)
+                chevronOffset = CGSize(width: chevronShift, height: 0)
+            case .right:
+                hitRect = CGRect(x: size.width - stashHitThickness, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
+                visualSize = CGSize(width: totalThickness, height: stashLength)
+                visualOffset = CGSize(width: -glassShift, height: 0)
+                chevronOffset = CGSize(width: -chevronShift, height: 0)
+            case .top:
+                hitRect = CGRect(x: along - stashLength / 2, y: 0, width: stashLength, height: stashHitThickness)
+                visualSize = CGSize(width: stashLength, height: totalThickness)
+                visualOffset = CGSize(width: 0, height: glassShift)
+                chevronOffset = CGSize(width: 0, height: chevronShift)
+            case .bottom:
+                hitRect = CGRect(x: along - stashLength / 2, y: size.height - stashHitThickness, width: stashLength, height: stashHitThickness)
+                visualSize = CGSize(width: stashLength, height: totalThickness)
+                visualOffset = CGSize(width: 0, height: -glassShift)
+                chevronOffset = CGSize(width: 0, height: -chevronShift)
             }
+        } else {
+            hitRect = CGRect(
+                x: center.x - resolvedItemSize / 2,
+                y: center.y - resolvedItemSize / 2,
+                width: resolvedItemSize,
+                height: resolvedItemSize
+            )
+            visualSize = CGSize(width: resolvedItemSize, height: resolvedItemSize)
+            visualOffset = .zero
+            chevronOffset = .zero
+        }
+        let handleShape = RoundedRectangle(
+            cornerRadius: stashedAsTab ? stashCornerRadius : resolvedItemSize / 2,
+            style: .continuous
+        )
 
-            // Anchored collapse / expand pill handle — always visible and cannot be hidden.
-            Button {
-                withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
-                    controller.tapToolbarHandle()
+        return GlassEffectContainerCompat(spacing: ToolbarLayout.capsuleGroupSpacing) {
+            ZStack(alignment: .topLeading) {
+                if controller.isToolbarVisible, dragPoint == nil {
+                    expandedRailBar(
+                        plan: resolvedPlan,
+                        resolved: resolvedRail,
+                        axis: axis
+                    )
+                    .transition(barTransition)
                 }
-            } label: {
-                ZStack {
-                    if controller.isToolbarVisible {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .padding(4)
+
+                // Anchored collapse / expand pill handle — always visible and cannot be hidden.
+                Button {
+                    withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
+                        controller.tapToolbarHandle()
                     }
-                    Image(systemName: controller.isToolbarVisible ? collapseSymbol(for: pillEdge) : "line.3.horizontal")
-                        .font(.system(size: resolvedItemSize * 0.38, weight: .semibold))
-                        .foregroundStyle(controller.isToolbarVisible ? Color.white : Color.primary)
-                }
-                .frame(width: resolvedItemSize, height: resolvedItemSize)
-                .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: handleShape)
-                .overlay {
-                    if !controller.isToolbarVisible {
-                        handleShape
-                            .strokeBorder(.primary.opacity(0.16), lineWidth: 0.75)
-                            .allowsHitTesting(false)
+                } label: {
+                    ZStack {
+                        ZStack {
+                            Image(systemName: controller.isToolbarVisible ? collapseSymbol(for: pillEdge) : "ellipsis")
+                                .font(.system(size: resolvedItemSize * 0.38, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .opacity(stashedAsTab ? 0 : 1)
+                                .scaleEffect(stashedAsTab ? 0.65 : 1)
+
+                            Image(systemName: anchor.edge.stashChevronSymbol)
+                                .font(.system(size: 14 * scale, weight: .semibold))
+                                .foregroundStyle(.primary.opacity(0.86))
+                                .offset(chevronOffset)
+                                .opacity(stashedAsTab ? 1 : 0)
+                        }
+                        .frame(width: visualSize.width, height: visualSize.height)
+                        .floatingRailSurface(
+                            in: handleShape,
+                            tint: railGlassTint,
+                            interactive: true,
+                            opaque: reduceTransparency
+                        )
+                        .glassEffectIDCompat("floatingRailHandle", in: railGlassNamespace)
+                        .contentShape(.hoverEffect, handleShape)
+                        .hoverEffect(.highlight)
+                        .offset(visualOffset)
                     }
+                    .frame(width: hitRect.width, height: hitRect.height)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(handleShape)
-                .hoverEffect(.highlight)
-            }
-            .buttonStyle(.plain)
-            .opacity(handleOpacity)
-            .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
-            .allowsHitTesting(!controller.isPointerLocked)
-            .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
-                    .updating($isDragging) { _, state, _ in state = true }
-                    .onChanged { value in
-                        let start = dragStart ?? center
-                        if dragStart == nil {
-                            dragStart = start
-                            if controller.isToolbarStashed {
-                                withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : .smoothCompat(duration: 0.2)) {
-                                    controller.isToolbarStashed = false
+                .buttonStyle(FloatingOrbPressStyle())
+                .opacity(handleOpacity)
+                .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
+                .allowsHitTesting(!controller.isPointerLocked)
+                .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
+                        .updating($isDragging) { _, state, _ in state = true }
+                        .onChanged { value in
+                            let start = dragStart ?? CGPoint(x: hitRect.midX, y: hitRect.midY)
+                            if dragStart == nil {
+                                dragStart = start
+                                if controller.isToolbarStashed {
+                                    withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : .smoothCompat(duration: 0.2)) {
+                                        controller.isToolbarStashed = false
+                                    }
                                 }
                             }
+                            dragPoint = FloatingToolbarAnchor.clampBall(
+                                CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
+                                in: size,
+                                ballSize: resolvedItemSize,
+                                obstructions: obstructions
+                            )
                         }
-                        dragPoint = FloatingToolbarAnchor.clampBall(
-                            CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
-                            in: size,
-                            ballSize: resolvedItemSize,
-                            obstructions: obstructions
-                        )
+                        .onEnded { value in
+                            let start = dragStart ?? center
+                            let projected = CGPoint(
+                                x: start.x + value.translation.width + (value.predictedEndTranslation.width - value.translation.width) * 0.2,
+                                y: start.y + value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.2
+                            )
+                            finishDrag(at: projected, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
+                        }
+                )
+                .onChangeCompat(of: isDragging) { dragging in
+                    if !dragging, let point = dragPoint {
+                        finishDrag(at: point, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
                     }
-                    .onEnded { value in
-                        let start = dragStart ?? center
-                        let projected = CGPoint(
-                            x: start.x + value.translation.width + (value.predictedEndTranslation.width - value.translation.width) * 0.2,
-                            y: start.y + value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.2
-                        )
-                        finishDrag(at: projected, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
-                    }
-            )
-            .onChangeCompat(of: isDragging) { dragging in
-                if !dragging, let point = dragPoint {
-                    finishDrag(at: point, in: size, ballSize: resolvedItemSize, obstructions: obstructions)
                 }
+                .position(x: hitRect.midX, y: hitRect.midY)
             }
-            .position(x: center.x, y: center.y)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .clipped()
         }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24), value: controller.isToolbarVisible)
+        .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24), value: stashedAsTab)
     }
 
     @ViewBuilder
@@ -428,42 +509,58 @@ struct AnchoredFloatingRailView: View {
         resolved: FloatingRailResolvedLayout,
         axis: Axis
     ) -> some View {
-        let bar = GlassEffectContainerCompat(spacing: 0) {
-            AxisStack(axis, spacing: ToolbarLayout.capsuleGroupSpacing) {
-                // Mandatory core Disconnect control — always visible and cannot be hidden.
-                Button(role: .closeCompat, action: onClose) {
-                    Label("Disconnect", systemImage: "xmark")
-                }
-                .accessibilityShowsLargeContentViewer()
-                .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: Circle())
+        let bar = AxisStack(axis, spacing: ToolbarLayout.capsuleGroupSpacing) {
+            // Mandatory core Disconnect control — always visible and cannot be hidden.
+            Button(role: .closeCompat, action: onClose) {
+                Label("Disconnect", systemImage: "xmark")
+            }
+            .accessibilityShowsLargeContentViewer()
+            .floatingRailSurface(
+                in: Circle(),
+                tint: railGlassTint,
+                interactive: true,
+                opaque: reduceTransparency
+            )
+            .glassEffectIDCompat("floatingRailDisconnect", in: railGlassNamespace)
 
-                if !plan.inBar.isEmpty {
-                    AxisStack(axis, spacing: 0) {
-                        ForEach(plan.inBar) { command in
-                            SessionCommandView(command: command, controller: controller, style: .barItem)
-                                .accessibilityShowsLargeContentViewer()
-                        }
+            if !plan.inBar.isEmpty {
+                AxisStack(axis, spacing: 0) {
+                    ForEach(plan.inBar) { command in
+                        SessionCommandView(command: command, controller: controller, style: .barItem)
+                            .accessibilityShowsLargeContentViewer()
                     }
-                    .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)
-                    .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, in: Capsule())
                 }
+                .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)
+                .floatingRailSurface(
+                    in: Capsule(),
+                    tint: railGlassTint,
+                    interactive: true,
+                    opaque: reduceTransparency
+                )
+                .glassEffectIDCompat("floatingRailCommands", in: railGlassNamespace)
+            }
 
-                if resolved.showsMore {
-                    Menu {
-                        SessionMoreMenuView(controller: controller)
-                    } label: {
-                        Label("More", systemImage: "ellipsis")
-                    }
-                    .resolutionPopover(
-                        controller: controller,
-                        isPresented: Binding(
-                            get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
-                            set: { controller.isShowingResolution = $0 }
-                        )
+            if resolved.showsMore {
+                Menu {
+                    SessionMoreMenuView(controller: controller)
+                } label: {
+                    Label("More", systemImage: "ellipsis")
+                }
+                .resolutionPopover(
+                    controller: controller,
+                    isPresented: Binding(
+                        get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
+                        set: { controller.isShowingResolution = $0 }
                     )
-                    .accessibilityShowsLargeContentViewer()
-                    .glassEffectCompat(tint: colorScheme == .dark ? .black.opacity(0.42) : nil, interactive: true, in: Circle())
-                }
+                )
+                .accessibilityShowsLargeContentViewer()
+                .floatingRailSurface(
+                    in: Circle(),
+                    tint: railGlassTint,
+                    interactive: true,
+                    opaque: reduceTransparency
+                )
+                .glassEffectIDCompat("floatingRailMore", in: railGlassNamespace)
             }
         }
         .menuOrderFixedCompat()
@@ -524,6 +621,38 @@ struct AnchoredFloatingRailView: View {
                 .contentShape(Rectangle())
                 .contentShape(.hoverEffect, Circle())
                 .hoverEffect(.highlight)
+        }
+    }
+}
+
+private struct FloatingOrbPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.84 : 1)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.95 : 1)
+            .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14), value: configuration.isPressed)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func floatingRailSurface<S: InsettableShape>(
+        in shape: S,
+        tint: Color?,
+        interactive: Bool,
+        opaque: Bool
+    ) -> some View {
+        if opaque {
+            background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            glassEffectCompat(tint: tint, interactive: interactive, in: shape)
         }
     }
 }

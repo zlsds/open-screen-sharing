@@ -253,18 +253,33 @@ nonisolated enum ServerProber {
         remoteProtocol: RemoteProtocol,
         trustedFingerprint: String,
         sshHost: String?,
-        credentials: SessionCredentials?
+        credentials: SessionCredentials?,
+        tailnetSuffixHints: [String] = []
     ) async -> [ComputerAddress] {
         guard !Task.isCancelled else { return [] }
         LibsharingLog.installed
         var seenHosts: Set<String> = []
-        seenHosts.reserveCapacity(endpoints.count)
+        seenHosts.reserveCapacity(endpoints.count + tailnetSuffixHints.count)
         var uniqueHosts: [String] = []
-        uniqueHosts.reserveCapacity(endpoints.count)
+        uniqueHosts.reserveCapacity(endpoints.count + tailnetSuffixHints.count)
         for endpoint in endpoints {
             let host = endpoint.address.host
             if seenHosts.insert(host.lowercased()).inserted {
                 uniqueHosts.append(host)
+            }
+        }
+        for rawSuffix in tailnetSuffixHints {
+            var suffix = rawSuffix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            while suffix.hasSuffix(".") {
+                suffix.removeLast()
+            }
+            guard !suffix.isEmpty,
+                  !suffix.hasPrefix("."),
+                  suffix.hasSuffix(".ts.net") || suffix.hasSuffix(".tailscale.net")
+            else { continue }
+            let hintHost = "_tailnet-hint.\(suffix)"
+            if seenHosts.insert(hintHost).inserted {
+                uniqueHosts.append(hintHost)
             }
         }
         let account = credentials?.account

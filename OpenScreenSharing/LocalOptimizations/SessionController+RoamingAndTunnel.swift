@@ -124,20 +124,9 @@ extension SessionController {
     }
 
     private static func isAmbiguousSingleLabelHost(_ host: String) -> Bool {
-        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
-            trimmed = String(trimmed.dropFirst().dropLast())
-        }
-        while trimmed.hasSuffix(".") {
-            trimmed.removeLast()
-        }
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        guard trimmed != "localhost" else { return false }
-        let unzoned = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
-        if IPv4Address(unzoned) != nil || IPv6Address(unzoned) != nil {
-            return false
-        }
-        return !trimmed.contains(".")
+        return ComputerAddress(host: trimmed).isSingleLabelHostname
     }
 
     var offersStreamBandMode: Bool {
@@ -673,7 +662,9 @@ extension SessionController {
                 let credentials = self.credentials
             {
                 let endpoints = self.configuredEndpoints()
-                let hasPrivateCandidate = endpoints.contains(where: { $0.address.kind == .privateNetwork })
+                let hasPrivateCandidate = endpoints.contains(where: {
+                    $0.address.kind == .privateNetwork && !AddressPathClassifier.isAmbiguousHost($0.address.host)
+                })
                 if endpoints.count > 1 && hasPrivateCandidate {
                     let result = await ServerProber.resolveRoute(
                         endpoints: endpoints,

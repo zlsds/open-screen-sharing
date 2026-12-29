@@ -9,6 +9,8 @@ import AppKit
 struct ScreenshotToastView: View {
     let controller: SessionController
     @State private var shareItem: CapturedScreenshot?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         WithPerceptionTracking {
@@ -34,6 +36,7 @@ struct ScreenshotToastView: View {
 
     @ViewBuilder
     private func toastCard(for screenshot: CapturedScreenshot) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         HStack(spacing: 12) {
             thumbnail(for: screenshot)
 
@@ -63,20 +66,20 @@ struct ScreenshotToastView: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss screenshot notification")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 8)
+        .screenshotToastSurface(
+            in: shape,
+            tint: colorScheme == .dark ? .black.opacity(0.32) : nil,
+            opaque: reduceTransparency
         )
-        .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
         .frame(maxWidth: 380)
     }
 
@@ -136,6 +139,31 @@ struct ScreenshotToastView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
         )
+    }
+}
+
+private extension View {
+    private var opaqueToastFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
+    }
+
+    @ViewBuilder
+    func screenshotToastSurface<S: InsettableShape>(in shape: S, tint: Color?, opaque: Bool) -> some View {
+        if opaque {
+            background(opaqueToastFill, in: shape)
+                .overlay {
+                    shape
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        } else {
+            glassEffectCompat(tint: tint, interactive: true, in: shape)
+        }
     }
 }
 

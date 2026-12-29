@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -929,4 +930,318 @@ func TestSuggestTailscaleAddressesPreResolvesInParallelAndBounded(t *testing.T) 
 	if peak > magicDNSMaxConcurrency {
 		t.Fatalf("expected bounded concurrency <= %d, got peak %d", magicDNSMaxConcurrency, peak)
 	}
+}
+
+func TestResolveDialHostSurgeNativeTailscaleReturnsImmediatelyWithZeroQuad100(t *testing.T) {
+	origLookup := lookupHost
+	origCheck := localTailscaleInterfaceCheck
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		lookupHost = origLookup
+		localTailscaleInterfaceCheck = origCheck
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+		clearQuad100NegativeCache()
+	})
+
+	var quad100Hits atomic.Int32
+	mockServer := startMockMagicDNS(t, func(q dnsmessage.Question) []dnsmessage.Resource {
+		quad100Hits.Add(1)
+		return nil
+	})
+	quad100DNSAddr = mockServer
+	quad100IPv6DNSAddr = mockServer
+	localTailscaleInterfaceCheck = func() bool { return false }
+
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		switch host {
+		case "mac-mini.tailnet.ts.net":
+			return []string{"198.18.0.12"}, nil
+		case "studio.tailnet.ts.net":
+			return []string{"::ffff:198.19.1.4"}, nil
+		case "mac-mini":
+			return []string{"198.18.0.22"}, nil
+		default:
+			return nil, context.DeadlineExceeded
+		}
+	}
+
+	start := time.Now()
+	for _, host := range []string{"mac-mini.tailnet.ts.net", "studio.tailnet.ts.net", "mac-mini", "missing.tailnet.ts.net"} {
+		if got := resolveDialHost(context.Background(), host); got != host {
+			t.Fatalf("resolveDialHost(%q) = %q, want %q under Surge native Tailscale", host, got, host)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("expected immediate return without Quad100 wait, took %v", elapsed)
+	}
+	if hits := quad100Hits.Load(); hits != 0 {
+		t.Fatalf("expected 0 Quad100 DNS calls when no local Tailscale interface exists, got %d", hits)
+	}
+}
+
+func TestQuad100NegativeCacheAvoidsRepeatedStalls(t *testing.T) {
+	origCheck := localTailscaleInterfaceCheck
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	origTimeout := quad100DNSTimeout
+	origNow := quad100Now
+	t.Cleanup(func() {
+		localTailscaleInterfaceCheck = origCheck
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+		quad100DNSTimeout = origTimeout
+		quad100Now = origNow
+		clearQuad100NegativeCache()
+	})
+
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	var hits atomic.Int32
+	go func() {
+		var buf [1500]byte
+		for {
+			_, _, err := conn.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+		}
+	}()
+
+	now := time.Now()
+	quad100Now = func() time.Time { return now }
+	quad100DNSTimeout = 30 * time.Millisecond
+	quad100DNSAddr = conn.LocalAddr().String()
+	quad100IPv6DNSAddr = conn.LocalAddr().String()
+	localTailscaleInterfaceCheck = func() bool { return true }
+	clearQuad100NegativeCache()
+
+	if _, ok := lookupQuad100A(context.Background(), "dead.tailnet.ts.net"); ok {
+		t.Fatal("expected first lookup against blackhole Quad100 to fail")
+	}
+	firstHits := hits.Load()
+	if firstHits == 0 {
+		t.Fatal("expected first lookup to attempt Quad100")
+	}
+
+	// Second call within TTL must return immediately without hitting Quad100 again.
+	start := time.Now()
+	if _, ok := lookupQuad100A(context.Background(), "dead.tailnet.ts.net"); ok {
+		t.Fatal("expected cached negative result")
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+		t.Fatalf("expected negatively cached lookup to return immediately, took %v", elapsed)
+	}
+	if gotHits := hits.Load(); gotHits != firstHits {
+		t.Fatalf("expected 0 extra Quad100 hits while negatively cached, got %d (was %d)", gotHits, firstHits)
+	}
+
+	// Advancing clock past TTL should retry Quad100.
+	now = now.Add(quad100NegativeCacheTTL + time.Second)
+	_, _ = lookupQuad100A(context.Background(), "dead.tailnet.ts.net")
+	if hits.Load() <= firstHits {
+		t.Fatal("expected Quad100 retry after negative cache TTL expired")
+	}
+}
+
+func TestResolveRoutePrioritizesSurgeMagicDNSOverOffSubnetPrivateWithinGrace(t *testing.T) {
+	origProbe := probeRFBRoute
+	origGrace := routePriorityGrace
+	origSubnets := routeLocalSubnets
+	origLookup := lookupHost
+	origCheck := localTailscaleInterfaceCheck
+	origV4, origV6 := quad100DNSAddr, quad100IPv6DNSAddr
+	t.Cleanup(func() {
+		probeRFBRoute = origProbe
+		routePriorityGrace = origGrace
+		routeLocalSubnets = origSubnets
+		lookupHost = origLookup
+		localTailscaleInterfaceCheck = origCheck
+		quad100DNSAddr = origV4
+		quad100IPv6DNSAddr = origV6
+		clearQuad100NegativeCache()
+	})
+
+	// Blackhole Quad100 server: if touched, it would stall far beyond routePriorityGrace.
+	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blackhole.Close() })
+	quad100DNSAddr = blackhole.LocalAddr().String()
+	quad100IPv6DNSAddr = blackhole.LocalAddr().String()
+	localTailscaleInterfaceCheck = func() bool { return false }
+	routePriorityGrace = 250 * time.Millisecond
+	routeLocalSubnets = func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+	}
+	lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		if host == "mac-mini.tailnet.ts.net" {
+			return []string{"198.18.0.42"}, nil
+		}
+		return nil, context.DeadlineExceeded
+	}
+	probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+		dialHost := resolveDialHost(ctx, host)
+		switch dialHost {
+		case "192.168.173.208":
+			return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+		case "mac-mini.tailnet.ts.net":
+			select {
+			case <-time.After(40 * time.Millisecond):
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			case <-ctx.Done():
+				return failedProbe(port, ctx.Err())
+			}
+		default:
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+	}
+
+	start := time.Now()
+	res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "mac-mini.tailnet.ts.net:5900"}, "", false)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ResolveRoute returned err: %v", err)
+	}
+	if res.Probe.ErrorCode != ErrorNone {
+		t.Fatalf("expected successful probe, got %+v", res.Probe)
+	}
+	if res.Index != 1 {
+		t.Fatalf("expected Surge MagicDNS .ts.net index 1 to beat off-subnet private index 0, got index=%d (elapsed=%v)", res.Index, elapsed)
+	}
+	if elapsed >= routePriorityGrace {
+		t.Fatalf("expected resolution within grace window %v, took %v", routePriorityGrace, elapsed)
+	}
+}
+
+func TestProbeTailscaleViaMagicDNSSurgeFakeIP(t *testing.T) {
+	origLookup := lookupHost
+	origCheck := localTailscaleInterfaceCheck
+	origResolv := resolvConfReader
+	origProbe := magicDNSProbeTarget
+	t.Cleanup(func() {
+		lookupHost = origLookup
+		localTailscaleInterfaceCheck = origCheck
+		resolvConfReader = origResolv
+		magicDNSProbeTarget = origProbe
+		clearQuad100NegativeCache()
+	})
+
+	localTailscaleInterfaceCheck = func() bool { return false }
+
+	t.Run("discovers FQDN via suffix hint and FakeIP probing hostname directly", func(t *testing.T) {
+		resolvConfReader = func() ([]byte, error) { return nil, nil }
+		lookupHost = func(ctx context.Context, host string) ([]string, error) {
+			if host == "mac-mini.tail123.ts.net" {
+				return []string{"198.18.0.25"}, nil
+			}
+			return nil, context.DeadlineExceeded
+		}
+		var mu sync.Mutex
+		var probedHosts []string
+		magicDNSProbeTarget = func(ctx context.Context, protocol int32, host string, port int32, _ bool) ServerProbe {
+			mu.Lock()
+			probedHosts = append(probedHosts, host)
+			mu.Unlock()
+			if host == "mac-mini.tail123.ts.net" {
+				return ServerProbe{Protocol: protocol, Port: port, ErrorCode: ErrorNone, Fingerprint: "fp-match", ViaProxyTunnel: true}
+			}
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+
+		found, err := SuggestTailscaleAddresses(
+			context.Background(),
+			ProtocolRFB,
+			5900,
+			"Mac Mini",
+			[]string{"192.168.1.10", "_tailnet-hint.tail123.ts.net"},
+			"fp-match",
+			"", "", "",
+		)
+		if err != nil {
+			t.Fatalf("SuggestTailscaleAddresses returned err: %v", err)
+		}
+		if len(found) != 1 || found[0] != "mac-mini.tail123.ts.net" {
+			t.Fatalf("expected [mac-mini.tail123.ts.net], got %v", found)
+		}
+		if len(probedHosts) != 1 || probedHosts[0] != "mac-mini.tail123.ts.net" {
+			t.Fatalf("expected FakeIP candidate to be probed by hostname, got probedHosts=%v", probedHosts)
+		}
+	})
+
+	t.Run("discovers FQDN via resolv.conf search domain and FakeIP", func(t *testing.T) {
+		resolvConfReader = func() ([]byte, error) {
+			return []byte("# generated\nsearch local tail99.ts.net\nnameserver 198.18.0.2\n"), nil
+		}
+		lookupHost = func(ctx context.Context, host string) ([]string, error) {
+			if host == "studio.tail99.ts.net" {
+				return []string{"198.18.1.5"}, nil
+			}
+			return nil, context.DeadlineExceeded
+		}
+		magicDNSProbeTarget = func(ctx context.Context, protocol int32, host string, port int32, _ bool) ServerProbe {
+			if host == "studio.tail99.ts.net" {
+				return ServerProbe{Protocol: protocol, Port: port, ErrorCode: ErrorNone, Fingerprint: "fp-studio", ViaProxyTunnel: true}
+			}
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+
+		host, ip := probeTailscaleViaMagicDNS(context.Background(), ProtocolRFB, 5900, "Studio", []string{"192.168.1.20"}, "fp-studio")
+		if host != "studio.tail99.ts.net" {
+			t.Fatalf("expected studio.tail99.ts.net, got %q (ip=%v)", host, ip)
+		}
+	})
+
+	t.Run("discovers bare MagicDNS stem on FakeIP and rejects RFC1918 and public IPs", func(t *testing.T) {
+		resolvConfReader = func() ([]byte, error) { return []byte("nameserver 198.18.0.2\n"), nil }
+		lookupHost = func(ctx context.Context, host string) ([]string, error) {
+			switch host {
+			case "lan-box":
+				return []string{"192.168.1.50"}, nil
+			case "pub-box":
+				return []string{"93.184.216.34"}, nil
+			case "magic-box":
+				return []string{"198.18.0.77"}, nil
+			case "ts-box":
+				return []string{"100.114.210.36"}, nil
+			default:
+				return nil, context.DeadlineExceeded
+			}
+		}
+
+		var probeCalls atomic.Int32
+		magicDNSProbeTarget = func(ctx context.Context, protocol int32, host string, port int32, _ bool) ServerProbe {
+			probeCalls.Add(1)
+			if host == "magic-box" || host == "ts-box" {
+				return ServerProbe{Protocol: protocol, Port: port, ErrorCode: ErrorNone, Fingerprint: "fp-ok", ViaProxyTunnel: true}
+			}
+			return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+		}
+
+		// RFC1918 LAN IP must be strictly rejected with 0 probes.
+		if host, _ := probeTailscaleViaMagicDNS(context.Background(), ProtocolRFB, 5900, "lan-box", []string{"192.168.1.50"}, "fp-ok"); host != "" {
+			t.Fatalf("expected RFC1918 bare stem rejected, got %q", host)
+		}
+		// Public IP must be strictly rejected with 0 probes.
+		if host, _ := probeTailscaleViaMagicDNS(context.Background(), ProtocolRFB, 5900, "pub-box", []string{"192.168.1.51"}, "fp-ok"); host != "" {
+			t.Fatalf("expected public IP bare stem rejected, got %q", host)
+		}
+		if calls := probeCalls.Load(); calls != 0 {
+			t.Fatalf("expected 0 probe calls for rejected RFC1918/public bare stems, got %d", calls)
+		}
+
+		// Surge Fake-IP bare stem succeeds and probes hostname directly.
+		if host, ip := probeTailscaleViaMagicDNS(context.Background(), ProtocolRFB, 5900, "magic-box", []string{"192.168.1.52"}, "fp-ok"); host != "magic-box" || ip.IsValid() {
+			t.Fatalf("expected bare stem magic-box with no synthetic FakeIP returned, got host=%q ip=%v", host, ip)
+		}
+		// Real Tailscale IP bare stem also succeeds and probes hostname directly.
+		if host, ip := probeTailscaleViaMagicDNS(context.Background(), ProtocolRFB, 5900, "ts-box", []string{"192.168.1.53"}, "fp-ok"); host != "ts-box" || ip != netip.MustParseAddr("100.114.210.36") {
+			t.Fatalf("expected bare stem ts-box with Tailscale IP, got host=%q ip=%v", host, ip)
+		}
+	})
 }

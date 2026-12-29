@@ -268,8 +268,12 @@ extension SessionController {
             ? info.framebufferPixelsPerCursorPixel
             : nil
 
+        let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
         let connectionMode: String = {
-            if local.isProxyTunnel || info.viaProxyTunnel {
+            if activeAddress.kind == .tailscale {
+                return "tailscale"
+            }
+            if isProxyTunnel {
                 return "proxyTunnel"
             }
             switch activeAddress.kind {
@@ -278,6 +282,7 @@ extension SessionController {
             case .publicNetwork: return "remote"
             }
         }()
+        let networkPath: String = isProxyTunnel ? "proxyTunnel" : connectionMode
 
         let remoteProtocol: String = {
             switch route.remoteProtocol {
@@ -317,7 +322,7 @@ extension SessionController {
             negotiatedHeight: negotiatedHeight,
             negotiatedDensity: negotiatedDensity,
             connectionMode: connectionMode,
-            networkPath: connectionMode,
+            networkPath: networkPath,
             remoteProtocol: remoteProtocol,
             activeMaxStallMs: debugInfo.latestActiveMaxStallMilliseconds,
             // Strictly report measured RTT for this sample; never carry forward stale RTT as current telemetry.

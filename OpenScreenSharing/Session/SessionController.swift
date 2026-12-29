@@ -1422,21 +1422,25 @@ final class SessionController: Identifiable {
         } else {
             handleBiometricDisplayLayout(clientInitiated: clientInitiated)
         }
-        guard restoresDisplay, let chosen = chosenDisplay else { return }
-        restoresDisplay = false
-        let available =
-            switch chosen {
-            case .all: displays.count > 1
-            case .display(let id): displays.contains { $0.id == id && !$0.isVirtual }
+        if restoresDisplay, let chosen = chosenDisplay {
+            restoresDisplay = false
+            let available =
+                switch chosen {
+                case .all: displays.count > 1
+                case .display(let id): displays.contains { $0.id == id && !$0.isVirtual }
+                }
+            if available, chosen != selection {
+                displaySelection = chosen
+                session?.selectDisplay(chosen)
             }
-        if available, chosen != selection {
-            displaySelection = chosen
-            session?.selectDisplay(chosen)
+            if virtualDisplaySizingSource == .manualSelection {
+                virtualDisplayDebounceTask?.cancel()
+                virtualDisplayDebounceTask = nil
+                _ = virtualDisplayRenegotiationPlanner.evaluate(nil, at: ProcessInfo.processInfo.systemUptime)
+            }
         }
-        if virtualDisplaySizingSource == .manualSelection {
-            virtualDisplayDebounceTask?.cancel()
-            virtualDisplayDebounceTask = nil
-            _ = virtualDisplayRenegotiationPlanner.evaluate(nil, at: ProcessInfo.processInfo.systemUptime)
+        if virtualDisplaySizingSource == .automatic, virtualDisplayRenegotiationPlanner.activeMode == nil {
+            requestVirtualDisplay(immediate: true)
         }
     }
 
@@ -2089,13 +2093,24 @@ final class SessionController: Identifiable {
 
     func selectDisplay(_ selection: DisplaySelection) {
         displaySelection = selection
-        chosenDisplay = selection
+        let selectsVirtualDisplay: Bool
+        if case .display(let id) = selection {
+            selectsVirtualDisplay = displays.contains(where: { $0.id == id && $0.isVirtual })
+        } else {
+            selectsVirtualDisplay = false
+        }
+        chosenDisplay = selectsVirtualDisplay ? nil : selection
         if virtualDisplaySizingSource == .manualSelection {
             virtualDisplayDebounceTask?.cancel()
             virtualDisplayDebounceTask = nil
             _ = virtualDisplayRenegotiationPlanner.evaluate(nil, at: ProcessInfo.processInfo.systemUptime)
+            session?.selectDisplay(selection)
+        } else {
+            session?.selectDisplay(selection)
+            if selectsVirtualDisplay {
+                requestVirtualDisplay(holdingPicture: true, immediate: true)
+            }
         }
-        session?.selectDisplay(selection)
         rememberState()
     }
 
@@ -2275,10 +2290,11 @@ final class SessionController: Identifiable {
     }
 
     private var virtualDisplaySizingSource: DisplaySizingSource {
-        if displaySelection == .all {
+        if chosenDisplay == .all, displaySelection == .all {
             return .manualSelection
         }
         if case .display(let id) = displaySelection,
+            chosenDisplay == displaySelection,
             displays.contains(where: { $0.id == id && !$0.isVirtual })
         {
             return .manualSelection
@@ -2312,8 +2328,13 @@ final class SessionController: Identifiable {
         else { return }
         #if os(iOS)
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let effectiveUnfoldedPhonePortrait =
+            isUnfoldedPhonePortrait
+            || (isPhone && sessionGeometry.size == .zero && sessionGeometry.horizontalFold == nil
+                && displayArea.height > displayArea.width)
         #else
         let isPhone = false
+        let effectiveUnfoldedPhonePortrait = isUnfoldedPhonePortrait
         #endif
         let preservesFullChroma = (local.sessionNetworkConfiguration ?? networkConfiguration).chroma == .yuv444
         let planned = NativeDisplayResolutionPlanner.plan(
@@ -2322,7 +2343,7 @@ final class SessionController: Identifiable {
                 screenSize: screenSize,
                 screenScale: displayScale,
                 resolutionScale: resolutionScale,
-                isUnfoldedPhonePortrait: isUnfoldedPhonePortrait,
+                isUnfoldedPhonePortrait: effectiveUnfoldedPhonePortrait,
                 isPhone: isPhone,
                 wantsVirtualDisplay: wantsVirtualDisplay,
                 hostSupportsHiDPI: true,

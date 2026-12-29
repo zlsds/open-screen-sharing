@@ -80,19 +80,26 @@ enum BottomHUDFormatter {
 }
 
 struct BottomHUDView: View {
+    enum Style: Equatable, Sendable {
+        case floating
+        case inline
+    }
+
     let controller: SessionController
     @Binding var isExpanded: Bool
     var isCompactIconOnly: Bool = false
     var availableWidth: CGFloat? = nil
     var presentsPopover: Bool = true
     var popoverArrowEdge: Edge = .bottom
+    var style: Style = .floating
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    // Stable columns: values do not resize the rail when FPS or milliseconds change.
-    // Intrinsic labeled width = 8 + 7 + 6 + 36 + 6 + 60 + 8 = 131 pt.
-    private static let fpsColumnWidth: CGFloat = 36
-    private static let delayColumnWidth: CGFloat = 60
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    // Stable thresholds so values do not jump or resize the rail when FPS or ms change.
     static let labeledMinimumWidth: CGFloat = 136
+    private static let compactLabeledMinimumWidth: CGFloat = 96
 
     private static let latencyWarning = 100.0
     private static let latencySevere = 200.0
@@ -103,10 +110,18 @@ struct BottomHUDView: View {
     private static let stutterSevere = 10.0
 
     private var effectiveCompactIconOnly: Bool {
-        if let availableWidth {
-            return isCompactIconOnly || dynamicTypeSize.isAccessibilitySize || availableWidth < Self.labeledMinimumWidth
+        if isCompactIconOnly || dynamicTypeSize.isAccessibilitySize {
+            return true
         }
-        return isCompactIconOnly || dynamicTypeSize.isAccessibilitySize
+        if let availableWidth {
+            return availableWidth < Self.compactLabeledMinimumWidth
+        }
+        return false
+    }
+
+    private var usesAbbreviatedReadout: Bool {
+        guard let availableWidth else { return false }
+        return availableWidth < Self.labeledMinimumWidth
     }
 
     var body: some View {
@@ -130,51 +145,56 @@ struct BottomHUDView: View {
             )
             let fpsColor = fpsTextColor(realtimeFPS: realtimeFPS, hasRecentUpdates: display.hasRecentFrameUpdates)
             let delayColor = delayTextColor(latency: latency, hasRecentUpdates: display.hasRecentFrameUpdates)
+            let cleanLatencyText = display.latencyText.hasPrefix("~")
+                ? String(display.latencyText.dropFirst())
+                : display.latencyText
 
             let button = Button {
-                withAnimation(.smoothCompat(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : .smoothCompat(duration: 0.2)) {
                     isExpanded.toggle()
                 }
             } label: {
-                if effectiveCompactIconOnly {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 7, height: 7)
-                            .offset(x: 4, y: -3)
+                Group {
+                    if effectiveCompactIconOnly {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "gauge.with.dots.needle.67percent")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                            Circle()
+                                .fill(statusColor.opacity(0.92))
+                                .frame(width: 6, height: 6)
+                                .offset(x: 3, y: -2)
+                        }
+                        .frame(width: style == .inline ? 38 : 44, height: style == .inline ? 34 : 44)
+                        .hudCapsuleSurface(style: style, opaque: reduceTransparency)
+                    } else {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(statusColor.opacity(0.92))
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                            HStack(spacing: 4) {
+                                Text(verbatim: usesAbbreviatedReadout ? display.fpsText : "\(display.fpsText) fps")
+                                    .foregroundStyle(fpsColor)
+                                Text(verbatim: "·")
+                                    .foregroundStyle(.white.opacity(0.36))
+                                    .accessibilityHidden(true)
+                                Text(verbatim: cleanLatencyText)
+                                    .foregroundStyle(delayColor)
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, style == .inline ? 10 : 12)
+                        .frame(height: style == .inline ? 34 : 44)
+                        .hudCapsuleSurface(style: style, opaque: reduceTransparency)
                     }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.black.opacity(0.58), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .environment(\.colorScheme, .dark)
-                    .contentShape(Capsule())
-                } else {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        metricColumn("FPS", value: display.fpsText, color: fpsColor, width: Self.fpsColumnWidth)
-                        metricColumn("Delay", value: display.latencyText, color: delayColor, width: Self.delayColumnWidth)
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 44)
-                    .background(Color.black.opacity(0.58), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .environment(\.colorScheme, .dark)
-                    .contentShape(Capsule())
                 }
+                .frame(minWidth: 44, minHeight: 44)
+                .environment(\.colorScheme, .dark)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(isExpanded ? "Collapse Debug Panel" : "Expand Debug Panel"))
@@ -196,21 +216,6 @@ struct BottomHUDView: View {
                 button
             }
         }
-    }
-
-    private func metricColumn(_ label: LocalizedStringKey, value: String, color: Color, width: CGFloat) -> some View {
-        VStack(alignment: .trailing, spacing: 1) {
-            Text(label)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.white.opacity(0.72))
-            Text(verbatim: value)
-                .font(.system(size: 12, weight: .semibold))
-                .monospacedDigit()
-                .minimumScaleFactor(0.85)
-                .foregroundStyle(color)
-        }
-        .lineLimit(1)
-        .frame(width: width, alignment: .trailing)
     }
 
     private func healthColor(
@@ -261,6 +266,32 @@ struct BottomHUDView: View {
         }
         if latency >= Self.latencySevere { return .red }
         if latency >= Self.latencyWarning { return .orange }
-        return .white.opacity(0.94)
+        return .white.opacity(0.92)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func hudCapsuleSurface(style: BottomHUDView.Style, opaque: Bool) -> some View {
+        switch style {
+        case .inline:
+            background(opaque ? Color(white: 0.14) : Color.white.opacity(0.06), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(opaque ? 0.16 : 0.08), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+        case .floating:
+            if opaque {
+                background(Color(white: 0.14), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+            } else {
+                glassEffectCompat(tint: .black.opacity(0.38), interactive: true, in: Capsule())
+            }
+        }
     }
 }

@@ -120,12 +120,14 @@ nonisolated enum KeyboardViewportGeometry {
 }
 
 nonisolated struct PortraitDockMetrics: Equatable, Sendable {
-    static let collapsedRailHeight: CGFloat = 48
+    static let railTopPadding: CGFloat = 10
+    static let collapsedRailHeight: CGFloat = 44
     static let expandedRailHeight: CGFloat = 44
+    static let railToSwitcherSpacing: CGFloat = 10
     static let switcherRowHeight: CGFloat = 44
-    static let sectionSpacing: CGFloat = 6
-    static let tileSpacing: CGFloat = 6
-    static let drawerBottomPadding: CGFloat = 6
+    static let sectionSpacing: CGFloat = 10
+    static let tileSpacing: CGFloat = 8
+    static let drawerBottomPadding: CGFloat = 8
     static let minimumBottomPadding: CGFloat = 8
     static let keyboardAccessoryHeight: CGFloat = 56
     static let minimumHitTarget: CGFloat = 44
@@ -231,7 +233,9 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
         }
 
         if isExpanded {
-            let dockH = expandedRailHeight
+            let dockH = railTopPadding
+                + expandedRailHeight
+                + railToSwitcherSpacing
                 + switcherRowHeight
                 + sectionSpacing
                 + bodyH
@@ -256,7 +260,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
             )
         }
 
-        let dockH = collapsedRailHeight + bottomInset
+        let dockH = railTopPadding + collapsedRailHeight + bottomInset
         let screenH = max(0, safeTotalHeight - dockH)
         return PortraitDockLayoutState(
             mode: .collapsedRail,
@@ -342,6 +346,8 @@ struct PortraitBottomDockView<
     @State private var railWidth: CGFloat = PortraitDockMetrics.narrowWidthThreshold
     @Namespace private var tabNamespace
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var metrics: PortraitDockLayoutState {
         PortraitDockMetrics.layout(
@@ -371,8 +377,12 @@ struct PortraitBottomDockView<
             let layout = metrics
             let effectiveBottom = PortraitDockMetrics.effectiveBottomInset(bottomSafeArea: bottomSafeArea)
             VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                    .frame(height: PortraitDockMetrics.railTopPadding)
                 rail(height: isExpanded ? PortraitDockMetrics.expandedRailHeight : PortraitDockMetrics.collapsedRailHeight)
                 if isExpanded {
+                    Spacer(minLength: 0)
+                        .frame(height: PortraitDockMetrics.railToSwitcherSpacing)
                     switcherRow
                         .frame(height: PortraitDockMetrics.switcherRowHeight)
                     Spacer(minLength: 0)
@@ -385,14 +395,16 @@ struct PortraitBottomDockView<
             .padding(.bottom, effectiveBottom)
             .frame(maxWidth: .infinity)
             .frame(height: isExpanded
-                ? (PortraitDockMetrics.expandedRailHeight
+                ? (PortraitDockMetrics.railTopPadding
+                    + PortraitDockMetrics.expandedRailHeight
+                    + PortraitDockMetrics.railToSwitcherSpacing
                     + PortraitDockMetrics.switcherRowHeight
                     + PortraitDockMetrics.sectionSpacing
                     + layout.bodyHeight
                     + PortraitDockMetrics.drawerBottomPadding
                     + effectiveBottom)
-                : (PortraitDockMetrics.collapsedRailHeight + effectiveBottom))
-            .background(Color.black)
+                : (PortraitDockMetrics.railTopPadding + PortraitDockMetrics.collapsedRailHeight + effectiveBottom))
+            .background(Color(white: 0.065))
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             .onGeometryChangeCompat(for: CGFloat.self) { $0.size.width } action: { railWidth = $0 }
             .onChangeCompat(of: showsCompactModifiersInRail) { visible in
@@ -413,44 +425,46 @@ struct PortraitBottomDockView<
     }
 
     private func rail(height: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            GlassEffectContainerCompat(spacing: 4) {
-                HStack(spacing: 4) {
+        GlassEffectContainerCompat(spacing: 8) {
+            HStack(spacing: 8) {
+                // Leading cluster: Disconnect + Expand grouped in a single calm glass capsule.
+                HStack(spacing: 0) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
                             .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                            .contentShape(Capsule())
-                            .glassEffectCompat(interactive: true, in: Capsule())
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DockPressStyle())
                     .accessibilityLabel("Disconnect")
                     .accessibilityIdentifier("PortraitDock.Disconnect")
 
+                    railClusterDivider
+
                     Button(action: onToggleExpanded) {
-                        Group {
-                            if isExpanded {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 16, weight: .semibold))
-                            } else {
-                                HStack(spacing: 2) {
-                                    Image(systemName: selectedTab.systemImage)
-                                        .font(.system(size: 14, weight: .semibold))
-                                    Image(systemName: "chevron.up")
-                                        .font(.system(size: 10, weight: .bold))
-                                }
-                            }
-                        }
-                        .foregroundStyle(.white)
-                        .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
-                        .contentShape(Capsule())
-                        .glassEffectCompat(interactive: true, in: Capsule())
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            .animation(
+                                reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14),
+                                value: isExpanded
+                            )
+                            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DockPressStyle())
                     .accessibilityLabel(isExpanded ? "Collapse Panel" : "Expand Panel")
                     .accessibilityIdentifier("PortraitDock.Expand")
+                }
+                .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
 
+                Spacer(minLength: 0)
+
+                // Center group: compact modifiers (when collapsed) and/or subtle HUD readout,
+                // centered symmetrically between the leading and trailing action clusters.
+                HStack(spacing: 8) {
                     if showsCompactModifiersInRail {
                         HStack(spacing: 0) {
                             ForEach(compactModifiers, id: \.self) { modifier in
@@ -462,59 +476,66 @@ struct PortraitBottomDockView<
                             }
                         }
                         .labelStyle(.iconOnly)
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .environment(\.colorScheme, .dark)
-                        .glassEffectCompat(interactive: true, in: Capsule())
+                        .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
                     }
+
+                    hudContent()
+                        .frame(minHeight: PortraitDockMetrics.minimumHitTarget)
                 }
-            }
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
 
-            hudContent()
-                .frame(minHeight: PortraitDockMetrics.minimumHitTarget)
-
-            Spacer(minLength: 0)
-
-            let keyboardVisible = controller.isKeyboardVisible
-            GlassEffectContainerCompat(spacing: 4) {
-                HStack(spacing: 4) {
+                // Trailing cluster: Keyboard + More grouped in a symmetric glass capsule.
+                let keyboardVisible = controller.isKeyboardVisible
+                HStack(spacing: 0) {
                     Button {
                         controller.toggleKeyboard()
                     } label: {
                         Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.92))
                             .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                            .contentShape(Capsule())
-                            .glassEffectCompat(interactive: true, in: Capsule())
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DockPressStyle())
                     .accessibilityLabel(keyboardVisible ? "Hide Keyboard" : "Show Keyboard")
                     .accessibilityIdentifier("PortraitDock.Keyboard")
+
+                    railClusterDivider
 
                     Menu {
                         SessionMoreMenuView(controller: controller)
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
                             .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                            .contentShape(Capsule())
-                            .glassEffectCompat(interactive: true, in: Capsule())
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("More")
                     .accessibilityIdentifier("PortraitDock.More")
                 }
+                .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
             }
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)
         .frame(height: height)
     }
 
+    private var railClusterDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.10))
+            .frame(width: 0.5, height: 18)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     private var switcherRow: some View {
-        GlassEffectContainerCompat(spacing: 8) {
+        let showsCustomize = onCustomize != nil && (selectedTab == .controls || selectedTab == .apps)
+        return GlassEffectContainerCompat(spacing: 8) {
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
                     ForEach(PortraitDockTab.allCases, id: \.self) { tab in
@@ -522,25 +543,47 @@ struct PortraitBottomDockView<
                         Button {
                             onSelectTab(tab)
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: tab.systemImage)
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(.system(size: 14, weight: .medium))
                                 if railWidth >= 375 && !dynamicTypeSize.isAccessibilitySize {
                                     Text(tab.title)
-                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
                             }
-                            .foregroundStyle(.white.opacity(isSelected ? 1 : 0.68))
+                            .foregroundStyle(.white.opacity(isSelected ? 0.98 : 0.64))
                             .padding(.horizontal, 8)
                             .frame(minWidth: PortraitDockMetrics.minimumHitTarget, maxWidth: .infinity, minHeight: PortraitDockMetrics.minimumHitTarget)
                             .background {
                                 if isSelected {
-                                    Capsule()
-                                        .fill(Color.accentColor.opacity(0.32))
-                                        .padding(3)
-                                        .matchedGeometryEffect(id: "activeTab", in: tabNamespace)
+                                    Group {
+                                        if reduceTransparency {
+                                            Capsule()
+                                                .fill(Color(white: 0.28))
+                                                .overlay(
+                                                    Capsule()
+                                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                                                )
+                                        } else {
+                                            Capsule()
+                                                .fill(Color.white.opacity(0.18))
+                                                .overlay(
+                                                    Capsule()
+                                                        .strokeBorder(
+                                                            LinearGradient(
+                                                                colors: [Color.white.opacity(0.26), Color.white.opacity(0.06)],
+                                                                startPoint: .top,
+                                                                endPoint: .bottom
+                                                            ),
+                                                            lineWidth: 0.5
+                                                        )
+                                                )
+                                        }
+                                    }
+                                    .padding(3)
+                                    .matchedGeometryEffect(id: "activeTab", in: tabNamespace)
                                 }
                             }
                             .contentShape(Capsule())
@@ -551,29 +594,26 @@ struct PortraitBottomDockView<
                         .accessibilityIdentifier("PortraitDock.Tab.\(tab.rawValue)")
                     }
                 }
-                .glassEffectCompat(interactive: true, in: Capsule())
-                .animation(.smoothCompat(duration: 0.18), value: selectedTab)
+                .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
 
-                if let onCustomize {
-                    let showsCustomize = selectedTab == .controls || selectedTab == .apps
+                if let onCustomize, showsCustomize {
                     Button(action: onCustomize) {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.88))
                             .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                            .contentShape(Capsule())
-                            .glassEffectCompat(interactive: true, in: Capsule())
+                            .contentShape(Circle())
+                            .dockGlassSurface(in: Circle(), interactive: true, opaque: reduceTransparency)
                     }
-                    .buttonStyle(.plain)
-                    .opacity(showsCustomize ? 1 : 0)
-                    .allowsHitTesting(showsCustomize)
-                    .accessibilityHidden(!showsCustomize)
+                    .buttonStyle(DockPressStyle())
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.86).combined(with: .opacity))
                     .accessibilityLabel("Customize Panel")
                     .accessibilityIdentifier("PortraitDock.Customize")
                 }
             }
+            .animation(reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.12), value: selectedTab)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)
     }
 
@@ -592,6 +632,33 @@ struct PortraitBottomDockView<
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .clipped()
+    }
+}
+
+private struct DockPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.95 : 1)
+            .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14), value: configuration.isPressed)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func dockGlassSurface<S: InsettableShape>(in shape: S, interactive: Bool, opaque: Bool) -> some View {
+        if opaque {
+            background(Color(white: 0.16), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            glassEffectCompat(tint: .black.opacity(0.24), interactive: interactive, in: shape)
+        }
     }
 }
 #endif

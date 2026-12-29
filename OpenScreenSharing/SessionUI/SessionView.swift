@@ -529,11 +529,11 @@ struct SessionView: View {
             .padding(.bottom, layout.effectiveBottomInset)
             .frame(maxWidth: .infinity)
             .frame(height: layout.dockHeight, alignment: .top)
-            .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+            .background(Color(white: 0.065))
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.12))
-                    .frame(height: 1)
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 0.5)
             }
             .environment(\.colorScheme, .dark)
         } else {
@@ -551,7 +551,7 @@ struct SessionView: View {
                     } else {
                         controller.releaseUIHeldModifiers()
                     }
-                    withAnimation(.smoothCompat(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .smoothCompat(duration: 0.2)) {
                         settings.portraitDockExpanded = nextExpanded
                     }
                 },
@@ -562,7 +562,7 @@ struct SessionView: View {
                         controller.invalidatePendingAppSearch()
                         controller.cancelRemoteSwitcherChordIfActive()
                     }
-                    withAnimation(.smoothCompat(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : .smoothCompat(duration: 0.18)) {
                         settings.portraitDockTab = tab
                     }
                 },
@@ -577,7 +577,7 @@ struct SessionView: View {
                 onClose: controller.close,
                 controlsContent: {
                     compactPortraitControlGrid(tileHeight: layout.tileHeight)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 12)
                 },
                 trackpadContent: {
                     compactPortraitTrackpad(height: layout.bodyHeight)
@@ -593,28 +593,31 @@ struct SessionView: View {
                         showsBackground: false,
                         showsHeaderEditButton: false
                     )
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 12)
                 },
                 hudContent: {
                     if showsDebugHUD && portraitDockUsesInlineHUD {
                         let width = controller.sessionGeometry.size.width
                         let modifiers = !settings.portraitDockExpanded && controller.isControlling
                             && !controller.isKeyboardVisible && width >= PortraitDockMetrics.narrowWidthThreshold
-                        let gaps = CGFloat(modifiers ? 3 : 2) * 4
-                        let occupiedWidth = CGFloat(modifiers ? 6 : 4) * PortraitDockMetrics.minimumHitTarget + gaps + 8
+                        let leadingWidth = 2 * PortraitDockMetrics.minimumHitTarget
+                            + (modifiers ? (8 + 2 * PortraitDockMetrics.minimumHitTarget) : 0)
+                        let trailingWidth = 2 * PortraitDockMetrics.minimumHitTarget
+                        let occupiedWidth = leadingWidth + trailingWidth + 40
                         BottomHUDView(
                             controller: controller,
                             isExpanded: $isHUDExpanded,
                             isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
-                            availableWidth: max(0, width - occupiedWidth)
+                            availableWidth: max(0, width - occupiedWidth),
+                            style: .inline
                         )
                     }
                 }
             )
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.12))
-                    .frame(height: 1)
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 0.5)
             }
             .environment(\.colorScheme, .dark)
         }
@@ -639,36 +642,23 @@ struct SessionView: View {
     }
 
     private func compactPortraitTrackpad(height: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return ZStack {
-            SessionTrackpad(controller: controller)
-            VStack {
-                Spacer()
-                Capsule()
-                    .fill(.white.opacity(0.16))
-                    .frame(width: 36, height: 3)
-                    .padding(.bottom, 6)
+        precisionTrackpadSurface(height: height)
+            .padding(.horizontal, 12)
+    }
+
+    private func precisionTrackpadSurface(height: CGFloat?) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return SessionTrackpad(controller: controller)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .frame(maxHeight: height == nil ? .infinity : nil)
+            .background(Color(white: 0.115), in: shape)
+            .clipShape(shape)
+            .overlay {
+                shape
+                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
-            HStack {
-                Spacer()
-                Capsule()
-                    .fill(.white.opacity(0.12))
-                    .frame(width: 3, height: 40)
-                    .padding(.trailing, 8)
-            }
-            .allowsHitTesting(false)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
-        .background(Color.white.opacity(0.055))
-        .clipShape(shape)
-        .overlay {
-            shape
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .padding(.horizontal, 8)
     }
 
     private var inputLayout: (screenHeight: CGFloat, virtualDisplayHeight: CGFloat?, inputInset: CGFloat)? {
@@ -716,11 +706,11 @@ struct SessionView: View {
         }
         .padding(.top, topInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+        .background(Color(white: 0.065))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
+                .fill(Color.white.opacity(0.10))
+                .frame(height: 0.5)
         }
         .environment(\.colorScheme, .dark)
     }
@@ -760,12 +750,12 @@ struct SessionView: View {
     private var portraitDeck: some View {
         VStack(spacing: 8) {
             portraitDeckSwitcher
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
             switch portraitDeckMode {
             case .controls:
                 portraitControlGrid
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, max(10, bottomSafeArea))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, max(12, bottomSafeArea))
             case .trackpad:
                 trackpad
             }
@@ -781,7 +771,12 @@ struct SessionView: View {
                 portraitDeckSegment(title: "Trackpad", systemImage: "rectangle.and.hand.point.up.left", mode: .trackpad)
             }
             .padding(3)
-            .background(Color.white.opacity(0.08), in: Capsule())
+            .background(Color(white: 0.12), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
             if portraitDeckMode == .controls {
                 Button {
                     Self.clickFeedback.impactOccurred()
@@ -789,10 +784,16 @@ struct SessionView: View {
                     isEditingPortraitDeck = true
                 } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .frame(width: 44, height: 44)
+                        .background(Color(white: 0.14), in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Customize 4×3 Panel")
@@ -805,22 +806,27 @@ struct SessionView: View {
         return Button {
             guard portraitDeckMode != mode else { return }
             Self.clickFeedback.impactOccurred()
-            withAnimation(.smoothCompat(duration: 0.18)) {
+            withAnimation(reduceMotion ? nil : .smoothCompat(duration: 0.18)) {
                 portraitDeckMode = mode
             }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.medium))
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(isSelected ? .semibold : .medium))
             }
-            .foregroundStyle(.white.opacity(isSelected ? 1 : 0.62))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .foregroundStyle(.white.opacity(isSelected ? 0.98 : 0.64))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
             .background {
                 if isSelected {
-                    Capsule().fill(Color.white.opacity(0.18))
+                    Capsule()
+                        .fill(Color.white.opacity(0.18))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        }
                 }
             }
             .contentShape(Capsule())
@@ -975,68 +981,42 @@ struct SessionView: View {
         fixedHeight: CGFloat? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return Button {
             Self.clickFeedback.impactOccurred()
             action()
         } label: {
             VStack(spacing: fixedHeight == nil ? 4 : 2) {
                 Image(systemName: systemImage)
-                    .font(.system(size: isSubtleEmpty ? 14 : (fixedHeight == nil ? 16 : 15), weight: .medium))
+                    .font(.system(size: isSubtleEmpty ? 14 : 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(isSubtleEmpty ? 0.28 : (disabled ? 0.48 : 0.92)))
                 if !title.isEmpty && (fixedHeight == nil || !dynamicTypeSize.isAccessibilitySize) {
                     Text(verbatim: title)
                         .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(disabled ? 0.46 : 0.78))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
-            .foregroundStyle(.white.opacity(isSubtleEmpty ? 0.28 : (disabled ? 0.3 : 0.9)))
             .frame(maxWidth: .infinity)
             .frame(minHeight: fixedHeight ?? 44, maxHeight: fixedHeight ?? .infinity)
-            .background(Color.white.opacity(isSubtleEmpty ? 0.035 : 0.075), in: shape)
+            .background(isSubtleEmpty ? Color.white.opacity(0.04) : Color(white: 0.14), in: shape)
             .overlay {
                 shape
-                    .strokeBorder(Color.white.opacity(isSubtleEmpty ? 0.08 : 0.12), lineWidth: 1)
+                    .strokeBorder(Color.white.opacity(isSubtleEmpty ? 0.05 : 0.08), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
-            .contentShape(Rectangle())
+            .contentShape(shape)
         }
-        .buttonStyle(TrackpadClickButtonStyle())
+        .buttonStyle(TrackpadClickButtonStyle(cornerRadius: 14))
         .disabled(disabled)
         .accessibilityLabel(Text(verbatim: accessibilityLabel ?? title))
     }
 
     private var trackpad: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        return ZStack {
-            SessionTrackpad(controller: controller)
-            VStack {
-                Spacer()
-                Capsule()
-                    .fill(.white.opacity(0.16))
-                    .frame(width: 36, height: 3)
-                    .padding(.bottom, 8)
-            }
-            .allowsHitTesting(false)
-            HStack {
-                Spacer()
-                Capsule()
-                    .fill(.white.opacity(0.12))
-                    .frame(width: 3, height: 48)
-                    .padding(.trailing, 8)
-            }
-            .allowsHitTesting(false)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.white.opacity(0.055))
-        .clipShape(shape)
-        .overlay {
-            shape
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, max(10, bottomSafeArea))
+        precisionTrackpadSurface(height: nil)
+            .padding(.horizontal, 12)
+            .padding(.bottom, max(12, bottomSafeArea))
     }
 
     var body: some View {
@@ -1550,10 +1530,27 @@ private struct UnlockPasswordSheet: View {
 
 #if os(iOS)
 private struct TrackpadClickButtonStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(cornerRadius: CGFloat = 14) {
+        self.cornerRadius = cornerRadius
+    }
+
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         configuration.label
-            .background(configuration.isPressed ? Color.white.opacity(0.12) : Color.clear)
-            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            .overlay {
+                shape
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.10 : 0))
+                    .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
+            .animation(
+                reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14),
+                value: configuration.isPressed
+            )
     }
 }
 

@@ -32,6 +32,7 @@ struct AddressesView: View {
         networkConfiguration: .defaultConfiguration(for: .privateNetwork)
     )
     @State private var suggested: [ComputerAddress] = []
+    @State private var tailscaleSuggestedHosts: Set<String> = []
     @State private var isSearching = false
     @State private var latencies: [UUID: AddressLatencyResult] = [:]
     @State private var isTestingLatency = false
@@ -110,12 +111,13 @@ struct AddressesView: View {
 
                 Section {
                     ForEach(availableSuggestions, id: \.self) { candidate in
+                        let suggestedConfig = suggestedNetworkConfiguration(for: candidate)
                         Button {
                             withAnimation {
                                 endpoints.append(
                                     ComputerEndpoint(
                                         address: candidate,
-                                        networkConfiguration: .defaultConfiguration(for: candidate.kind)
+                                        networkConfiguration: suggestedConfig
                                     )
                                 )
                             }
@@ -124,7 +126,7 @@ struct AddressesView: View {
                                 EndpointRow(
                                     endpoint: ComputerEndpoint(
                                         address: candidate,
-                                        networkConfiguration: .defaultConfiguration(for: candidate.kind)
+                                        networkConfiguration: suggestedConfig
                                     ),
                                     remoteProtocol: remoteProtocol,
                                     usesHighPerformance: usesHighPerformance
@@ -367,22 +369,46 @@ struct AddressesView: View {
         }
     }
 
+    private func suggestedNetworkConfiguration(for candidate: ComputerAddress) -> NetworkConfiguration {
+        if tailscaleSuggestedHosts.contains(candidate.host.lowercased()) {
+            return .defaultConfiguration(for: .tailscale)
+        }
+        return .defaultConfiguration(for: candidate.kind)
+    }
+
+    private static func knownTailnetSuffixHints(from computers: [Computer]) -> [String] {
+        var seen: Set<String> = []
+        var suffixes: [String] = []
+        for computer in computers {
+            for endpoint in computer.endpoints {
+                if let suffix = endpoint.address.tailnetSuffix, seen.insert(suffix).inserted {
+                    suffixes.append(suffix)
+                }
+            }
+        }
+        return suffixes
+    }
+
     private func discoverSuggestions() async {
         isSearching = true
         let snapshot = endpoints
         let sshHost =
             (snapshot.first { $0.address.kind == .privateNetwork } ?? snapshot.first { $0.address.kind != .tailscale })?.address.host
+        let tailnetHints = Self.knownTailnetSuffixHints(from: ComputerStore.shared.computers)
         async let tailscaleFound = ServerProber.suggestTailscaleAddresses(
             name: computerName,
             endpoints: snapshot,
             remoteProtocol: remoteProtocol,
             trustedFingerprint: trustedFingerprint,
             sshHost: sshHost,
-            credentials: credentials
+            credentials: credentials,
+            tailnetSuffixHints: tailnetHints
         )
         async let nearbyFound = discoverNearbyAddresses(existing: snapshot)
-        let combined = await tailscaleFound + nearbyFound
+        let (tailscaleAddresses, nearbyAddresses) = await (tailscaleFound, nearbyFound)
         guard !Task.isCancelled else { return }
+        tailscaleSuggestedHosts = Set(tailscaleAddresses.map { $0.host.lowercased() })
+        let combined = tailscaleAddresses + nearbyAddresses
         var unique: [ComputerAddress] = []
         for address in combined where !unique.contains(where: { $0.matches(address) }) {
             unique.append(address)

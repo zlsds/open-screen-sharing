@@ -89,6 +89,17 @@ nonisolated enum ComputerAvailability: Hashable, Sendable {
 }
 
 nonisolated enum AddressPathClassifier {
+    static func isTailscaleDomain(_ host: String) -> Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        return trimmed.hasSuffix(".ts.net") || trimmed.hasSuffix(".tailscale.net")
+    }
+
     static func isAmbiguousHost(_ host: String) -> Bool {
         var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
@@ -139,7 +150,13 @@ nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
 
     static let shared = VerifiedRouteRegistry()
 
+    private nonisolated struct TailscaleInterfaceCache: Sendable {
+        let pathSignature: [String]
+        let hasInterface: Bool
+    }
+
     private let entries = LockedState<[String: Entry]>(initialState: [:])
+    private let tailscaleInterfaceCache = LockedState<TailscaleInterfaceCache?>(initialState: nil)
 
     private static func key(for address: ComputerAddress) -> String {
         var host = address.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -168,9 +185,30 @@ nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
         }
     }
 
+    func hasLocalTailscaleInterface(for path: NetworkPathSnapshot?) -> Bool {
+        if let signature = path?.interfaceSignature,
+           let cached = tailscaleInterfaceCache.withLock({ $0 }),
+           cached.pathSignature == signature
+        {
+            return cached.hasInterface
+        }
+        let detected = Self.detectLocalTailscaleInterface()
+        if let signature = path?.interfaceSignature {
+            tailscaleInterfaceCache.withLock {
+                $0 = TailscaleInterfaceCache(pathSignature: signature, hasInterface: detected)
+            }
+        }
+        return detected
+    }
+
     func isPathUnverified(address: ComputerAddress, on path: NetworkPathSnapshot?) -> Bool {
-        // Ambiguous hosts (FakeIP, MagicDNS, short names) cannot prove Swift NWConnection and Go Quad100
-        // resolve to the same path, so an older successful session must not clear the unverified marker.
+        // On Surge Native Tailscale (no local Tailscale utun), Go skips Quad100 and dials MagicDNS
+        // hostnames through the exact same system DNS / Surge path as Swift NWConnection. Because
+        // AvailabilityProbe measures full RFB greeting arrival, the measured path matches sessions.
+        if AddressPathClassifier.isTailscaleDomain(address.host) {
+            return hasLocalTailscaleInterface(for: path)
+        }
+        // Other ambiguous hosts (FakeIP literals, single-label short names) cannot prove path equivalence.
         if AddressPathClassifier.isAmbiguousHost(address.host) {
             return true
         }
@@ -179,6 +217,48 @@ nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
 
     func clear() {
         entries.withLock { $0.removeAll() }
+        tailscaleInterfaceCache.withLock { $0 = nil }
+    }
+
+    private static func detectLocalTailscaleInterface() -> Bool {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&pointer) == 0, let first = pointer else { return false }
+        defer { Darwin.freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr
+            else { continue }
+            let family = Int32(addr.pointee.sa_family)
+            if family == AF_INET {
+                let raw = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                let ip = UInt32(bigEndian: raw)
+                let b0 = UInt8((ip >> 24) & 0xFF)
+                let b1 = UInt8((ip >> 16) & 0xFF)
+                let b2 = UInt8((ip >> 8) & 0xFF)
+                let b3 = UInt8(ip & 0xFF)
+                if b0 == 100 && (b1 & 0xC0) == 64 && !(b1 == 100 && b2 == 100 && b3 == 100) {
+                    return true
+                }
+            } else if family == AF_INET6 {
+                var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let bytes = withUnsafeBytes(of: &sin6) { Array($0) }
+                if bytes.count == 16,
+                   bytes[0] == 0xFD, bytes[1] == 0x7A,
+                   bytes[2] == 0x11, bytes[3] == 0x5C,
+                   bytes[4] == 0xA1, bytes[5] == 0xE0
+                {
+                    let isQuad100V6 = bytes[6..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 0x53
+                    if !isQuad100V6 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -419,8 +499,19 @@ final class AvailabilityMonitor {
         return availability[address]
     }
 
+    private func usesLocalRefreshCadence(for address: ComputerAddress) -> Bool {
+        guard address.kind == .privateNetwork else { return false }
+        if address.isSingleLabelHostname || AddressPathClassifier.isAmbiguousHost(address.host) {
+            return false
+        }
+        if verifiedRoutes.entry(for: address, on: pathProvider())?.viaProxyTunnel == true {
+            return false
+        }
+        return true
+    }
+
     private func sampleTTL(for address: ComputerAddress) -> TimeInterval {
-        address.kind == .privateNetwork ? privateSampleTTL : remoteSampleTTL
+        usesLocalRefreshCadence(for: address) ? privateSampleTTL : remoteSampleTTL
     }
 
     private func isExpired(_ sample: LatencySample, for address: ComputerAddress, now: TimeInterval) -> Bool {
@@ -694,20 +785,22 @@ final class AvailabilityMonitor {
         probes[address]?.cancel()
         let serverKey = address.serverKey
         let remoteProtocol = servers[address] ?? .vnc
-        let isPrivate = address.kind == .privateNetwork
-        let baseInterval = isPrivate ? Self.refreshInterval : Self.remoteRefreshInterval
+        let initialLocalCadence = usesLocalRefreshCadence(for: address)
+        let initialBaseInterval = initialLocalCadence ? Self.refreshInterval : Self.remoteRefreshInterval
         let expectedPathGen = pathGeneration
         let expectedRunGen = runGeneration
 
         probes[address] = Task { [weak self] in
-            var currentInterval = baseInterval
+            var currentInterval = initialBaseInterval
             var lastResult: ComputerAvailability?
             var hasSample = false
             var firstIteration = true
-            let latencyInterval = isPrivate ? self?.privateLatencyInterval ?? Self.defaultPrivateLatencyInterval : self?.remoteLatencyInterval ?? Self.defaultRemoteLatencyInterval
 
             while !Task.isCancelled {
                 guard let self, self.pathGeneration == expectedPathGen, self.runGeneration == expectedRunGen else { return }
+                let isLocalCadence = self.usesLocalRefreshCadence(for: address)
+                let baseInterval = isLocalCadence ? Self.refreshInterval : Self.remoteRefreshInterval
+                let latencyInterval = isLocalCadence ? self.privateLatencyInterval : self.remoteLatencyInterval
                 let now = self.nowUptime()
                 let shouldMeasureLatency = now - (self.lastLatencySample[address] ?? -.infinity) >= latencyInterval
                 let outcome = await self.check(
@@ -740,13 +833,13 @@ final class AvailabilityMonitor {
                     }
                 } else {
                     let maxInterval: TimeInterval =
-                        if isPrivate {
+                        if isLocalCadence {
                             outcome.result == .available ? Self.maxRefreshInterval : Self.maxOfflinePrivateRefreshInterval
                         } else {
                             Self.maxRemoteRefreshInterval
                         }
                     if hasSample, outcome.result == lastResult {
-                        currentInterval = min(maxInterval, currentInterval * 2)
+                        currentInterval = min(maxInterval, max(baseInterval, currentInterval * 2))
                     } else {
                         currentInterval = baseInterval
                     }
@@ -1140,7 +1233,15 @@ nonisolated enum AvailabilityProbe {
                     self.finish(.otherServer, latencyMs: nil)
                 case .ready:
                     self.receiveNextBannerChunk()
-                case .waiting, .failed, .cancelled:
+                case .waiting(let error):
+                    // Fail immediately on explicit port refusal; let transient DNS/VPN/Surge
+                    // route transitions recover until `.ready` or the existing timeout deadline.
+                    if case .posix(let code) = error,
+                       code == .ECONNREFUSED || code == .ECONNRESET || code == .EACCES || code == .EPERM
+                    {
+                        self.finish(.nothing, latencyMs: nil)
+                    }
+                case .failed, .cancelled:
                     self.finish(.nothing, latencyMs: nil)
                 default:
                     break

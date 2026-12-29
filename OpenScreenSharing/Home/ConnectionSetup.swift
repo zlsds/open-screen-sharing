@@ -17,7 +17,11 @@ struct NewComputer: Hashable {
         saved.model = model ?? ""
         saved.trustedFingerprint = check.fingerprint.isEmpty ? server.fingerprint : check.fingerprint
         saved.usesHighPerformance = check.supportsHighPerformance
-        saved.networkConfiguration = .defaultConfiguration(for: server.address.kind)
+        let defaultKind: AddressKind =
+            (server.viaProxyTunnel && AddressPathClassifier.isAmbiguousHost(server.address.host))
+            ? .tailscale
+            : server.address.kind
+        saved.networkConfiguration = .defaultConfiguration(for: defaultKind)
         saved.usesNativeTouch = SessionMemory.defaultUsesNativeTouch
         return SignedInComputer(computer: saved, credentials: credentials, server: server.authentication)
     }

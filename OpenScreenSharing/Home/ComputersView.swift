@@ -69,16 +69,18 @@ struct ComputersView: View {
             }
             .sheet(item: $details, onDismiss: performPendingAction) { computer in
                 WithPerceptionTracking {
+                    let current = store.computers.first { $0.id == computer.id } ?? computer
                     let sheet = DeviceConnectionSheet(
-                        computer: computer,
-                        isLive: activity.activeComputerIDs.contains(computer.id),
+                        computer: current,
+                        isLive: activity.activeComputerIDs.contains(current.id),
+                        resolvedDevice: resolvedDevice(for: current),
                         onConnect: { endpoint in
-                            finish(.connect(SessionRoute(computer: computer, endpoint: endpoint)))
+                            finish(.connect(sessionRoute(for: current, endpoint: endpoint)))
                         },
                         onTransfer: openFileTransfer == nil ? nil : { endpoint in
-                            finish(.transfer(SessionRoute(computer: computer, endpoint: endpoint)))
+                            finish(.transfer(sessionRoute(for: current, endpoint: endpoint)))
                         },
-                        onEdit: { finish(.edit(computer)) }
+                        onEdit: { finish(.edit(current)) }
                     )
                     #if os(iOS)
                     if reduced {
@@ -423,7 +425,7 @@ struct ComputersView: View {
                     menu(computer)
                 }
             } primaryAction: { ids in
-                ids.compactMap { id in store.computers.first { $0.id == id } }.forEach { connect(SessionRoute(computer: $0)) }
+                ids.compactMap { id in store.computers.first { $0.id == id } }.forEach { connect(sessionRoute(for: $0)) }
             }
             .onDeleteCommand(perform: deleteSelection)
             #endif
@@ -683,7 +685,7 @@ struct ComputersView: View {
         .focusEffectDisabled()
         .onKeyPress(.return) {
             guard let computer = selectedComputer(in: selection) else { return .ignored }
-            connect(SessionRoute(computer: computer))
+            connect(sessionRoute(for: computer))
             return .handled
         }
         .onMoveCommand(perform: moveSelection)
@@ -757,13 +759,92 @@ struct ComputersView: View {
         }
     }
 
+    private func hasRecognizedModel(_ nearbyComputer: NearbyComputer) -> Bool {
+        guard let model = nearbyComputer.model, !model.isEmpty else { return false }
+        return DeviceAppearance(model: model).kind != .generic
+    }
+
+    private func matchingNearbyComputer(for computer: Computer) -> NearbyComputer? {
+        for endpoint in computer.endpoints {
+            if let found = nearby.computer(matching: endpoint.address, remoteProtocol: computer.remoteProtocol),
+               hasRecognizedModel(found)
+            {
+                return found
+            }
+            if let found = nearby.computers.first(where: {
+                $0.remoteProtocol == computer.remoteProtocol
+                    && $0.address.map(endpoint.address.matches) == true
+                    && hasRecognizedModel($0)
+            }) {
+                return found
+            }
+        }
+        for endpoint in computer.endpoints {
+            if let found = nearby.host(matching: endpoint.address),
+               found.remoteProtocol == computer.remoteProtocol,
+               hasRecognizedModel(found)
+            {
+                return found
+            }
+        }
+        let trimmedName = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            if let found = nearby.computers.first(where: {
+                $0.remoteProtocol == computer.remoteProtocol
+                    && $0.name.localizedCaseInsensitiveCompare(trimmedName) == .orderedSame
+                    && hasRecognizedModel($0)
+            }) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func resolvedModel(for computer: Computer) -> String? {
+        let savedDevice = computer.device
+        if savedDevice.kind != .generic {
+            return computer.model.isEmpty ? nil : computer.model
+        }
+        guard let matched = matchingNearbyComputer(for: computer),
+              let model = matched.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty
+        else {
+            return computer.model.isEmpty ? nil : computer.model
+        }
+        return model
+    }
+
+    private func resolvedDevice(for computer: Computer) -> DeviceAppearance {
+        let savedDevice = computer.device
+        if savedDevice.kind != .generic {
+            return savedDevice
+        }
+        if let model = resolvedModel(for: computer) {
+            let fallback = DeviceAppearance(model: model, enclosureColor: computer.enclosureColor)
+            if fallback.kind != .generic {
+                return fallback
+            }
+        }
+        return savedDevice
+    }
+
+    private func sessionRoute(for computer: Computer, endpoint: ComputerEndpoint? = nil) -> SessionRoute {
+        var route = SessionRoute(computer: computer, endpoint: endpoint)
+        if route.model == nil || DeviceAppearance(model: route.model ?? "").kind == .generic,
+           let resolved = resolvedModel(for: computer)
+        {
+            route.model = resolved
+        }
+        return route
+    }
+
     private func card(_ computer: Computer) -> some View {
         let group = settings.group(for: computer.id)
         let subtitle = [group, computer.endpoints.count > 1 ? nil : computer.linkBadge, computer.protocolBadge]
             .compactMap { $0 }.joined(separator: " · ")
         return DeviceTile(
             name: computer.displayName,
-            device: computer.device,
+            device: resolvedDevice(for: computer),
             subtitle: subtitle,
             availability: availabilityMonitor.availability(of: computer),
             latency: availabilityMonitor.latencyDisplay(of: computer),
@@ -771,7 +852,7 @@ struct ComputersView: View {
             pinned: settings.isFavorite(computer.id),
             live: activity.activeComputerIDs.contains(computer.id),
             open: { details = computer },
-            quickConnect: { connect(SessionRoute(computer: computer)) }
+            quickConnect: { connect(sessionRoute(for: computer)) }
         )
         #if os(iOS)
         .hoverEffectDisabledCompat()
@@ -794,12 +875,12 @@ struct ComputersView: View {
     #if os(iOS)
     private func row(_ computer: Computer) -> some View {
         Button {
-            connect(SessionRoute(computer: computer))
+            connect(sessionRoute(for: computer))
         } label: {
             ComputerRow(
                 name: computer.displayName,
                 detail: computer.secondaryAddressDetail,
-                device: computer.device,
+                device: resolvedDevice(for: computer),
                 secondaryDetail: computer.lastConnectedText(in: locale),
                 thumbnail: computer.thumbnail,
                 availability: availabilityMonitor.availability(of: computer),
@@ -844,7 +925,7 @@ struct ComputersView: View {
         ComputerRow(
             name: computer.displayName,
             detail: computer.secondaryAddressDetail,
-            device: computer.device,
+            device: resolvedDevice(for: computer),
             secondaryDetail: computer.lastConnectedText(in: .current),
             thumbnail: computer.thumbnail,
             availability: availabilityMonitor.availability(of: computer),
@@ -917,21 +998,21 @@ struct ComputersView: View {
         #if os(macOS)
         Section {
             Button("Connect") {
-                connect(SessionRoute(computer: computer))
+                connect(sessionRoute(for: computer))
             }
         }
         #endif
         if let openInNewWindow {
             Section {
                 Button {
-                    openInNewWindow(SessionRoute(computer: computer))
+                    openInNewWindow(sessionRoute(for: computer))
                 } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
             }
         }
         if let openFileTransfer {
             Section {
                 Button {
-                    openFileTransfer(SessionRoute(computer: computer))
+                    openFileTransfer(sessionRoute(for: computer))
                 } label: {
                     Label("File Transfer…", systemImage: "arrow.up.arrow.down.circle")
                 }

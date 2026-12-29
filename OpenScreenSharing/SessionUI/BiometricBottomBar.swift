@@ -1,11 +1,18 @@
 import Perception
 import SwiftUI
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// Portrait-bottom reachable biometric unlock banner & status pill.
 /// Also reusable at the top on macOS/landscape with matching style.
 /// All interactive hit targets are at least 44x44pt.
 struct BiometricUnlockBottomBanner: View {
     let controller: SessionController
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
 
     private var titleText: String {
         if controller.isBiometricPasswordSubmitted {
@@ -110,13 +117,11 @@ struct BiometricUnlockBottomBanner: View {
                     .accessibilityLabel(Text("Dismiss"))
                 }
             }
-            .glassEffectCompat(in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+            .biometricCapsuleSurface(
+                tint: colorScheme == .dark ? .black.opacity(0.32) : nil,
+                interactive: true,
+                opaque: reduceTransparency
+            )
         }
     }
 }
@@ -126,6 +131,9 @@ struct BiometricUnlockBottomStatusPill: View {
     let isWorking: Bool
     var onCancel: (() -> Void)? = nil
     var onUseNormalKeyboard: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let hasAction = onCancel != nil || onUseNormalKeyboard != nil
@@ -173,13 +181,36 @@ struct BiometricUnlockBottomStatusPill: View {
         .padding(.trailing, hasAction ? 6 : 16)
         .padding(.vertical, hasAction ? 0 : 10)
         .frame(minHeight: 44)
-        .glassEffectCompat(in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+        .biometricCapsuleSurface(
+            tint: colorScheme == .dark ? .black.opacity(0.32) : nil,
+            interactive: hasAction,
+            opaque: reduceTransparency
+        )
         .allowsHitTesting(hasAction)
+    }
+}
+
+private extension View {
+    private var opaqueCapsuleFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
+    }
+
+    @ViewBuilder
+    func biometricCapsuleSurface(tint: Color?, interactive: Bool, opaque: Bool) -> some View {
+        if opaque {
+            background(opaqueCapsuleFill, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+        } else {
+            glassEffectCompat(tint: tint, interactive: interactive, in: Capsule())
+        }
     }
 }

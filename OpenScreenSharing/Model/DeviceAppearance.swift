@@ -40,21 +40,29 @@ nonisolated struct DeviceAppearance: Hashable, Sendable {
         func add(_ kind: Kind, _ identifiers: String...) {
             for identifier in identifiers { table[identifier] = kind }
         }
-        add(.macStudio, "13,1", "13,2", "14,13", "14,14", "15,14", "16,9")
-        add(.macMini, "14,3", "14,12", "16,10", "16,11")
+        add(.macStudio, "13,1", "13,2", "14,13", "14,14", "15,14", "16,9", "17,14", "17,15")
+        add(.macMini, "14,3", "14,12", "16,10", "16,11", "17,16", "18,5")
         add(.macPro(generation: 3), "14,8")
-        add(.iMac, "15,4", "15,5", "16,2", "16,3")
+        add(.iMac, "15,4", "15,5", "16,2", "16,3", "18,2", "18,3", "18,4")
         add(
             .laptop, "14,2", "14,5", "14,6", "14,7", "14,9", "14,10", "14,15", "15,3", "15,6", "15,7", "15,8", "15,9", "15,10", "15,11",
-            "15,12", "15,13", "16,1", "16,5", "16,6", "16,7", "16,8", "16,12", "16,13", "17,2")
+            "15,12", "15,13", "16,1", "16,5", "16,6", "16,7", "16,8", "16,12", "16,13", "17,2",
+            "17,3", "17,4", "17,5", "17,6", "17,7", "17,8", "17,9", "17,10", "17,11", "17,12", "17,13", "18,1")
         return table
     }()
 
     private static func kind(of model: String) -> Kind {
-        let model = model.trimmingCharacters(in: .whitespaces)
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model: String
+        if let suffixStart = trimmed.firstIndex(of: "@") {
+            model = String(trimmed[..<suffixStart]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            model = trimmed
+        }
         if model.hasPrefix("MacBook") { return .laptop }
         if model.hasPrefix("iMac") { return .iMac }
         if model.hasPrefix("Macmini") { return .macMini }
+        if model.hasPrefix("MacStudio") { return .macStudio }
         if model.hasPrefix("MacPro") {
             let major = Int(model.dropFirst("MacPro".count).prefix { $0.isNumber }) ?? 0
             return .macPro(generation: major >= 7 ? 3 : major == 6 ? 2 : 1)

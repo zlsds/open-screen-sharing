@@ -8,6 +8,7 @@ import AppKit
 struct DeviceConnectionSheet: View {
     let computer: Computer
     let isLive: Bool
+    var resolvedDevice: DeviceAppearance? = nil
     let onConnect: (ComputerEndpoint?) -> Void
     let onTransfer: ((ComputerEndpoint?) -> Void)?
     let onEdit: () -> Void
@@ -157,7 +158,7 @@ struct DeviceConnectionSheet: View {
 
     private var heroSection: some View {
         VStack(spacing: 0) {
-            HardwarePortrait(device: computer.device)
+            HardwarePortrait(device: resolvedDevice ?? computer.device)
                 .frame(height: 110)
                 .shadow(
                     color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14),

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -15,23 +16,148 @@ import (
 )
 
 const (
-	quad100IPv6Address     = "fd7a:115c:a1e0::53"
-	magicDNSMaxConcurrency = 8
+	quad100IPv6Address      = "fd7a:115c:a1e0::53"
+	magicDNSMaxConcurrency  = 8
+	quad100NegativeCacheTTL = 20 * time.Second
 )
 
 var (
-	hotspotIPv4Prefix   = netip.MustParsePrefix("172.20.10.0/24")
-	fakeIPv4Prefix      = netip.MustParsePrefix("198.18.0.0/15")
-	quad100IPv6Addr     = netip.MustParseAddr(quad100IPv6Address)
-	quad100DNSAddr      = net.JoinHostPort(quad100Address, "53")
-	quad100IPv6DNSAddr  = net.JoinHostPort(quad100IPv6Address, "53")
-	routePriorityGrace  = 250 * time.Millisecond
-	lookupHost          = net.DefaultResolver.LookupHost
-	tailnetSuffixLookup = discoverTailnetSuffix
-	routeLocalSubnets   = activeDirectSubnets
-	probeRFBRoute       = probeServer
-	probeRDPRoute       = probeRDP
+	hotspotIPv4Prefix            = netip.MustParsePrefix("172.20.10.0/24")
+	fakeIPv4Prefix               = netip.MustParsePrefix("198.18.0.0/15")
+	quad100IPv6Addr              = netip.MustParseAddr(quad100IPv6Address)
+	defaultQuad100DNSAddr        = net.JoinHostPort(quad100Address, "53")
+	defaultQuad100IPv6DNSAddr    = net.JoinHostPort(quad100IPv6Address, "53")
+	quad100DNSAddr               = defaultQuad100DNSAddr
+	quad100IPv6DNSAddr           = defaultQuad100IPv6DNSAddr
+	routePriorityGrace           = 250 * time.Millisecond
+	lookupHost                   = net.DefaultResolver.LookupHost
+	tailnetSuffixLookup          = func(ctx context.Context) string { return discoverTailnetSuffix(ctx, nil) }
+	localTailscaleInterfaceCheck func() bool
+	quad100Now                   = time.Now
+	routeLocalSubnets            = activeDirectSubnets
+	probeRFBRoute                = probeServer
+	probeRDPRoute                = probeRDP
 )
+
+type quad100NegativeCacheKey struct {
+	v4Server string
+	v6Server string
+	ifaceSig string
+}
+
+var quad100NegCache struct {
+	mu    sync.Mutex
+	key   quad100NegativeCacheKey
+	until time.Time
+}
+
+func isTailscaleIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.Is4() {
+		return tailscaleIPv4Prefix.Contains(addr) && addr != quad100Addr
+	}
+	if addr.Is6() {
+		return tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr
+	}
+	return false
+}
+
+func isFakeIPAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsValid() && addr.Is4() && fakeIPv4Prefix.Contains(addr)
+}
+
+func localTailscaleInterfaceAddrs() []netip.Addr {
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var found []netip.Addr
+	for _, item := range addresses {
+		ipNet, ok := item.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if isTailscaleIP(addr) {
+			found = append(found, addr)
+		}
+	}
+	return found
+}
+
+func detectLocalTailscaleInterface() bool {
+	return len(localTailscaleInterfaceAddrs()) > 0
+}
+
+func hasLocalTailscaleInterface() bool {
+	if localTailscaleInterfaceCheck != nil {
+		return localTailscaleInterfaceCheck()
+	}
+	if quad100DNSAddr != defaultQuad100DNSAddr || quad100IPv6DNSAddr != defaultQuad100IPv6DNSAddr {
+		return true
+	}
+	return detectLocalTailscaleInterface()
+}
+
+func currentQuad100NegativeCacheKey() quad100NegativeCacheKey {
+	var sig string
+	if localTailscaleInterfaceCheck != nil {
+		if localTailscaleInterfaceCheck() {
+			sig = "override:true"
+		} else {
+			sig = "override:false"
+		}
+	} else {
+		addrs := localTailscaleInterfaceAddrs()
+		if len(addrs) > 0 {
+			parts := make([]string, len(addrs))
+			for i, a := range addrs {
+				parts[i] = a.String()
+			}
+			slices.Sort(parts)
+			sig = strings.Join(parts, ",")
+		}
+	}
+	return quad100NegativeCacheKey{
+		v4Server: quad100DNSAddr,
+		v6Server: quad100IPv6DNSAddr,
+		ifaceSig: sig,
+	}
+}
+
+func isQuad100NegativelyCached() bool {
+	key := currentQuad100NegativeCacheKey()
+	now := quad100Now()
+	quad100NegCache.mu.Lock()
+	defer quad100NegCache.mu.Unlock()
+	return quad100NegCache.key == key && now.Before(quad100NegCache.until)
+}
+
+func noteQuad100Timeout(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	key := currentQuad100NegativeCacheKey()
+	until := quad100Now().Add(quad100NegativeCacheTTL)
+	quad100NegCache.mu.Lock()
+	quad100NegCache.key = key
+	quad100NegCache.until = until
+	quad100NegCache.mu.Unlock()
+}
+
+func clearQuad100NegativeCache() {
+	quad100NegCache.mu.Lock()
+	quad100NegCache.until = time.Time{}
+	quad100NegCache.mu.Unlock()
+}
 
 func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets []string, trustedFingerprint string, checksOwnScreen bool) (RouteProbe, error) {
 	type candidate struct {
@@ -196,10 +322,16 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 }
 
 func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
+	if isQuad100NegativelyCached() {
+		return netip.Addr{}, false
+	}
 	if !strings.HasSuffix(fqdn, ".") {
 		fqdn += "."
 	}
 	msg, ok, responded := exchangeDNSServer(ctx, quad100DNSAddr, fqdn, dnsmessage.TypeA)
+	if responded {
+		clearQuad100NegativeCache()
+	}
 	if ok {
 		if addr, found := extractTailscaleA(msg); found {
 			return addr, true
@@ -211,8 +343,13 @@ func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
 	if responded {
 		servers = []string{quad100DNSAddr}
 	}
+	anyResponded := responded
 	for _, server := range servers {
 		msg6, ok6, responded6 := exchangeDNSServer(ctx, server, fqdn, dnsmessage.TypeAAAA)
+		if responded6 {
+			anyResponded = true
+			clearQuad100NegativeCache()
+		}
 		if ok6 {
 			if addr, found := extractTailscaleAAAA(msg6); found {
 				return addr, true
@@ -221,6 +358,9 @@ func lookupQuad100A(ctx context.Context, fqdn string) (netip.Addr, bool) {
 		if responded6 {
 			break
 		}
+	}
+	if !anyResponded {
+		noteQuad100Timeout(ctx)
 	}
 	return netip.Addr{}, false
 }
@@ -250,10 +390,19 @@ func extractTailscaleAAAA(msg dnsmessage.Message) (netip.Addr, bool) {
 }
 
 func exchangeQuad100DNS(ctx context.Context, qname string, qtype dnsmessage.Type) (dnsmessage.Message, bool) {
+	if isQuad100NegativelyCached() {
+		return dnsmessage.Message{}, false
+	}
 	if msg, ok, responded := exchangeDNSServer(ctx, quad100DNSAddr, qname, qtype); ok || responded {
+		clearQuad100NegativeCache()
 		return msg, ok
 	}
-	msg, ok, _ := exchangeDNSServer(ctx, quad100IPv6DNSAddr, qname, qtype)
+	msg, ok, responded := exchangeDNSServer(ctx, quad100IPv6DNSAddr, qname, qtype)
+	if responded {
+		clearQuad100NegativeCache()
+		return msg, ok
+	}
+	noteQuad100Timeout(ctx)
 	return msg, ok
 }
 
@@ -469,6 +618,9 @@ func resolveDialHost(ctx context.Context, host string) string {
 	addrs, err := lookupHost(lookupCtx, host)
 	cancel()
 	if err == nil && len(addrs) > 0 && !anyFakeIP(addrs) {
+		return host
+	}
+	if !hasLocalTailscaleInterface() {
 		return host
 	}
 	if isTailscaleDomain(host) {

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,16 +28,20 @@ const (
 	sshDialTimeout     = 3 * time.Second
 	sshCommandTimeout  = 6 * time.Second
 	suggestTimeout     = 8 * time.Second
-	quad100Address     = "100.100.100.100"
-	quad100HTTPTimeout = 1500 * time.Millisecond
-	quad100DNSTimeout  = 1500 * time.Millisecond
-	magicDNSSuffixMax  = 16
+	quad100Address        = "100.100.100.100"
+	quad100HTTPTimeout    = 1500 * time.Millisecond
+	magicDNSSuffixMax     = 16
+	magicDNSBareSuffixMax = 4
+	tailnetHintPrefix     = "_tailnet-hint."
 )
 
 var (
+	quad100DNSTimeout   = 1500 * time.Millisecond
 	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 	quad100Addr         = netip.MustParseAddr(quad100Address)
+	resolvConfReader    = func() ([]byte, error) { return os.ReadFile("/etc/resolv.conf") }
+	magicDNSProbeTarget = probeTarget
 )
 
 const unixTailscaleProbeScript = `
@@ -109,7 +114,15 @@ func SuggestTailscaleAddresses(
 	ctx, cancel := context.WithTimeout(parent, suggestTimeout)
 	defer cancel()
 
-	existing := common.FilterNotDefault(existingHosts)
+	var existing []string
+	var suffixHints []string
+	for _, raw := range common.FilterNotDefault(existingHosts) {
+		if isTailnetHintHost(raw) {
+			suffixHints = append(suffixHints, raw)
+		} else {
+			existing = append(existing, raw)
+		}
+	}
 	existingNormalized := common.Map(existing, normalizeHost)
 	existingIPs := make(map[netip.Addr]bool)
 	var existingTSHosts []string
@@ -125,6 +138,7 @@ func SuggestTailscaleAddresses(
 		var preMu sync.Mutex
 		var preGroup sync.WaitGroup
 		sem := make(chan struct{}, magicDNSMaxConcurrency)
+		useQuad100 := hasLocalTailscaleInterface()
 		for _, host := range existingTSHosts {
 			preGroup.Add(1)
 			go func(host string) {
@@ -135,10 +149,28 @@ func SuggestTailscaleAddresses(
 				case <-preCtx.Done():
 					return
 				}
-				if addr, ok := lookupQuad100A(preCtx, host); ok {
-					preMu.Lock()
-					existingIPs[addr.Unmap()] = true
-					preMu.Unlock()
+				if useQuad100 {
+					if addr, ok := lookupQuad100A(preCtx, host); ok {
+						preMu.Lock()
+						existingIPs[addr.Unmap()] = true
+						preMu.Unlock()
+						return
+					}
+				}
+				if addrs, err := lookupHost(preCtx, host); err == nil {
+					var tsAddrs []netip.Addr
+					for _, raw := range addrs {
+						if addr, err := netip.ParseAddr(raw); err == nil && isTailscaleIP(addr) {
+							tsAddrs = append(tsAddrs, addr.Unmap())
+						}
+					}
+					if len(tsAddrs) > 0 {
+						preMu.Lock()
+						for _, addr := range tsAddrs {
+							existingIPs[addr] = true
+						}
+						preMu.Unlock()
+					}
 				}
 			}(host)
 		}
@@ -195,10 +227,14 @@ func SuggestTailscaleAddresses(
 		}()
 	}
 
+	magicDNSExisting := existing
+	if len(suffixHints) > 0 {
+		magicDNSExisting = append(slices.Clone(existing), suffixHints...)
+	}
 	waitGroup.Add(1)
 	go func() {
 		defer waitGroup.Done()
-		host, ip := probeTailscaleViaMagicDNS(ctx, remoteProtocol, defaultPort, name, existing, trustedFingerprint)
+		host, ip := probeTailscaleViaMagicDNS(ctx, remoteProtocol, defaultPort, name, magicDNSExisting, trustedFingerprint)
 		if host != "" {
 			var ips []netip.Addr
 			if ip.IsValid() {
@@ -332,10 +368,14 @@ func probeTailscaleViaMagicDNS(
 	existingHosts []string,
 	trustedFingerprint string,
 ) (string, netip.Addr) {
-	suffix := discoverTailnetSuffix(ctx)
-	if suffix == "" {
-		return "", netip.Addr{}
+	var realExisting []string
+	for _, host := range existingHosts {
+		if !isTailnetHintHost(host) {
+			realExisting = append(realExisting, host)
+		}
 	}
+	existingNormalized := common.Map(realExisting, normalizeHost)
+
 	var stems []string
 	addStem := func(raw string) {
 		stem := sanitizeTailscaleHostname(raw)
@@ -355,7 +395,7 @@ func probeTailscaleViaMagicDNS(
 		}
 	}
 	addStem(name)
-	for _, host := range existingHosts {
+	for _, host := range realExisting {
 		trimmed := strings.TrimSuffix(strings.TrimSuffix(host, "."), "._rfb._tcp.local")
 		trimmed = strings.TrimSuffix(trimmed, ".local")
 		if dot := strings.IndexByte(trimmed, '.'); dot > 0 && net.ParseIP(trimmed) == nil {
@@ -370,26 +410,50 @@ func probeTailscaleViaMagicDNS(
 	}
 
 	fingerprint := trustedFingerprint
-	if fingerprint == "" && len(existingHosts) > 0 {
-		probe := probeTarget(ctx, protocol, existingHosts[0], defaultPort, false)
+	if fingerprint == "" && len(realExisting) > 0 {
+		probe := magicDNSProbeTarget(ctx, protocol, realExisting[0], defaultPort, false)
 		fingerprint = probe.Fingerprint
 	}
 	if fingerprint == "" {
 		return "", netip.Addr{}
 	}
 
+	suffix := discoverTailnetSuffix(ctx, existingHosts)
+	isBareMode := suffix == ""
+
 	var fqdns []string
-	for _, stem := range stems {
-		fqdns = append(fqdns, stem+"."+suffix)
-		for index := 1; index <= magicDNSSuffixMax; index++ {
-			fqdns = append(fqdns, stem+"-"+strconv.Itoa(index)+"."+suffix)
+	addCandidate := func(host string) {
+		norm := normalizeHost(host)
+		if norm == "" || slices.Contains(existingNormalized, norm) || slices.Contains(fqdns, host) {
+			return
 		}
+		fqdns = append(fqdns, host)
+	}
+	if !isBareMode {
+		for _, stem := range stems {
+			addCandidate(stem + "." + suffix)
+			for index := 1; index <= magicDNSSuffixMax; index++ {
+				addCandidate(stem + "-" + strconv.Itoa(index) + "." + suffix)
+			}
+		}
+	} else {
+		for _, stem := range stems {
+			addCandidate(stem)
+			for index := 1; index <= magicDNSBareSuffixMax; index++ {
+				addCandidate(stem + "-" + strconv.Itoa(index))
+			}
+		}
+	}
+	if len(fqdns) == 0 {
+		return "", netip.Addr{}
 	}
 
 	type resolvedCandidate struct {
-		fqdn string
-		addr netip.Addr
+		fqdn      string
+		addr      netip.Addr
+		probeHost string
 	}
+	useQuad100 := hasLocalTailscaleInterface()
 	resolvedChannel := make(chan resolvedCandidate, len(fqdns))
 	var dnsGroup sync.WaitGroup
 	dnsSem := make(chan struct{}, magicDNSMaxConcurrency)
@@ -403,8 +467,50 @@ func probeTailscaleViaMagicDNS(
 			case <-ctx.Done():
 				return
 			}
-			if addr, ok := lookupQuad100A(ctx, fqdn); ok {
-				resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: addr}
+			if !isBareMode && useQuad100 {
+				if addr, ok := lookupQuad100A(ctx, fqdn); ok {
+					resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: addr, probeHost: addr.String()}
+					return
+				}
+			}
+			lookupCtx, lookupCancel := context.WithTimeout(ctx, quad100DNSTimeout)
+			addrs, err := lookupHost(lookupCtx, fqdn)
+			lookupCancel()
+			if err != nil || len(addrs) == 0 {
+				return
+			}
+			var tsAddr netip.Addr
+			hasFakeIP := false
+			hasDisallowedIP := false
+			for _, raw := range addrs {
+				addr, err := netip.ParseAddr(raw)
+				if err != nil {
+					continue
+				}
+				addr = addr.Unmap()
+				if isTailscaleIP(addr) {
+					if !tsAddr.IsValid() || (!tsAddr.Is4() && addr.Is4()) {
+						tsAddr = addr
+					}
+				} else if isFakeIPAddr(addr) {
+					hasFakeIP = true
+				} else {
+					hasDisallowedIP = true
+				}
+			}
+			if isBareMode && hasDisallowedIP {
+				return
+			}
+			if tsAddr.IsValid() {
+				probeHost := tsAddr.String()
+				if isBareMode {
+					probeHost = fqdn
+				}
+				resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: tsAddr, probeHost: probeHost}
+				return
+			}
+			if hasFakeIP {
+				resolvedChannel <- resolvedCandidate{fqdn: fqdn, addr: netip.Addr{}, probeHost: fqdn}
 			}
 		}(fqdn)
 	}
@@ -434,7 +540,7 @@ func probeTailscaleViaMagicDNS(
 			case <-probeCtx.Done():
 				return
 			}
-			probe := probeTarget(probeCtx, protocol, item.addr.String(), defaultPort, false)
+			probe := magicDNSProbeTarget(probeCtx, protocol, item.probeHost, defaultPort, false)
 			if probe.ErrorCode == ErrorNone && probe.Fingerprint != "" && strings.EqualFold(probe.Fingerprint, fingerprint) {
 				select {
 				case matched <- item:
@@ -452,7 +558,18 @@ func probeTailscaleViaMagicDNS(
 	return "", netip.Addr{}
 }
 
-func discoverTailnetSuffix(ctx context.Context) string {
+func discoverTailnetSuffix(ctx context.Context, existingHosts []string) string {
+	for _, host := range existingHosts {
+		if suffix := extractTailnetSuffix(host); suffix != "" {
+			return suffix
+		}
+	}
+	if suffix := discoverTailnetSuffixFromResolvConf(); suffix != "" {
+		return suffix
+	}
+	if !hasLocalTailscaleInterface() {
+		return ""
+	}
 	selfIP := queryQuad100SelfIP(ctx)
 	if !selfIP.IsValid() {
 		return ""
@@ -461,12 +578,50 @@ func discoverTailnetSuffix(ctx context.Context) string {
 	arpa := strconv.Itoa(int(octets[3])) + "." + strconv.Itoa(int(octets[2])) + "." +
 		strconv.Itoa(int(octets[1])) + "." + strconv.Itoa(int(octets[0])) + ".in-addr.arpa."
 	ptr := lookupQuad100PTR(ctx, arpa)
-	ptr = strings.TrimSuffix(ptr, ".")
-	_, suffix, ok := strings.Cut(ptr, ".")
-	if !ok || (!strings.HasSuffix(suffix, ".ts.net") && !strings.HasSuffix(suffix, ".tailscale.net")) {
+	return extractTailnetSuffix(ptr)
+}
+
+func discoverTailnetSuffixFromResolvConf() string {
+	data, err := resolvConfReader()
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if idx := strings.IndexAny(line, "#;"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		keyword := strings.ToLower(fields[0])
+		if keyword != "search" && keyword != "domain" {
+			continue
+		}
+		for _, token := range fields[1:] {
+			norm := normalizeHost(token)
+			if norm != "" && !strings.HasPrefix(norm, ".") && isTailscaleDomain(norm) {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
+func extractTailnetSuffix(host string) string {
+	normalized := normalizeHost(host)
+	if !isTailscaleDomain(normalized) {
+		return ""
+	}
+	_, suffix, ok := strings.Cut(normalized, ".")
+	if !ok || strings.HasPrefix(suffix, ".") || !isTailscaleDomain(suffix) {
 		return ""
 	}
 	return suffix
+}
+
+func isTailnetHintHost(host string) bool {
+	return strings.HasPrefix(normalizeHost(host), tailnetHintPrefix)
 }
 
 func queryQuad100SelfIP(ctx context.Context) netip.Addr {
@@ -495,6 +650,9 @@ func queryQuad100SelfIP(ctx context.Context) netip.Addr {
 				}
 			}
 		}
+	}
+	if !hasLocalTailscaleInterface() {
+		return netip.Addr{}
 	}
 	httpCtx, cancel := context.WithTimeout(ctx, quad100HTTPTimeout)
 	defer cancel()

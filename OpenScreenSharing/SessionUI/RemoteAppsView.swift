@@ -16,8 +16,8 @@ struct RemoteAppsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .caption) private var tileWidth: CGFloat = 78
     @ScaledMetric(relativeTo: .caption) private var shortcutLabelSize: CGFloat = 12
-    private let actionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-    private let bannerShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    private let actionShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    private let bannerShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
     private let settings = AppSettings.shared
     private let quickInputs = QuickInputs.shared
 
@@ -169,13 +169,13 @@ struct RemoteAppsView: View {
             if let bodyHeight {
                 content
                     .frame(height: bodyHeight)
-                    .background(showsBackground ? Color.black.opacity(0.88) : Color.clear)
+                    .background(showsBackground ? Color(white: 0.065) : Color.clear)
             } else {
                 content
                     .frame(minWidth: 280, maxWidth: 360)
                     .frame(maxHeight: 360)
                     .padding(12)
-                    .background(showsBackground ? Color.black.opacity(0.92) : Color.clear)
+                    .background(showsBackground ? Color(white: 0.065) : Color.clear)
                     .environment(\.colorScheme, .dark)
             }
         }
@@ -332,11 +332,11 @@ struct RemoteAppsView: View {
                 .accessibilityLabel(Text("Cancel (Esc)"))
             }
         }
-        .padding(8)
-        .background(Color.white.opacity(0.08), in: bannerShape)
+        .padding(12)
+        .background(Color(white: 0.115), in: bannerShape)
         .overlay {
             bannerShape
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
     }
@@ -374,8 +374,8 @@ struct RemoteAppsView: View {
             }
             if !resolvedTiles.isEmpty {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: min(tileWidth, 144), maximum: max(120, min(tileWidth, 144))), spacing: 6)],
-                    spacing: 6
+                    columns: [GridItem(.adaptive(minimum: min(tileWidth, 144), maximum: max(120, min(tileWidth, 144))), spacing: 8)],
+                    spacing: 8
                 ) {
                     ForEach(resolvedTiles) { tile in
                         shortcutTileButton(tile)
@@ -467,24 +467,25 @@ struct RemoteAppsView: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: tile.systemImage)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(tile.disabled ? 0.30 : 0.92))
                 Text(verbatim: tile.title)
                     .font(.system(size: shortcutLabelSize, weight: .medium))
+                    .foregroundStyle(.white.opacity(tile.disabled ? 0.28 : 0.78))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                     .truncationMode(.tail)
             }
-            .foregroundStyle(.white.opacity(tile.disabled ? 0.3 : 0.92))
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Color.white.opacity(0.08), in: actionShape)
+            .background(Color(white: 0.14), in: actionShape)
             .overlay {
                 actionShape
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
             .contentShape(actionShape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
         .disabled(tile.disabled)
         .accessibilityLabel(Text(verbatim: tile.accessibilityLabel ?? tile.title))
     }
@@ -628,10 +629,10 @@ struct RemoteAppsView: View {
                         refreshLiveAppsIfAllowed(forceManualMessage: true)
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.white.opacity(canQueryLiveApps && !liveAppsIsLoading ? 0.85 : 0.35))
-                            .frame(minWidth: 30, minHeight: 30)
-                            .contentShape(Rectangle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canQueryLiveApps || liveAppsIsLoading)
@@ -643,11 +644,17 @@ struct RemoteAppsView: View {
                     } label: {
                         Text(verbatim: LiveAppsPairingCopy.forgetActionTitle)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 30)
-                            .background(Color.white.opacity(0.08), in: Capsule())
-                            .contentShape(Capsule())
+                            .foregroundStyle(.white.opacity(0.78))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(white: 0.14), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: LiveAppsPairingCopy.forgetAccessibilityLabel))
@@ -670,18 +677,18 @@ struct RemoteAppsView: View {
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .background(Color.white.opacity(0.08), in: actionShape)
+                    .background(Color(white: 0.14), in: actionShape)
                     .overlay {
                         actionShape
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
                     .contentShape(actionShape)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
                 .accessibilityLabel(Text("Pair Live Apps"))
             } else if controller.local.isRemoteScreenLocked {
                 liveAppsNeutralRow(String(localized: "Mac is locked or unavailable."))
@@ -726,10 +733,15 @@ struct RemoteAppsView: View {
         Text(verbatim: message)
             .font(.system(size: 12))
             .foregroundStyle(.white.opacity(0.62))
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(0.05), in: actionShape)
+            .background(Color(white: 0.105), in: actionShape)
+            .overlay {
+                actionShape
+                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 
     private func liveAppRow(_ app: LiveAppsAppSummary) -> some View {
@@ -758,17 +770,17 @@ struct RemoteAppsView: View {
                         .foregroundStyle(.white.opacity(0.55))
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-            .background(Color.white.opacity(app.active ? 0.14 : 0.08), in: actionShape)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(Color(white: app.active ? 0.17 : 0.14), in: actionShape)
             .overlay {
                 actionShape
-                    .strokeBorder(Color.white.opacity(app.active ? 0.22 : 0.10), lineWidth: 1)
+                    .strokeBorder(Color.white.opacity(app.active ? 0.14 : 0.08), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
             .contentShape(actionShape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
         .disabled(disabled)
         .accessibilityLabel(Text(verbatim: app.active ? "\(app.displayName), active" : app.displayName))
     }
@@ -986,6 +998,27 @@ struct RemoteAppsView: View {
         #if os(iOS)
         Self.clickFeedback.impactOccurred()
         #endif
+    }
+}
+
+private struct RemoteAppsPressStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        configuration.label
+            .overlay {
+                shape
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.10 : 0))
+                    .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
+            .animation(
+                reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14),
+                value: configuration.isPressed
+            )
     }
 }
 

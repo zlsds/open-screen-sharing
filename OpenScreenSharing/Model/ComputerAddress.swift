@@ -93,6 +93,40 @@ nonisolated struct ComputerAddress: Codable, Hashable, Sendable, CustomStringCon
         AddressKind(host: host)
     }
 
+    var isSingleLabelHostname: Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty, trimmed != "localhost" else { return false }
+        let unzoned = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        if IPv4Address(unzoned) != nil || IPv6Address(unzoned) != nil {
+            return false
+        }
+        return !trimmed.contains(".")
+    }
+
+    var tailnetSuffix: String? {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        guard trimmed.hasSuffix(".ts.net") || trimmed.hasSuffix(".tailscale.net"),
+              let dot = trimmed.firstIndex(of: ".")
+        else { return nil }
+        let suffix = String(trimmed[trimmed.index(after: dot)...])
+        guard !suffix.hasPrefix("."),
+              suffix.hasSuffix(".ts.net") || suffix.hasSuffix(".tailscale.net")
+        else { return nil }
+        return suffix
+    }
+
     var privateIPv4Address: UInt32? {
         var literal = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if literal.hasPrefix("["), literal.hasSuffix("]") {

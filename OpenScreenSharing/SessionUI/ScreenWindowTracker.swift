@@ -9,7 +9,7 @@ final class ScreenWindowTracker {
         var windowBounds: CGRect
         var viewBounds: CGRect
         var viewInWindow: CGRect
-        var fillsScreen: Bool
+        var effectiveFillsScreen: Bool
         var isPhone: Bool
         var safeAreaInsets: UIEdgeInsets
         var orientation: UIInterfaceOrientation
@@ -48,7 +48,6 @@ final class ScreenWindowTracker {
     private var matchesWindow = false
     private var virtualDisplayHeight: CGFloat?
     private var stableVirtualDisplayArea: CGSize?
-    private static let virtualDisplayDebounceSeconds: TimeInterval = 0.30
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
     private var obstructionsVersion: UInt64 = 0
@@ -73,12 +72,43 @@ final class ScreenWindowTracker {
         cachedAreas().virtualDisplayArea
     }
 
+    var effectiveFillsScreen: Bool {
+        effectiveFillsScreen(windowBounds: view.window?.bounds)
+    }
+
+    private func effectiveFillsScreen(windowBounds: CGRect?) -> Bool {
+        guard fillsScreen else { return false }
+        return !isPhonePortrait(windowBounds: windowBounds)
+    }
+
+    private func isPhonePortrait(windowBounds: CGRect?) -> Bool {
+        guard view.traitCollection.userInterfaceIdiom == .phone else { return false }
+        if stableVirtualDisplayArea != nil {
+            return true
+        }
+        if let windowBounds, windowBounds.width > 0, windowBounds.height > 0 {
+            return windowBounds.height >= windowBounds.width
+        }
+        let viewBounds = view.bounds
+        if viewBounds.width > 0, viewBounds.height > 0 {
+            return viewBounds.height >= viewBounds.width
+        }
+        let orientation = (view.window?.windowScene ?? scene)?.interfaceOrientationCompat ?? .unknown
+        switch orientation {
+        case .landscapeLeft, .landscapeRight:
+            return false
+        default:
+            return true
+        }
+    }
+
     private func cachedAreas() -> (screenArea: CGRect?, virtualDisplayArea: CGRect?) {
         guard let window = view.window else { return (nil, nil) }
         let windowBounds = window.bounds
         let viewBounds = view.bounds
         let viewInWindow = view.convert(viewBounds, to: window)
-        let isPhone = !fillsScreen && view.traitCollection.userInterfaceIdiom == .phone
+        let effectiveFills = effectiveFillsScreen(windowBounds: windowBounds)
+        let isPhone = !effectiveFills && view.traitCollection.userInterfaceIdiom == .phone
         let safeAreaInsets = isPhone ? window.safeAreaInsets : .zero
         let orientation: UIInterfaceOrientation = isPhone ? (window.windowScene?.interfaceOrientationCompat ?? .unknown) : .unknown
 
@@ -87,7 +117,7 @@ final class ScreenWindowTracker {
             cache.windowBounds == windowBounds,
             cache.viewBounds == viewBounds,
             cache.viewInWindow == viewInWindow,
-            cache.fillsScreen == fillsScreen,
+            cache.effectiveFillsScreen == effectiveFills,
             cache.isPhone == isPhone,
             cache.obstructionsVersion == obstructionsVersion,
             cache.virtualDisplayHeight == virtualDisplayHeight,
@@ -98,11 +128,16 @@ final class ScreenWindowTracker {
         }
 
         var area = windowBounds
-        if !fillsScreen {
+        if !effectiveFills {
             var insets = UIEdgeInsets.zero
             if isPhone {
-                switch orientation {
-                case .landscapeLeft, .landscapeRight:
+                let isLandscape: Bool
+                if windowBounds.width > 0 && windowBounds.height > 0 {
+                    isLandscape = windowBounds.width > windowBounds.height
+                } else {
+                    isLandscape = orientation == .landscapeLeft || orientation == .landscapeRight
+                }
+                if isLandscape {
                     insets.left = safeAreaInsets.left
                     insets.right = safeAreaInsets.right
                     for occlusion in obstructions.occlusions {
@@ -113,18 +148,7 @@ final class ScreenWindowTracker {
                             insets.right = max(insets.right, area.maxX - rect.minX)
                         }
                     }
-                case .portraitUpsideDown:
-                    insets.top = safeAreaInsets.top
-                    insets.bottom = safeAreaInsets.bottom
-                    for occlusion in obstructions.occlusions {
-                        let rect = window.convert(occlusion, from: view)
-                        if rect.midY < area.midY {
-                            insets.top = max(insets.top, rect.maxY - area.minY)
-                        } else {
-                            insets.bottom = max(insets.bottom, area.maxY - rect.minY)
-                        }
-                    }
-                default:
+                } else {
                     insets.top = safeAreaInsets.top
                     insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
@@ -167,7 +191,7 @@ final class ScreenWindowTracker {
             windowBounds: windowBounds,
             viewBounds: viewBounds,
             viewInWindow: viewInWindow,
-            fillsScreen: fillsScreen,
+            effectiveFillsScreen: effectiveFills,
             isPhone: isPhone,
             safeAreaInsets: safeAreaInsets,
             orientation: orientation,
@@ -268,9 +292,8 @@ final class ScreenWindowTracker {
             reportTask = nil
             return
         }
-        reportTask?.cancel()
+        guard reportTask == nil else { return }
         reportTask = Task { [weak self] in
-            try? await Task.sleep(seconds: Self.virtualDisplayDebounceSeconds)
             guard !Task.isCancelled, let self else { return }
             self.reportTask = nil
             self.reportArea()
@@ -321,6 +344,7 @@ final class ScreenWindowTracker {
         guard area != stableVirtualDisplayArea else { return }
         stableVirtualDisplayArea = area
         screenAreaCache = nil
+        view.setNeedsLayout()
         geometryDidChange()
     }
 

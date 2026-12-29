@@ -67,6 +67,29 @@ struct SessionStatusOverlay: View {
     #if os(iOS)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var resolvedDevice: DeviceAppearance {
+        let storedByID = (controller.computerID ?? controller.route.computerID).flatMap { id in
+            ComputerStore.shared.computers.first { $0.id == id }
+        }
+        if let storedByID, storedByID.device.kind != .generic {
+            return storedByID.device
+        }
+        if let routeModel = controller.route.model, !routeModel.isEmpty {
+            let routeDevice = DeviceAppearance(model: routeModel, enclosureColor: storedByID?.enclosureColor ?? "")
+            if routeDevice.kind != .generic {
+                return routeDevice
+            }
+        }
+        if let matched = ComputerStore.shared.computers.first(where: {
+            $0.remoteProtocol == controller.route.remoteProtocol
+                && $0.endpoints.contains { $0.address.matches(controller.route.address) }
+                && $0.device.kind != .generic
+        }) {
+            return matched.device
+        }
+        return storedByID?.device ?? DeviceAppearance(model: controller.route.model ?? "")
+    }
+
     @ViewBuilder
     private func connectionProgress(_ message: String) -> some View {
         let waitingForFirstFrame = controller.picture == .none
@@ -92,7 +115,7 @@ struct SessionStatusOverlay: View {
             if waitingForFirstFrame {
                 ViewThatFits(in: .vertical) {
                     VStack(spacing: 8) {
-                        HardwarePortrait(device: DeviceAppearance(model: controller.route.model ?? ""))
+                        HardwarePortrait(device: resolvedDevice)
                             .frame(height: 124)
                         Text(controller.title)
                             .font(.title2.bold())

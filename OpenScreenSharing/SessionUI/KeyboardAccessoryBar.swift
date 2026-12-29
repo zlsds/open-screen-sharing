@@ -61,10 +61,10 @@ struct KeyboardAccessoryBar: View {
                             }
                             if !controller.usesHardwareKeyboard {
                                 group {
-                                    RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "arrowtriangle.left.fill", key: .left, height: keyHeight)
-                                    RepeatingKeyButton(controller: controller, title: "Up Arrow", systemImage: "arrowtriangle.up.fill", key: .up, height: keyHeight)
-                                    RepeatingKeyButton(controller: controller, title: "Down Arrow", systemImage: "arrowtriangle.down.fill", key: .down, height: keyHeight)
-                                    RepeatingKeyButton(controller: controller, title: "Right Arrow", systemImage: "arrowtriangle.right.fill", key: .right, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Left Arrow", systemImage: "chevron.left", key: .left, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Up Arrow", systemImage: "chevron.up", key: .up, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Down Arrow", systemImage: "chevron.down", key: .down, height: keyHeight)
+                                    RepeatingKeyButton(controller: controller, title: "Right Arrow", systemImage: "chevron.right", key: .right, height: keyHeight)
                                 }
                             }
                             group {
@@ -84,7 +84,7 @@ struct KeyboardAccessoryBar: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, ToolbarLayout.accessoryMargin - (divided ? ToolbarLayout.capsuleGroupPadding : 0))
+                        .padding(.horizontal, 12)
                         .padding(.vertical, (barHeight - keyHeight) / 2)
                     }
                 }
@@ -96,8 +96,8 @@ struct KeyboardAccessoryBar: View {
                     key(visible ? "Hide Keyboard" : "Show Keyboard", systemImage: visible ? "keyboard.chevron.compact.down" : "keyboard") {
                         controller.toggleKeyboard()
                     }
-                    .glassEffectCompat(in: Capsule())
-                    .padding(.trailing, ToolbarLayout.accessoryMargin)
+                    .glassEffectCompat(interactive: true, in: Capsule())
+                    .padding(.trailing, 12)
                 }
             }
             .labelStyle(.iconOnly)
@@ -146,7 +146,7 @@ struct KeyboardAccessoryBar: View {
             content()
         }
         .padding(.horizontal, divided ? ToolbarLayout.capsuleGroupPadding : 6)
-        .glassEffectCompat(in: Capsule())
+        .glassEffectCompat(interactive: true, in: Capsule())
     }
 
     private func key(_ title: String.LocalizationValue, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -251,6 +251,8 @@ struct ModifierKeyButton: View {
     let modifier: ModifierKey
     let height: CGFloat
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @GestureState private var isTouching = false
     @State private var isHolding = false
     @State private var moved = false
@@ -281,14 +283,26 @@ struct ModifierKeyButton: View {
         .foregroundStyle(isActive ? Color.white : Color.primary)
         .background {
             if isActive {
-                Capsule().fill(Color.accentColor).padding(3)
+                Capsule()
+                    .fill(Color.accentColor.opacity(reduceTransparency ? 1.0 : 0.88))
+                    .overlay {
+                        if !reduceTransparency {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                        }
+                    }
+                    .padding(5)
             }
         }
         .overlay(alignment: .bottom) {
             if isLocked {
-                Capsule().fill(Color.white).frame(width: 12, height: 3).padding(.bottom, height < ToolbarLayout.itemSize ? 2 : 9)
+                Capsule()
+                    .fill(Color.white.opacity(0.95))
+                    .frame(width: 10, height: 2.5)
+                    .padding(.bottom, height < ToolbarLayout.itemSize ? 3 : 8)
             }
         }
+        .animation(reduceMotion ? nil : .smoothCompat(duration: 0.16), value: isActive)
         .contentShape(Capsule())
         .opacity(controller.isControlling ? 1 : 0.4)
     }
@@ -412,7 +426,7 @@ private struct RepeatingKeyButton: View {
                 .frame(width: ToolbarLayout.itemSize, height: height)
                 .background {
                     if isTouching && !moved && controller.isControlling {
-                        Circle().fill(Color.primary.opacity(0.14)).frame(width: min(38, height), height: min(38, height))
+                        Circle().fill(Color.primary.opacity(0.14)).padding(5)
                     }
                 }
                 .contentShape(Rectangle())

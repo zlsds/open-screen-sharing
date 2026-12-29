@@ -1,7 +1,17 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+private typealias PlatformArtwork = NSImage
+#else
+import UIKit
+private typealias PlatformArtwork = UIImage
+#endif
 
 /// Hardware positioning adapted from Orbit's DeviceIcon (MIT, see Orbit-LICENSE.txt).
 struct HardwarePortrait: View {
+    private static let artworkCache = NSCache<NSString, PlatformArtwork>()
+    private static var missingArtwork: Set<String> = []
+
     let device: DeviceAppearance
     var dimmed = false
 
@@ -19,11 +29,34 @@ struct HardwarePortrait: View {
     }
 
     private func artwork(_ name: String) -> Image? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "MacIcons") else { return nil }
+        let key = name as NSString
+        if let cached = Self.artworkCache.object(forKey: key) {
+            return Self.image(from: cached)
+        }
+        if Self.missingArtwork.contains(name) {
+            return nil
+        }
+        let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "MacIcons")
         #if os(macOS)
-        return NSImage(contentsOf: url).map { Image(nsImage: $0) }
+        let loaded = url.flatMap { NSImage(contentsOf: $0) }
         #else
-        return UIImage(named: "MacIcons/" + url.lastPathComponent).map { Image(uiImage: $0) }
+        let loaded =
+            url.flatMap { UIImage(contentsOfFile: $0.path) }
+            ?? UIImage(named: "MacIcons/\(name).png")
+        #endif
+        guard let loaded else {
+            Self.missingArtwork.insert(name)
+            return nil
+        }
+        Self.artworkCache.setObject(loaded, forKey: key)
+        return Self.image(from: loaded)
+    }
+
+    private static func image(from artwork: PlatformArtwork) -> Image {
+        #if os(macOS)
+        Image(nsImage: artwork)
+        #else
+        Image(uiImage: artwork)
         #endif
     }
 

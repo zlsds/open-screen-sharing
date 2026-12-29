@@ -441,6 +441,8 @@ private struct BarItemSelection: ViewModifier {
     let isSelected: Bool
 
     @Environment(\.sessionBarStyle) private var style
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content
@@ -448,11 +450,22 @@ private struct BarItemSelection: ViewModifier {
             .background {
                 if isSelected {
                     switch style {
-                    case .glass, .accessory: Circle().fill(Color.accentColor).padding(3)
-                    case .flat: SessionBarStyle.flatItemShape.fill(Color.accentColor)
+                    case .glass, .accessory:
+                        Circle()
+                            .fill(Color.accentColor.opacity(reduceTransparency ? 1.0 : 0.88))
+                            .overlay {
+                                if !reduceTransparency {
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                }
+                            }
+                            .padding(5)
+                    case .flat:
+                        SessionBarStyle.flatItemShape.fill(Color.accentColor)
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .smoothCompat(duration: 0.16), value: isSelected)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

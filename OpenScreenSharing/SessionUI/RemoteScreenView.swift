@@ -202,7 +202,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private var lastDrawnCursor: (shape: CursorShape, scale: CGFloat)?
 
     private var needsLoupeRedrawForCurrentPointer: Bool {
-        guard windowTracker.fillsScreen else { return false }
+        guard windowTracker.effectiveFillsScreen else { return false }
         let obstructions = windowTracker.obstructions
         let hasObstruction =
             !obstructions.occlusions.isEmpty
@@ -259,7 +259,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func loupe(for icon: CGRect?) -> LoupeSpot? {
-        guard windowTracker.fillsScreen, let icon, bounds.intersects(icon),
+        guard windowTracker.effectiveFillsScreen, let icon, bounds.intersects(icon),
             let spot = windowTracker.obstructions.loupe(for: icon, in: bounds)
         else {
             loupe.isHidden = true
@@ -299,7 +299,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
             controller.screenObstructions = obstructions
         }
         let debugInfoInset =
-            windowTracker.fillsScreen
+            windowTracker.effectiveFillsScreen
             ? windowTracker.obstructions.topCornerInset(left: effectiveUserInterfaceLayoutDirection == .rightToLeft, in: bounds) : nil
         if controller.debugInfoInset != debugInfoInset {
             controller.debugInfoInset = debugInfoInset
@@ -435,7 +435,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         let scale = displayScale
         guard scale > 0 else { return }
         let area = fitArea
-        let clampToArea = !windowTracker.fillsScreen && zoom <= 1.01
+        let clampToArea = !windowTracker.effectiveFillsScreen && zoom <= 1.01
         func clamp(_ center: CGFloat, image: CGFloat, area: ClosedRange<CGFloat>, bounds: ClosedRange<CGFloat>) -> CGFloat {
             let size = image * scale
             let middle = (bounds.lowerBound + bounds.upperBound) / 2
