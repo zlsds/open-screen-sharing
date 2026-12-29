@@ -5,11 +5,7 @@ import UIKit
 #endif
 
 struct SessionView: View {
-    #if os(macOS)
     @SwiftUI.Bindable private var controller: SessionController
-    #else
-    @Perception.Bindable private var controller: SessionController
-    #endif
     private let settings = AppSettings.shared
     private let hasOwnWindow: Bool
     private let isSelectedTab: Bool?
@@ -1757,11 +1753,7 @@ private struct WindowToolbarVisibilityReader: NSViewRepresentable {
 #endif
 
 private struct SessionLifecycle: ViewModifier {
-    #if os(macOS)
     @SwiftUI.Bindable var controller: SessionController
-    #else
-    @Perception.Bindable var controller: SessionController
-    #endif
     let onClose: () -> Void
 
     func body(content: Content) -> some View {

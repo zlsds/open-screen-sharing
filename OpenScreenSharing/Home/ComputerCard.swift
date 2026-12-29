@@ -846,7 +846,7 @@ enum ThumbnailCache {
     }
 }
 
-private struct ComputerThumbnail: View {
+struct ComputerThumbnail: View {
     let data: Data
     let device: DeviceAppearance
     let containerAspectRatio: CGFloat

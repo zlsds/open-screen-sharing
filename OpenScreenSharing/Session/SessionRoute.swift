@@ -12,6 +12,7 @@ nonisolated struct SessionRoute: Codable, Hashable, Identifiable, Sendable {
     var remoteProtocol: RemoteProtocol
     var usesHighPerformance: Bool
     var server: ServerAuthentication?
+    var pinnedEndpointID: UUID?
 
     var address: ComputerAddress {
         ComputerAddress(host: host, port: port)
@@ -23,19 +24,27 @@ nonisolated struct SessionRoute: Codable, Hashable, Identifiable, Sendable {
         return usesHighPerformance || model.hasPrefix("Mac") || model.hasPrefix("iMac") ? .mac : nil
     }
 
-    init(computer: Computer) {
+    init(computer: Computer, endpoint: ComputerEndpoint? = nil) {
         computerID = computer.id
         name = computer.displayName
-        host = computer.host
-        port = computer.port
+        host = endpoint?.address.host ?? computer.host
+        port = endpoint?.address.port ?? computer.port
         username = computer.username.isEmpty ? nil : computer.username
         model = computer.model.isEmpty ? nil : computer.model
         remoteProtocol = computer.remoteProtocol
         usesHighPerformance = computer.usesHighPerformance
+        pinnedEndpointID = endpoint?.id
+    }
+
+    // A saved address may be edited or removed while a window is suspended.
+    // Never send the saved login to a stale selection or a replacement host.
+    func selectedEndpoint(in endpoints: [ComputerEndpoint]?) -> ComputerEndpoint? {
+        guard let pinnedEndpointID else { return nil }
+        return endpoints?.first { $0.id == pinnedEndpointID && $0.address.matches(address) }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, computerID, name, host, port, username, model, remoteProtocol, usesHighPerformance, server
+        case id, computerID, name, host, port, username, model, remoteProtocol, usesHighPerformance, server, pinnedEndpointID
     }
 }
 

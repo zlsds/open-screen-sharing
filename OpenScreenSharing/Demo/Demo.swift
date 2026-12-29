@@ -83,9 +83,18 @@ extension Demo {
         case session = "02-Session"
     }
 
-    private static let saved = [
-        SavedComputer(name: "Mac mini", model: "Mac16,10", lastConnected: 12 * 60, thumbnail: VirtualDisplayMode(width: 1280, height: 800, density: 2))
-    ]
+    private static let gallery = ProcessInfo.processInfo.arguments.contains("-DemoGallery")
+    private static let saved: [SavedComputer] = {
+        let thumb = VirtualDisplayMode(width: 1280, height: 800, density: 2)
+        let mini = SavedComputer(name: "Mac mini", model: "Mac16,10", lastConnected: 12 * 60, thumbnail: thumb)
+        guard gallery else { return [mini] }
+        return [
+            mini,
+            SavedComputer(name: "Mac Studio", model: "Mac16,9", lastConnected: 3600, thumbnail: thumb),
+            SavedComputer(name: "MacBook Pro", model: "Mac16,5", lastConnected: 7200, thumbnail: thumb),
+            SavedComputer(name: "iMac", model: "Mac16,2", lastConnected: 14400, thumbnail: thumb),
+        ]
+    }()
 
     private init() {
         let page = UserDefaults.standard.string(forKey: "DemoScreenshot").map { Page(rawValue: $0)! }
@@ -105,6 +114,10 @@ extension Demo {
             computer.authenticates = true
             computer.usesHighPerformance = true
             computer.model = saved.model
+            if Self.gallery && index == 0 {
+                let alternate = ComputerAddress(host: "mini.example.ts.net")
+                computer.endpoints.append(ComputerEndpoint(address: alternate, networkConfiguration: computer.networkConfiguration))
+            }
             computer.lastConnected = Date(timeIntervalSinceNow: -saved.lastConnected)
             computer.createdAt = Date(timeIntervalSinceNow: TimeInterval(index - Self.saved.count))
             try! database.write { try computer.insert($0) }

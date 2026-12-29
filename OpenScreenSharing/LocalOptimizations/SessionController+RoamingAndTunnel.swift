@@ -806,6 +806,8 @@ extension SessionController {
                 return
             }
             self.connect(with: credentials)
+            // A manually selected address may have been removed during backoff.
+            if case .failed = self.phase { return }
             self.setPhaseState(.reconnecting(attempt: attempt))
         }
     }

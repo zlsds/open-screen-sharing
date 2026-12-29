@@ -29,6 +29,10 @@ struct SessionStatusOverlay: View {
             return controller.local.wakeOnLANStatusMessage ?? String(localized: "Waking Mac…")
         }
         return switch (controller.phase, controller.picture) {
+        #if os(iOS)
+        case (.authenticating, _): String(localized: "Authenticating…", table: "DeviceGallery")
+        case (.connected, .none): String(localized: "Waiting for Screen…", table: "DeviceGallery")
+        #endif
         case (.preparingCursors, _): String(localized: "Preparing Remote Cursors…")
         case _ where isConnecting: String(localized: "Connecting…")
         case _ where isReconnecting: String(localized: "Reconnecting…")
@@ -60,11 +64,74 @@ struct SessionStatusOverlay: View {
         controller.phase == .disconnected && !controller.isClosing
     }
 
+    #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    private func connectionProgress(_ message: String) -> some View {
+        let waitingForFirstFrame = controller.picture == .none
+        let waking = controller.local.isWakeOnLANActive
+        let status = HStack(spacing: 10) {
+            ProgressView().accessibilityHidden(true)
+            Text(message).font(.callout).contentTransition(.opacity)
+        }
+        .multilineTextAlignment(.center)
+        .foregroundStyle(.white.opacity(0.88))
+        .allowsHitTesting(false)
+
+        if waitingForFirstFrame {
+            RadialGradient(
+                colors: [Color(red: 0.15, green: 0.24, blue: 0.32), Color(white: 0.055)],
+                center: .center, startRadius: 0, endRadius: 350
+            )
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+
+        VStack(spacing: 18) {
+            if waitingForFirstFrame {
+                ViewThatFits(in: .vertical) {
+                    VStack(spacing: 8) {
+                        HardwarePortrait(device: DeviceAppearance(model: controller.route.model ?? ""))
+                            .frame(height: 124)
+                        Text(controller.title)
+                            .font(.title2.bold())
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .multilineTextAlignment(.center)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Color.clear.frame(height: 0).allowsHitTesting(false)
+                }
+                status
+            } else {
+                // Keep the last frame visible and interactive during resize or reconnect.
+                status.padding(.horizontal, 20).padding(.vertical, 12)
+                    .glassEffect(.regular.tint(.black.opacity(0.42)), in: Capsule())
+                    .allowsHitTesting(false)
+            }
+            if waitingForFirstFrame || waking || controller.phase == .waitingForPermission {
+                Button("Cancel", role: .cancel) {
+                    if waking { controller.cancelWakeOnLAN() } else { onClose() }
+                }
+                .buttonStyle(.glass)
+                .controlSize(.large)
+            }
+        }
+        .padding(16)
+        .transition(.opacity)
+    }
+    #endif
+
     var body: some View {
         WithPerceptionTracking {
             ZStack {
                 Color.clear
                 if let progressTitle {
+                    #if os(iOS)
+                    connectionProgress(progressTitle)
+                    #else
                     Color.black.opacity(0.55)
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -73,9 +140,6 @@ struct SessionStatusOverlay: View {
                             Text(progressTitle)
                                 .foregroundStyle(.white)
                         }
-                        #if os(iOS)
-                        .controlSize(.large)
-                        #endif
                         if controller.local.isWakeOnLANActive {
                             Button("Cancel", role: .cancel) {
                                 controller.cancelWakeOnLAN()
@@ -92,9 +156,14 @@ struct SessionStatusOverlay: View {
                     }
                     .padding()
                     .transition(.opacity)
+                    #endif
                 }
             }
+            #if os(iOS)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: progressTitle)
+            #else
             .animation(.default, value: progressTitle)
+            #endif
             .onChangeCompat(of: progressTitle) { title in
                 if let title {
                     #if os(iOS)

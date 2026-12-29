@@ -43,13 +43,59 @@ struct ComputersView: View {
     @FocusState private var focusedLayout: ComputerLayout?
     private let margin: CGFloat = 20
     #endif
+    @Namespace private var tileMotion
+    @Namespace private var filterMotion
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("galleryUsesThumbnails") private var usesThumbnails = false
+    @State private var details: Computer?
+    @State private var pendingAction: GalleryAction?
+
+    private enum GalleryAction {
+        case connect(SessionRoute)
+        case transfer(SessionRoute)
+        case edit(Computer)
+    }
     private static let gridPadding: CGFloat = 12
 
     var body: some View {
         WithPerceptionTracking {
             mainContent
+            .background {
+                GalleryScenery()
+                    .overlay(Color.black.opacity(scheme == .dark ? 0.56 : 0))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            .sheet(item: $details, onDismiss: performPendingAction) { computer in
+                WithPerceptionTracking {
+                    let sheet = DeviceConnectionSheet(
+                        computer: computer,
+                        isLive: activity.activeComputerIDs.contains(computer.id),
+                        onConnect: { endpoint in
+                            finish(.connect(SessionRoute(computer: computer, endpoint: endpoint)))
+                        },
+                        onTransfer: openFileTransfer == nil ? nil : { endpoint in
+                            finish(.transfer(SessionRoute(computer: computer, endpoint: endpoint)))
+                        },
+                        onEdit: { finish(.edit(computer)) }
+                    )
+                    #if os(iOS)
+                    if reduced {
+                        sheet
+                    } else {
+                        sheet.navigationTransition(.zoom(sourceID: computer.id, in: tileMotion))
+                    }
+                    #else
+                    sheet
+                    #endif
+                }
+            }
             .navigationTitle("Connections")
-            .searchable(text: $searchText, prompt: Text("Search Connections"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .searchable(text: $searchText, prompt: Text("Search Connections", tableName: "DeviceGallery"))
             .primaryActionsCompat {
                 Button(action: newConnection) { Label("New Connection", systemImage: "plus") }
             } trailing: {
@@ -61,6 +107,11 @@ struct ComputersView: View {
                         Text("View As")
                     }
                     .pickerStyle(.inline)
+                    if settings.computerLayout == .grid {
+                        Toggle(isOn: $usesThumbnails) {
+                            Label(String(localized: "Screen Previews", table: "DeviceGallery"), systemImage: "photo")
+                        }
+                    }
                     Section {
                         Button {
                             refreshDiscovery()
@@ -219,7 +270,7 @@ struct ComputersView: View {
     private func filterBar(horizontalPadding: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             GlassEffectContainerCompat(spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     filterPill(.all, title: String(localized: "All"), count: store.orderedComputers.count + nearbyUnadded.count)
                     filterPill(.online, title: String(localized: "Online"), count: onlineSavedCount)
                     if pinnedSavedCount > 0 || filter == .pinned {
@@ -229,6 +280,8 @@ struct ComputersView: View {
                         filterPill(.nearby, title: String(localized: "Nearby"), count: nearbyUnadded.count)
                     }
                 }
+                .padding(4)
+                .background(.thinMaterial, in: Capsule())
             }
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, 6)
@@ -238,9 +291,7 @@ struct ComputersView: View {
     private func filterPill(_ item: ConnectionFilter, title: String, count: Int) -> some View {
         let selected = filter == item
         return Button {
-            withAnimation(.smoothCompat(duration: 0.2)) {
-                filter = item
-            }
+            withAnimation(reduced ? nil : .spring(duration: 0.32, bounce: 0.1)) { filter = item }
         } label: {
             HStack(spacing: 5) {
                 Text(title)
@@ -252,13 +303,15 @@ struct ComputersView: View {
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
             .foregroundStyle(selected ? .white : .primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .glassEffectCompat(
-                tint: selected ? Color.accentColor.opacity(0.85) : nil,
-                interactive: true,
-                in: Capsule()
-            )
+            .padding(.horizontal, 13)
+            .frame(minHeight: 38)
+            .background {
+                if selected {
+                    Capsule().fill(Color.accentColor)
+                        .matchedGeometryEffect(id: "filter", in: filterMotion)
+                }
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -336,6 +389,7 @@ struct ComputersView: View {
                 nearbyListSection(discovered)
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .listSectionSpacingCompat()
             .refreshable {
                 refreshDiscovery()
@@ -361,6 +415,7 @@ struct ComputersView: View {
                 nearbyListSection(discovered)
             }
             .listStyle(.inset)
+            .scrollContentBackground(.hidden)
             .focused($focusedLayout, equals: .list)
             .onAppear { focusedLayout = .list }
             .contextMenu(forSelectionType: Computer.ID.self) { ids in
@@ -512,23 +567,17 @@ struct ComputersView: View {
                     .foregroundStyle(.secondary)
                 LazyVGrid(columns: gridColumns, alignment: .leading, spacing: layout.rowSpacing) {
                     ForEach(discovered) { computer in
-                        Button {
-                            if let connectNearby { connectNearby(computer) } else { newConnection() }
-                        } label: {
-                            ComputerCard(
-                                name: computer.name,
-                                detail: computer.secondaryAddressDetail,
-                                device: DeviceAppearance(model: computer.model ?? ""),
-                                availability: .available,
-                                latencyDisplay: nearbyLatencyDisplay(for: computer),
-                                protocolBadge: computer.remoteProtocol == .rdp ? "RDP" : "VNC",
-                                linkBadge: "LAN",
-                                isResolving: computer.address == nil,
-                                isCompact: layout.isCompactTwoColumn
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .hoverEffectDisabledCompat()
+                        DeviceTile(
+                            name: computer.name,
+                            device: DeviceAppearance(model: computer.model ?? ""),
+                            subtitle: computer.remoteProtocol == .rdp ? "RDP · LAN" : "VNC · LAN",
+                            availability: .available,
+                            latency: nearbyLatencyDisplay(for: computer),
+                            resolving: computer.address == nil,
+                            open: {
+                                if let connectNearby { connectNearby(computer) } else { newConnection() }
+                            }
+                        )
                         .disabled(computer.address == nil)
                     }
                 }
@@ -692,32 +741,57 @@ struct ComputersView: View {
         )
     }
 
-    #if os(iOS)
-    private func card(_ computer: Computer) -> some View {
-        Button {
-            connect(SessionRoute(computer: computer))
-        } label: {
-            ComputerCard(
-                name: computer.displayName,
-                detail: computer.secondaryAddressDetail,
-                device: computer.device,
-                secondaryDetail: computer.lastConnectedText(in: locale),
-                thumbnail: computer.thumbnail,
-                availability: availabilityMonitor.availability(of: computer),
-                latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
-                protocolBadge: computer.protocolBadge,
-                linkBadge: computer.linkBadge,
-                groupBadge: settings.group(for: computer.id),
-                isFavorite: settings.isFavorite(computer.id),
-                isLiveSession: activity.activeComputerIDs.contains(computer.id),
-                isCompact: gridLayout.isCompactTwoColumn
-            )
+    private func finish(_ action: GalleryAction) {
+        pendingAction = action
+        details = nil
+    }
+
+    // Let the zoomed sheet finish dismissing before presenting another sheet or cover.
+    private func performPendingAction() {
+        guard let action = pendingAction else { return }
+        pendingAction = nil
+        switch action {
+        case .connect(let route): connect(route)
+        case .transfer(let route): openFileTransfer?(route)
+        case .edit(let computer): edit(computer)
         }
-        .buttonStyle(.plain)
+    }
+
+    private func card(_ computer: Computer) -> some View {
+        let group = settings.group(for: computer.id)
+        let subtitle = [group, computer.endpoints.count > 1 ? nil : computer.linkBadge, computer.protocolBadge]
+            .compactMap { $0 }.joined(separator: " · ")
+        return DeviceTile(
+            name: computer.displayName,
+            device: computer.device,
+            subtitle: subtitle,
+            availability: availabilityMonitor.availability(of: computer),
+            latency: availabilityMonitor.latencyDisplay(of: computer),
+            thumbnail: usesThumbnails ? computer.thumbnail : nil,
+            pinned: settings.isFavorite(computer.id),
+            live: activity.activeComputerIDs.contains(computer.id),
+            open: { details = computer },
+            quickConnect: { connect(SessionRoute(computer: computer)) }
+        )
+        #if os(iOS)
         .hoverEffectDisabledCompat()
+        .matchedTransitionSource(id: computer.id, in: tileMotion)
+        #else
+        .overlay {
+            if selection.contains(computer.id) {
+                RoundedRectangle(cornerRadius: 26).strokeBorder(Color.accentColor, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .simultaneousGesture(TapGesture().onEnded {
+            selection = [computer.id]
+            focusedLayout = .grid
+        })
+        #endif
         .contextMenu { menu(computer) }
     }
 
+    #if os(iOS)
     private func row(_ computer: Computer) -> some View {
         Button {
             connect(SessionRoute(computer: computer))
@@ -739,6 +813,7 @@ struct ComputersView: View {
         }
         .foregroundStyle(.primary)
         .contextMenu { menu(computer) }
+        .matchedTransitionSource(id: computer.id, in: tileMotion)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             Button {
                 edit(computer)
@@ -765,33 +840,6 @@ struct ComputersView: View {
         }
     }
     #else
-    private func card(_ computer: Computer) -> some View {
-        ComputerCard(
-            name: computer.displayName,
-            detail: computer.secondaryAddressDetail,
-            device: computer.device,
-            secondaryDetail: computer.lastConnectedText(in: .current),
-            thumbnail: computer.thumbnail,
-            availability: availabilityMonitor.availability(of: computer),
-            latencyDisplay: availabilityMonitor.latencyDisplay(of: computer),
-            protocolBadge: computer.protocolBadge,
-            linkBadge: computer.linkBadge,
-            groupBadge: settings.group(for: computer.id),
-            isFavorite: settings.isFavorite(computer.id),
-            isLiveSession: activity.activeComputerIDs.contains(computer.id),
-            isSelected: selection.contains(computer.id),
-            isCompact: gridLayout.isCompactTwoColumn
-        )
-        .onTapGesture(count: 2) { connect(SessionRoute(computer: computer)) }
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                selection = [computer.id]
-                focusedLayout = .grid
-            })
-        .contextMenu { menu(computer) }
-        .accessibilityAction { connect(SessionRoute(computer: computer)) }
-    }
-
     private func row(_ computer: Computer) -> some View {
         ComputerRow(
             name: computer.displayName,
@@ -861,6 +909,11 @@ struct ComputersView: View {
 
     @ViewBuilder
     private func menu(_ computer: Computer) -> some View {
+        Button {
+            details = computer
+        } label: {
+            Label(String(localized: "Connection Details", table: "DeviceGallery"), systemImage: "info.circle")
+        }
         #if os(macOS)
         Section {
             Button("Connect") {

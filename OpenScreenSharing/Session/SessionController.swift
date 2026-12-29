@@ -516,7 +516,17 @@ final class SessionController: Identifiable {
             clipboardSharing = clipboardSharing && ClipboardAccess.shared.allowsReading
         }
         refreshUnlockPasswordState()
-        networkConfiguration = stored?.networkConfiguration ?? NetworkConfiguration()
+        if route.pinnedEndpointID != nil {
+            guard let pinnedEndpoint = route.selectedEndpoint(in: stored?.endpoints) else {
+                phase = .failed(.missingSelectedAddress)
+                return
+            }
+            activeAddress = pinnedEndpoint.address
+            local.activeEndpointID = pinnedEndpoint.id
+            networkConfiguration = pinnedEndpoint.networkConfiguration
+        } else {
+            networkConfiguration = stored?.networkConfiguration ?? NetworkConfiguration()
+        }
         local.streamBandMode = networkConfiguration.resolvedStreamBandMode
         let username = route.username ?? stored?.username ?? ""
         let savedPassword = stored.flatMap { $0.username == username ? $0.password : nil }
@@ -550,22 +560,27 @@ final class SessionController: Identifiable {
     }
 
     func configuredEndpoints() -> [ComputerEndpoint] {
-        if let computerID, let computer = store.computer(computerID) {
-            return computer.endpoints
+        let computer = computerID.flatMap { store.computer($0) }
+        if route.pinnedEndpointID != nil {
+            return route.selectedEndpoint(in: computer?.endpoints).map { [$0] } ?? []
         }
-        return [ComputerEndpoint(address: route.address, networkConfiguration: networkConfiguration)]
+        return computer?.endpoints ?? [ComputerEndpoint(address: route.address, networkConfiguration: networkConfiguration)]
     }
 
     private func askForCredentials(username: String, failure: SessionFailure? = nil) {
         phase = .connecting
         let endpoints = configuredEndpoints()
+        guard let target = endpoints.first else {
+            phase = .failed(.missingSelectedAddress)
+            return
+        }
         if let server, failure != nil || endpoints.count <= 1 {
             let endpoint: ComputerEndpoint
-            if failure == nil, let first = endpoints.first {
-                activeAddress = first.address
-                local.activeEndpointID = first.id
-                networkConfiguration = first.networkConfiguration
-                endpoint = first
+            if failure == nil || route.pinnedEndpointID != nil {
+                activeAddress = target.address
+                local.activeEndpointID = target.id
+                networkConfiguration = target.networkConfiguration
+                endpoint = target
             } else {
                 endpoint = ComputerEndpoint(
                     id: local.activeEndpointID ?? computerID ?? UUID(),
@@ -607,7 +622,6 @@ final class SessionController: Identifiable {
             }
             return
         }
-        let target = endpoints[0]
         probeTask = Task { [weak self, route] in
             let result = await ServerProber.probe(host: target.address.host, port: target.address.port, remoteProtocol: route.remoteProtocol)
             guard let self, !Task.isCancelled else { return }
@@ -754,15 +768,25 @@ final class SessionController: Identifiable {
         self.credentials = credentials
         var keepsAlive = false
         var disablesUDP = false
-        var endpoints = [
-            ComputerEndpoint(id: local.activeEndpointID ?? computerID ?? UUID(), address: activeAddress, networkConfiguration: networkConfiguration)
-        ]
-        if let computerID, let computer = store.computer(computerID) {
-            endpoints = computer.endpoints
+        let computer = computerID.flatMap { store.computer($0) }
+        if let computer {
             keepsAlive = computer.keepsAlive
             disablesUDP = computer.disablesUDP
             reversesScrolling = computer.reversesScrolling
         }
+        if route.pinnedEndpointID != nil {
+            guard let selected = route.selectedEndpoint(in: computer?.endpoints) else {
+                phase = .failed(.missingSelectedAddress)
+                return
+            }
+            openSession(
+                endpoint: selected, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                viaProxyTunnel: viaProxyTunnel)
+            return
+        }
+        let endpoints = computer?.endpoints ?? [
+            ComputerEndpoint(id: local.activeEndpointID ?? computerID ?? UUID(), address: activeAddress, networkConfiguration: networkConfiguration)
+        ]
         let (primaryEndpoints, fallbackEndpoints) = partitionEndpointsForSilentFallback(endpoints)
         if let resolvedEndpoint {
             openSession(
@@ -770,9 +794,9 @@ final class SessionController: Identifiable {
                 viaProxyTunnel: viaProxyTunnel)
             return
         }
-        if endpoints.count <= 1 {
+        if endpoints.count == 1, let target = endpoints.first {
             openSession(
-                endpoint: endpoints[0], credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                endpoint: target, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
                 viaProxyTunnel: viaProxyTunnel)
             return
         }
@@ -4344,5 +4368,11 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     func sessionInfoChanged(_ info: SessionInfo) {
         guard !isDetached else { return }
         onMain { $0.handle(info: info) }
+    }
+}
+
+private extension SessionFailure {
+    static var missingSelectedAddress: Self {
+        Self(.other, message: String(localized: "The selected address has changed. Choose it again.", table: "DeviceGallery"))
     }
 }
