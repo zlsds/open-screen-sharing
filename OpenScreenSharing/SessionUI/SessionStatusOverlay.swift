@@ -66,6 +66,23 @@ struct SessionStatusOverlay: View {
 
     #if os(iOS)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var waitingForFirstFrame: Bool {
+        controller.picture == .none
+    }
+
+    private var showsFullScreenConnecting: Bool {
+        waitingForFirstFrame && progressTitle != nil
+    }
+
+    private var showsCompactStatusPill: Bool {
+        !waitingForFirstFrame && progressTitle != nil
+    }
+
+    private var overlayTransitionAnimation: Animation? {
+        reduceMotion ? nil : .smooth(duration: 0.22)
+    }
 
     private var resolvedDevice: DeviceAppearance {
         let storedByID = (controller.computerID ?? controller.route.computerID).flatMap { id in
@@ -90,51 +107,85 @@ struct SessionStatusOverlay: View {
         return storedByID?.device ?? DeviceAppearance(model: controller.route.model ?? "")
     }
 
-    @ViewBuilder
-    private func connectionProgress(_ message: String) -> some View {
-        let waitingForFirstFrame = controller.picture == .none
-        let waking = controller.local.isWakeOnLANActive
-        let status = HStack(spacing: 10) {
-            ProgressView().accessibilityHidden(true)
-            Text(message).font(.callout).contentTransition(.opacity)
-        }
-        .multilineTextAlignment(.center)
-        .foregroundStyle(.white.opacity(0.88))
-        .allowsHitTesting(false)
-
-        if waitingForFirstFrame {
+    private var connectingBackdrop: some View {
+        ZStack {
+            Color(white: 0.055)
             RadialGradient(
                 colors: [Color(red: 0.15, green: 0.24, blue: 0.32), Color(white: 0.055)],
-                center: .center, startRadius: 0, endRadius: 350
+                center: .center,
+                startRadius: 0,
+                endRadius: 350
             )
-            .allowsHitTesting(false)
-            .transition(.opacity)
         }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
 
-        VStack(spacing: 18) {
-            if waitingForFirstFrame {
-                ViewThatFits(in: .vertical) {
-                    VStack(spacing: 8) {
-                        HardwarePortrait(device: resolvedDevice)
-                            .frame(height: 124)
-                        Text(controller.title)
-                            .font(.title2.bold())
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                            .multilineTextAlignment(.center)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    Color.clear.frame(height: 0).allowsHitTesting(false)
+    private func fullScreenConnectingLayer(_ message: String) -> some View {
+        let waking = controller.local.isWakeOnLANActive
+        return VStack(spacing: 18) {
+            ViewThatFits(in: .vertical) {
+                VStack(spacing: 8) {
+                    HardwarePortrait(device: resolvedDevice)
+                        .frame(height: 124)
+                        .transaction { $0.animation = nil }
+                    Text(controller.title)
+                        .font(.title2.bold())
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.center)
+                        .accessibilityAddTraits(.isHeader)
                 }
-                status
-            } else {
-                // Keep the last frame visible and interactive during resize or reconnect.
-                status.padding(.horizontal, 20).padding(.vertical, 12)
-                    .glassEffect(.regular.tint(.black.opacity(0.42)), in: Capsule())
-                    .allowsHitTesting(false)
+                .fixedSize(horizontal: false, vertical: true)
+                Color.clear.frame(height: 0).allowsHitTesting(false)
             }
-            if waitingForFirstFrame || waking || controller.phase == .waitingForPermission {
+
+            VStack(spacing: 10) {
+                ProgressView()
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.callout)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.85)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .id("statusText")
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: message)
+            }
+            .allowsHitTesting(false)
+
+            Button("Cancel", role: .cancel) {
+                if waking { controller.cancelWakeOnLAN() } else { onClose() }
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+        }
+        .padding(16)
+    }
+
+    private func compactStatusPillLayer(_ message: String) -> some View {
+        let waking = controller.local.isWakeOnLANActive
+        return VStack(spacing: 16) {
+            // Keep the last frame visible and interactive during resize or reconnect.
+            HStack(spacing: 10) {
+                ProgressView()
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.callout)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.88))
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: message)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .glassEffect(.regular.tint(.black.opacity(0.42)), in: Capsule())
+            .allowsHitTesting(false)
+
+            if waking || controller.phase == .waitingForPermission {
                 Button("Cancel", role: .cancel) {
                     if waking { controller.cancelWakeOnLAN() } else { onClose() }
                 }
@@ -143,7 +194,6 @@ struct SessionStatusOverlay: View {
             }
         }
         .padding(16)
-        .transition(.opacity)
     }
     #endif
 
@@ -151,10 +201,35 @@ struct SessionStatusOverlay: View {
         WithPerceptionTracking {
             ZStack {
                 Color.clear
+                    .allowsHitTesting(false)
+                #if os(iOS)
+                ZStack {
+                    if waitingForFirstFrame {
+                        connectingBackdrop
+                            .transition(.opacity)
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .animation(overlayTransitionAnimation, value: waitingForFirstFrame)
+
+                ZStack {
+                    if let progressTitle, waitingForFirstFrame {
+                        fullScreenConnectingLayer(progressTitle)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(overlayTransitionAnimation, value: showsFullScreenConnecting)
+
+                ZStack {
+                    if let progressTitle, !waitingForFirstFrame {
+                        compactStatusPillLayer(progressTitle)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(overlayTransitionAnimation, value: showsCompactStatusPill)
+                #else
                 if let progressTitle {
-                    #if os(iOS)
-                    connectionProgress(progressTitle)
-                    #else
                     Color.black.opacity(0.55)
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -179,12 +254,10 @@ struct SessionStatusOverlay: View {
                     }
                     .padding()
                     .transition(.opacity)
-                    #endif
                 }
+                #endif
             }
-            #if os(iOS)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: progressTitle)
-            #else
+            #if !os(iOS)
             .animation(.default, value: progressTitle)
             #endif
             .onChangeCompat(of: progressTitle) { title in

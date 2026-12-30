@@ -1278,6 +1278,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.unlock()
         callbacks.wake?()
         callbacks.shown?()
+        callbacks.framePresented?()
     }
 
     private func finishUpdateLocked(notifyWake: Bool = true, frameAdvanced: Bool = false) -> (
@@ -1291,10 +1292,11 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let wasDirty = dirty
         dirty = true
+        let becameCurrent = newShown.picture == .current && shown.picture != .current
         let shownChanged = newShown != shown
         shown = newShown
         var framePresented: (@Sendable () -> Void)?
-        if frameAdvanced && newShown.picture == .current,
+        if (frameAdvanced || becameCurrent) && newShown.picture == .current,
            let armed = armedFrameNotification,
            armed.sessionGeneration == sessionGeneration,
            realFrameGeneration > armed.frameGeneration

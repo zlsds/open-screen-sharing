@@ -46,7 +46,6 @@ struct ComputersView: View {
     @State private var selection: Set<Computer.ID> = []
     @FocusState private var focusedLayout: ComputerLayout?
     #endif
-    @Namespace private var tileMotion
     @Namespace private var filterMotion
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("galleryUsesThumbnails") private var usesThumbnails = false
@@ -98,7 +97,7 @@ struct ComputersView: View {
             .sheet(item: $details, onDismiss: performPendingAction) { computer in
                 WithPerceptionTracking {
                     let current = store.computers.first { $0.id == computer.id } ?? computer
-                    let sheet = DeviceConnectionSheet(
+                    DeviceConnectionSheet(
                         computer: current,
                         isLive: activity.activeComputerIDs.contains(current.id),
                         resolvedDevice: resolvedDevice(for: current),
@@ -110,15 +109,6 @@ struct ComputersView: View {
                         },
                         onEdit: { finish(.edit(current)) }
                     )
-                    #if os(iOS)
-                    if reduced {
-                        sheet
-                    } else {
-                        sheet.navigationTransition(.zoom(sourceID: computer.id, in: tileMotion))
-                    }
-                    #else
-                    sheet
-                    #endif
                 }
             }
             .navigationTitle("Connections")
@@ -838,7 +828,7 @@ struct ComputersView: View {
         details = nil
     }
 
-    // Let the zoomed sheet finish dismissing before presenting another sheet or cover.
+    // Let the sheet finish dismissing before presenting another sheet or cover.
     private func performPendingAction() {
         guard let action = pendingAction else { return }
         pendingAction = nil
@@ -946,7 +936,6 @@ struct ComputersView: View {
         )
         #if os(iOS)
         .hoverEffectDisabledCompat()
-        .matchedTransitionSource(id: computer.id, in: tileMotion)
         #else
         .overlay {
             if selection.contains(computer.id) {
@@ -984,7 +973,6 @@ struct ComputersView: View {
         }
         .foregroundStyle(.primary)
         .contextMenu { menu(computer) }
-        .matchedTransitionSource(id: computer.id, in: tileMotion)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             Button {
                 edit(computer)

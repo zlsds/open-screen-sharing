@@ -895,6 +895,7 @@ final class SessionController: Identifiable {
         transfers = []
         self.session = session
         self.sink = sink
+        bindDisplaysSleepSinkIfNeeded()
         updateRemoteWakefulness()
         virtualDisplayDebounceTask?.cancel()
         virtualDisplayDebounceTask = nil
@@ -1406,6 +1407,7 @@ final class SessionController: Identifiable {
             } else {
                 scheduleVideoStabilityResetIfNeeded()
             }
+            handleBiometricPictureBecameCurrent()
         }
         let size = CGSize(width: width, height: height)
         guard size != imageSize else { return }

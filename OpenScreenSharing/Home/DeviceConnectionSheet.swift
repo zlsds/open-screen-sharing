@@ -81,18 +81,7 @@ struct DeviceConnectionSheet: View {
             #endif
         }
         .scrollBounceBehavior(.basedOnSize)
-        .presentationBackground {
-            if usesOpaqueSurfaces {
-                SheetSurfaceColor.groupedBackground
-            } else {
-                LinearGradient(
-                    colors: colorScheme == .dark
-                        ? [Color(red: 0.12, green: 0.22, blue: 0.31), Color(white: 0.08)]
-                        : [Color(red: 0.82, green: 0.92, blue: 0.98), Color(red: 0.96, green: 0.97, blue: 0.99), Color(red: 1, green: 0.96, blue: 0.91)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                )
-            }
-        }
+        .modifier(SheetPresentationSurface(opaque: usesOpaqueSurfaces))
         .safeAreaInset(edge: .top, spacing: 0) {
             topBar
             #if os(macOS)
@@ -107,6 +96,7 @@ struct DeviceConnectionSheet: View {
         }
         #if os(iOS)
         .modifier(AdaptiveSheetDetents(detents: phoneDetents))
+        .presentationCornerRadius(nil)
         .presentationDragIndicator(.visible)
         #elseif os(macOS)
         .frame(width: 440, height: macSheetHeight)
@@ -263,13 +253,14 @@ struct DeviceConnectionSheet: View {
                 }
 
                 ForEach(endpoints) { endpoint in
+                    let kind = endpoint.displayAddressKind
                     routeOptionRow(
                         isSelected: selectedEndpoint?.id == endpoint.id,
-                        title: endpointKindTitle(for: endpoint.address.kind),
+                        title: endpointKindTitle(for: kind),
                         subtitle: endpoint.address.description(defaultPort: computer.remoteProtocol.defaultPort),
                         action: { selectEndpoint(endpoint.id) }
                     ) {
-                        endpointIcon(for: endpoint.address.kind)
+                        endpointIcon(for: kind)
                     }
                 }
             }
@@ -354,14 +345,15 @@ struct DeviceConnectionSheet: View {
 
     private func singleEndpointSummary(_ endpoint: ComputerEndpoint) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let kind = endpoint.displayAddressKind
         return HStack(spacing: 12) {
-            endpointIcon(for: endpoint.address.kind)
+            endpointIcon(for: kind)
                 .frame(width: 28, height: 28)
                 .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: endpointKindTitle(for: endpoint.address.kind))
+                Text(verbatim: endpointKindTitle(for: kind))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
@@ -526,6 +518,18 @@ struct DeviceConnectionSheet: View {
         return min(max(measured, 340), macMaxSheetHeight)
     }
     #endif
+}
+
+private struct SheetPresentationSurface: ViewModifier {
+    let opaque: Bool
+
+    func body(content: Content) -> some View {
+        if opaque {
+            content.presentationBackground(SheetSurfaceColor.groupedBackground)
+        } else {
+            content
+        }
+    }
 }
 
 #if os(iOS)

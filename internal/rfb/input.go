@@ -46,7 +46,7 @@ func (c *Client) sendInputLocked(message []byte, motion bool) error {
 	}
 	c.lastInput.Store(time.Now().UnixNano())
 	if !c.inputReady {
-		if motion && c.heldMotion {
+		if motion && c.heldMotion && len(c.heldInput) > 0 {
 			c.heldInput[len(c.heldInput)-1] = message
 		} else {
 			c.heldInput = append(c.heldInput, message)
@@ -60,8 +60,12 @@ func (c *Client) sendInputLocked(message []byte, motion bool) error {
 func (c *Client) releaseInput() error {
 	c.access.Lock()
 	defer c.access.Unlock()
+	if c.inputReady && len(c.heldInput) == 0 {
+		return nil
+	}
 	held := c.heldInput
 	c.heldInput = nil
+	c.heldMotion = false
 	c.inputReady = true
 	for _, message := range held {
 		err := c.send(message)

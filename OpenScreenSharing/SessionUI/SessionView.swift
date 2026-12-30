@@ -230,7 +230,11 @@ struct SessionView: View {
     }
 
     private var colorScheme: ColorScheme? {
+        #if os(iOS)
+        .dark
+        #else
         controller.picture == .none ? .dark : nil
+        #endif
     }
 
     init(controller: SessionController, hasOwnWindow: Bool = true, isSelectedTab: Bool? = nil, onClose: @escaping () -> Void) {
@@ -292,7 +296,9 @@ struct SessionView: View {
         let split = portraitLayout == nil ? inputLayout : nil
         let inputToolbar = portraitLayout == nil && showsInputToolbar
         let plan = unifiedToolbarPlan(slots: toolbarSlots, excluding: controller.inputBarCommands)
+        let isWaitingForFirstFrame = controller.picture == .none
         let screenHeight: CGFloat? = portraitLayout?.screenHeight ?? split?.screenHeight
+        let scaleReferenceHeight: CGFloat? = portraitLayout?.unobscuredScreenHeight ?? split?.virtualDisplayHeight
         let stableVirtualArea: CGSize? = portraitLayout != nil ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize : nil
         let floatingDiagnostics = usesFloatingDiagnosticOverlay
         let fullSize = controller.sessionGeometry.size
@@ -338,7 +344,12 @@ struct SessionView: View {
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
-                screen(virtualDisplayHeight: split?.virtualDisplayHeight, stableVirtualDisplayArea: stableVirtualArea)
+                screen(
+                    virtualDisplayHeight: split?.virtualDisplayHeight,
+                    stableVirtualDisplayArea: stableVirtualArea,
+                    scaleReferenceHeight: scaleReferenceHeight,
+                    showsStatusOverlay: !isWaitingForFirstFrame
+                )
                     .ignoresSafeArea(portraitLayout == nil && split == nil ? .all : [])
                     .overlay(alignment: .top) {
                         VStack(spacing: 8) {
@@ -446,7 +457,7 @@ struct SessionView: View {
                     .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
                     .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
-                        if portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
+                        if !isWaitingForFirstFrame, portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
                             Group {
                                 if dock == nil {
                                     AnchoredFloatingRailView(
@@ -459,6 +470,7 @@ struct SessionView: View {
                                     FloatingToolbar(controller: controller, plan: plan, dock: dock, closes: closesToolbar, onClose: controller.close)
                                 }
                             }
+                            .transition(.opacity)
                             .onGeometryChangeCompat(for: CGSize.self) { $0.size } action: { toolbarArea = $0 }
                             .ignoresSafeArea(
                                 controller.isFullScreen && split == nil ? .container : [],
@@ -466,17 +478,31 @@ struct SessionView: View {
                             )
                         }
                     }
+                    .animation(reduceMotion ? nil : .smoothCompat(duration: 0.22), value: isWaitingForFirstFrame)
                     .frame(height: screenHeight)
             }
             .overlay(alignment: .top) {
-                if let portraitLayout {
-                    portraitDockLowerArea(layout: portraitLayout)
-                        .padding(.top, portraitLayout.screenHeight)
-                } else if let split {
-                    lowerScreen(toolbar: inputToolbar ? plan : nil, topInset: split.inputInset)
-                        .padding(.top, split.screenHeight)
+                if !isWaitingForFirstFrame {
+                    if let portraitLayout {
+                        portraitDockLowerArea(layout: portraitLayout)
+                            .padding(.top, portraitLayout.screenHeight)
+                            .transition(.opacity)
+                    } else if let split {
+                        lowerScreen(toolbar: inputToolbar ? plan : nil, topInset: split.inputInset)
+                            .padding(.top, split.screenHeight)
+                            .transition(.opacity)
+                    }
                 }
             }
+            .overlay {
+                if isWaitingForFirstFrame {
+                    SessionStatusOverlay(controller: controller, onClose: controller.close)
+                        .environment(\.colorScheme, .dark)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .smoothCompat(duration: 0.22), value: isWaitingForFirstFrame)
             .ignoresSafeArea(.all)
             .background {
                 FullScreenReader(isFullScreen: $controller.isFullScreen, safeAreaInsets: $safeAreaInsets)
@@ -1357,13 +1383,20 @@ struct SessionView: View {
     #endif
 
     #if os(iOS)
-    private func screen(virtualDisplayHeight: CGFloat?, stableVirtualDisplayArea: CGSize? = nil) -> some View {
+    private func screen(
+        virtualDisplayHeight: CGFloat?,
+        stableVirtualDisplayArea: CGSize? = nil,
+        scaleReferenceHeight: CGFloat? = nil,
+        showsStatusOverlay: Bool = true
+    ) -> some View {
         screenContent(
             RemoteScreenView(
                 controller: controller,
                 virtualDisplayHeight: virtualDisplayHeight,
-                stableVirtualDisplayArea: stableVirtualDisplayArea
-            )
+                stableVirtualDisplayArea: stableVirtualDisplayArea,
+                scaleReferenceHeight: scaleReferenceHeight
+            ),
+            showsStatusOverlay: showsStatusOverlay
         )
     }
     #else
@@ -1372,7 +1405,7 @@ struct SessionView: View {
     }
     #endif
 
-    private func screenContent(_ remoteScreen: RemoteScreenView) -> some View {
+    private func screenContent(_ remoteScreen: RemoteScreenView, showsStatusOverlay: Bool = true) -> some View {
         ZStack {
             remoteScreen
             if controller.dropTarget == .desktop {
@@ -1387,8 +1420,10 @@ struct SessionView: View {
                     }
                     .allowsHitTesting(false)
             }
-            SessionStatusOverlay(controller: controller, onClose: controller.close)
-                .environment(\.colorScheme, .dark)
+            if showsStatusOverlay {
+                SessionStatusOverlay(controller: controller, onClose: controller.close)
+                    .environment(\.colorScheme, .dark)
+            }
         }
     }
 }

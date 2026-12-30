@@ -339,25 +339,37 @@ extension SessionController {
     }
 
     func handle(info: SessionInfo) {
+        let hadServerInfo = self.info.hasServerInfo
         self.info = info
-        guard info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel else { return }
-        local.isProxyTunnel = info.viaProxyTunnel
-        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
-            for: activeAddress,
-            viaProxyTunnel: local.isProxyTunnel,
-            isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
-            isConstrained: isNetworkConstrained)
-        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
-            effectiveNetwork.internetHighDefinition = false
+        if info.hasServerInfo {
+            VerifiedRouteRegistry.shared.record(
+                address: activeAddress,
+                viaProxyTunnel: info.viaProxyTunnel,
+                path: NetworkPathMonitor.shared.currentPath
+            )
         }
-        local.sessionNetworkConfiguration = effectiveNetwork
-        local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
-        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
-        updateAudioJitterProfile()
-        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
-        if newHDR != hdrEnabled {
-            setHDREnabledState(newHDR)
-            session?.setHDR(newHDR)
+        if info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel {
+            local.isProxyTunnel = info.viaProxyTunnel
+            var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+                for: activeAddress,
+                viaProxyTunnel: local.isProxyTunnel,
+                isExpensiveOrConstrained: isNetworkExpensiveOrConstrained,
+                isConstrained: isNetworkConstrained)
+            if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+                effectiveNetwork.internetHighDefinition = false
+            }
+            local.sessionNetworkConfiguration = effectiveNetwork
+            local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
+            pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+            updateAudioJitterProfile()
+            let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+            if newHDR != hdrEnabled {
+                setHDREnabledState(newHDR)
+                session?.setHDR(newHDR)
+            }
+        }
+        if !hadServerInfo, info.hasServerInfo, phase == .connected {
+            maybeScheduleAutoBiometricUnlock()
         }
     }
 

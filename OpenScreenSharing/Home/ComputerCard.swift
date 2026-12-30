@@ -954,6 +954,25 @@ struct ComputerThumbnail: View {
     }
 }
 
+extension ComputerEndpoint {
+    var displayAddressKind: AddressKind {
+        let baseKind = address.kind
+        if baseKind == .tailscale {
+            return .tailscale
+        }
+        let isAmbiguous = address.isSingleLabelHostname || AddressPathClassifier.isAmbiguousHost(address.host)
+        if isAmbiguous {
+            if VerifiedRouteRegistry.shared.entry(for: address, on: NetworkPathMonitor.shared.currentPath)?.viaProxyTunnel == true {
+                return .tailscale
+            }
+            if address.isSingleLabelHostname, networkConfiguration.quality == .internet {
+                return .tailscale
+            }
+        }
+        return baseKind
+    }
+}
+
 extension Computer {
     var secondaryAddressDetail: String? {
         let addr = addressDescription
@@ -968,8 +987,9 @@ extension Computer {
         }
     }
 
+    @MainActor
     var linkBadge: String? {
-        guard let kind = endpoints.first?.address.kind else { return nil }
+        guard let kind = endpoints.first?.displayAddressKind else { return nil }
         switch kind {
         case .tailscale: return "Tailscale"
         case .privateNetwork: return "LAN"

@@ -182,6 +182,17 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
         let tileH = tileHeight(bottomSafeArea: safeBottom)
         let bodyH = bodyHeight(bottomSafeArea: safeBottom)
 
+        let collapsedDockH = railTopPadding + collapsedRailHeight + bottomInset
+        let expandedDockH = railTopPadding
+            + expandedRailHeight
+            + railToSwitcherSpacing
+            + switcherRowHeight
+            + sectionSpacing
+            + bodyH
+            + drawerBottomPadding
+            + bottomInset
+        let unobscuredScreenH = max(0, safeTotalHeight - (isExpanded ? expandedDockH : collapsedDockH))
+
         let resolvedKeyboardMode: KeyboardDockMode
         if let keyboardDockMode {
             resolvedKeyboardMode = keyboardDockMode
@@ -207,6 +218,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
                 bodyHeight: 0,
                 dockHeight: keyboardAccessoryHeight,
                 screenHeight: screenH,
+                unobscuredScreenHeight: unobscuredScreenH,
                 showsDockDrawer: false,
                 showsKeyboardAccessoryBar: true,
                 showsCompactModifiers: false,
@@ -226,6 +238,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
                 bodyHeight: 0,
                 dockHeight: bottomChrome,
                 screenHeight: screenH,
+                unobscuredScreenHeight: unobscuredScreenH,
                 showsDockDrawer: false,
                 showsKeyboardAccessoryBar: true,
                 showsCompactModifiers: false,
@@ -236,14 +249,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
         }
 
         if isExpanded {
-            let dockH = railTopPadding
-                + expandedRailHeight
-                + railToSwitcherSpacing
-                + switcherRowHeight
-                + sectionSpacing
-                + bodyH
-                + drawerBottomPadding
-                + bottomInset
+            let dockH = expandedDockH
             let screenH = max(0, safeTotalHeight - dockH)
             return PortraitDockLayoutState(
                 mode: .expandedDrawer,
@@ -256,6 +262,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
                 bodyHeight: bodyH,
                 dockHeight: dockH,
                 screenHeight: screenH,
+                unobscuredScreenHeight: unobscuredScreenH,
                 showsDockDrawer: true,
                 showsKeyboardAccessoryBar: false,
                 showsCompactModifiers: false,
@@ -263,7 +270,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
             )
         }
 
-        let dockH = railTopPadding + collapsedRailHeight + bottomInset
+        let dockH = collapsedDockH
         let screenH = max(0, safeTotalHeight - dockH)
         return PortraitDockLayoutState(
             mode: .collapsedRail,
@@ -276,6 +283,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
             bodyHeight: 0,
             dockHeight: dockH,
             screenHeight: screenH,
+            unobscuredScreenHeight: unobscuredScreenH,
             showsDockDrawer: false,
             showsKeyboardAccessoryBar: false,
             showsCompactModifiers: isControlling,
@@ -302,6 +310,7 @@ nonisolated struct PortraitDockLayoutState: Equatable, Sendable {
     let bodyHeight: CGFloat
     let dockHeight: CGFloat
     let screenHeight: CGFloat
+    let unobscuredScreenHeight: CGFloat
     let showsDockDrawer: Bool
     let showsKeyboardAccessoryBar: Bool
     let showsCompactModifiers: Bool

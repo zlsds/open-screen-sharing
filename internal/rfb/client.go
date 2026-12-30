@@ -320,6 +320,9 @@ func (c *Client) startApple() error {
 	c.recordEncoderMu.Unlock()
 	c.writer.SetEncoder(c.encodeRecord)
 	c.logger.Debug("record layer active")
+	if err := c.releaseInput(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -676,7 +679,14 @@ func (c *Client) receiveMessage() error {
 	case 3:
 		return c.receiveCutText()
 	case 0x14:
-		return c.receiveStatus()
+		err := c.receiveStatus()
+		if err != nil {
+			return err
+		}
+		if c.running {
+			return c.releaseInput()
+		}
+		return nil
 	case 0x15:
 		return c.receiveAccessibility()
 	case 0x1e:
@@ -827,7 +837,14 @@ func (c *Client) receiveRectangle(rectangle Rectangle) error {
 	case EncodingRekey:
 		return c.receiveRekey()
 	case EncodingDisplayLayout:
-		return c.receiveDisplayLayout()
+		err := c.receiveDisplayLayout()
+		if err != nil {
+			return err
+		}
+		if c.running {
+			return c.releaseInput()
+		}
+		return nil
 	case EncodingDisplayInfo:
 		return c.receiveDisplayInfo(rectangle)
 	case EncodingKeyboardSource:

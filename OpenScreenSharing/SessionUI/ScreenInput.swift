@@ -29,6 +29,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private var drop: ScreenDrop!
     private var pinchGesture: UIPinchGestureRecognizer!
     private var rotationGesture: UIRotationGestureRecognizer!
+    private var screenTwoFingerPanGesture: UIPanGestureRecognizer?
 
     private var fingers: Set<UITouch> = []
     private var finger: Finger? {
@@ -173,6 +174,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
 
         var recognizers: [UIGestureRecognizer] = [secondaryTapGesture, twoFingerPanGesture]
         if surface === view {
+            screenTwoFingerPanGesture = twoFingerPanGesture
             pinchGesture = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             rotationGesture = UIRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
 
@@ -210,7 +212,13 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             return false
         }
         if touchesScreen, controller.touchesNatively || !nativeTouches.isEmpty {
-            return false
+            let allowsPortraitKeyboardPan =
+                gestureRecognizer === screenTwoFingerPanGesture
+                && controller.touchesNatively
+                && view.canPanPortraitKeyboardViewport
+            if !allowsPortraitKeyboardPan {
+                return false
+            }
         }
         if gestureRecognizer === pinchGesture || gestureRecognizer === rotationGesture, gestureRecognizer.numberOfTouches > 0,
             !AppSettings.shared.pinchZooms
@@ -755,7 +763,11 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                 endScroll(&twoFingerScroll, velocity: .zero, cancelled: true)
             }
             twoFingerTranslation = .zero
-            twoFingerPansView = !controller.isControlling
+            twoFingerPansView =
+                !controller.isControlling
+                || (gesture === screenTwoFingerPanGesture
+                    && controller.touchesNatively
+                    && view.canPanPortraitKeyboardViewport)
             twoFingerScroll.cancelFlush()
             twoFingerScroll = ScrollStream(
                 usesPhases: controller.sendsGesturesToMac,

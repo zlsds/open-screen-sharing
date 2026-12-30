@@ -16,7 +16,9 @@ final class ScreenWindowTracker {
         var obstructionsVersion: UInt64
         var virtualDisplayHeight: CGFloat?
         var stableVirtualDisplayArea: CGSize?
+        var scaleReferenceHeight: CGFloat?
         var screenArea: CGRect?
+        var fitScaleArea: CGRect?
         var virtualDisplayArea: CGRect?
     }
 
@@ -48,6 +50,7 @@ final class ScreenWindowTracker {
     private var matchesWindow = false
     private var virtualDisplayHeight: CGFloat?
     private var stableVirtualDisplayArea: CGSize?
+    private var scaleReferenceHeight: CGFloat?
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
     private var obstructionsVersion: UInt64 = 0
@@ -66,6 +69,10 @@ final class ScreenWindowTracker {
 
     var screenArea: CGRect? {
         cachedAreas().screenArea
+    }
+
+    var fitScaleArea: CGRect? {
+        cachedAreas().fitScaleArea
     }
 
     var virtualDisplayArea: CGRect? {
@@ -102,8 +109,8 @@ final class ScreenWindowTracker {
         }
     }
 
-    private func cachedAreas() -> (screenArea: CGRect?, virtualDisplayArea: CGRect?) {
-        guard let window = view.window else { return (nil, nil) }
+    private func cachedAreas() -> (screenArea: CGRect?, fitScaleArea: CGRect?, virtualDisplayArea: CGRect?) {
+        guard let window = view.window else { return (nil, nil, nil) }
         let windowBounds = window.bounds
         let viewBounds = view.bounds
         let viewInWindow = view.convert(viewBounds, to: window)
@@ -122,9 +129,10 @@ final class ScreenWindowTracker {
             cache.obstructionsVersion == obstructionsVersion,
             cache.virtualDisplayHeight == virtualDisplayHeight,
             cache.stableVirtualDisplayArea == stableVirtualDisplayArea,
+            cache.scaleReferenceHeight == scaleReferenceHeight,
             !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
         {
-            return (cache.screenArea, cache.virtualDisplayArea)
+            return (cache.screenArea, cache.fitScaleArea, cache.virtualDisplayArea)
         }
 
         var area = windowBounds
@@ -167,6 +175,24 @@ final class ScreenWindowTracker {
         let visible = areaInView.intersection(viewBounds)
         let screenResult = visible.isNull || visible.isEmpty ? nil : visible
 
+        let fitScaleResult: CGRect?
+        if let scaleReferenceHeight,
+            scaleReferenceHeight.isFinite,
+            scaleReferenceHeight >= viewBounds.height - 0.5,
+            !viewBounds.isEmpty
+        {
+            let targetBounds = CGRect(
+                x: viewBounds.minX,
+                y: viewBounds.minY,
+                width: viewBounds.width,
+                height: scaleReferenceHeight
+            )
+            let referenceVisible = areaInView.intersection(targetBounds)
+            fitScaleResult = referenceVisible.isNull || referenceVisible.isEmpty ? screenResult : referenceVisible
+        } else {
+            fitScaleResult = screenResult
+        }
+
         let virtualDisplayResult: CGRect?
         if let stableVirtualDisplayArea,
             stableVirtualDisplayArea.width.isFinite, stableVirtualDisplayArea.height.isFinite,
@@ -198,10 +224,12 @@ final class ScreenWindowTracker {
             obstructionsVersion: obstructionsVersion,
             virtualDisplayHeight: virtualDisplayHeight,
             stableVirtualDisplayArea: stableVirtualDisplayArea,
+            scaleReferenceHeight: scaleReferenceHeight,
             screenArea: screenResult,
+            fitScaleArea: fitScaleResult,
             virtualDisplayArea: virtualDisplayResult
         )
-        return (screenResult, virtualDisplayResult)
+        return (screenResult, fitScaleResult, virtualDisplayResult)
     }
 
     func windowDidChange() {
@@ -346,6 +374,14 @@ final class ScreenWindowTracker {
         screenAreaCache = nil
         view.setNeedsLayout()
         geometryDidChange()
+    }
+
+    func setScaleReferenceHeight(_ height: CGFloat?) {
+        let sanitized = height.flatMap { $0.isFinite ? $0 : nil }
+        guard sanitized != scaleReferenceHeight else { return }
+        scaleReferenceHeight = sanitized
+        screenAreaCache = nil
+        view.setNeedsLayout()
     }
 
     func detach() {

@@ -12,11 +12,13 @@ struct RemoteScreenView: UIViewRepresentable {
     let keyboardDockMode: KeyboardDockMode
     let virtualDisplayHeight: CGFloat?
     let stableVirtualDisplayArea: CGSize?
+    let scaleReferenceHeight: CGFloat?
 
     init(
         controller: SessionController,
         virtualDisplayHeight: CGFloat? = nil,
-        stableVirtualDisplayArea: CGSize? = nil
+        stableVirtualDisplayArea: CGSize? = nil,
+        scaleReferenceHeight: CGFloat? = nil
     ) {
         self.controller = controller
         hasInputArea = controller.hasInputArea
@@ -33,6 +35,7 @@ struct RemoteScreenView: UIViewRepresentable {
         } else {
             self.stableVirtualDisplayArea = nil
         }
+        self.scaleReferenceHeight = scaleReferenceHeight
     }
 
     func makeUIView(context: Context) -> RemoteScreenUIView {
@@ -44,12 +47,14 @@ struct RemoteScreenView: UIViewRepresentable {
         view.usesPortraitDock = usesPortraitDock
         if view.lastKeyboardDockMode != keyboardDockMode {
             view.lastKeyboardDockMode = keyboardDockMode
+            view.needsTextInputFocusAfterLayout = keyboardDockMode != .hidden
             view.setNeedsLayout()
         }
         view.windowTracker.setMatchesWindow(matchesWindow)
         view.windowTracker.setFillsScreen(fillsScreen)
         view.windowTracker.setVirtualDisplayHeight(virtualDisplayHeight)
         view.windowTracker.setStableVirtualDisplayArea(stableVirtualDisplayArea)
+        view.windowTracker.setScaleReferenceHeight(scaleReferenceHeight)
         view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
     }
 }
@@ -76,7 +81,13 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private var viewportCenter: CGPoint?
     private var keyboardLift: CGFloat = 0
     private var keyboardTop: CGFloat?
-    var lastNativeTap: CGPoint?
+    var lastNativeTap: CGPoint? {
+        didSet {
+            if lastNativeTap != nil, usesPortraitDock, controller.keyboardDockMode != .hidden {
+                keepTextInputVisible()
+            }
+        }
+    }
     fileprivate(set) var hasInputArea = false {
         didSet {
             if oldValue != hasInputArea, keyInput.isFirstResponder {
@@ -86,6 +97,8 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
     fileprivate(set) var usesPortraitDock = false
     fileprivate var lastKeyboardDockMode: KeyboardDockMode = .hidden
+    fileprivate var needsTextInputFocusAfterLayout = false
+    private var lastPortraitKeyboardFitHeight: CGFloat?
 
     private var keyboardVisible = false
     private var keyboardVisibilityGeneration: UInt64 = 0
@@ -177,8 +190,18 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
             viewportCenter = nil
         }
         clampCenter()
-        if controller.scaleMode == .fit, imageSize.height * displayScale > fitArea.height + 1 {
-            keepPointerVisible()
+        if usesPortraitDock && controller.keyboardDockMode != .hidden {
+            if needsTextInputFocusAfterLayout || lastPortraitKeyboardFitHeight != fitArea.height {
+                needsTextInputFocusAfterLayout = false
+                lastPortraitKeyboardFitHeight = fitArea.height
+                keepTextInputVisible()
+            }
+        } else {
+            needsTextInputFocusAfterLayout = false
+            lastPortraitKeyboardFitHeight = nil
+            if controller.scaleMode == .fit, imageSize.height * displayScale > fitArea.height + 1 {
+                keepPointerVisible()
+            }
         }
         let top = coveredKeyboardTop
         if top != keyboardTop {
@@ -362,6 +385,10 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         windowTracker.screenArea ?? bounds
     }
 
+    private var scaleArea: CGRect {
+        windowTracker.fitScaleArea ?? fitArea
+    }
+
     private var coveredKeyboardTop: CGFloat? {
         KeyboardViewportGeometry.coveredKeyboardTop(
             isFirstResponder: keyInput.isFirstResponder,
@@ -399,7 +426,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private var fitScale: CGFloat {
-        let area = fitArea
+        let area = scaleArea
         let scale = min(area.width / imageSize.width, area.height / imageSize.height)
         let devicePixels = scale * contentScaleFactor
         return devicePixels >= 1 && devicePixels < 1.01 ? 1 / contentScaleFactor : scale
@@ -407,6 +434,13 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     var displayScale: CGFloat {
         fitScale * zoom
+    }
+
+    var canPanPortraitKeyboardViewport: Bool {
+        usesPortraitDock
+            && controller.keyboardDockMode != .hidden
+            && (imageSize.height * displayScale > fitArea.height + 1
+                || imageSize.width * displayScale > fitArea.width + 1)
     }
 
     private var maximumZoom: CGFloat {
@@ -547,12 +581,19 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
                 if lift != keyboardLift { setNeedsRender() }
             }
         }
-        let visible = zoom > 1.01 ? bounds : fitArea
+        keepVisible(imagePoint: controller.pointerPosition, margin: 80, visible: zoom > 1.01 ? bounds : fitArea)
+    }
+
+    func keepTextInputVisible() {
+        keepVisible(imagePoint: textInputPosition, margin: 48, visible: fitArea)
+    }
+
+    private func keepVisible(imagePoint: CGPoint, margin: CGFloat, visible: CGRect) {
         let overflowsX = imageSize.width * displayScale > visible.width + 1
         let overflowsY = imageSize.height * displayScale > visible.height + 1
         guard zoom > 1.01 || overflowsX || overflowsY else { return }
-        let point = viewPoint(for: controller.pointerPosition)
-        let inset = visible.insetBy(dx: min(80, visible.width / 4), dy: min(80, visible.height / 4))
+        let point = viewPoint(for: imagePoint)
+        let inset = visible.insetBy(dx: min(margin, visible.width / 4), dy: min(margin, visible.height / 4))
         var shift = CGPoint.zero
         if overflowsX {
             if point.x < inset.minX { shift.x = point.x - inset.minX } else if point.x > inset.maxX { shift.x = point.x - inset.maxX }
@@ -563,7 +604,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         guard shift != .zero else { return }
         let scale = displayScale
         guard scale > 0 else { return }
-        let current = currentCenter()
+        let current = viewportCenter ?? currentCenter()
         viewportCenter = CGPoint(x: current.x + shift.x / scale, y: current.y + shift.y / scale)
         clampCenter()
         setNeedsRender()
@@ -572,7 +613,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     func panViewport(by delta: CGPoint) {
         let scale = displayScale
         guard scale > 0 else { return }
-        let current = currentCenter()
+        let current = viewportCenter ?? currentCenter()
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
         setNeedsRender()

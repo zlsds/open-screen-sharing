@@ -66,24 +66,29 @@ struct HardwarePortrait: View {
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            if let placement, let image = artwork(placement.name) {
-                let side = placement.side * min(size.width / 300, size.height / 200)
-                image
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: side, height: side)
-                    .overlay {
-                        if device.kind == .laptop || device.kind == .iMac {
-                            wallpaper(unit: side / 400)
-                        }
+            Group {
+                if size.width > 0, size.height > 0 {
+                    if let placement, let image = artwork(placement.name) {
+                        let side = placement.side * min(size.width / 300, size.height / 200)
+                        image
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: side, height: side)
+                            .overlay {
+                                if device.kind == .laptop || device.kind == .iMac {
+                                    wallpaper(unit: side / 400)
+                                }
+                            }
+                            .saturation(dimmed ? 0.45 : 1)
+                            .opacity(dimmed ? 0.72 : 1)
+                            .position(x: size.width / 2, y: size.height / 2 + side * (0.5 - placement.centerY))
+                    } else {
+                        DeviceIcon(device: device, size: size, dimmed: dimmed)
+                            .frame(width: size.width, height: size.height)
                     }
-                    .saturation(dimmed ? 0.45 : 1)
-                    .opacity(dimmed ? 0.72 : 1)
-                    .position(x: size.width / 2, y: size.height / 2 + side * (0.5 - placement.centerY))
-            } else {
-                DeviceIcon(device: device, size: size, dimmed: dimmed)
-                    .frame(width: size.width, height: size.height)
+                }
             }
+            .transaction { $0.animation = nil }
         }
         .aspectRatio(1.5, contentMode: .fit)
         .clipped()

@@ -504,13 +504,35 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    private func bindDisplaysSleepSinkIfNeeded() {
+    func bindDisplaysSleepSinkIfNeeded() {
         guard let sink else { return }
         if let pendingAsleep = BiometricDisplaysSleepRegistry.bind(sink: sink, controller: self),
            pendingAsleep != wakeUnlockCoordinator.displaysAsleep
         {
             handle(displaysAsleep: pendingAsleep)
         }
+    }
+
+    func handleBiometricPictureBecameCurrent() {
+        guard !isHeadlessFileTransfer,
+              local.biometricSessionGeneration > 0,
+              let epoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch
+        else { return }
+        let effects: [WakeUnlockEffect]
+        if wakeUnlockCoordinator.displayedFrameConfirmedEpoch != epoch {
+            effects = wakeUnlockCoordinator.handle(
+                .displayedFrameReceived(
+                    sessionGeneration: local.biometricSessionGeneration,
+                    lockEpoch: epoch,
+                    context: currentWakeUnlockContext(overrideFreshFrameForEpoch: epoch)
+                )
+            )
+        } else {
+            effects = wakeUnlockCoordinator.handle(
+                .contextUpdated(currentWakeUnlockContext())
+            )
+        }
+        applyWakeUnlockEffects(effects)
     }
 
     func handle(displaysAsleep asleep: Bool) {
@@ -534,9 +556,13 @@ extension SessionController {
         applyWakeUnlockEffects(effects)
     }
 
-    private func rearmPostLockFrameNotificationIfNeeded(forEpoch epoch: UInt64, force: Bool = false) {
+    private func rearmPostLockFrameNotificationIfNeeded(
+        forEpoch epoch: UInt64,
+        force: Bool = false,
+        allowWhenAlreadyConfirmed: Bool = false
+    ) {
         guard wakeUnlockCoordinator.lockKnowledge == .locked(epoch: epoch),
-              wakeUnlockCoordinator.displayedFrameConfirmedEpoch != epoch
+              allowWhenAlreadyConfirmed || wakeUnlockCoordinator.displayedFrameConfirmedEpoch != epoch
         else { return }
         if !force && pipeline.isRealFrameNotificationArmed {
             return
@@ -1344,7 +1370,11 @@ extension SessionController {
                 Diagnostics.record(category: "biometric", event: "wake_shift_sent", fields: [
                     "epoch": "\(epoch)",
                 ])
-                rearmPostLockFrameNotificationIfNeeded(forEpoch: epoch)
+                rearmPostLockFrameNotificationIfNeeded(
+                    forEpoch: epoch,
+                    force: isDisplaysAsleep,
+                    allowWhenAlreadyConfirmed: isDisplaysAsleep
+                )
                 tap(.shift, modifiers: [])
                 // A static awake lock screen may not emit a new video frame from Shift alone;
                 // request a fresh keyframe/refresh so the post-lock frame gate receives genuine server output.
@@ -1514,7 +1544,6 @@ extension SessionController {
                 ])
                 return
             }
-            self.local.biometricAuthTask = nil
             self.local.biometricAuthAllowsUnverified = false
 
             switch result {
@@ -1526,6 +1555,7 @@ extension SessionController {
                 self.refreshCredentialRevision(forceIncrement: false)
                 let readContext = self.currentWakeUnlockContext()
                 guard self.wakeUnlockCoordinator.canReadSecret(for: lease, context: readContext) else {
+                    self.local.biometricAuthTask = nil
                     let reasonCode = self.wakeUnlockCoordinator.validationFailureReason(for: lease, context: readContext) ?? "unknown"
                     Diagnostics.record(category: "biometric", event: "read_aborted_revalidation", fields: [
                         "source": source,
@@ -1537,6 +1567,7 @@ extension SessionController {
                 }
 
                 guard let password = self.resolvedUnlockPassword() else {
+                    self.local.biometricAuthTask = nil
                     Diagnostics.record(category: "biometric", event: "unlock_missing_secret", fields: [
                         "source": source,
                     ])
@@ -1551,6 +1582,7 @@ extension SessionController {
                 self.refreshCredentialRevision(forceIncrement: false)
                 let submitContext = self.currentWakeUnlockContext()
                 guard self.wakeUnlockCoordinator.canSubmitSecret(for: lease, context: submitContext) else {
+                    self.local.biometricAuthTask = nil
                     let reasonCode = self.wakeUnlockCoordinator.validationFailureReason(for: lease, context: submitContext) ?? "unknown"
                     Diagnostics.record(category: "biometric", event: "send_aborted_revalidation", fields: [
                         "source": source,
@@ -1562,12 +1594,14 @@ extension SessionController {
                 }
 
                 guard let session else {
+                    self.local.biometricAuthTask = nil
                     let cancelEffects = self.wakeUnlockCoordinator.handle(.userCancelled)
                     self.applyWakeUnlockEffects(cancelEffects)
                     return
                 }
 
                 guard !password.contains("\r"), !password.contains("\n"), password.unicodeScalars.allSatisfy(\.isASCII) else {
+                    self.local.biometricAuthTask = nil
                     Diagnostics.record(category: "biometric", event: "send_aborted_non_ascii", fields: ["source": source])
                     let failEffects = self.wakeUnlockCoordinator.handle(
                         .passwordSendFailed(leaseID: lease.leaseID, message: String(localized: "Password contains unsupported characters."))
@@ -1577,12 +1611,64 @@ extension SessionController {
                     return
                 }
 
+                var activeSession = session
+                if self.isDisplaysAsleep || !self.secureInput {
+                    Diagnostics.record(category: "biometric", event: "wake_shift_sent", fields: [
+                        "source": source,
+                        "epoch": "\(lease.epoch)",
+                        "asleep": self.isDisplaysAsleep ? "true" : "false",
+                        "secureInput": self.secureInput ? "true" : "false",
+                    ])
+                    self.tap(.shift, modifiers: [])
+                    if self.isVideo {
+                        session.requestKeyframe()
+                    } else {
+                        session.requestRefresh()
+                    }
+                    do {
+                        try await Task.sleep(seconds: 0.25)
+                    } catch {
+                        if self.local.biometricAuthGeneration == authGen {
+                            self.local.biometricAuthTask = nil
+                            let cancelEffects = self.wakeUnlockCoordinator.handle(.userCancelled)
+                            self.applyWakeUnlockEffects(cancelEffects)
+                        }
+                        return
+                    }
+                    guard !Task.isCancelled, self.local.biometricAuthGeneration == authGen else {
+                        Diagnostics.record(category: "biometric", event: "unlock_invalidated", fields: [
+                            "source": source,
+                            "leaseID": "\(lease.leaseID)",
+                        ])
+                        return
+                    }
+                    // Re-verify Gate 2 after wake nudge (crucially lockKnowledge == .locked(lease.epoch)).
+                    self.refreshCredentialRevision(forceIncrement: false)
+                    let postNudgeContext = self.currentWakeUnlockContext()
+                    guard self.wakeUnlockCoordinator.canSubmitSecret(for: lease, context: postNudgeContext),
+                          let currentSession = self.session
+                    else {
+                        self.local.biometricAuthTask = nil
+                        let reasonCode = self.wakeUnlockCoordinator.validationFailureReason(for: lease, context: postNudgeContext) ?? "session_missing"
+                        Diagnostics.record(category: "biometric", event: "send_aborted_revalidation", fields: [
+                            "source": source,
+                            "reason": reasonCode,
+                            "stage": "post_wake_nudge",
+                        ])
+                        let cancelEffects = self.wakeUnlockCoordinator.handle(.userCancelled)
+                        self.applyWakeUnlockEffects(cancelEffects)
+                        return
+                    }
+                    activeSession = currentSession
+                }
+
+                self.local.biometricAuthTask = nil
                 self.releaseAllKeys()
                 if !self.stickyModifiers.isEmpty { self.stickyModifiers = [] }
                 self.textCursorMayHaveMoved()
                 self.flushPendingInput()
                 do {
-                    try session.sendText(password)
+                    try activeSession.sendText(password)
                     self.tap(.returnKey, modifiers: [])
                     Diagnostics.record(category: "biometric", event: "unlock_sent", fields: [
                         "source": source,
@@ -1601,6 +1687,7 @@ extension SessionController {
                 }
 
             case .cancelled:
+                self.local.biometricAuthTask = nil
                 Diagnostics.record(category: "biometric", event: "unlock_cancelled", fields: [
                     "source": source,
                     "leaseID": "\(lease.leaseID)",
@@ -1609,6 +1696,7 @@ extension SessionController {
                 self.applyWakeUnlockEffects(cancelEffects)
 
             case .failed(let code, let message):
+                self.local.biometricAuthTask = nil
                 Diagnostics.record(category: "biometric", event: "unlock_failed", fields: [
                     "source": source,
                     "code": "\(code)",
