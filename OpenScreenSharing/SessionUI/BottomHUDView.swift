@@ -83,6 +83,7 @@ struct BottomHUDView: View {
     enum Style: Equatable, Sendable {
         case floating
         case inline
+        case minimalStrip
     }
 
     let controller: SessionController
@@ -168,10 +169,10 @@ struct BottomHUDView: View {
                         .frame(width: style == .inline ? 38 : 44, height: style == .inline ? 34 : 44)
                         .hudCapsuleSurface(style: style, opaque: reduceTransparency)
                     } else {
-                        HStack(spacing: 5) {
+                        HStack(spacing: style == .minimalStrip ? 5 : 5) {
                             Circle()
                                 .fill(statusColor.opacity(0.92))
-                                .frame(width: 6, height: 6)
+                                .frame(width: style == .minimalStrip ? 5 : 6, height: style == .minimalStrip ? 5 : 6)
                                 .accessibilityHidden(true)
                             HStack(spacing: 4) {
                                 Text(verbatim: usesAbbreviatedReadout ? display.fpsText : "\(display.fpsText) fps")
@@ -182,17 +183,17 @@ struct BottomHUDView: View {
                                 Text(verbatim: cleanLatencyText)
                                     .foregroundStyle(delayColor)
                             }
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: style == .minimalStrip ? 11 : 12, weight: .medium))
                             .monospacedDigit()
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(.horizontal, style == .inline ? 10 : 12)
-                        .frame(height: style == .inline ? 34 : 44)
+                        .padding(.horizontal, style == .minimalStrip ? 9 : (style == .inline ? 10 : 12))
+                        .frame(height: style == .minimalStrip ? 24 : (style == .inline ? 34 : 44))
                         .hudCapsuleSurface(style: style, opaque: reduceTransparency)
                     }
                 }
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: 44, minHeight: style == .minimalStrip ? 32 : 44)
                 .environment(\.colorScheme, .dark)
                 .contentShape(Capsule())
             }
@@ -279,6 +280,13 @@ private extension View {
                 .overlay {
                     Capsule()
                         .strokeBorder(Color.white.opacity(opaque ? 0.16 : 0.08), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+        case .minimalStrip:
+            background(Color.black.opacity(opaque ? 0.88 : 0.62), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(opaque ? 0.20 : 0.10), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
         case .floating:

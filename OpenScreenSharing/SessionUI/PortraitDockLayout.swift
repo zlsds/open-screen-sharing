@@ -547,67 +547,29 @@ struct PortraitBottomDockView<
         let highlighted = controller.secureInput || controller.isRemoteScreenLocked
         let isWorking = controller.isUnlockingWithBiometrics
         let accentTint: Color? = highlighted ? Color.accentColor.opacity(0.28) : nil
-        let showsCapsuleLabel = isExpanded
-            && railWidth >= PortraitDockMetrics.narrowWidthThreshold
-            && !dynamicTypeSize.isAccessibilitySize
-        let pillLabel = controller.isRemoteScreenLocked
-            ? String(localized: "Unlock")
-            : String(localized: "Fill Password")
 
-        if isExpanded {
-            Button {
-                controller.unlockMacWithBiometrics(fromMenu: true)
-            } label: {
-                HStack(spacing: 6) {
-                    if isWorking {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: controller.biometricActionSystemImage)
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    if showsCapsuleLabel {
-                        Text(verbatim: pillLabel)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
+        Button {
+            controller.unlockMacWithBiometrics(fromMenu: true)
+        } label: {
+            Group {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: controller.biometricActionSystemImage)
+                        .font(.system(size: 16, weight: .semibold))
                 }
-                .foregroundStyle(.white.opacity(highlighted ? 0.98 : 0.92))
-                .padding(.horizontal, showsCapsuleLabel ? 14 : 0)
-                .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
-                .contentShape(Capsule())
             }
-            .buttonStyle(DockPressStyle())
-            .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency, tint: accentTint)
-            .disabled(isWorking)
-            .accessibilityLabel(Text(controller.biometricActionTitle))
-            .accessibilityIdentifier("PortraitDock.BiometricFill")
-        } else {
-            Button {
-                controller.unlockMacWithBiometrics(fromMenu: true)
-            } label: {
-                Group {
-                    if isWorking {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: controller.biometricActionSystemImage)
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                }
-                .foregroundStyle(.white.opacity(highlighted ? 0.98 : 0.92))
-                .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
-                .contentShape(Circle())
-            }
-            .buttonStyle(DockPressStyle())
-            .dockGlassSurface(in: Circle(), interactive: true, opaque: reduceTransparency, tint: accentTint)
-            .disabled(isWorking)
-            .accessibilityLabel(Text(controller.biometricActionTitle))
-            .accessibilityIdentifier("PortraitDock.BiometricFill")
+            .foregroundStyle(.white.opacity(highlighted ? 0.98 : 0.92))
+            .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+            .contentShape(Circle())
         }
+        .buttonStyle(DockPressStyle())
+        .dockGlassSurface(in: Circle(), interactive: true, opaque: reduceTransparency, tint: accentTint)
+        .disabled(isWorking)
+        .accessibilityLabel(Text(controller.biometricActionTitle))
+        .accessibilityIdentifier("PortraitDock.BiometricFill")
     }
 
     private var railClusterDivider: some View {

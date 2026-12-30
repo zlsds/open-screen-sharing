@@ -253,13 +253,6 @@ struct SessionView: View {
         settings.showsDebugInfo && controller.phase.isActive
     }
 
-    private var portraitDockUsesInlineHUD: Bool {
-        let width = controller.sessionGeometry.size.width
-        if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
-        if settings.portraitDockExpanded || !controller.isControlling || controller.keyboardDockMode != .hidden { return true }
-        return width >= 420
-    }
-
     private var portraitDockLayout: PortraitDockLayoutState? {
         guard usesPortraitDock else { return nil }
         return PortraitDockMetrics.layout(
@@ -383,22 +376,23 @@ struct SessionView: View {
                     }
                     .overlay(alignment: .bottom) {
                         if portraitLayout != nil {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 6) {
                                 biometricOverlayContent
-                                if showsDebugHUD && !portraitDockUsesInlineHUD {
+                                if showsDebugHUD {
                                     HStack {
                                         Spacer(minLength: 0)
                                         BottomHUDView(
                                             controller: controller,
                                             isExpanded: $isHUDExpanded,
                                             isCompactIconOnly: false,
-                                            availableWidth: controller.sessionGeometry.size.width
+                                            availableWidth: controller.sessionGeometry.size.width,
+                                            style: .minimalStrip
                                         )
                                     }
                                 }
                             }
                             .padding(.horizontal, 12)
-                            .padding(.bottom, 8)
+                            .padding(.bottom, 6)
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
@@ -631,26 +625,7 @@ struct SessionView: View {
                     .padding(.horizontal, 12)
                 },
                 hudContent: {
-                    if showsDebugHUD && portraitDockUsesInlineHUD {
-                        let width = controller.sessionGeometry.size.width
-                        let modifiers = !settings.portraitDockExpanded && controller.isControlling
-                            && !controller.isKeyboardVisible && width >= PortraitDockMetrics.narrowWidthThreshold
-                        let biometricWidth: CGFloat = controller.canUnlockWithBiometrics
-                            ? (settings.portraitDockExpanded ? 124 : (8 + PortraitDockMetrics.minimumHitTarget))
-                            : 0
-                        let leadingWidth = 2 * PortraitDockMetrics.minimumHitTarget
-                            + (modifiers ? (8 + 2 * PortraitDockMetrics.minimumHitTarget) : 0)
-                            + biometricWidth
-                        let trailingWidth = 2 * PortraitDockMetrics.minimumHitTarget
-                        let occupiedWidth = leadingWidth + trailingWidth + 40
-                        BottomHUDView(
-                            controller: controller,
-                            isExpanded: $isHUDExpanded,
-                            isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
-                            availableWidth: max(0, width - occupiedWidth),
-                            style: .inline
-                        )
-                    }
+                    EmptyView()
                 }
             )
             .overlay(alignment: .top) {
