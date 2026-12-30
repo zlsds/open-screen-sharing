@@ -1,6 +1,22 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Aurora Silk" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aurora Silk"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "极光丝绸"
+          }
+        }
+      }
+    },
     "Authenticating…" : {
       "localizations" : {
         "en" : {
@@ -49,6 +65,54 @@
         }
       }
     },
+    "Choose Photo…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose Photo…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择照片…"
+          }
+        }
+      }
+    },
+    "Clear Custom Photo" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Custom Photo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除自选照片"
+          }
+        }
+      }
+    },
+    "Coastal Mist" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Coastal Mist"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "海雾晨曦"
+          }
+        }
+      }
+    },
     "Connect Screen" : {
       "localizations" : {
         "en" : {
@@ -77,6 +141,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "连接详情"
+          }
+        }
+      }
+    },
+    "Couldn’t Load Photo" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t Load Photo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法加载照片"
+          }
+        }
+      }
+    },
+    "Custom Photo" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom Photo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自选照片"
           }
         }
       }
@@ -161,6 +257,22 @@
         }
       }
     },
+    "Sequoia Dusk" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sequoia Dusk"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "红杉暮光"
+          }
+        }
+      }
+    },
     "Session Active" : {
       "localizations" : {
         "en" : {
@@ -173,6 +285,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "会话进行中"
+          }
+        }
+      }
+    },
+    "Studio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Studio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "纯净画布"
+          }
+        }
+      }
+    },
+    "Tahoe Glass" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tahoe Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "太浩琉璃"
           }
         }
       }
@@ -221,6 +365,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在等待画面…"
+          }
+        }
+      }
+    },
+    "Wallpaper" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wallpaper"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "壁纸"
           }
         }
       }

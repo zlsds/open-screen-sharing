@@ -66,6 +66,8 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     private let loupe = PointerLoupeView()
     private let systemInput = KeyInputProxy(systemInput: true)
     private var systemInputReturnsToKeyboard = false
+    private(set) var isTransitioningToSystemInput = false
+    private(set) var isReturningFromSystemInputToKeyboard = false
     private var dictationPress: UIPress?
     private(set) var input: ScreenInput!
     private(set) var windowTracker: ScreenWindowTracker!
@@ -615,22 +617,57 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     func setKeyboardVisible(_ visible: Bool) {
         keyboardVisibilityGeneration &+= 1
         keyboardVisible = visible
-        guard window != nil else { return }
-        if visible {
-            guard !keyInput.isFirstResponder, !keyInput.becomeFirstResponder() else { return }
-            let generation = keyboardVisibilityGeneration
-            DispatchQueue.main.async { [weak self] in
-                guard let self,
-                    self.keyboardVisibilityGeneration == generation,
-                    self.keyboardVisible,
-                    !self.controller.sceneInBackground,
-                    self.window != nil,
-                    !self.keyInput.isFirstResponder
-                else { return }
-                self.keyInput.becomeFirstResponder()
+        if !visible {
+            if systemInput.isFirstResponder {
+                systemInputReturnsToKeyboard = false
+                endSystemInput()
             }
-        } else if keyInput.isFirstResponder, !becomeFirstResponder() {
-            keyInput.resignFirstResponder()
+            if keyInput.isFirstResponder, !becomeFirstResponder() {
+                keyInput.resignFirstResponder()
+            }
+            if controller.isKeyboardVisible {
+                controller.endKeyboardSession()
+            }
+            return
+        }
+        guard window != nil else { return }
+        if keyInput.isFirstResponder {
+            if controller.keyboardDockMode == .hidden, !controller.usesHardwareKeyboard {
+                keyInput.suppressesSessionEndOnResign = true
+                let resigned = keyInput.resignFirstResponder()
+                keyInput.suppressesSessionEndOnResign = false
+                keyInput.reloadInputViews()
+                if resigned, keyInput.becomeFirstResponder() {
+                    return
+                }
+                let generation = keyboardVisibilityGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                        self.keyboardVisibilityGeneration == generation,
+                        self.keyboardVisible,
+                        !self.controller.sceneInBackground,
+                        self.window != nil
+                    else { return }
+                    if !self.keyInput.isFirstResponder {
+                        self.keyInput.becomeFirstResponder()
+                    } else {
+                        self.keyInput.reloadInputViews()
+                    }
+                }
+            }
+            return
+        }
+        guard !keyInput.becomeFirstResponder() else { return }
+        let generation = keyboardVisibilityGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                self.keyboardVisibilityGeneration == generation,
+                self.keyboardVisible,
+                !self.controller.sceneInBackground,
+                self.window != nil,
+                !self.keyInput.isFirstResponder
+            else { return }
+            self.keyInput.becomeFirstResponder()
         }
     }
 
@@ -643,14 +680,27 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         guard window != nil, !systemInput.isFirstResponder else { return false }
         systemInputReturnsToKeyboard = keyInput.isFirstResponder
         systemInput.frame = CGRect(origin: viewPoint(for: textInputPosition), size: CGSize(width: 1, height: 1))
-        return systemInput.beginSystemInput()
+        isTransitioningToSystemInput = true
+        defer { isTransitioningToSystemInput = false }
+        let started = systemInput.beginSystemInput()
+        if !started {
+            systemInputReturnsToKeyboard = false
+        }
+        return started
     }
 
     func endSystemInput() {
         guard systemInput.isFirstResponder else { return }
-        let returned = systemInputReturnsToKeyboard ? keyInput.becomeFirstResponder() : becomeFirstResponder()
+        let shouldReturnToKeyboard = systemInputReturnsToKeyboard
+        systemInputReturnsToKeyboard = false
+        isReturningFromSystemInputToKeyboard = shouldReturnToKeyboard
+        defer { isReturningFromSystemInputToKeyboard = false }
+        let returned = shouldReturnToKeyboard ? keyInput.becomeFirstResponder() : becomeFirstResponder()
         if !returned {
             systemInput.resignFirstResponder()
+        }
+        if !keyInput.isFirstResponder, controller.isKeyboardVisible {
+            controller.endKeyboardSession()
         }
     }
 

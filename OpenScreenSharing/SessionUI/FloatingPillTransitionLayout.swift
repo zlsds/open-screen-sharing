@@ -18,6 +18,12 @@ nonisolated enum FloatingPillExpandDirection: String, Equatable, Sendable {
         self == .left || self == .right
     }
 
+    /// Whether expanded rail segments ordered outward from the anchored handle
+    /// must be laid out in reverse SwiftUI stack order (`.left` = right-to-left, `.up` = bottom-to-top).
+    var expandsInReverseStackOrder: Bool {
+        self == .left || self == .up
+    }
+
     var transitionAnchor: DiagnosticUnitPoint {
         switch self {
         case .right: .leading

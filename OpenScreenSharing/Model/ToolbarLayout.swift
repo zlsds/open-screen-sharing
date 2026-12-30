@@ -6,9 +6,9 @@ import SwiftUI
 final class ToolbarLayout {
     #if os(iOS)
     static let mac = ToolbarLayout(
-        platform: .mac, key: "SessionToolbar", defaultBar: [.zoomMode, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+        platform: .mac, key: "SessionToolbar", defaultBar: [.keyboard, .zoomMode, .clipboard, .screenshot, .audio])
     static let pc = ToolbarLayout(
-        platform: .pc, key: "SessionToolbar.PC", defaultBar: [.zoomMode, .clipboard, .debugInfo, .keyboard, .displays, .pointerLock])
+        platform: .pc, key: "SessionToolbar.PC", defaultBar: [.keyboard, .zoomMode, .clipboard, .screenshot, .audio])
     #else
     static let mac = ToolbarLayout(
         platform: .mac, key: "SessionToolbar", defaultBar: [.displays, .audio, .pointerLock, .keyboard, .clipboard])
@@ -29,6 +29,86 @@ final class ToolbarLayout {
     private let platform: RemotePlatform
     private let key: String
 
+    #if os(iOS)
+    private let settings = AppSettings.shared
+
+    var bar: [SessionCommand] {
+        settings.floatingToolbarConfiguration(for: platform)
+            .visibleCommandIDs()
+            .compactMap(SessionCommand.init(rawValue:))
+            .filter { $0.applies(to: platform) }
+    }
+
+    var isCustomized: Bool { !isDefault }
+
+    private init(platform: RemotePlatform, key: String, defaultBar: [SessionCommand]) {
+        self.platform = platform
+        self.key = key
+        self.defaultBar = defaultBar.filter { $0.applies(to: platform) }
+    }
+
+    func otherCommands(in category: SessionCommandCategory) -> [SessionCommand] {
+        let current = Set(bar)
+        return category.commands.filter { !current.contains($0) && $0.applies(to: platform) }
+    }
+
+    var isDefault: Bool { bar == defaultBar }
+
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let currentBar = bar
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        let movingIDs = source.compactMap { currentBar.indices.contains($0) ? currentBar[$0].rawValue : nil }
+        guard !movingIDs.isEmpty else { return }
+        var reordered = currentBar
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let orderedIDs = reordered.map(\.rawValue)
+        let orderedSet = Set(orderedIDs)
+        let unpinned = next.customizableItems.filter { !orderedSet.contains($0.id) }.map {
+            FloatingToolbarItemConfig(id: $0.id, isVisible: false)
+        }
+        next.items = next.coreItems
+            + orderedIDs.map { FloatingToolbarItemConfig(id: $0, isVisible: true) }
+            + unpinned
+        settings.setFloatingToolbarConfiguration(next, for: platform)
+    }
+
+    func move(_ command: SessionCommand, by offset: Int) {
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        next.movePinned(id: command.rawValue, by: offset)
+        settings.setFloatingToolbarConfiguration(next, for: platform)
+    }
+
+    func remove(atOffsets offsets: IndexSet) {
+        let currentBar = bar
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        for index in offsets where currentBar.indices.contains(index) {
+            next.unpin(id: currentBar[index].rawValue)
+        }
+        settings.setFloatingToolbarConfiguration(next, for: platform)
+    }
+
+    func remove(_ command: SessionCommand) {
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        next.unpin(id: command.rawValue)
+        settings.setFloatingToolbarConfiguration(next, for: platform)
+    }
+
+    func add(_ command: SessionCommand) {
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        next.pin(id: command.rawValue)
+        settings.setFloatingToolbarConfiguration(next, for: platform)
+    }
+
+    func reset() {
+        settings.resetFloatingToolbarConfiguration(for: platform)
+    }
+
+    func plan(for controller: SessionController, slots: Int?, excluding: Set<SessionCommand> = []) -> ToolbarPlan {
+        let offered = bar.filter { !excluding.contains($0) && $0.isOffered(by: controller) }
+        let count = min(max(slots ?? offered.count, 0), offered.count)
+        return ToolbarPlan(inBar: Array(offered.prefix(count)), overflow: Array(offered.dropFirst(count)))
+    }
+    #else
     private(set) var bar: [SessionCommand]
     private(set) var isCustomized: Bool
     private let store = PreferenceStore.shared
@@ -98,6 +178,7 @@ final class ToolbarLayout {
         isCustomized = true
         store.set(bar.map(\.rawValue), for: key)
     }
+    #endif
 
     static func capsuleSlots(width: CGFloat, itemWidth: CGFloat) -> Int {
         let fixed = 2 * itemWidth + 2 * capsuleGroupPadding + 2 * capsuleGroupSpacing + 2 * capsuleMargin

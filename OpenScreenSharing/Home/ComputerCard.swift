@@ -544,19 +544,23 @@ private struct ProtocolBadge: View {
     let text: String
     var truncatable = false
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         Text(verbatim: text)
             .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.primary.opacity(0.84))
             .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .badgePillSurface(tint: nil, opaque: reduceTransparency)
             .fixedSize(horizontal: !truncatable, vertical: true)
     }
 }
 
 private struct LiveBadge: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         HStack(spacing: 4) {
             Circle()
@@ -566,23 +570,47 @@ private struct LiveBadge: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.primary)
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .badgePillSurface(tint: .green.opacity(0.24), opaque: reduceTransparency)
         .fixedSize()
     }
 }
 
 private struct FavoriteBadge: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         Image(systemName: "star.fill")
             .font(.caption2.weight(.semibold))
-            .foregroundStyle(.yellow)
-            .padding(.horizontal, 6)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .badgePillSurface(tint: .orange.opacity(0.20), opaque: reduceTransparency)
             .fixedSize()
             .accessibilityLabel(Text("Pinned"))
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func badgePillSurface(tint: Color?, opaque: Bool) -> some View {
+        if opaque {
+            background(tint ?? Self.opaqueBadgeFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75))
+        } else if let tint {
+            glassEffect(.regular.tint(tint), in: Capsule())
+        } else {
+            glassEffect(.regular, in: Capsule())
+        }
+    }
+
+    private static var opaqueBadgeFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
     }
 }
 

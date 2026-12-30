@@ -489,6 +489,7 @@ nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case displayedFrameReceived(sessionGeneration: UInt64, lockEpoch: UInt64, context: WakeUnlockContext)
     case displayedStateReceived(clientInitiated: Bool, context: WakeUnlockContext)
     case displayedStateAndScreenLockReceived(clientInitiated: Bool, locked: Bool, context: WakeUnlockContext)
+    case displaysSleepChanged(asleep: Bool, context: WakeUnlockContext)
     case secureInputChanged(Bool, context: WakeUnlockContext)
     case secureExitDebounceExpired(context: WakeUnlockContext)
     case visibilityChanged(visible: Bool, context: WakeUnlockContext)
@@ -498,6 +499,7 @@ nonisolated enum WakeUnlockEvent: Equatable, Sendable {
     case autoUnlockDebounceExpired(epoch: UInt64, context: WakeUnlockContext)
     case wakeWaitTimeoutExpired(epoch: UInt64, context: WakeUnlockContext)
     case manualUnlockRequested(fromMenu: Bool, context: WakeUnlockContext)
+    case manualFillStarted
     case userCancelled
     case bannerDismissed
     case biometricAuthSucceeded(leaseID: UInt64)
@@ -645,6 +647,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
 
     private(set) var lockEpoch: UInt64 = 0
     private(set) var lockKnowledge: RemoteLockKnowledge = .unknown
+    private(set) var displaysAsleep = false
+    private var lastSecureInput = false
     private(set) var secureInputConfirmedEpoch: UInt64?
     private(set) var displayedFrameConfirmedEpoch: UInt64?
     private var unknownSessionSecureInputGeneration: UInt64?
@@ -806,12 +810,12 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     func shouldShowBanner(context: WakeUnlockContext) -> Bool {
         guard context.biometricUnlockEnabled,
               context.biometricHardwareAvailable,
-              context.isTrustedAppleSession,
               context.isConnected,
               context.isControlling,
               !isBannerDismissed
         else { return false }
         if lockKnowledge.isLocked { return true }
+        if context.secureInput { return true }
         if case .waitingForSecureLoginReady = phase { return true }
         if case .passwordSubmitted = phase { return true }
         return false
@@ -824,6 +828,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
 
         switch event {
         case .contextUpdated(let rawContext):
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
             let context = aligned(rawContext)
             if invalidateIfNeeded(context: context, effects: &effects) {
                 return effects
@@ -831,6 +836,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             evaluateAutoFlow(context: context, effects: &effects)
 
         case .settingsChanged(let rawContext):
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
             let context = aligned(rawContext)
             if invalidateIfSettingsOrCredentialsRevoked(context: context, effects: &effects) {
                 return effects
@@ -840,6 +846,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
 
         case .credentialsChanged(let rawContext):
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
             let context = aligned(rawContext)
             if invalidateIfSettingsOrCredentialsRevoked(context: context, effects: &effects) {
                 return effects
@@ -893,10 +900,10 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             evaluateAutoFlow(context: context, effects: &effects)
 
         case .displayedStateReceived(let clientInitiated, let rawContext):
-            // Display layout alone does NOT establish a fresh displayed frame.
             guard !clientInitiated else { return [] }
             hasObservedDisplayedStateInSession = true
             unknownSessionSecureInputGeneration = nil
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
             let context = aligned(rawContext)
             if invalidateIfNeeded(context: context, effects: &effects) {
                 return effects
@@ -904,12 +911,6 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             evaluateAutoFlow(context: context, effects: &effects)
 
         case .displayedStateAndScreenLockReceived(let clientInitiated, let locked, let rawContext):
-            // Same `Displays` packet carries layout + screenLocked atomically.
-            // Evaluate lock state BEFORE marking displayed state observed so an initial-connect
-            // `.unknown -> .locked` handshake is not prematurely wiped by its own layout field,
-            // while any prior separate display-state packet or `.unlocked -> .locked` transition
-            // still strictly rejects stale pre-lock `secureInput`.
-            // Display layout alone NEVER establishes a fresh displayed frame.
             applyScreenLockChanged(
                 locked: locked,
                 markDisplayStateObserved: !clientInitiated,
@@ -917,7 +918,18 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 effects: &effects
             )
 
+        case .displaysSleepChanged(let asleep, let rawContext):
+            displaysAsleep = asleep
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
+            let context = aligned(rawContext)
+            if !asleep, !invalidateIfNeeded(context: context, effects: &effects) {
+                evaluateAutoFlow(context: context, effects: &effects)
+            }
+
         case .secureInputChanged(let secureInput, let rawContext):
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
+            let wasSecureInput = lastSecureInput
+            lastSecureInput = secureInput
             var context = aligned(rawContext)
             context.secureInput = secureInput
             if secureInput {
@@ -935,7 +947,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 {
                     unknownSessionSecureInputGeneration = rawContext.sessionGeneration
                 }
-                if !wasFlicker, !isPasswordSubmitted {
+                if !wasSecureInput, !wasFlicker, !isPasswordSubmitted {
                     isBannerDismissed = false
                 }
                 if invalidateIfNeeded(context: context, effects: &effects) {
@@ -974,6 +986,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 evaluateAutoFlow(context: context, effects: &effects)
             } else {
                 unknownSessionSecureInputGeneration = nil
+                if !lockKnowledge.isLocked {
+                    isBannerDismissed = false
+                }
                 cancelAutoDebounce(effects: &effects)
                 if activeLease != nil {
                     if !pendingSecureExit {
@@ -1000,6 +1015,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
 
         case .visibilityChanged(let visible, let rawContext):
+            if visible {
+                confirmCurrentFrameIfLocked(rawContext: rawContext)
+            }
             var context = aligned(rawContext)
             context.isVisible = visible
             if !visible {
@@ -1028,6 +1046,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
 
         case .modeChanged(let isControlling, let rawContext):
+            if isControlling {
+                confirmCurrentFrameIfLocked(rawContext: rawContext)
+            }
             var context = aligned(rawContext)
             context.isControlling = isControlling
             if !isControlling {
@@ -1045,6 +1066,9 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             }
 
         case .competingPromptChanged(let hasCompeting, let rawContext):
+            if !hasCompeting {
+                confirmCurrentFrameIfLocked(rawContext: rawContext)
+            }
             var context = aligned(rawContext)
             context.hasCompetingPrompt = hasCompeting
             if hasCompeting {
@@ -1080,6 +1104,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             let manualWake = isManualWakeWait
             isManualWakeWait = false
             pendingWakeForEpoch = nil
+            confirmCurrentFrameIfLocked(rawContext: rawContext)
             let context = aligned(rawContext)
             let verifiedReady = lockKnowledge == .locked(epoch: epoch)
                 && displayedFrameConfirmedEpoch == epoch
@@ -1190,6 +1215,19 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             effects.append(.startWakeWaitTimer(epoch: epoch, timeout: Self.displayWakeWaitTimeout))
             return effects
 
+        case .manualFillStarted:
+            cancelAllTimers(effects: &effects)
+            isManualWakeWait = false
+            invalidateActiveLease(effects: &effects)
+            if let epoch = lockKnowledge.lockedEpoch {
+                autoAttemptedEpochs.insert(epoch)
+                pendingWakeForEpoch = nil
+            }
+            if isWaitingForWake || isAuthenticating || isPasswordSubmitted {
+                phase = .idle
+            }
+            setStatus(nil, autoClear: false, effects: &effects)
+
         case .userCancelled:
             cancelAllNonConfirmTimers(effects: &effects)
             isManualWakeWait = false
@@ -1284,7 +1322,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             autoAttemptedEpochs.insert(epoch)
             authAttemptedEpochs.insert(epoch)
             phase = .failed(reason: Self.statusUnlockNotConfirmed, epoch: epoch)
-            setStatus(Self.statusUnlockNotConfirmed, autoClear: false, effects: &effects)
+            setStatus(Self.statusUnlockNotConfirmed, autoClear: true, effects: &effects)
 
         case .disconnectOrTeardown:
             resetForSessionChange(effects: &effects)
@@ -1294,6 +1332,15 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
     }
 
     // MARK: - Helpers
+
+    private mutating func confirmCurrentFrameIfLocked(rawContext: WakeUnlockContext) {
+        if case .locked(let epoch) = lockKnowledge,
+           displayedFrameConfirmedEpoch != epoch,
+           rawContext.hasFreshDisplayedFrame
+        {
+            displayedFrameConfirmedEpoch = epoch
+        }
+    }
 
     private mutating func applyScreenLockChanged(
         locked: Bool,
@@ -1309,21 +1356,15 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                 wasSameLocked = false
             }
             if !wasSameLocked {
-                let wasUnknown = lockKnowledge == .unknown
-                let hadUnknownSecureInput = wasUnknown
-                    && !hasObservedDisplayedStateInSession
-                    && rawContext.sessionGeneration > 0
-                    && unknownSessionSecureInputGeneration == rawContext.sessionGeneration
-                    && rawContext.secureInput
                 lockEpoch &+= 1
                 lockKnowledge = .locked(epoch: lockEpoch)
-                // Transitions from `.unlocked -> .locked` or after any prior non-client `Displays` packet
-                // require a brand-new post-lock secure-input callback.
-                // On initial connect directly to an already-locked Mac (`.unknown -> .locked`), accept a
-                // `secureInput == true` callback already delivered during this exact session generation.
-                secureInputConfirmedEpoch = hadUnknownSecureInput ? lockEpoch : nil
+                // Preserve already-active secureInput so a prior keyboardSource(secureInput: true)
+                // callback is never wiped when lock state arrives immediately after.
+                secureInputConfirmedEpoch = rawContext.secureInput ? lockEpoch : nil
                 unknownSessionSecureInputGeneration = nil
-                displayedFrameConfirmedEpoch = nil
+                // Accept an already-displayed current picture on static lock screens instead of
+                // deadlocking forever waiting for a future video/framebuffer frame.
+                displayedFrameConfirmedEpoch = rawContext.hasFreshDisplayedFrame ? lockEpoch : nil
                 isBannerDismissed = false
                 pendingWakeForEpoch = lockEpoch
                 pendingSecureExit = false
@@ -1335,6 +1376,13 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
                     phase = .idle
                 }
                 setStatus(nil, autoClear: false, effects: &effects)
+            } else {
+                if rawContext.secureInput && secureInputConfirmedEpoch != lockEpoch {
+                    secureInputConfirmedEpoch = lockEpoch
+                }
+                if rawContext.hasFreshDisplayedFrame && displayedFrameConfirmedEpoch != lockEpoch {
+                    displayedFrameConfirmedEpoch = lockEpoch
+                }
             }
             if markDisplayStateObserved {
                 hasObservedDisplayedStateInSession = true
@@ -1360,10 +1408,15 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             invalidateActiveLease(effects: &effects)
             if wasLockedOrSubmitted {
                 phase = .unlockedConfirmed(epoch: previousEpoch)
+                setStatus(nil, autoClear: false, effects: &effects)
             } else if case .failed = phase {
                 phase = .idle
+                if statusMessage != nil {
+                    setStatus(nil, autoClear: false, effects: &effects)
+                }
+            } else if statusMessage != nil {
+                setStatus(nil, autoClear: false, effects: &effects)
             }
-            setStatus(nil, autoClear: false, effects: &effects)
         }
     }
 
@@ -1493,6 +1546,7 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
             && context.hasFreshDisplayedFrame
             && context.secureInput
             && secureInputConfirmedEpoch == epoch
+            && (!displaysAsleep || wakeSentEpochs.contains(epoch))
         {
             if case .waitingForSecureLoginReady(let waitingEpoch, _) = phase, waitingEpoch == epoch {
                 effects.append(.cancelWakeWaitTimer)
@@ -1611,6 +1665,8 @@ nonisolated struct WakeUnlockStateMachine: Sendable {
         invalidateActiveLease(effects: &effects)
         lockEpoch &+= 1
         lockKnowledge = .unknown
+        displaysAsleep = false
+        lastSecureInput = false
         secureInputConfirmedEpoch = nil
         unknownSessionSecureInputGeneration = nil
         hasObservedDisplayedStateInSession = false
@@ -1638,6 +1694,7 @@ nonisolated final class WakeUnlockCoordinator: @unchecked Sendable {
 
     var lockEpoch: UInt64 { withLock { $0.lockEpoch } }
     var lockKnowledge: RemoteLockKnowledge { withLock { $0.lockKnowledge } }
+    var displaysAsleep: Bool { withLock { $0.displaysAsleep } }
     var secureInputConfirmedEpoch: UInt64? { withLock { $0.secureInputConfirmedEpoch } }
     var displayedFrameConfirmedEpoch: UInt64? { withLock { $0.displayedFrameConfirmedEpoch } }
     var phase: WakeUnlockPhase { withLock { $0.phase } }

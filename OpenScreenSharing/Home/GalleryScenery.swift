@@ -1,106 +1,506 @@
+import ImageIO
+import Observation
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+typealias PlatformWallpaperImage = UIImage
+#else
+import AppKit
+typealias PlatformWallpaperImage = NSImage
+#endif
+
+nonisolated enum GalleryWallpaper: String, CaseIterable, Identifiable, Sendable {
+    case tahoe
+    case sequoiaDusk
+    case auroraSilk
+    case coastalMist
+    case studioMinimal
+    case customPhoto
+
+    static let storageKey = "galleryWallpaper"
+    static let defaultWallpaper: GalleryWallpaper = .tahoe
+    static let presets: [GalleryWallpaper] = [.tahoe, .sequoiaDusk, .auroraSilk, .coastalMist, .studioMinimal]
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .tahoe: String(localized: "Tahoe Glass", table: "DeviceGallery")
+        case .sequoiaDusk: String(localized: "Sequoia Dusk", table: "DeviceGallery")
+        case .auroraSilk: String(localized: "Aurora Silk", table: "DeviceGallery")
+        case .coastalMist: String(localized: "Coastal Mist", table: "DeviceGallery")
+        case .studioMinimal: String(localized: "Studio", table: "DeviceGallery")
+        case .customPhoto: String(localized: "Custom Photo", table: "DeviceGallery")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .tahoe: "mountain.2.fill"
+        case .sequoiaDusk: "sun.horizon.fill"
+        case .auroraSilk: "sparkles"
+        case .coastalMist: "water.waves"
+        case .studioMinimal: "circle.lefthalf.filled"
+        case .customPhoto: "photo.fill"
+        }
+    }
+}
+
+@Observable
+@MainActor
+final class GalleryWallpaperStore {
+    nonisolated enum WallpaperError: LocalizedError {
+        case invalidImage
+        case encodeFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidImage: String(localized: "The selected file isn’t a supported image.")
+            case .encodeFailed: String(localized: "The wallpaper image couldn’t be saved.")
+            }
+        }
+    }
+
+    static let shared = GalleryWallpaperStore()
+
+    nonisolated static var customPhotoURL: URL {
+        AppDirectory.support.appendingPathComponent("gallery-wallpaper.jpg")
+    }
+
+    private(set) var customImage: PlatformWallpaperImage?
+
+    var hasCustomPhoto: Bool {
+        customImage != nil
+    }
+
+    private init() {
+        reloadCustomPhoto()
+    }
+
+    func reloadCustomPhoto() {
+        let url = Self.customPhotoURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            customImage = nil
+            return
+        }
+        customImage = Self.loadPlatformImage(from: url)
+    }
+
+    func saveCustomPhoto(from data: Data) async throws {
+        let destinationURL = Self.customPhotoURL
+        let encoded = try await Task.detached(priority: .userInitiated) {
+            let jpeg = try Self.prepareJPEGData(from: data, maxPixelSize: 2200, quality: 0.85)
+            try FileManager.default.createDirectory(
+                at: destinationURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try jpeg.write(to: destinationURL, options: .atomic)
+            return jpeg
+        }.value
+        guard let image = Self.makePlatformImage(from: encoded) else {
+            throw WallpaperError.invalidImage
+        }
+        customImage = image
+    }
+
+    func clearCustomPhoto() throws {
+        let url = Self.customPhotoURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        customImage = nil
+    }
+
+    private static func loadPlatformImage(from url: URL) -> PlatformWallpaperImage? {
+        #if os(iOS)
+        UIImage(contentsOfFile: url.path)
+        #else
+        NSImage(contentsOf: url)
+        #endif
+    }
+
+    private static func makePlatformImage(from data: Data) -> PlatformWallpaperImage? {
+        #if os(iOS)
+        UIImage(data: data)
+        #else
+        NSImage(data: data)
+        #endif
+    }
+
+    nonisolated private static func prepareJPEGData(from data: Data, maxPixelSize: Int, quality: CGFloat) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw WallpaperError.invalidImage
+        }
+        var targetMaxPixelSize = maxPixelSize
+        if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = properties[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties[kCGImagePropertyPixelHeight] as? Int
+        {
+            let longest = max(width, height)
+            if longest > 0 {
+                targetMaxPixelSize = min(maxPixelSize, longest)
+            }
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw WallpaperError.invalidImage
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw WallpaperError.encodeFailed
+        }
+        let destinationOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+        ]
+        CGImageDestinationAddImage(destination, cgImage, destinationOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw WallpaperError.encodeFailed
+        }
+        return output as Data
+    }
+}
 
 struct GalleryScenery: View {
+    var wallpaperOverride: GalleryWallpaper? = nil
+    var showsLuminanceGuard: Bool = true
+
+    @AppStorage(GalleryWallpaper.storageKey) private var storedRawValue = GalleryWallpaper.defaultWallpaper.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    private let wallpaperStore = GalleryWallpaperStore.shared
+
+    private var activeWallpaper: GalleryWallpaper {
+        let resolved = wallpaperOverride ?? GalleryWallpaper(rawValue: storedRawValue) ?? .defaultWallpaper
+        if resolved == .customPhoto, !wallpaperStore.hasCustomPhoto {
+            return .tahoe
+        }
+        return resolved
+    }
+
     var body: some View {
-        Canvas(opaque: true) { context, size in
-            let w = size.width, h = size.height
-            guard w > 0, h > 0 else { return }
-            let unit = min(w, h * 0.62)
-            let sun = CGPoint(x: 0.72 * w, y: 0.645 * h)
-            let horizon = 0.731 * h
-            var seed: UInt64 = 7123
-            func random() -> CGFloat {
-                seed = seed &* 6364136223846793005 &+ 1
-                return CGFloat(seed >> 40) / 16777216
+        ZStack {
+            switch activeWallpaper {
+            case .tahoe:
+                tahoeLayer
+            case .sequoiaDusk:
+                sequoiaDuskLayer
+            case .auroraSilk:
+                auroraSilkLayer
+            case .coastalMist:
+                coastalMistLayer
+            case .studioMinimal:
+                studioMinimalLayer
+            case .customPhoto:
+                customPhotoLayer
             }
-            func rgb(_ hex: Int) -> Color {
-                Color(red: Double(hex >> 16) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255)
-            }
-            func wash(_ colors: [Color], from y: CGFloat, to end: CGFloat) -> GraphicsContext.Shading {
-                .linearGradient(Gradient(colors: colors), startPoint: CGPoint(x: 0, y: y), endPoint: CGPoint(x: 0, y: end))
-            }
-            func glow(_ center: CGPoint, _ radius: CGFloat, _ color: Color) {
-                let circle = CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius)
-                context.fill(Path(ellipseIn: circle), with: .radialGradient(Gradient(colors: [color, color.opacity(0.3), color.opacity(0)]),
-                             center: center, startRadius: 0, endRadius: radius))
-            }
+        }
+        .accessibilityHidden(true)
+    }
 
-            let sky = Path(CGRect(origin: .zero, size: size))
-            context.fill(sky, with: wash([0x96CCDF, 0xBCE2E8, 0xDBEAE1, 0xFFDDC1, 0xFFAB89].map(rgb), from: 0, to: horizon))
-            glow(CGPoint(x: w * 0.92, y: 0.21 * h), 0.73 * unit, rgb(0xFFF2D2).opacity(0.44))
-            glow(sun, unit * 0.52, rgb(0xFFF6B8))
-            glow(sun, unit * 0.17, rgb(0xFFF7CC))
-            let r = unit * 0.037
-            context.fill(Path(ellipseIn: CGRect(x: sun.x - r, y: sun.y - r, width: 2*r, height: 2*r)), with: .color(rgb(0xFFFEEA)))
+    // MARK: - Tahoe Glass (Default)
 
-            // Irregular ridgelines with successively finer contours.
-            func ridge(_ heights: [CGFloat], _ color: Int, _ mist: Int, end: CGFloat, trees: CGFloat = 0) {
-                let samples = 460
-                let phase = random() * 10
-                var path = Path()
-                var pines = Path()
-                path.move(to: CGPoint(x: 0, y: end))
-                for index in 0...samples {
-                    let u = CGFloat(index) / CGFloat(samples)
-                    let t = u * CGFloat(heights.count - 1)
-                    let i = min(Int(t), heights.count - 2)
-                    let f = t - CGFloat(i)
-                    let a = heights[max(0, i-1)], b = heights[i]
-                    let c = heights[i+1], d = heights[min(heights.count - 1, i+2)]
-                    let slope = (c-a) + f * ((2*a - 5*b + 4*c - d) + f * (3*(b-c) + d-a))
-                    let wave = sin(u*63 + phase) + 0.5*sin(u*128 - phase) + 0.26*sin(u*305 + phase)
-                    let x = w*u
-                    let y = min(end, (b + slope*f*0.5) * h + (wave + random()*0.36) * unit*0.004)
-                    path.addLine(to: CGPoint(x: x, y: y))
-                    if trees > 0 && index % 3 == 0 && y < end - 2 {
-                        let height = trees * unit * (0.2 + pow(random(), 3))
-                        let width = height * 0.17
-                        for tier in 0..<4 {
-                            let level = CGFloat(tier)
-                            let half = width * (1 - level * 0.2)
-                            let base = y - level * height * 0.19
-                            pines.move(to: CGPoint(x: x - half, y: base + height * 0.04))
-                            pines.addLine(to: CGPoint(x: x, y: base - height * 0.43))
-                            pines.addLine(to: CGPoint(x: x + half, y: base + height * 0.04))
-                            pines.closeSubpath()
+    @ViewBuilder
+    private var tahoeLayer: some View {
+        let assetName = colorScheme == .dark ? "GalleryTahoeDark" : "GalleryTahoeLight"
+        if let image = Self.bundledImage(named: assetName) {
+            fullBleedPhoto(image)
+                .overlay {
+                    if showsLuminanceGuard {
+                        adaptiveEdgeGuard(topOpacity: colorScheme == .dark ? 0.34 : 0.32, bottomOpacity: colorScheme == .dark ? 0.44 : 0.42)
+                    }
+                }
+        } else {
+            tahoeFallbackLayer
+                .overlay {
+                    if showsLuminanceGuard {
+                        adaptiveEdgeGuard(topOpacity: colorScheme == .dark ? 0.22 : 0.20, bottomOpacity: colorScheme == .dark ? 0.28 : 0.26)
+                    }
+                }
+        }
+    }
+
+    private var tahoeFallbackLayer: some View {
+        let isDark = colorScheme == .dark
+        let colors: [Color] = isDark
+            ? [
+                rgb(0x0B192C), rgb(0x102742), rgb(0x0D1E34),
+                rgb(0x123254), rgb(0x1F5678), rgb(0x14385A),
+                rgb(0x081322), rgb(0x0E2238), rgb(0x091525),
+            ]
+            : [
+                rgb(0xE8F3FA), rgb(0xD3EAF7), rgb(0xE2F0F9),
+                rgb(0xB8DDF2), rgb(0x8EC7E8), rgb(0xCBE4F4),
+                rgb(0xEBF3F9), rgb(0xDFEEF8), rgb(0xEFF5FA),
+            ]
+        return ZStack {
+            MeshGradient(
+                width: 3,
+                height: 3,
+                points: [
+                    [0.0, 0.0], [0.48, 0.0], [1.0, 0.0],
+                    [0.0, 0.48], [0.56, 0.46], [1.0, 0.52],
+                    [0.0, 1.0], [0.52, 1.0], [1.0, 1.0],
+                ],
+                colors: colors,
+                smoothsColors: true
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x52B4E8).opacity(0.24) : rgb(0xFFFFFF).opacity(0.58),
+                center: UnitPoint(x: 0.72, y: 0.28),
+                endRadiusFactor: 0.72
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x2F7EA8).opacity(0.20) : rgb(0x7CC0E8).opacity(0.26),
+                center: UnitPoint(x: 0.26, y: 0.62),
+                endRadiusFactor: 0.65
+            )
+        }
+    }
+
+    // MARK: - Sequoia Dusk
+
+    private var sequoiaDuskLayer: some View {
+        let isDark = colorScheme == .dark
+        let colors: [Color] = isDark
+            ? [
+                rgb(0x12132B), rgb(0x1E1A3D), rgb(0x161430),
+                rgb(0x2E1F47), rgb(0x633258), rgb(0x3C224C),
+                rgb(0x141225), rgb(0x201730), rgb(0x111021),
+            ]
+            : [
+                rgb(0xEAEAF7), rgb(0xE0E5F8), rgb(0xF1E6F2),
+                rgb(0xE8D8EE), rgb(0xF6D9CE), rgb(0xEAD8E8),
+                rgb(0xF5F1F3), rgb(0xF7EDE8), rgb(0xF2EFF5),
+            ]
+        return ZStack {
+            MeshGradient(
+                width: 3,
+                height: 3,
+                points: [
+                    [0.0, 0.0], [0.52, 0.0], [1.0, 0.0],
+                    [0.0, 0.54], [0.46, 0.48], [1.0, 0.46],
+                    [0.0, 1.0], [0.50, 1.0], [1.0, 1.0],
+                ],
+                colors: colors,
+                smoothsColors: true
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0xC96A6B).opacity(0.26) : rgb(0xFFD8B8).opacity(0.42),
+                center: UnitPoint(x: 0.74, y: 0.44),
+                endRadiusFactor: 0.68
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x5E4FA2).opacity(0.24) : rgb(0xC7D2FE).opacity(0.36),
+                center: UnitPoint(x: 0.22, y: 0.24),
+                endRadiusFactor: 0.64
+            )
+            if showsLuminanceGuard {
+                adaptiveEdgeGuard(topOpacity: isDark ? 0.18 : 0.18, bottomOpacity: isDark ? 0.24 : 0.24)
+            }
+        }
+    }
+
+    // MARK: - Aurora Silk
+
+    private var auroraSilkLayer: some View {
+        let isDark = colorScheme == .dark
+        let colors: [Color] = isDark
+            ? [
+                rgb(0x081524), rgb(0x0C2238), rgb(0x131736),
+                rgb(0x0D3B46), rgb(0x1B5E68), rgb(0x312C68),
+                rgb(0x07141D), rgb(0x0B1E29), rgb(0x0C1326),
+            ]
+            : [
+                rgb(0xE6F4F7), rgb(0xDFF4F1), rgb(0xECEAFA),
+                rgb(0xC9ECE6), rgb(0xC9E4F7), rgb(0xDDD7F7),
+                rgb(0xEEF6F7), rgb(0xEBF3FA), rgb(0xF1EFF9),
+            ]
+        return ZStack {
+            MeshGradient(
+                width: 3,
+                height: 3,
+                points: [
+                    [0.0, 0.0], [0.46, 0.0], [1.0, 0.0],
+                    [0.0, 0.46], [0.54, 0.42], [1.0, 0.56],
+                    [0.0, 1.0], [0.48, 1.0], [1.0, 1.0],
+                ],
+                colors: colors,
+                smoothsColors: true
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x34D399).opacity(0.24) : rgb(0x6EE7B7).opacity(0.32),
+                center: UnitPoint(x: 0.28, y: 0.36),
+                endRadiusFactor: 0.66
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x8B5CF6).opacity(0.22) : rgb(0xC4B5FD).opacity(0.32),
+                center: UnitPoint(x: 0.78, y: 0.58),
+                endRadiusFactor: 0.62
+            )
+            if showsLuminanceGuard {
+                adaptiveEdgeGuard(topOpacity: isDark ? 0.18 : 0.16, bottomOpacity: isDark ? 0.24 : 0.22)
+            }
+        }
+    }
+
+    // MARK: - Coastal Mist
+
+    private var coastalMistLayer: some View {
+        let isDark = colorScheme == .dark
+        let colors: [Color] = isDark
+            ? [
+                rgb(0x0E1B28), rgb(0x162A3B), rgb(0x1D2838),
+                rgb(0x1B3B48), rgb(0x49444B), rgb(0x5E4340),
+                rgb(0x0D1924), rgb(0x132430), rgb(0x111E28),
+            ]
+            : [
+                rgb(0xDFF0F8), rgb(0xDCEEEB), rgb(0xF6EBDD),
+                rgb(0xCBE6E3), rgb(0xF5DFC9), rgb(0xFAD8BE),
+                rgb(0xF3F5F4), rgb(0xF7F3EC), rgb(0xF4F2EE),
+            ]
+        return ZStack {
+            MeshGradient(
+                width: 3,
+                height: 3,
+                points: [
+                    [0.0, 0.0], [0.54, 0.0], [1.0, 0.0],
+                    [0.0, 0.50], [0.52, 0.54], [1.0, 0.48],
+                    [0.0, 1.0], [0.50, 1.0], [1.0, 1.0],
+                ],
+                colors: colors,
+                smoothsColors: true
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0xE09B72).opacity(0.22) : rgb(0xFFE7BA).opacity(0.46),
+                center: UnitPoint(x: 0.78, y: 0.42),
+                endRadiusFactor: 0.64
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x4EA3B4).opacity(0.18) : rgb(0xB8E4E0).opacity(0.34),
+                center: UnitPoint(x: 0.22, y: 0.58),
+                endRadiusFactor: 0.60
+            )
+            if showsLuminanceGuard {
+                adaptiveEdgeGuard(topOpacity: isDark ? 0.18 : 0.16, bottomOpacity: isDark ? 0.24 : 0.24)
+            }
+        }
+    }
+
+    // MARK: - Studio Minimal
+
+    private var studioMinimalLayer: some View {
+        let isDark = colorScheme == .dark
+        return ZStack {
+            studioBaseColor
+            atmosphericBloom(
+                color: isDark ? rgb(0x6C8EB5).opacity(0.14) : Color.white.opacity(0.65),
+                center: UnitPoint(x: 0.22, y: 0.14),
+                endRadiusFactor: 0.78
+            )
+            atmosphericBloom(
+                color: isDark ? rgb(0x3B4C63).opacity(0.12) : rgb(0xCBDDF0).opacity(0.28),
+                center: UnitPoint(x: 0.84, y: 0.76),
+                endRadiusFactor: 0.68
+            )
+        }
+    }
+
+    private var studioBaseColor: Color {
+        #if os(iOS)
+        Color(uiColor: .systemGroupedBackground)
+        #else
+        Color(nsColor: .windowBackgroundColor)
+        #endif
+    }
+
+    // MARK: - Custom Photo
+
+    @ViewBuilder
+    private var customPhotoLayer: some View {
+        if let platformImage = wallpaperStore.customImage {
+            fullBleedPhoto(Self.swiftUIImage(from: platformImage))
+                .overlay {
+                    if showsLuminanceGuard {
+                        ZStack {
+                            (colorScheme == .dark ? Color.black.opacity(0.26) : Color.white.opacity(0.18))
+                            adaptiveEdgeGuard(
+                                topOpacity: colorScheme == .dark ? 0.44 : 0.44,
+                                bottomOpacity: colorScheme == .dark ? 0.52 : 0.50
+                            )
                         }
                     }
                 }
-                path.addLine(to: CGPoint(x: w, y: end))
-                path.addLine(to: CGPoint(x: 0, y: end))
-                path.closeSubpath()
-                path.addPath(pines)
-                context.fill(path, with: wash([rgb(color), rgb(mist)], from: end - h * 0.13, to: end))
-            }
-            ridge([0.57,0.59,0.608,0.592,0.619,0.65,0.664,0.654,0.669,0.643,0.62], 0xB294A0, 0xFFCEAA, end: horizon)
-            ridge([0.59,0.608,0.641,0.665,0.651,0.677,0.699,0.685,0.674,0.648,0.633], 0x83839A, 0xF5B49D, end: horizon)
-            ridge([0.622,0.654,0.659,0.681,0.692,0.706,0.696,0.702,0.688,0.676,0.643], 0x5D778D, 0xBEA4A3, end: horizon)
-            ridge([0.683,0.685,0.704,0.717,0.72,0.724,0.708,0.718,0.7,0.69,0.661], 0x3F607B, 0x938B9B, end: horizon)
-            glow(sun, unit * 0.23, rgb(0xFFD5A0).opacity(0.52))
-
-            let water = Path(CGRect(x: 0, y: horizon, width: w, height: h - horizon))
-            context.fill(water, with: wash([0xFAD8BB, 0x92BAC3, 0x458497, 0x183F57].map(rgb), from: horizon, to: h))
-            glow(CGPoint(x: sun.x, y: horizon), unit * 0.32, rgb(0xFFC28B).opacity(0.6))
-            var glints = Path(), ripples = Path()
-            for _ in 0..<1100 {
-                let t = random()
-                let y = horizon + t*t*(h-horizon)
-                let x = random() * w
-                let length = unit * (0.003 + random()*0.035) * (0.5 + t)
-                let rect = CGRect(x: x, y: y, width: length, height: 0.28 + random()*0.4)
-                ripples.addRect(rect)
-                if t < 0.73 {
-                    let offset = (random() - random()) * unit * (0.075 + 0.15*t)
-                    glints.addRect(CGRect(x: sun.x + offset - length/2, y: y, width: length, height: random()*0.85))
-                }
-            }
-            context.fill(ripples, with: .color(.white.opacity(0.13)))
-            context.fill(glints, with: wash([rgb(0xFFFFD7), rgb(0xFFF2C1).opacity(0)], from: horizon, to: 0.88*h))
-            ridge([0.626,0.65,0.688,0.708,0.729,0.741,0.75,0.757,0.768], 0x305670, 0x638599, end: h*0.756)
-            ridge([0.8,0.8,0.8,0.8,0.8,0.788,0.77,0.754,0.729,0.695], 0x244958, 0x477783, end: h*0.775)
-            ridge([0.713,0.737,0.776,0.798,0.821,0.857,0.87,0.88], 0x183E53, 0x285667, end: h*0.829)
-            ridge([0.828,0.852,0.883,0.921,0.93,0.952,0.938,0.916,0.894,0.865], 0x153748, 0x081D2E, end: h, trees: 0.057)
+        } else {
+            tahoeLayer
         }
-        .accessibilityHidden(true)
+    }
+
+    // MARK: - Rendering Primitives
+
+    private func fullBleedPhoto(_ image: Image) -> some View {
+        GeometryReader { proxy in
+            image
+                .resizable()
+                .scaledToFill()
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .clipped()
+        }
+    }
+
+    private func atmosphericBloom(color: Color, center: UnitPoint, endRadiusFactor: CGFloat) -> some View {
+        GeometryReader { proxy in
+            let radius = max(proxy.size.width, proxy.size.height) * endRadiusFactor
+            RadialGradient(
+                colors: [color, color.opacity(0.28), .clear],
+                center: center,
+                startRadius: 0,
+                endRadius: max(1, radius)
+            )
+        }
+    }
+
+    private func adaptiveEdgeGuard(topOpacity: Double, bottomOpacity: Double) -> some View {
+        let guardColor = colorScheme == .dark ? Color.black : Color.white
+        return LinearGradient(
+            stops: [
+                .init(color: guardColor.opacity(topOpacity), location: 0.0),
+                .init(color: guardColor.opacity(topOpacity * 0.42), location: 0.14),
+                .init(color: .clear, location: 0.28),
+                .init(color: .clear, location: 0.74),
+                .init(color: guardColor.opacity(bottomOpacity * 0.46), location: 0.88),
+                .init(color: guardColor.opacity(bottomOpacity), location: 1.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private func rgb(_ hex: Int) -> Color {
+        Color(
+            red: Double((hex >> 16) & 255) / 255,
+            green: Double((hex >> 8) & 255) / 255,
+            blue: Double(hex & 255) / 255
+        )
+    }
+
+    private static func swiftUIImage(from image: PlatformWallpaperImage) -> Image {
+        #if os(iOS)
+        Image(uiImage: image)
+        #else
+        Image(nsImage: image)
+        #endif
+    }
+
+    private static func bundledImage(named name: String) -> Image? {
+        #if os(iOS)
+        UIImage(named: name).map { Image(uiImage: $0) }
+        #else
+        NSImage(named: NSImage.Name(name)).map { Image(nsImage: $0) }
+        #endif
     }
 }

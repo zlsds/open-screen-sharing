@@ -227,6 +227,7 @@ struct ClipboardMenuItems: View {
 
 struct QuickInputItems: View {
     let controller: SessionController
+    var flattenedInParentMenu = false
 
     private let inputs = QuickInputs.shared
     #if os(macOS)
@@ -236,24 +237,47 @@ struct QuickInputItems: View {
     var body: some View {
         WithPerceptionTracking {
             let target = controller.mappingTarget
-            Section {
-                ForEach(inputs.inputs.filter { !$0.steps(for: target).isEmpty }) { input in
+            let applicableInputs = inputs.inputs.filter { !$0.steps(for: target).isEmpty }
+            if flattenedInParentMenu {
+                Section("Quick Input") {
+                    ForEach(applicableInputs) { input in
+                        Button {
+                            controller.perform(input)
+                        } label: {
+                            Text(verbatim: input.name)
+                        }
+                        .disabled(!controller.isControlling)
+                    }
                     Button {
-                        controller.perform(input)
+                        openQuickInputEditor()
                     } label: {
-                        Text(verbatim: input.name)
+                        Label("Manage Quick Inputs…", systemImage: "slider.horizontal.3")
                     }
                 }
-            }
-            Button("Edit…") {
-                #if os(macOS)
-                HomeRequest.shared.pending = .settings
-                openWindow(id: "home")
-                #else
-                controller.isEditingQuickInputs = true
-                #endif
+            } else {
+                Section {
+                    ForEach(applicableInputs) { input in
+                        Button {
+                            controller.perform(input)
+                        } label: {
+                            Text(verbatim: input.name)
+                        }
+                    }
+                }
+                Button("Edit…") {
+                    openQuickInputEditor()
+                }
             }
         }
+    }
+
+    private func openQuickInputEditor() {
+        #if os(macOS)
+        HomeRequest.shared.pending = .settings
+        openWindow(id: "home")
+        #else
+        controller.isEditingQuickInputs = true
+        #endif
     }
 }
 
@@ -285,7 +309,7 @@ extension SystemCommand {
         case .missionControl: "Mission Control"
         case .appWindows: "App Windows"
         case .showDesktop: "Desktop"
-        case .launchpad: "Apps"
+        case .launchpad: "Launchpad"
         }
     }
 
@@ -299,59 +323,206 @@ extension SystemCommand {
     }
 }
 
+/// Clean 2-level session More menu shared across iOS and macOS:
+/// 1. Overflowed pinned controls (when the rail ran out of horizontal/vertical slots)
+/// 2. Inline Quick Actions (including Receive Audio when Send Audio is not offered)
+/// 3. Domain submenus (max 2 levels deep, zero 1-item submenus, zero 3-level nesting)
+/// 4. Footer: Customize Controls… + destructive Disconnect
 struct SessionMoreMenuContent: View {
     let controller: SessionController
-
-    #if os(iOS)
-    private static let quickControls: [SessionCommand] = [.remoteApps, .files, .screenshot, .debugInfo, .zoomMode, .observe, .nativeTouch, .scale]
-    #endif
+    var overflowCommands: [SessionCommand] = []
+    var inBarCommands: [SessionCommand] = []
+    var onDisconnect: (() -> Void)? = nil
 
     var body: some View {
-        #if os(iOS)
         WithPerceptionTracking {
-            let quick = Self.quickControls.filter { $0.isOffered(by: controller) }
-            if !quick.isEmpty {
-                Section {
-                    items(quick)
-                }
-            }
-        }
-        #endif
-        ForEach(SessionCommandCategory.allCases) { category in
-            WithPerceptionTracking {
-                #if os(iOS)
-                let commands = category.commands.filter { !Self.quickControls.contains($0) && $0.isOffered(by: controller) }
-                #else
-                let commands = category.commands.filter { $0.isOffered(by: controller) }
-                #endif
-                if !commands.isEmpty {
-                    Menu {
-                        if category == .control {
-                            let local: [SessionCommand] = [.observe, .pointerLock, .nativeTouch, .keyboard]
-                            let actions: [SessionCommand] = [.remoteApps, .quickInput, .unlockWithBiometrics]
-                            let localCommands = commands.filter { local.contains($0) }
-                            let actionCommands = commands.filter { actions.contains($0) }
-                            let otherCommands = commands.filter { !local.contains($0) && !actions.contains($0) }
-                            if !localCommands.isEmpty {
-                                Section { items(localCommands) }
-                            }
-                            if !actionCommands.isEmpty {
-                                Section { items(actionCommands) }
-                            }
-                            if !otherCommands.isEmpty {
-                                Section { items(otherCommands) }
-                            }
-                        } else {
-                            items(commands)
-                        }
-                    } label: {
-                        Label(String(localized: category.title), systemImage: category.systemImage)
+            let offeredOverflow = overflowCommands.filter { $0.isOffered(by: controller) }
+            let overflowSet = Set(offeredOverflow)
+            let inBarSet = Set(inBarCommands)
+
+            // Section 1: Overflowed Pinned Controls
+            if !offeredOverflow.isEmpty {
+                Section("More Controls") {
+                    ForEach(offeredOverflow) { command in
+                        overflowItem(command)
                     }
                 }
             }
+
+            // Section 2: Inline Quick Actions (omit controls already pinned on the primary rail
+            // so the 2-level menu stays compact and unclipped in iPhone landscape)
+            let offersReceiveAudio = SessionCommand.audio.isOffered(by: controller)
+            let offersSendAudio = SessionCommand.sendAudio.isOffered(by: controller)
+            let hasAudioSubmenu = offersReceiveAudio && offersSendAudio
+            let quickCandidates: [SessionCommand] = {
+                var base: [SessionCommand] = [.remoteApps, .files, .screenshot, .unlockWithBiometrics]
+                if !hasAudioSubmenu {
+                    if offersReceiveAudio { base.append(.audio) }
+                    if offersSendAudio { base.append(.sendAudio) }
+                }
+                return base
+            }()
+            let quickActions = quickCandidates.filter {
+                $0.isOffered(by: controller) && !overflowSet.contains($0) && !inBarSet.contains($0)
+            }
+            if !quickActions.isEmpty {
+                Section {
+                    items(quickActions)
+                }
+            }
+
+            // Section 3: Organized Domain Submenus (max 2 levels deep)
+            Section {
+                inputControlMenu
+                displayVideoMenu
+                if hasAudioSubmenu {
+                    Menu {
+                        items([.audio, .sendAudio])
+                    } label: {
+                        Label(String(localized: SessionCommandCategory.sound.title), systemImage: SessionCommandCategory.sound.systemImage)
+                    }
+                }
+                if SessionCommand.clipboard.isOffered(by: controller) {
+                    Menu {
+                        ClipboardMenuItems(controller: controller)
+                            .disabled(!SessionCommand.clipboard.isEnabled(in: controller))
+                    } label: {
+                        Label(String(localized: SessionCommandCategory.clipboard.title), systemImage: SessionCommandCategory.clipboard.systemImage)
+                    }
+                }
+                diagnosticsMenu
+            }
+
+            // Section 4: Footer
+            Section {
+                Button {
+                    controller.isCustomizingToolbar = true
+                } label: {
+                    Label("Customize Controls…", systemImage: "slider.horizontal.3")
+                }
+                Button(role: .destructive) {
+                    (onDisconnect ?? controller.close)()
+                } label: {
+                    Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            }
         }
-        Section {
-            CustomizeToolbarButton(controller: controller)
+    }
+
+    @ViewBuilder
+    private var inputControlMenu: some View {
+        let modeCommands = [SessionCommand.observe, .nativeTouch, .pointerLock].filter { $0.isOffered(by: controller) }
+        let offersKeyboard = SessionCommand.keyboard.isOffered(by: controller)
+        let offersQuickInput = SessionCommand.quickInput.isOffered(by: controller)
+        let desktopCommands = [SessionCommand.missionControl, .appWindows, .showDesktop, .launchpad].filter { $0.isOffered(by: controller) }
+
+        if !modeCommands.isEmpty || offersKeyboard || offersQuickInput || !desktopCommands.isEmpty {
+            Menu {
+                if !modeCommands.isEmpty {
+                    Section {
+                        items(modeCommands)
+                    }
+                }
+                if offersKeyboard {
+                    Section {
+                        SessionCommandView(command: .keyboard, controller: controller)
+                    }
+                }
+                if offersQuickInput {
+                    QuickInputItems(controller: controller, flattenedInParentMenu: true)
+                }
+                if !desktopCommands.isEmpty {
+                    Section("Mac Desktop") {
+                        items(desktopCommands)
+                    }
+                }
+            } label: {
+                Label(String(localized: SessionCommandCategory.control.title), systemImage: SessionCommandCategory.control.systemImage)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var displayVideoMenu: some View {
+        let primaryDisplay = [SessionCommand.zoomMode, .scale, .resolution].filter { $0.isOffered(by: controller) }
+        let streamDisplay = [SessionCommand.displays, .quality, .streamMode, .hdr, .sharpenText, .fullChroma].filter { $0.isOffered(by: controller) }
+
+        if !primaryDisplay.isEmpty || !streamDisplay.isEmpty {
+            Menu {
+                if !primaryDisplay.isEmpty {
+                    Section {
+                        ForEach(primaryDisplay) { command in
+                            #if os(macOS)
+                            if command == .resolution {
+                                Section("Resolution") {
+                                    ResolutionOptions(controller: controller)
+                                }
+                                .disabled(!command.isEnabled(in: controller))
+                            } else {
+                                SessionCommandView(command: command, controller: controller)
+                            }
+                            #else
+                            SessionCommandView(command: command, controller: controller)
+                            #endif
+                        }
+                    }
+                }
+                if !streamDisplay.isEmpty {
+                    Section {
+                        items(streamDisplay)
+                    }
+                }
+            } label: {
+                Label(String(localized: SessionCommandCategory.view.title), systemImage: SessionCommandCategory.view.systemImage)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var diagnosticsMenu: some View {
+        let commands = [SessionCommand.debugInfo, .diagnostics].filter { $0.isOffered(by: controller) }
+        if !commands.isEmpty {
+            Menu {
+                items(commands)
+            } label: {
+                Label(String(localized: SessionCommandCategory.debug.title), systemImage: SessionCommandCategory.debug.systemImage)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func overflowItem(_ command: SessionCommand) -> some View {
+        switch command {
+        case .clipboard:
+            Menu {
+                ClipboardMenuItems(controller: controller)
+                    .disabled(!command.isEnabled(in: controller))
+            } label: {
+                Label(command.localizedTitle, systemImage: command.systemImage)
+            }
+        case .displays:
+            Menu {
+                DisplayPicker(controller: controller, inOwnMenu: true).pickerStyle(.inline)
+            } label: {
+                Label(command.localizedTitle, systemImage: command.systemImage)
+            }
+            .disabled(!command.isEnabled(in: controller))
+        case .quality:
+            Menu {
+                QualityPicker(controller: controller, inOwnMenu: true).pickerStyle(.inline)
+            } label: {
+                Label(command.localizedTitle, systemImage: command.systemImage)
+            }
+            .disabled(!command.isEnabled(in: controller))
+        case .streamMode:
+            Menu {
+                StreamModePicker(controller: controller, inOwnMenu: true).pickerStyle(.inline)
+            } label: {
+                Label(command.localizedTitle, systemImage: command.systemImage)
+            }
+            .disabled(!command.isEnabled(in: controller))
+        default:
+            SessionCommandView(command: command, controller: controller)
         }
     }
 

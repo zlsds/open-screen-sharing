@@ -14,9 +14,13 @@ struct DeviceTile: View {
     let open: () -> Void
     var quickConnect: (() -> Void)?
 
-    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var size
-    @Environment(\.colorScheme) private var scheme
+
+    private var usesOpaqueSurfaces: Bool {
+        reduceTransparency || colorSchemeContrast == .increased
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -29,43 +33,40 @@ struct DeviceTile: View {
                         .lineLimit(size.isAccessibilitySize ? 3 : 1)
                         .minimumScaleFactor(0.85)
                         .truncationMode(.middle)
-                        .padding(.trailing, quickConnect == nil ? 0 : 30)
-                    metadata.padding(.trailing, quickConnect == nil ? 0 : 30)
+                        .padding(.trailing, quickConnect == nil ? 0 : 36)
+                    metadata.padding(.trailing, quickConnect == nil ? 0 : 36)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
                 .padding(.bottom, 15)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    if opaque {
-                        shape.fill(.background)
-                    } else {
-                        shape.fill(.ultraThinMaterial)
-                            .overlay(shape.fill(scheme == .dark ? .black.opacity(0.22) : .white.opacity(0.29)))
-                            .overlay(shape.strokeBorder(.white.opacity(scheme == .dark ? 0.16 : 0.58), lineWidth: 0.8))
-                            .shadow(color: .black.opacity(0.08), radius: 10, y: 5)
-                    }
-                }
                 .overlay(alignment: .topLeading) {
                     if pinned || live {
                         Image(systemName: live ? "display.and.arrow.down" : "star.fill")
-                            .font(.caption.bold()).foregroundStyle(live ? Color.accentColor : .orange)
-                            .padding(11).accessibilityLabel(live ? Text("Connected") : Text("Pinned"))
+                            .font(.caption.bold())
+                            .foregroundStyle(live ? Color.accentColor : .orange)
+                            .padding(11)
+                            .accessibilityLabel(live ? Text("Connected") : Text("Pinned"))
                     }
                 }
                 .contentShape(shape)
+                .tileGlassSurface(in: shape, opaque: usesOpaqueSurfaces)
             }
-            .buttonStyle(DevicePressStyle())
+            .buttonStyle(.plain)
+
             if let quickConnect {
                 Button(action: quickConnect) {
-                    Image(systemName: "bolt.fill").font(.system(size: 13, weight: .semibold))
-                        .frame(width: 29, height: 29)
-                        .background(.regularMaterial, in: Circle())
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .tileGlassSurface(in: Circle(), opaque: usesOpaqueSurfaces)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
-                .padding(.trailing, 2)
-                .padding(.bottom, 12)
-                .buttonStyle(DevicePressStyle())
+                .padding(.trailing, 4)
+                .padding(.bottom, 6)
+                .buttonStyle(.plain)
                 .accessibilityLabel(Text(verbatim: String(localized: "Quick Connect", table: "DeviceGallery") + " " + name))
             }
         }
@@ -100,17 +101,27 @@ struct DeviceTile: View {
             }
         }
         .font(.caption.weight(.medium))
-        .foregroundStyle(.primary.opacity(0.74))
+        .foregroundStyle(.primary.opacity(0.76))
         .minimumScaleFactor(0.8)
     }
 }
 
-private struct DevicePressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(!reduced && configuration.isPressed ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(reduced ? nil : .spring(duration: 0.25, bounce: 0.13), value: configuration.isPressed)
+private extension View {
+    @ViewBuilder
+    func tileGlassSurface<S: InsettableShape>(in shape: S, opaque: Bool) -> some View {
+        if opaque {
+            background(Self.opaqueTileFill, in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 1).allowsHitTesting(false))
+        } else {
+            glassEffect(.regular.interactive(), in: shape)
+        }
+    }
+
+    private static var opaqueTileFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
     }
 }

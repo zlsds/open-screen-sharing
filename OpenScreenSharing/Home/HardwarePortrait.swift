@@ -15,6 +15,9 @@ struct HardwarePortrait: View {
     let device: DeviceAppearance
     var dimmed = false
 
+    @AppStorage(GalleryWallpaper.storageKey) private var galleryWallpaperRaw = GalleryWallpaper.defaultWallpaper.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+
     // The icon images include different amounts of transparent padding.
     private var placement: (name: String, side: CGFloat, centerY: CGFloat)? {
         switch device.kind {
@@ -93,25 +96,69 @@ struct HardwarePortrait: View {
         let rect = laptop
             ? CGRect(x: 84, y: 135.5, width: 232, height: 151)
             : CGRect(x: 19, y: 55, width: 362, height: 203)
-        return ZStack(alignment: .top) {
+        return Group {
             if laptop {
-                GalleryScenery()
-                RoundedRectangle(cornerRadius: 3 * unit)
-                    .fill(.black)
-                    .frame(width: 29 * unit, height: 6 * unit)
+                macBookScreen(unit: unit)
             } else {
-                LinearGradient(colors: [.indigo, .blue, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing)
-                ForEach(0 ..< 4, id: \.self) { index in
-                    Ellipse()
-                        .stroke(.white.opacity(0.24), lineWidth: 16 * unit)
-                        .scaleEffect(1.35)
-                        .rotationEffect(.degrees(-38))
-                        .offset(x: CGFloat(index * 42 - 60) * unit, y: 38 * unit)
-                }
+                iMacScreen(unit: unit)
             }
         }
         .frame(width: rect.width * unit, height: rect.height * unit)
         .clipShape(RoundedRectangle(cornerRadius: laptop ? 4 * unit : 0))
         .position(x: rect.midX * unit, y: rect.midY * unit)
+    }
+
+    private var activeWallpaper: GalleryWallpaper {
+        GalleryWallpaper(rawValue: galleryWallpaperRaw) ?? .defaultWallpaper
+    }
+
+    private func macBookScreen(unit: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            miniatureWallpaperBackdrop
+            screenGlassSheen
+            Rectangle()
+                .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.white.opacity(0.28))
+                .frame(height: 5.5 * unit)
+            RoundedRectangle(cornerRadius: 3 * unit)
+                .fill(.black)
+                .frame(width: 29 * unit, height: 6 * unit)
+        }
+    }
+
+    private func iMacScreen(unit: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            miniatureWallpaperBackdrop
+            screenGlassSheen
+            Rectangle()
+                .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.30))
+                .frame(height: 6.5 * unit)
+        }
+    }
+
+    @ViewBuilder
+    private var miniatureWallpaperBackdrop: some View {
+        if activeWallpaper == .studioMinimal {
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color(red: 0.14, green: 0.22, blue: 0.34), Color(red: 0.08, green: 0.11, blue: 0.18)]
+                    : [Color(red: 0.80, green: 0.89, blue: 0.97), Color(red: 0.92, green: 0.95, blue: 0.99)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        } else {
+            GalleryScenery(showsLuminanceGuard: false)
+        }
+    }
+
+    private var screenGlassSheen: some View {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(colorScheme == .dark ? 0.14 : 0.22),
+                Color.white.opacity(0.02),
+                .clear,
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 }

@@ -872,6 +872,14 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
             event: "apple_status_report",
             fields: RemoteLockSignalMetadata.appleStatusDiagnosticFields(code: code, name: name)
         )
+        switch code {
+        case 5: // rfb.StatusDisplaysSleep
+            delegate?.sessionDisplaysSleepChanged(true)
+        case 6: // rfb.StatusDisplaysWake
+            delegate?.sessionDisplaysSleepChanged(false)
+        default:
+            break
+        }
     }
 
     func onBell() {

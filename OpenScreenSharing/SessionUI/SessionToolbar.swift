@@ -47,6 +47,7 @@ struct FloatingToolbar: View {
         var showingResolution: Bool
         var interaction: Int
         var anchor: FloatingToolbarAnchor
+        var autoHideMode: FloatingToolbarAutoHideMode
     }
 
     private struct EdgeTouches: Equatable {
@@ -84,7 +85,23 @@ struct FloatingToolbar: View {
     @State private var dragPoint: CGPoint?
     @State private var windowFrame = CGRect.zero
     @State private var barInteractionRevision = 0
+    @State private var isConfirmingDisconnect = false
     private let settings = AppSettings.shared
+
+    private var hasActiveTouchMode: Bool {
+        controller.isZoomModeOn
+            || controller.mode == .observe
+            || controller.isPointerLockOn
+            || controller.isNativeTouchOn
+    }
+
+    private func requestDisconnect() {
+        if settings.floatingToolbarConfirmDisconnect {
+            isConfirmingDisconnect = true
+        } else {
+            onClose()
+        }
+    }
     #endif
 
     var body: some View {
@@ -151,7 +168,8 @@ struct FloatingToolbar: View {
                 stashed: controller.isToolbarStashed,
                 showingResolution: controller.isShowingResolution,
                 interaction: barInteractionRevision,
-                anchor: settings.floatingToolbarAnchor
+                anchor: settings.floatingToolbarAnchor,
+                autoHideMode: settings.floatingToolbarAutoHideMode
             )
         ) {
             if dragPoint != nil || controller.isPointerNearToolbarHandle {
@@ -168,22 +186,34 @@ struct FloatingToolbar: View {
                         controller.isToolbarStashed = false
                     }
                 }
-                guard !controller.isShowingResolution else { return }
+                guard !controller.isShowingResolution,
+                      let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
+                else { return }
                 do {
-                    try await Task.sleep(seconds: 10.0)
+                    try await Task.sleep(seconds: collapseDelay)
                 } catch { return }
                 withAnimation(.smoothCompat(duration: 0.25)) {
                     controller.isToolbarVisible = false
                 }
                 return
             }
-            guard !controller.isToolbarStashed else { return }
+            guard !controller.isToolbarStashed,
+                  let stashDelay = settings.floatingToolbarAutoHideMode.stashDelaySeconds
+            else { return }
             do {
-                try await Task.sleep(seconds: 4.0)
+                try await Task.sleep(seconds: stashDelay)
             } catch { return }
             withAnimation(.smoothCompat(duration: 0.25)) {
                 controller.isToolbarStashed = true
             }
+        }
+        .confirmationDialog(
+            "Disconnect from \(controller.title)?",
+            isPresented: $isConfirmingDisconnect,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect", role: .destructive, action: onClose)
+            Button("Cancel", role: .cancel) {}
         }
         .onDisappear {
             controller.toolbarHandleFrame = nil
@@ -303,6 +333,19 @@ struct FloatingToolbar: View {
                                 .offset(chevronOffset)
                                 .opacity(stashedAsTab ? 1 : 0)
                         }
+                        .overlay(alignment: .topTrailing) {
+                            if !controller.isToolbarVisible && hasActiveTouchMode {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 6, height: 6)
+                                    .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                                    .offset(
+                                        x: stashedAsTab ? chevronOffset.width - 4 : -6,
+                                        y: stashedAsTab ? chevronOffset.height + 6 : 6
+                                    )
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .frame(width: glassSize.width, height: glassSize.height)
                         .toolbarGlassSurface(
                             in: shape,
@@ -321,6 +364,36 @@ struct FloatingToolbar: View {
                 .buttonStyle(.plain)
                 .opacity(handleOpacity)
                 .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
+                .contextMenu {
+                    if controller.isZoomModeOn {
+                        Button { controller.setZoomMode(false) } label: { Label("Exit Zoom Mode", systemImage: "minus.magnifyingglass") }
+                    }
+                    if controller.mode == .observe && controller.capabilities.contains(.control) {
+                        Button { controller.setMode(.control) } label: { Label("Switch to Control Mode", systemImage: "cursorarrow.rays") }
+                    }
+                    if controller.isPointerLockOn {
+                        Button { controller.setPointerLock(false) } label: { Label("Release Pointer Lock", systemImage: "computermouse") }
+                    }
+                    if controller.isNativeTouchOn {
+                        Button { controller.setNativeTouch(false) } label: { Label("Exit Native Touch", systemImage: "hand.tap") }
+                    }
+                    Section {
+                        Button { controller.isCustomizingToolbar = true } label: { Label("Customize Controls…", systemImage: "slider.horizontal.3") }
+                        Button {
+                            withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
+                                settings.resetFloatingToolbarAnchor()
+                            }
+                        } label: {
+                            Label("Reset Position", systemImage: "arrow.counterclockwise")
+                        }
+                        .disabled(settings.floatingToolbarAnchor == FloatingToolbarAnchor())
+                    }
+                    Section {
+                        Button(role: .destructive) { requestDisconnect() } label: {
+                            Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    }
+                }
                 .allowsHitTesting(!controller.isPointerLocked)
                 .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
                 .highPriorityGesture(
@@ -447,7 +520,7 @@ private struct AssistiveBallLabel: View {
     }
 
     var body: some View {
-        Image(systemName: isExpanded ? collapseSymbol : "ellipsis")
+        Image(systemName: isExpanded ? collapseSymbol : "circle.grid.2x2.fill")
             .font(.system(size: size * 0.38, weight: .medium))
             .foregroundStyle(.primary)
     }
@@ -518,6 +591,19 @@ struct SessionCommandBar: View {
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    #if os(iOS)
+    @State private var isConfirmingDisconnect = false
+    private let settings = AppSettings.shared
+
+    private func requestDisconnect() {
+        guard let onClose else { return }
+        if settings.floatingToolbarConfirmDisconnect {
+            isConfirmingDisconnect = true
+        } else {
+            onClose()
+        }
+    }
+    #endif
 
     var body: some View {
         WithPerceptionTracking {
@@ -536,6 +622,14 @@ struct SessionCommandBar: View {
             .buttonStyle(.plain)
             #if os(iOS)
             .font(.body.weight(.medium))
+            .confirmationDialog(
+                "Disconnect from \(controller.title)?",
+                isPresented: $isConfirmingDisconnect,
+                titleVisibility: .visible
+            ) {
+                Button("Disconnect", role: .destructive) { onClose?() }
+                Button("Cancel", role: .cancel) {}
+            }
             #else
             .menuStyle(.button)
             .menuIndicator(.hidden)
@@ -548,63 +642,102 @@ struct SessionCommandBar: View {
     private var barItems: some View {
         AxisStack(axis, spacing: style == .glass ? ToolbarLayout.capsuleGroupSpacing : 0) {
             #if os(iOS)
-            if let onClose {
-                backdrop(
-                    Button(role: .closeCompat, action: onClose) {
-                        Label("Disconnect", systemImage: "xmark")
-                    }
-                    .accessibilityShowsLargeContentViewer(),
-                    in: Circle(),
-                    glassID: "commandBarDisconnect"
-                )
-            } else if style == .accessory {
-                Color.clear.frame(width: ToolbarLayout.itemSize, height: ToolbarLayout.itemSize)
-            }
+            disconnectBarItem
             if style == .accessory {
                 Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
             }
             #endif
-            if !plan.inBar.isEmpty {
-                backdrop(
-                    AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
-                        ForEach(plan.inBar) { command in
-                            SessionCommandView(command: command, controller: controller, style: .barItem)
-                                #if os(iOS)
-                                .accessibilityShowsLargeContentViewer()
-                                #else
-                                .help(String(localized: command.title))
-                                #endif
-                        }
-                    }
-                    .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),
-                    in: Capsule(),
-                    glassID: "commandBarCommands"
-                )
-            }
+            commandsBarItem
             #if os(iOS)
             if style == .accessory {
                 Spacer(minLength: ToolbarLayout.capsuleGroupSpacing)
             }
-            backdrop(
-                Menu {
-                    SessionMoreMenuView(controller: controller)
-                } label: {
-                    Label("More", systemImage: "ellipsis")
-                }
-                .resolutionPopover(
-                    controller: controller,
-                    isPresented: Binding(
-                        get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
-                        set: { controller.isShowingResolution = $0 }))
-                .accessibilityShowsLargeContentViewer(),
-                in: Circle(),
-                glassID: "commandBarMore"
-            )
+            moreBarItem
             #else
             backdrop(CustomizeToolbarButton(controller: controller).help("Customize Toolbar"), in: Circle(), glassID: "commandBarCustomize")
             #endif
         }
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var disconnectBarItem: some View {
+        if onClose != nil {
+            disconnectBackdrop(
+                Button(action: { requestDisconnect() }) {
+                    Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                        .foregroundStyle(style == .flat ? Color.red : Color.white)
+                }
+                .accessibilityShowsLargeContentViewer()
+            )
+        } else if style == .accessory {
+            Color.clear.frame(width: ToolbarLayout.itemSize, height: ToolbarLayout.itemSize)
+        }
+    }
+
+    private var moreBarItem: some View {
+        let disconnectHandler: (() -> Void)? = onClose != nil ? { requestDisconnect() } : nil
+        return backdrop(
+            Menu {
+                SessionMoreMenuView(
+                    controller: controller,
+                    overflowCommands: plan.overflow,
+                    inBarCommands: plan.inBar,
+                    onDisconnect: disconnectHandler
+                )
+            } label: {
+                Label("More", systemImage: "ellipsis")
+            }
+            .resolutionPopover(
+                controller: controller,
+                isPresented: Binding(
+                    get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
+                    set: { controller.isShowingResolution = $0 }))
+            .accessibilityShowsLargeContentViewer(),
+            in: Circle(),
+            glassID: "commandBarMore"
+        )
+    }
+    #endif
+
+    @ViewBuilder
+    private var commandsBarItem: some View {
+        if !plan.inBar.isEmpty {
+            backdrop(
+                AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
+                    ForEach(plan.inBar) { command in
+                        SessionCommandView(command: command, controller: controller, style: .barItem)
+                            #if os(iOS)
+                            .accessibilityShowsLargeContentViewer()
+                            #else
+                            .help(String(localized: command.title))
+                            #endif
+                    }
+                }
+                .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),
+                in: Capsule(),
+                glassID: "commandBarCommands"
+            )
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private func disconnectBackdrop(_ content: some View) -> some View {
+        let tint: Color? = switch style {
+        case .glass, .accessory: Color(red: 0.78, green: 0.10, blue: 0.15).opacity(0.94)
+        case .flat: nil
+        }
+        switch style {
+        case .glass, .accessory:
+            content
+                .toolbarGlassSurface(in: Circle(), tint: tint, interactive: true, opaque: reduceTransparency)
+                .optionalGlassEffectID("commandBarDisconnect", in: glassNamespace)
+        case .flat:
+            content
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func backdrop<S: InsettableShape>(_ content: some View, in shape: S, glassID: String) -> some View {

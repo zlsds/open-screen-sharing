@@ -73,6 +73,11 @@ struct SettingsView: View {
                     } label: {
                         Label("4×3 Control Panel", systemImage: "square.grid.3x3")
                     }
+                    NavigationLink {
+                        FloatingToolbarCustomizationSheet(controller: nil, showsDoneButton: false)
+                    } label: {
+                        Label("Floating Control Bar", systemImage: "circle.grid.2x2.fill")
+                    }
                     #endif
                     NavigationLink {
                         ControlSettingsView()

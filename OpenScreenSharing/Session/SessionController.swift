@@ -253,6 +253,11 @@ final class SessionController: Identifiable {
             updateTransferTask()
         }
     }
+    @PerceptionIgnored var currentCursorHasBitmap = false
+    #if os(iOS)
+    @PerceptionIgnored var autoKeyboardNonTextConfirmTask: Task<Void, Never>?
+    @PerceptionIgnored var autoKeyboardSecureInputConfirmTask: Task<Void, Never>?
+    #endif
     @PerceptionIgnored var remotePointerVisible = true
     @PerceptionIgnored private var reportedClipboardNotRestored = false
     @PerceptionIgnored var readingClipboard = false
@@ -546,8 +551,10 @@ final class SessionController: Identifiable {
         allowsUnverifiedLogin ? "" : trustedFingerprint
     }
 
-    /// True ONLY when actual server info has been received from an Apple Mac peer with an
-    /// authenticated, pinned fingerprint (never default SessionInfo or unverified login).
+    /// True when actual server info has been received from an authenticated Apple Mac peer
+    /// (never default SessionInfo or unverified login). When both peer and pinned fingerprints
+    /// are present, they must match; protocols without a TLS peer fingerprint (e.g. Kerberos /
+    /// SRP-36 / Apple DH) or first verified connections are allowed once authenticated.
     var isPeerAuthenticatedForBiometricUnlock: Bool {
         guard info.hasServerInfo,
               info.dialect == .apple,
@@ -556,7 +563,10 @@ final class SessionController: Identifiable {
         else { return false }
         let peerFP = info.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let pinnedFP = preConnectionPinnedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !peerFP.isEmpty && !pinnedFP.isEmpty && peerFP == pinnedFP
+        if !peerFP.isEmpty, !pinnedFP.isEmpty {
+            return peerFP == pinnedFP
+        }
+        return true
     }
 
     func configuredEndpoints() -> [ComputerEndpoint] {
@@ -1255,11 +1265,16 @@ final class SessionController: Identifiable {
                 hasConnected = true
                 recordConnection()
             }
-            if !info.fingerprint.isEmpty, info.fingerprint != trustedFingerprint {
-                if let computerID {
-                    save { try $0.setTrustedFingerprint(info.fingerprint, for: computerID) }
+            if !info.fingerprint.isEmpty {
+                if info.fingerprint != trustedFingerprint {
+                    if let computerID {
+                        save { try $0.setTrustedFingerprint(info.fingerprint, for: computerID) }
+                    }
+                    trustedFingerprint = info.fingerprint
                 }
-                trustedFingerprint = info.fingerprint
+                if !allowsUnverifiedLogin {
+                    preConnectionPinnedFingerprint = info.fingerprint
+                }
             }
             pipeline.setExpectsVideo(usesHighPerformance)
             let sendsClipboard = sendChangedClipboard { [weak self] sent in
@@ -2451,7 +2466,12 @@ final class SessionController: Identifiable {
 
     func tapToolbarHandle() {
         if isToolbarStashed {
-            withAnimation(.smoothCompat(duration: 0.25)) { isToolbarStashed = false }
+            withAnimation(.smoothCompat(duration: 0.25)) {
+                isToolbarStashed = false
+                if AppSettings.shared.floatingToolbarSingleTapExpand {
+                    isToolbarVisible = true
+                }
+            }
         } else {
             toggleToolbar()
         }
@@ -2606,10 +2626,7 @@ final class SessionController: Identifiable {
     }
 
     var touchesNatively: Bool {
-        #if os(iOS)
-        if isKeyboardVisible && !hasInputArea { return false }
-        #endif
-        return isControlling && capabilities.contains(.touch) && (automaticallyUsesNativeTouch || isNativeTouchOn)
+        isControlling && capabilities.contains(.touch) && (automaticallyUsesNativeTouch || isNativeTouchOn)
     }
 
     func hidePointerForTouch() {
@@ -2642,7 +2659,10 @@ final class SessionController: Identifiable {
             beginPointerInput()
             nativeTouchIDs.insert(touch.id)
         }
-        if touches.count >= 2 || nativeTouchIDs.count >= 2 {
+        if ((isGamingMode || isPointerLockOn) && (touches.count >= 2 || nativeTouchIDs.count >= 2))
+            || touches.count >= 3
+            || nativeTouchIDs.count >= 3
+        {
             local.lastGamingTouchActivityTime = now
         }
         // A touch hides the cursor of macOS 27.3, and ScreensharingAgent reports the cursor only on WindowServer's
@@ -3232,7 +3252,11 @@ final class SessionController: Identifiable {
         if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
         noteUserInputActivity()
         let asText = lockedModifiers.union(pressedModifiers).union(stickyModifiers).isSubset(of: [.shift])
-        for _ in 0..<count { tapKey(.backspace) }
+        if count > 0, !text.isEmpty, !stickyModifiers.isEmpty {
+            for _ in 0..<count { tap(.backspace, modifiers: []) }
+        } else {
+            for _ in 0..<count { tapKey(.backspace) }
+        }
         let typed = insertText(text)
         return asText && typed
     }
@@ -3240,7 +3264,7 @@ final class SessionController: Identifiable {
     private func insertText(_ text: String) -> Bool {
         var typed = true
         var remaining = Substring(text)
-        if !lockedModifiers.union(pressedModifiers).isSubset(of: [.shift]) {
+        if !lockedModifiers.union(pressedModifiers).isEmpty {
             for character in remaining { typed = typeCharacter(character) && typed }
             return typed
         }
@@ -3370,6 +3394,34 @@ final class SessionController: Identifiable {
         }
     }
 
+    private static func shiftedCharacter(_ character: Character) -> Character {
+        switch character {
+        case "1": "!"
+        case "2": "@"
+        case "3": "#"
+        case "4": "$"
+        case "5": "%"
+        case "6": "^"
+        case "7": "&"
+        case "8": "*"
+        case "9": "("
+        case "0": ")"
+        case "-": "_"
+        case "=": "+"
+        case "[": "{"
+        case "]": "}"
+        case "\\": "|"
+        case ";": ":"
+        case "'": "\""
+        case ",": "<"
+        case ".": ">"
+        case "/": "?"
+        case "`": "~"
+        default:
+            String(character).uppercased().first ?? character
+        }
+    }
+
     private func typeCharacter(_ character: Character) -> Bool {
         let held = lockedModifiers.union(pressedModifiers)
         let sticky = stickyModifiers
@@ -3386,6 +3438,16 @@ final class SessionController: Identifiable {
         default:
             if modifiers.contains(.option), let keystroke = MacKey.usKeystroke(for: character) {
                 (key, shift) = keystroke
+            } else if modifiers.contains(.shift), !modifiers.contains(.command), !modifiers.contains(.control) {
+                let shifted = Self.shiftedCharacter(character)
+                if let keystroke = MacKey.usKeystroke(for: shifted) {
+                    (key, shift) = keystroke
+                } else {
+                    let text = String(character).uppercased()
+                    guard let scalar = text.unicodeScalars.first else { return false }
+                    key = MacKey(keysym: Keysym.character(scalar))
+                    shift = true
+                }
             } else {
                 var text = String(character)
                 if modifiers.contains(.command) || modifiers.contains(.control) {
@@ -4327,7 +4389,8 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
                 "hotspotY": "\(unknownSummary.hotspotY)",
             ])
         }
-        onMain { $0.handle(cursorKind: kind) }
+        let hasCursor = cursor != nil
+        onMain { $0.handle(cursorKind: kind, hasCursor: hasCursor) }
     }
 
     func sessionModeChanged(_ mode: SessionMode) {

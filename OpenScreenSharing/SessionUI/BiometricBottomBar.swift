@@ -14,6 +14,10 @@ struct BiometricUnlockBottomBanner: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
 
+    private var isLockedScreen: Bool {
+        controller.isRemoteScreenLocked || controller.isPositivelyLocked
+    }
+
     private var titleText: String {
         if controller.isBiometricPasswordSubmitted {
             return String(localized: "Password submitted — waiting for unlock…")
@@ -21,12 +25,16 @@ struct BiometricUnlockBottomBanner: View {
         if controller.isWakeDisplayWaiting {
             return String(localized: "Waking display…")
         }
-        return String(localized: BiometricUnlock.biometryKind.unlockBannerTitle)
+        let biometry = BiometricUnlock.biometryKind
+        if isLockedScreen {
+            return String(localized: biometry.unlockBannerTitle)
+        }
+        return String(localized: biometry.fillPasswordBannerTitle)
     }
 
     private var subtitleText: String? {
         if controller.isBiometricPasswordSubmitted {
-            return nil
+            return String(localized: "Tap to retry")
         }
         if controller.isWakeDisplayWaiting {
             return String(localized: "Waiting for Mac login screen")
@@ -35,13 +43,18 @@ struct BiometricUnlockBottomBanner: View {
             return status
         }
         if !controller.hasUnlockPassword {
-            return String(localized: "Tap to save & unlock")
+            return isLockedScreen
+                ? String(localized: "Tap to save & unlock")
+                : String(localized: "Tap to enter & save password")
+        }
+        if !isLockedScreen && controller.secureInput {
+            return String(localized: "Password prompt detected")
         }
         return nil
     }
 
     private var isWorking: Bool {
-        controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting || controller.isBiometricPasswordSubmitted
+        controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
     }
 
     private var canCancelActiveWork: Bool {

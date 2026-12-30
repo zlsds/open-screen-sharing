@@ -99,14 +99,27 @@ extension SessionController {
     }
     #endif
 
-    func handle(cursorKind kind: StandardCursor?) {
+    private var currentCursorIsNonTextPointer: Bool {
+        StandardCursor.isNonTextPointer(kind: local.currentCursorKind, hasCursor: currentCursorHasBitmap)
+    }
+
+    func handle(cursorKind kind: StandardCursor?, hasCursor: Bool = false) {
         let updateTime = CACurrentMediaTime()
         local.currentCursorKind = kind
-        local.lastCursorUpdateTime = updateTime
+        currentCursorHasBitmap = hasCursor || kind != nil
+        let isNonText = StandardCursor.isNonTextPointer(kind: kind, hasCursor: currentCursorHasBitmap)
         #if os(iOS)
-        if kind?.isTextInput != true {
+        let isSettledReply = local.autoKeyboardNudgeReturnTask == nil && updateTime >= local.stealthProbeIgnoreHideUntil
+        if isSettledReply {
+            local.lastCursorUpdateTime = updateTime
+        }
+        if kind?.isTextInput != true, isSettledReply {
             local.autoKeyboardIBeamConfirmTask?.cancel()
             local.autoKeyboardIBeamConfirmTask = nil
+        }
+        if !isNonText {
+            autoKeyboardNonTextConfirmTask?.cancel()
+            autoKeyboardNonTextConfirmTask = nil
         }
         guard let pending = local.autoKeyboardPendingAction else { return }
         let pendingName: String
@@ -115,7 +128,7 @@ extension SessionController {
         case .maybeHide: pendingName = "maybeHide"
         }
         Diagnostics.record(category: "cursor", event: "probe_reply", fields: [
-            "kind": kind?.diagnosticName ?? "nil",
+            "kind": kind?.diagnosticName ?? (currentCursorHasBitmap ? "unknown_visible" : "nil"),
             "pending": pendingName,
         ])
         switch pending {
@@ -129,13 +142,17 @@ extension SessionController {
                     "latencyMs": "\(latencyMs)",
                 ])
                 triggerAutoKeyboardIfAllowed(at: tapPoint)
-            } else {
-                // First probe already elicited a cursor update; skip redundant 95ms follow-up probe.
+            } else if local.autoKeyboardNudgeReturnTask == nil {
+                if isNonText {
+                    autoKeyboardSecureInputConfirmTask?.cancel()
+                    autoKeyboardSecureInputConfirmTask = nil
+                }
+                // First settled probe already elicited a cursor update; skip redundant 95ms follow-up probe.
                 local.autoKeyboardFollowUpProbeTask?.cancel()
                 local.autoKeyboardFollowUpProbeTask = nil
             }
         case .maybeHide(_, let tapTime):
-            if kind?.isNonTextPointer == true,
+            if isNonText,
                 allowsAutoKeyboardForLayout,
                 !secureInput,
                 AppSettings.shared.autoShowKeyboard,
@@ -146,23 +163,30 @@ extension SessionController {
                 let latencyMs = Int(((updateTime - tapTime) * 1000).rounded())
                 Diagnostics.record(category: "keyboard", event: "auto_hide", fields: [
                     "mode": touchesNatively ? "native" : "trackpad",
-                    "cursorKind": kind?.diagnosticName ?? "nil",
+                    "cursorKind": kind?.diagnosticName ?? "unknown_visible",
                     "latencyMs": "\(latencyMs)",
                 ])
                 setKeyboardVisible(false, automatic: true)
             } else if kind?.isTextInput == true {
                 cancelAutoKeyboardPending()
-            } else {
+            } else if isSettledReply {
                 local.autoKeyboardFollowUpProbeTask?.cancel()
                 local.autoKeyboardFollowUpProbeTask = nil
             }
         }
+        #else
+        local.lastCursorUpdateTime = updateTime
         #endif
     }
 
     func handleAutoKeyboardSecureInputEntered(wasSecureInput: Bool) {
         #if os(iOS)
-        if secureInput, !wasSecureInput, case .show(let tapPoint, let tapTime) = local.autoKeyboardPendingAction,
+        if !secureInput {
+            autoKeyboardSecureInputConfirmTask?.cancel()
+            autoKeyboardSecureInputConfirmTask = nil
+            return
+        }
+        if !wasSecureInput, case .show(let tapPoint, let tapTime) = local.autoKeyboardPendingAction,
             allowsAutoKeyboardForLayout, !isRemoteScreenLocked, !showsBiometricUnlockBanner, !isUnlockingWithBiometrics
         {
             let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
@@ -178,6 +202,7 @@ extension SessionController {
 
     func teardownAutoKeyboardState() {
         local.currentCursorKind = nil
+        currentCursorHasBitmap = false
         local.suppressRemotePointerUntil = 0
         local.lastCursorUpdateTime = 0
         local.lastGamingTouchActivityTime = 0
@@ -209,12 +234,39 @@ extension SessionController {
         local.autoKeyboardFollowUpProbeTask = nil
         local.autoKeyboardIBeamConfirmTask?.cancel()
         local.autoKeyboardIBeamConfirmTask = nil
+        autoKeyboardNonTextConfirmTask?.cancel()
+        autoKeyboardNonTextConfirmTask = nil
+        autoKeyboardSecureInputConfirmTask?.cancel()
+        autoKeyboardSecureInputConfirmTask = nil
         local.autoKeyboardPendingAction = nil
     }
 
     func cancelStealthProbeReturn() {
         local.autoKeyboardNudgeReturnTask?.cancel()
         local.autoKeyboardNudgeReturnTask = nil
+        local.stealthProbeIgnoreHideUntil = 0
+    }
+
+    private func scheduleAutoKeyboardSecureInputConfirm(mode: String) {
+        autoKeyboardSecureInputConfirmTask?.cancel()
+        let confirmDelay = autoKeyboardIBeamConfirmDelay
+        autoKeyboardSecureInputConfirmTask = Task { [weak self] in
+            try? await Task.sleep(seconds: confirmDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.autoKeyboardSecureInputConfirmTask = nil
+            guard self.allowsAutoKeyboardForLayout,
+                self.canAutoShowForSecureInput,
+                !self.currentCursorIsNonTextPointer,
+                case .show(let tapPoint, let tapTime) = self.local.autoKeyboardPendingAction
+            else { return }
+            let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+            Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
+                "mode": mode,
+                "trigger": "secure_input_retained",
+                "latencyMs": "\(latencyMs)",
+            ])
+            self.triggerAutoKeyboardIfAllowed(at: tapPoint)
+        }
     }
 
     func handleTrackpadPrimaryTap(at viewPoint: CGPoint) {
@@ -222,7 +274,7 @@ extension SessionController {
         guard allowsAutoKeyboardForLayout else { return }
         let now = CACurrentMediaTime()
         Diagnostics.record(category: "keyboard", event: "trackpad_tap", fields: [
-            "cursorKind": local.currentCursorKind?.diagnosticName ?? "nil",
+            "cursorKind": local.currentCursorKind?.diagnosticName ?? (currentCursorHasBitmap ? "unknown_visible" : "nil"),
             "secureInput": secureInput ? "true" : "false",
             "isKeyboardVisible": isKeyboardVisible ? "true" : "false",
             "usesHardwareKeyboard": usesHardwareKeyboard ? "true" : "false",
@@ -231,22 +283,25 @@ extension SessionController {
         ])
         if !isKeyboardVisible {
             guard canAutoShowKeyboard(at: viewPoint) else { return }
-            let confirmedTextCursor = !isUnfoldedPhonePortrait && local.currentCursorKind?.isTextInput == true
-            if confirmedTextCursor || canAutoShowForSecureInput {
+            let confirmedTextCursor = local.currentCursorKind?.isTextInput == true
+            if confirmedTextCursor {
                 Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
                     "mode": "trackpad",
-                    "trigger": confirmedTextCursor ? "cursor_immediate" : "secure_input_immediate",
+                    "trigger": "cursor_immediate",
                     "latencyMs": "0",
                 ])
                 setKeyboardVisible(true, automatic: true)
             } else {
                 beginAutoKeyboardObservationWindow(action: .show(viewPoint: viewPoint, tapTime: now))
+                if canAutoShowForSecureInput, !currentCursorIsNonTextPointer {
+                    scheduleAutoKeyboardSecureInputConfirm(mode: "trackpad")
+                }
             }
         } else if AppSettings.shared.autoShowKeyboard, AppSettings.shared.autoHideKeyboard, isControlling, !usesHardwareKeyboard, !sceneInBackground, !secureInput {
-            if local.currentCursorKind?.isNonTextPointer == true {
+            if currentCursorIsNonTextPointer {
                 Diagnostics.record(category: "keyboard", event: "auto_hide", fields: [
                     "mode": "trackpad",
-                    "cursorKind": local.currentCursorKind?.diagnosticName ?? "nil",
+                    "cursorKind": local.currentCursorKind?.diagnosticName ?? "unknown_visible",
                     "latencyMs": "0",
                 ])
                 setKeyboardVisible(false, automatic: true)
@@ -303,20 +358,12 @@ extension SessionController {
 
         if !isKeyboardVisible {
             guard canAutoShowKeyboard(at: viewPoint) else { return }
-            if canAutoShowForSecureInput {
-                Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
-                    "mode": "native",
-                    "trigger": "secure_input_immediate",
-                    "latencyMs": "0",
-                ])
-                setKeyboardVisible(true, automatic: true)
-                return
-            }
             guard !shouldSuppressStealthCursorProbe(now: now) else { return }
             let wasIBeam = local.currentCursorKind?.isTextInput == true
+            let wasSecureInput = canAutoShowForSecureInput
             beginAutoKeyboardObservationWindow(action: .show(viewPoint: viewPoint, tapTime: now))
             let probeSent = sendStealthCursorProbe(at: imagePoint, now: now)
-            if wasIBeam && probeSent && !isUnfoldedPhonePortrait {
+            if wasIBeam && probeSent {
                 let confirmDelay = autoKeyboardIBeamConfirmDelay
                 local.autoKeyboardIBeamConfirmTask = Task { [weak self] in
                     try? await Task.sleep(seconds: confirmDelay)
@@ -335,11 +382,40 @@ extension SessionController {
                     ])
                     self.triggerAutoKeyboardIfAllowed(at: tapPoint)
                 }
+            } else if wasSecureInput {
+                scheduleAutoKeyboardSecureInputConfirm(mode: "native")
             }
         } else if AppSettings.shared.autoShowKeyboard, AppSettings.shared.autoHideKeyboard, isControlling, !usesHardwareKeyboard, !sceneInBackground, !secureInput {
             guard !shouldSuppressStealthCursorProbe(now: now) else { return }
+            let wasNonTextPointer = currentCursorIsNonTextPointer
             beginAutoKeyboardObservationWindow(action: .maybeHide(viewPoint: viewPoint, tapTime: now))
-            _ = sendStealthCursorProbe(at: imagePoint, now: now)
+            let probeSent = sendStealthCursorProbe(at: imagePoint, now: now)
+            if wasNonTextPointer && probeSent {
+                let confirmDelay = autoKeyboardIBeamConfirmDelay
+                autoKeyboardNonTextConfirmTask = Task { [weak self] in
+                    try? await Task.sleep(seconds: confirmDelay)
+                    guard !Task.isCancelled, let self else { return }
+                    self.autoKeyboardNonTextConfirmTask = nil
+                    guard self.allowsAutoKeyboardForLayout,
+                        self.isKeyboardVisible,
+                        AppSettings.shared.autoShowKeyboard,
+                        AppSettings.shared.autoHideKeyboard,
+                        !self.usesHardwareKeyboard,
+                        !self.sceneInBackground,
+                        !self.secureInput,
+                        case .maybeHide(_, let tapTime) = self.local.autoKeyboardPendingAction,
+                        self.currentCursorIsNonTextPointer
+                    else { return }
+                    let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+                    Diagnostics.record(category: "keyboard", event: "auto_hide", fields: [
+                        "mode": "native",
+                        "trigger": "non_text_retained",
+                        "cursorKind": self.local.currentCursorKind?.diagnosticName ?? "unknown_visible",
+                        "latencyMs": "\(latencyMs)",
+                    ])
+                    self.setKeyboardVisible(false, automatic: true)
+                }
+            }
         }
     }
 
@@ -397,6 +473,7 @@ extension SessionController {
                     !self.holdsPointer
                 else { return }
                 self.local.autoKeyboardNudgeReturnTask = nil
+                self.local.stealthProbeIgnoreHideUntil = 0
                 let returnNow = CACurrentMediaTime()
                 self.local.suppressRemotePointerUntil = max(self.local.suppressRemotePointerUntil, returnNow + 0.55)
                 self.setPointerPositionState(clamped)
@@ -404,6 +481,7 @@ extension SessionController {
                 self.sendPointer(at: clamped, buttons: [])
             }
         } else {
+            local.stealthProbeIgnoreHideUntil = 0
             setPointerPositionState(clamped)
             lastPointerMoveTime = now
             sendPointer(at: clamped, buttons: [])

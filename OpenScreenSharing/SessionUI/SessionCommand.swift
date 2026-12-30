@@ -31,7 +31,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
         case .nativeTouch: "Native Touch"
         case .keyboard: "Keyboard"
         case .quickInput: "Quick Input"
-        case .remoteApps: "Apps"
+        case .remoteApps: "Remote Apps"
         case .unlockWithBiometrics: BiometricUnlock.biometryKind.unlockActionTitle
         case .launchpad: "Launchpad"
         case .missionControl, .appWindows, .showDesktop: systemCommand!.title
@@ -147,7 +147,7 @@ enum SessionCommand: String, CaseIterable, Identifiable {
             return false
             #endif
         case .nativeTouch: return capabilities.contains(.touch) && !controller.automaticallyUsesNativeTouch
-        case .unlockWithBiometrics: return BiometricUnlock.canAuthenticate && offers(.control)
+        case .unlockWithBiometrics: return controller.canUnlockWithBiometrics || (BiometricUnlock.canAuthenticate && offers(.control))
         #if os(iOS)
         case .pointerLock: return offers(.control) && PointerLock.hasMouse
         #else
@@ -192,9 +192,9 @@ enum SessionCommandCategory: String, CaseIterable, Identifiable, Sendable {
     var title: String.LocalizationValue {
         switch self {
         case .quickActions: "Quick Actions"
-        case .control: "Control"
-        case .view: "View"
-        case .sound: "Sound"
+        case .control: "Input & Control"
+        case .view: "Display & Video"
+        case .sound: "Audio"
         case .clipboard: "Clipboard"
         case .debug: "Diagnostics"
         }
@@ -371,7 +371,9 @@ struct SessionCommandView: View {
         case .unlockWithBiometrics:
             Button {
                 controller.unlockMacWithBiometrics(fromMenu: style == .menuItem)
-            } label: { label }
+            } label: {
+                Label(biometricActionLabel, systemImage: command.systemImage)
+            }
         case .clipboard:
             items(isOn: controller.clipboardSharing) { ClipboardMenuItems(controller: controller) }
         case .files:
@@ -400,6 +402,18 @@ struct SessionCommandView: View {
 
     private var label: some View {
         Label(command.localizedTitle, systemImage: command.systemImage)
+    }
+
+    private var biometricActionLabel: String {
+        if controller.isPositivelyLocked || controller.isRemoteScreenLocked {
+            return String(localized: BiometricUnlock.biometryKind.unlockActionTitle)
+        }
+        switch BiometricUnlock.biometryKind {
+        case .faceID: return String(localized: "Fill Password with Face ID")
+        case .touchID: return String(localized: "Fill Password with Touch ID")
+        case .opticID: return String(localized: "Fill Password with Optic ID")
+        case .none: return String(localized: "Fill Password")
+        }
     }
 
     @ViewBuilder

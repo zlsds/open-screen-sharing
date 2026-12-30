@@ -5,6 +5,49 @@ nonisolated enum FloatingToolbarCoreItem: String, CaseIterable, Codable, Sendabl
     case collapse = "core.collapse"
 }
 
+nonisolated enum FloatingToolbarPreset: String, CaseIterable, Identifiable, Sendable {
+    case minimal
+    case balanced
+    case power
+
+    var id: Self { self }
+
+    var title: String.LocalizationValue {
+        switch self {
+        case .minimal: "Minimal"
+        case .balanced: "Balanced"
+        case .power: "Power"
+        }
+    }
+
+    var subtitle: String.LocalizationValue {
+        switch self {
+        case .minimal: "2 essentials"
+        case .balanced: "5 daily tools"
+        case .power: "6 pro controls"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .minimal: "circle.dashed"
+        case .balanced: "slider.horizontal.3"
+        case .power: "bolt.horizontal.circle"
+        }
+    }
+
+    var visibleCommandIDs: [String] {
+        switch self {
+        case .minimal:
+            ["keyboard", "zoomMode"]
+        case .balanced:
+            ["keyboard", "zoomMode", "clipboard", "screenshot", "audio"]
+        case .power:
+            ["keyboard", "quickInput", "clipboard", "zoomMode", "resolution", "debugInfo"]
+        }
+    }
+}
+
 nonisolated struct FloatingToolbarItemConfig: Codable, Equatable, Identifiable, Sendable {
     let id: String
     var isVisible: Bool
@@ -56,14 +99,7 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
         "diagnostics",
     ]
 
-    static let defaultVisibleCommandIDs: [String] = [
-        "zoomMode",
-        "clipboard",
-        "debugInfo",
-        "keyboard",
-        "displays",
-        "pointerLock",
-    ]
+    static let defaultVisibleCommandIDs: [String] = FloatingToolbarPreset.balanced.visibleCommandIDs
 
     var schemaVersion: Int
     var items: [FloatingToolbarItemConfig]
@@ -86,14 +122,22 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
     }
 
     static func defaultConfiguration(knownIDs: [String] = Self.knownCommandIDs) -> FloatingToolbarConfiguration {
-        let visibleSet = Set(defaultVisibleCommandIDs)
+        configuration(for: .balanced, knownIDs: knownIDs)
+    }
+
+    static func configuration(
+        for preset: FloatingToolbarPreset,
+        knownIDs: [String] = Self.knownCommandIDs
+    ) -> FloatingToolbarConfiguration {
+        let presetVisible = preset.visibleCommandIDs
+        let visibleSet = Set(presetVisible)
         var entries: [FloatingToolbarItemConfig] = [
             FloatingToolbarItemConfig(id: FloatingToolbarCoreItem.disconnect.rawValue, isVisible: true),
             FloatingToolbarItemConfig(id: FloatingToolbarCoreItem.collapse.rawValue, isVisible: true),
         ]
         var seen = Set(entries.map(\.id))
 
-        for id in defaultVisibleCommandIDs where knownIDs.contains(id) && !seen.contains(id) {
+        for id in presetVisible where knownIDs.contains(id) && !seen.contains(id) {
             entries.append(FloatingToolbarItemConfig(id: id, isVisible: true))
             seen.insert(id)
         }
@@ -106,6 +150,17 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
             items: entries,
             unknownItems: []
         )
+    }
+
+    func matchingPreset(excluding excluded: Set<String> = []) -> FloatingToolbarPreset? {
+        let current = visibleCommandIDs(excluding: excluded)
+        return FloatingToolbarPreset.allCases.first { preset in
+            preset.visibleCommandIDs.filter { !excluded.contains($0) } == current
+        }
+    }
+
+    mutating func apply(preset: FloatingToolbarPreset, knownIDs: [String] = Self.knownCommandIDs) {
+        self = Self.configuration(for: preset, knownIDs: knownIDs)
     }
 
     static func normalized(
@@ -122,7 +177,8 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
         var seen = Set<String>()
 
         for entry in raw.items {
-            let trimmed = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTrimmed = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = rawTrimmed == "receiveAudio" ? "audio" : rawTrimmed
             guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
             seen.insert(trimmed)
             if coreSet.contains(trimmed) {
@@ -135,7 +191,8 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
         }
 
         for entry in raw.unknownItems {
-            let trimmed = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTrimmed = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = rawTrimmed == "receiveAudio" ? "audio" : rawTrimmed
             guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
             seen.insert(trimmed)
             if knownSet.contains(trimmed) {
@@ -307,6 +364,63 @@ nonisolated struct FloatingToolbarConfiguration: Codable, Equatable, Sendable {
         guard nonCore.indices.contains(target) else { return }
         nonCore.swapAt(index, target)
         items = coreItems + nonCore
+    }
+
+    @discardableResult
+    mutating func pin(id: String) -> Bool {
+        guard FloatingToolbarCoreItem(rawValue: id) == nil else {
+            enforceCoreSafety()
+            return false
+        }
+        var nonCore = items.filter { !$0.isCore }
+        var pinned = nonCore.filter(\.isVisible)
+        var unpinned = nonCore.filter { !$0.isVisible }
+        if pinned.contains(where: { $0.id == id }) {
+            return false
+        }
+        if let idx = unpinned.firstIndex(where: { $0.id == id }) {
+            var item = unpinned.remove(at: idx)
+            item.isVisible = true
+            pinned.append(item)
+        } else {
+            pinned.append(FloatingToolbarItemConfig(id: id, isVisible: true))
+        }
+        nonCore = pinned + unpinned
+        items = coreItems + nonCore
+        return true
+    }
+
+    @discardableResult
+    mutating func unpin(id: String) -> Bool {
+        setVisible(false, forID: id)
+    }
+
+    mutating func movePinned(fromOffsets sourceIndices: [Int], toOffset destination: Int) {
+        let nonCore = items.filter { !$0.isCore }
+        var pinned = nonCore.filter(\.isVisible)
+        let unpinned = nonCore.filter { !$0.isVisible }
+        let validSources = sourceIndices.filter { pinned.indices.contains($0) }.sorted()
+        guard !validSources.isEmpty else { return }
+        let moving = validSources.map { pinned[$0] }
+        for index in validSources.reversed() {
+            pinned.remove(at: index)
+        }
+        let adjustedDest = destination - validSources.filter { $0 < destination }.count
+        let clampedDest = min(max(adjustedDest, 0), pinned.count)
+        pinned.insert(contentsOf: moving, at: clampedDest)
+        items = coreItems + pinned + unpinned
+    }
+
+    mutating func movePinned(id: String, by offset: Int) {
+        guard FloatingToolbarCoreItem(rawValue: id) == nil else { return }
+        let nonCore = items.filter { !$0.isCore }
+        var pinned = nonCore.filter(\.isVisible)
+        let unpinned = nonCore.filter { !$0.isVisible }
+        guard let index = pinned.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + offset
+        guard pinned.indices.contains(target) else { return }
+        pinned.swapAt(index, target)
+        items = coreItems + pinned + unpinned
     }
 
     mutating func resetToDefaults(knownIDs: [String] = Self.knownCommandIDs) {

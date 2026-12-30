@@ -26,6 +26,10 @@ final class AppSettings {
         static let floatingToolbarAnchor = "floatingToolbarAnchor"
         static let floatingToolbarConfigMac = "floatingToolbarConfigMac.v1"
         static let floatingToolbarConfigPC = "floatingToolbarConfigPC.v1"
+        static let floatingToolbarAutoHideMode = "floatingToolbarAutoHideMode"
+        static let floatingToolbarSingleTapExpand = "floatingToolbarSingleTapExpand"
+        static let floatingToolbarShowDisconnectOnRail = "floatingToolbarShowDisconnectOnRail"
+        static let floatingToolbarConfirmDisconnect = "floatingToolbarConfirmDisconnect"
         static let computerLayout = "computerLayout"
         static let computerOrder = "computerOrder"
         static let favoriteComputerIDs = "favoriteComputerIDs"
@@ -106,6 +110,26 @@ final class AppSettings {
 
     var floatingToolbarAnchor: FloatingToolbarAnchor {
         didSet { store.set(floatingToolbarAnchor, for: Key.floatingToolbarAnchor) }
+    }
+
+    var floatingToolbarAutoHideMode: FloatingToolbarAutoHideMode {
+        didSet { store.set(floatingToolbarAutoHideMode, for: Key.floatingToolbarAutoHideMode) }
+    }
+
+    var floatingToolbarSingleTapExpand: Bool {
+        didSet { store.set(floatingToolbarSingleTapExpand, for: Key.floatingToolbarSingleTapExpand) }
+    }
+
+    var floatingToolbarShowDisconnectOnRail: Bool {
+        didSet { store.set(floatingToolbarShowDisconnectOnRail, for: Key.floatingToolbarShowDisconnectOnRail) }
+    }
+
+    var floatingToolbarConfirmDisconnect: Bool {
+        didSet { store.set(floatingToolbarConfirmDisconnect, for: Key.floatingToolbarConfirmDisconnect) }
+    }
+
+    func resetFloatingToolbarAnchor() {
+        floatingToolbarAnchor = FloatingToolbarAnchor()
     }
 
     var floatingToolbarConfigMac: FloatingToolbarConfiguration {
@@ -359,6 +383,10 @@ final class AppSettings {
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
         floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
+        floatingToolbarAutoHideMode = store.value(FloatingToolbarAutoHideMode.self, for: Key.floatingToolbarAutoHideMode) ?? .standard
+        floatingToolbarSingleTapExpand = store.value(Bool.self, for: Key.floatingToolbarSingleTapExpand) ?? true
+        floatingToolbarShowDisconnectOnRail = store.value(Bool.self, for: Key.floatingToolbarShowDisconnectOnRail) ?? true
+        floatingToolbarConfirmDisconnect = store.value(Bool.self, for: Key.floatingToolbarConfirmDisconnect) ?? false
         let savedToolbarMacData = store.value(Data.self, for: Key.floatingToolbarConfigMac)
         if let savedToolbarMacData {
             floatingToolbarConfigMac = FloatingToolbarConfiguration.decode(from: savedToolbarMacData)
@@ -423,4 +451,36 @@ enum PortraitDockTab: String, Codable, Hashable, CaseIterable, Sendable {
     case controls
     case trackpad
     case apps
+}
+
+nonisolated enum FloatingToolbarAutoHideMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case quick
+    case standard
+    case manual
+
+    var id: Self { self }
+
+    var title: String.LocalizationValue {
+        switch self {
+        case .quick: "Quick (5s)"
+        case .standard: "Standard (10s)"
+        case .manual: "Manual"
+        }
+    }
+
+    var collapseDelaySeconds: Double? {
+        switch self {
+        case .quick: 5.0
+        case .standard: 10.0
+        case .manual: nil
+        }
+    }
+
+    var stashDelaySeconds: Double? {
+        switch self {
+        case .quick: 3.0
+        case .standard: 4.0
+        case .manual: nil
+        }
+    }
 }

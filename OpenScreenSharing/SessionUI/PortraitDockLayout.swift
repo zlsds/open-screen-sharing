@@ -65,6 +65,9 @@ nonisolated struct KeyboardPresentationState: Equatable, Sendable {
             dockedHeight = 0
         } else {
             // Software keyboard dismissing/hidden: collapse immediately to avoid -56pt flash.
+            if hasReceivedFrame {
+                isVisible = false
+            }
             hasReceivedFrame = false
             dockedHeight = 0
         }

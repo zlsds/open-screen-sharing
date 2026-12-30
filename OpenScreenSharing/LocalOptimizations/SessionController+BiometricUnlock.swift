@@ -66,6 +66,59 @@ private nonisolated struct ActiveOnLinkIPv4Subnet {
     }
 }
 
+private nonisolated final class BiometricDisplaysSleepRegistry: @unchecked Sendable {
+    private struct Entry {
+        weak var sink: SessionEventSink?
+        weak var controller: SessionController?
+        var asleep: Bool?
+    }
+
+    private static let entries = LockedState<[ObjectIdentifier: Entry]>(initialState: [:])
+
+    static func bind(sink: SessionEventSink, controller: SessionController) -> Bool? {
+        let key = ObjectIdentifier(sink)
+        return entries.withLock { map in
+            map = map.filter { $0.value.sink != nil }
+            var entry = map[key] ?? Entry(sink: sink, controller: controller, asleep: nil)
+            entry.sink = sink
+            entry.controller = controller
+            map[key] = entry
+            return entry.asleep
+        }
+    }
+
+    static func unbind(sink: SessionEventSink?) {
+        guard let sink else { return }
+        let key = ObjectIdentifier(sink)
+        entries.withLock { map in
+            map.removeValue(forKey: key)
+            map = map.filter { $0.value.sink != nil }
+        }
+    }
+
+    static func record(asleep: Bool, forSink sink: SessionEventSink) {
+        let key = ObjectIdentifier(sink)
+        let controller: SessionController? = entries.withLock { map in
+            map = map.filter { $0.value.sink != nil }
+            var entry = map[key] ?? Entry(sink: sink, controller: nil, asleep: asleep)
+            entry.sink = sink
+            entry.asleep = asleep
+            map[key] = entry
+            return entry.controller
+        }
+        guard let controller else { return }
+        Task { @MainActor [weak controller] in
+            controller?.handle(displaysAsleep: asleep)
+        }
+    }
+}
+
+nonisolated extension SessionEventSink {
+    func sessionDisplaysSleepChanged(_ asleep: Bool) {
+        BiometricDisplaysSleepRegistry.record(asleep: asleep, forSink: self)
+    }
+}
+
 extension SessionController {
     private var wakeUnlockCoordinator: WakeUnlockCoordinator {
         if let existing = local.wakeUnlockCoordinatorStorage as? WakeUnlockCoordinator {
@@ -117,6 +170,7 @@ extension SessionController {
 
     var isRemoteScreenLocked: Bool { local.isRemoteScreenLocked }
     var hasKnownScreenLockState: Bool { local.hasKnownScreenLockState }
+    var isDisplaysAsleep: Bool { wakeUnlockCoordinator.displaysAsleep }
 
     var hasUnlockPassword: Bool {
         if let account = credentials?.account, !account.password.isEmpty {
@@ -129,8 +183,19 @@ extension SessionController {
         !isHeadlessFileTransfer
             && phase == .connected
             && isControlling
-            && isPeerAuthenticatedForBiometricUnlock
             && BiometricUnlock.canAuthenticate
+    }
+
+    var biometricActionTitle: String {
+        let biometry = BiometricUnlock.biometryKind
+        if isRemoteScreenLocked || isPositivelyLocked {
+            return String(localized: biometry.unlockActionTitle)
+        }
+        return String(localized: biometry.fillPasswordActionTitle)
+    }
+
+    var biometricActionSystemImage: String {
+        BiometricUnlock.biometryKind.systemImage
     }
 
     /// Strict positive-lock check: never infer lock screen from `connectedRecently` or ordinary `secureInput`.
@@ -139,6 +204,8 @@ extension SessionController {
     }
 
     var showsBiometricUnlockBanner: Bool {
+        guard !local.isUnlockBannerDismissed else { return false }
+        _ = local.isRemoteScreenLocked
         let context = currentWakeUnlockContext()
         return wakeUnlockCoordinator.shouldShowBanner(context: context)
     }
@@ -368,6 +435,10 @@ extension SessionController {
 
     func handleBiometricSessionGenerationAdvanced() {
         cancelWakeOnLAN()
+        BiometricDisplaysSleepRegistry.unbind(sink: sink)
+        local.biometricAuthGeneration &+= 1
+        local.biometricAuthTask?.cancel()
+        local.biometricAuthTask = nil
         pipeline.disarmRealFrameNotification()
         pipeline.setFramePresentedHandler(nil)
         local.biometricSessionGeneration &+= 1
@@ -382,6 +453,11 @@ extension SessionController {
 
     func handleBiometricVisibilityChanged(visible: Bool) {
         let effectiveVisible = visible && !sceneInBackground
+        if !effectiveVisible {
+            local.biometricAuthGeneration &+= 1
+            local.biometricAuthTask?.cancel()
+            local.biometricAuthTask = nil
+        }
         let effects = wakeUnlockCoordinator.handle(
             .visibilityChanged(visible: effectiveVisible, context: currentWakeUnlockContext())
         )
@@ -401,6 +477,10 @@ extension SessionController {
 
     func teardownBiometricState() {
         cancelWakeOnLAN()
+        BiometricDisplaysSleepRegistry.unbind(sink: sink)
+        local.biometricAuthGeneration &+= 1
+        local.biometricAuthTask?.cancel()
+        local.biometricAuthTask = nil
         pipeline.disarmRealFrameNotification()
         pipeline.setFramePresentedHandler(nil)
         local.connectBannerWindowTask?.cancel()
@@ -421,6 +501,36 @@ extension SessionController {
         local.biometricAuthAllowsUnverified = false
         local.isUnlockingWithBiometrics = false
         let effects = wakeUnlockCoordinator.handle(.disconnectOrTeardown)
+        applyWakeUnlockEffects(effects)
+    }
+
+    private func bindDisplaysSleepSinkIfNeeded() {
+        guard let sink else { return }
+        if let pendingAsleep = BiometricDisplaysSleepRegistry.bind(sink: sink, controller: self),
+           pendingAsleep != wakeUnlockCoordinator.displaysAsleep
+        {
+            handle(displaysAsleep: pendingAsleep)
+        }
+    }
+
+    func handle(displaysAsleep asleep: Bool) {
+        Diagnostics.record(category: "biometric", event: "displays_sleep_changed", fields: [
+            "asleep": asleep ? "true" : "false",
+            "screenLocked": local.isRemoteScreenLocked ? "true" : "false",
+            "secureInput": secureInput ? "true" : "false",
+        ])
+        let effects = wakeUnlockCoordinator.handle(
+            .displaysSleepChanged(asleep: asleep, context: currentWakeUnlockContext())
+        )
+        if !asleep, !isHeadlessFileTransfer, phase == .connected,
+           (local.isRemoteScreenLocked || wakeUnlockCoordinator.isWaitingForWake)
+        {
+            if isVideo {
+                session?.requestKeyframe()
+            } else {
+                session?.requestRefresh()
+            }
+        }
         applyWakeUnlockEffects(effects)
     }
 
@@ -448,6 +558,7 @@ extension SessionController {
     }
 
     func handleBiometricDisplayLayout(clientInitiated: Bool) {
+        bindDisplaysSleepSinkIfNeeded()
         if !clientInitiated {
             local.lastDisplayLayoutTime = CACurrentMediaTime()
             if let epoch = wakeUnlockCoordinator.lockKnowledge.lockedEpoch {
@@ -465,6 +576,7 @@ extension SessionController {
         locked: Bool,
         metadata: RemoteLockSignalMetadata? = nil
     ) {
+        bindDisplaysSleepSinkIfNeeded()
         if !clientInitiated {
             local.lastDisplayLayoutTime = CACurrentMediaTime()
         }
@@ -520,6 +632,7 @@ extension SessionController {
         secureInput: Bool,
         flags: UInt32? = nil
     ) {
+        bindDisplaysSleepSinkIfNeeded()
         let changed = secureInput != wasSecureInput
         Diagnostics.record(
             category: "biometric",
@@ -550,6 +663,7 @@ extension SessionController {
     }
 
     func handle(screenLocked locked: Bool) {
+        bindDisplaysSleepSinkIfNeeded()
         let wasLocked = local.isRemoteScreenLocked
         local.hasKnownScreenLockState = true
         local.isRemoteScreenLocked = locked
@@ -604,9 +718,7 @@ extension SessionController {
     }
 
     func currentBiometricCredentialBinding() -> BiometricCredentialBinding? {
-        guard isPeerAuthenticatedForBiometricUnlock,
-              let computerID
-        else { return nil }
+        guard let computerID else { return nil }
         return BiometricCredentialBinding(
             computerID: computerID,
             trustedFingerprint: info.fingerprint,
@@ -690,15 +802,14 @@ extension SessionController {
     }
 
     private func matchingStoredAccountPassword() -> String? {
-        guard isPeerAuthenticatedForBiometricUnlock,
-              let computerID,
+        guard let computerID,
               let stored = store.stored(computerID),
               let password = stored.password,
               !password.isEmpty
         else { return nil }
         let storedUser = stored.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let activeUser = normalizedActiveUsername()
-        guard !activeUser.isEmpty, storedUser == activeUser else {
+        if !activeUser.isEmpty, !storedUser.isEmpty, storedUser != activeUser {
             return nil
         }
         return password
@@ -712,7 +823,7 @@ extension SessionController {
         let activeUser = normalizedActiveUsername()
         hasher.update(data: Data("user:\(activeUser)|".utf8))
         if let binding = currentBiometricCredentialBinding() {
-            hasher.update(data: Data("bind:\(binding.keychainAccount)|".utf8))
+            hasher.update(data: Data("bind:\(binding.stableKeychainAccount)|fp:\(binding.fingerprintBoundKeychainAccount ?? "none")|".utf8))
         } else {
             hasher.update(data: Data("bind:none|".utf8))
         }
@@ -744,11 +855,13 @@ extension SessionController {
     }
 
     func refreshUnlockPasswordState() {
+        bindDisplaysSleepSinkIfNeeded()
         refreshCredentialRevision(forceIncrement: false)
     }
 
     func startConnectLockScreenWindow() {
         guard !isHeadlessFileTransfer else { return }
+        bindDisplaysSleepSinkIfNeeded()
         local.connectBannerWindowTask?.cancel()
         local.connectBannerWindowTask = nil
         local.connectedRecently = false
@@ -772,25 +885,18 @@ extension SessionController {
         return BiometricUnlock.hasMigratableLegacyUnlockPassword(for: binding.computerID)
     }
 
-    private func formatMissingGateStatus(
-        _ primary: WakeUnlockMissingGate,
-        all: [WakeUnlockMissingGate]
-    ) -> String {
-        if primary != .legacyPasswordNeedsLink && all.contains(.legacyPasswordNeedsLink) {
-            return "\(primary.userMessage) \(WakeUnlockMissingGate.legacyPasswordNeedsLink.userMessage)"
-        }
-        return primary.userMessage
-    }
-
     func unlockMacWithBiometrics(fromMenu: Bool = false) {
-        guard !local.isUnlockingWithBiometrics,
-              !local.biometricPasswordSubmitted,
-              !sceneInBackground,
-              screenVisible
-        else { return }
+        guard !local.isUnlockingWithBiometrics else { return }
+        bindDisplaysSleepSinkIfNeeded()
+        refreshCredentialRevision(forceIncrement: false)
 
-        let context = currentWakeUnlockContext()
-        guard canUnlockWithBiometrics else {
+        guard !isHeadlessFileTransfer,
+              phase == .connected,
+              isControlling,
+              !sceneInBackground,
+              BiometricUnlock.canAuthenticate
+        else {
+            let context = currentWakeUnlockContext()
             let missing = wakeUnlockCoordinator.missingGates(context: context)
             var fields = wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
             fields["fromMenu"] = fromMenu ? "true" : "false"
@@ -801,32 +907,20 @@ extension SessionController {
             return
         }
 
+        let context = currentWakeUnlockContext()
+
         guard hasUnlockPassword else {
             let hasLegacy = hasMigratableLegacyPasswordForCurrentBinding()
-            let missing = wakeUnlockCoordinator.missingGates(
-                context: context,
-                hasMigratableLegacyPassword: hasLegacy
-            )
             var fields = wakeUnlockCoordinator.sanitizedDiagnosticFields(
                 context: context,
                 hasMigratableLegacyPassword: hasLegacy
             )
             fields["fromMenu"] = fromMenu ? "true" : "false"
-            if hasLegacy {
-                Diagnostics.record(category: "biometric", event: "prompt_legacy_migration", fields: fields)
-                if missing.contains(.competingPrompt) {
-                    setBiometricStatus(WakeUnlockMissingGate.competingPrompt.userMessage, autoClear: true)
-                    return
-                }
-                if let lockBlocker = missing.first(where: { $0 != .legacyPasswordNeedsLink }) {
-                    setBiometricStatus(formatMissingGateStatus(lockBlocker, all: missing), autoClear: false)
-                } else {
-                    setBiometricStatus(WakeUnlockMissingGate.legacyPasswordNeedsLink.userMessage, autoClear: false)
-                }
-                isPromptingUnlockPassword = true
-                return
-            }
-            Diagnostics.record(category: "biometric", event: "prompt_unlock_setup", fields: fields)
+            Diagnostics.record(
+                category: "biometric",
+                event: hasLegacy ? "prompt_legacy_migration" : "prompt_unlock_setup",
+                fields: fields
+            )
             isPromptingUnlockPassword = true
             return
         }
@@ -835,10 +929,179 @@ extension SessionController {
         fields["fromMenu"] = fromMenu ? "true" : "false"
         Diagnostics.record(category: "biometric", event: "manual_unlock_requested", fields: fields)
 
-        let effects = wakeUnlockCoordinator.handle(
-            .manualUnlockRequested(fromMenu: fromMenu, context: context)
-        )
-        applyWakeUnlockEffects(effects)
+        executeManualBiometricPasswordFill(fromMenu: fromMenu)
+    }
+
+    /// Explicit manual Face ID password fill: works anytime the user taps it (sleep/lock screen,
+    /// macOS permission/Touch ID/admin/sudo dialog, Keychain prompt, or any focused password field).
+    private func executeManualBiometricPasswordFill(fromMenu: Bool) {
+        let resetEffects = wakeUnlockCoordinator.handle(.manualFillStarted)
+        applyWakeUnlockEffects(resetEffects)
+
+        let expectedSessionID = currentWakeUnlockSessionID()
+        let expectedGeneration = local.biometricSessionGeneration
+        let expectedHostIdentity = currentWakeUnlockHostIdentity()
+        let wasLockedAtStart = isPositivelyLocked || local.isRemoteScreenLocked
+
+        local.biometricAuthGeneration &+= 1
+        let authGen = local.biometricAuthGeneration
+        local.biometricAuthAllowsUnverified = false
+        let reason = wasLockedAtStart
+            ? String(localized: "Unlock “\(title)”")
+            : String(localized: "Fill password for “\(title)”")
+        let delayBeforePrompt: TimeInterval = fromMenu ? 0.15 : 0
+
+        Diagnostics.record(category: "biometric", event: "unlock_begin", fields: [
+            "source": "manual_verified",
+            "secureInput": secureInput ? "true" : "false",
+            "screenLocked": wasLockedAtStart ? "true" : "false",
+        ])
+
+        local.biometricAuthTask?.cancel()
+        local.biometricAuthTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await BiometricUnlock.authenticate(reason: reason, delayBeforePrompt: delayBeforePrompt)
+            guard !Task.isCancelled, self.local.biometricAuthGeneration == authGen else {
+                Diagnostics.record(category: "biometric", event: "unlock_invalidated", fields: [
+                    "source": "manual_verified",
+                ])
+                return
+            }
+
+            switch result {
+            case .success:
+                self.refreshCredentialRevision(forceIncrement: false)
+                guard !self.isHeadlessFileTransfer,
+                      self.phase == .connected,
+                      self.isControlling,
+                      !self.sceneInBackground,
+                      self.currentWakeUnlockSessionID() == expectedSessionID,
+                      self.local.biometricSessionGeneration == expectedGeneration,
+                      self.currentWakeUnlockHostIdentity() == expectedHostIdentity,
+                      let session = self.session
+                else {
+                    self.local.biometricAuthTask = nil
+                    self.syncLocalBiometricMirror()
+                    Diagnostics.record(category: "biometric", event: "send_aborted_revalidation", fields: [
+                        "source": "manual_verified",
+                        "reason": "session_or_host_changed",
+                    ])
+                    return
+                }
+
+                guard let password = self.resolvedUnlockPassword() else {
+                    self.local.biometricAuthTask = nil
+                    self.syncLocalBiometricMirror()
+                    Diagnostics.record(category: "biometric", event: "unlock_missing_secret", fields: [
+                        "source": "manual_verified",
+                    ])
+                    self.setBiometricStatus(String(localized: "No saved unlock password found."), autoClear: true)
+                    self.isPromptingUnlockPassword = true
+                    return
+                }
+
+                guard !password.contains("\r"), !password.contains("\n"), password.unicodeScalars.allSatisfy(\.isASCII) else {
+                    self.local.biometricAuthTask = nil
+                    self.syncLocalBiometricMirror()
+                    Diagnostics.record(category: "biometric", event: "send_aborted_non_ascii", fields: [
+                        "source": "manual_verified",
+                    ])
+                    self.setBiometricStatus(String(localized: "Password contains unsupported characters."), autoClear: true)
+                    self.showSecureInputNotice()
+                    return
+                }
+
+                let isLockedNow = self.isPositivelyLocked || self.local.isRemoteScreenLocked
+                let needsWakeNudge = self.isDisplaysAsleep || (isLockedNow && !self.secureInput)
+                if needsWakeNudge {
+                    Diagnostics.record(category: "biometric", event: "wake_shift_sent", fields: [
+                        "source": "manual_verified",
+                        "screenLocked": isLockedNow ? "true" : "false",
+                        "secureInput": self.secureInput ? "true" : "false",
+                    ])
+                    self.tap(.shift, modifiers: [])
+                    if self.isVideo {
+                        session.requestKeyframe()
+                    } else {
+                        session.requestRefresh()
+                    }
+                    do {
+                        try await Task.sleep(seconds: 0.25)
+                    } catch {
+                        self.local.biometricAuthTask = nil
+                        self.syncLocalBiometricMirror()
+                        return
+                    }
+                    guard !Task.isCancelled,
+                          self.local.biometricAuthGeneration == authGen,
+                          !self.isHeadlessFileTransfer,
+                          self.phase == .connected,
+                          self.isControlling,
+                          !self.sceneInBackground,
+                          self.currentWakeUnlockSessionID() == expectedSessionID,
+                          self.local.biometricSessionGeneration == expectedGeneration,
+                          self.currentWakeUnlockHostIdentity() == expectedHostIdentity,
+                          let activeSession = self.session
+                    else {
+                        self.local.biometricAuthTask = nil
+                        self.syncLocalBiometricMirror()
+                        return
+                    }
+                    self.sendManualPasswordAndReport(password, via: activeSession)
+                } else {
+                    self.sendManualPasswordAndReport(password, via: session)
+                }
+
+            case .cancelled:
+                self.local.biometricAuthTask = nil
+                self.syncLocalBiometricMirror()
+                Diagnostics.record(category: "biometric", event: "unlock_cancelled", fields: [
+                    "source": "manual_verified",
+                ])
+
+            case .failed(let code, let message):
+                self.local.biometricAuthTask = nil
+                self.syncLocalBiometricMirror()
+                Diagnostics.record(category: "biometric", event: "unlock_failed", fields: [
+                    "source": "manual_verified",
+                    "code": "\(code)",
+                ])
+                self.setBiometricStatus(message, autoClear: true)
+            }
+        }
+        syncLocalBiometricMirror()
+    }
+
+    private func sendManualPasswordAndReport(_ password: String, via session: any RemoteSession) {
+        releaseAllKeys()
+        if !stickyModifiers.isEmpty { stickyModifiers = [] }
+        textCursorMayHaveMoved()
+        flushPendingInput()
+        do {
+            try session.sendText(password)
+            tap(.returnKey, modifiers: [])
+            let isLockedNow = isPositivelyLocked || local.isRemoteScreenLocked
+            Diagnostics.record(category: "biometric", event: "unlock_sent", fields: [
+                "source": "manual_verified",
+                "screenLocked": isLockedNow ? "true" : "false",
+                "secureInput": secureInput ? "true" : "false",
+            ])
+            local.biometricAuthTask = nil
+            syncLocalBiometricMirror()
+            if isLockedNow {
+                setBiometricStatus(String(localized: "Password submitted"), autoClear: true, duration: 3.0)
+            } else {
+                setBiometricStatus(String(localized: "Password filled"), autoClear: true, duration: 2.5)
+            }
+        } catch {
+            local.biometricAuthTask = nil
+            syncLocalBiometricMirror()
+            Diagnostics.record(category: "biometric", event: "unlock_send_error", fields: [
+                "source": "manual_verified",
+            ])
+            setBiometricStatus(error.localizedDescription, autoClear: true)
+            alert = AlertState(String(localized: "Unlock Failed"), error: error)
+        }
     }
 
     /// Never sends a saved Keychain password or blind Return when lock screen / secure input is unverified.
@@ -847,9 +1110,7 @@ extension SessionController {
         local.isConfirmingUnverifiedBiometricUnlock = false
         guard canUnlockWithBiometrics,
               !local.isUnlockingWithBiometrics,
-              !local.biometricPasswordSubmitted,
-              !sceneInBackground,
-              screenVisible
+              !sceneInBackground
         else { return }
         Diagnostics.record(category: "biometric", event: "manual_sheet_redirect_unverified", fields: [:])
         isPromptingUnlockPassword = true
@@ -861,7 +1122,6 @@ extension SessionController {
     }
 
     func submitUnlockPassword(_ password: String, remember: Bool) {
-        let wasPromptingSheet = local.isPromptingUnlockPassword
         local.pendingLegacyMigrationConsent = nil
         local.isPromptingUnlockPassword = false
         guard !password.isEmpty else { return }
@@ -875,38 +1135,51 @@ extension SessionController {
                 }
             } else {
                 Diagnostics.record(category: "biometric", event: "save_skipped_unbound", fields: [:])
-                setBiometricStatus(String(localized: "Cannot save password until host identity and username are verified."))
+                setBiometricStatus(String(localized: "Cannot save password for an unsaved Mac."))
             }
         }
-        let context = currentWakeUnlockContext()
-        guard context.isTrustedAppleSession,
-              context.isConnected,
-              context.isControlling,
-              context.isVisible,
-              !context.hasCompetingPrompt
+        guard !isHeadlessFileTransfer,
+              phase == .connected,
+              isControlling,
+              !sceneInBackground
         else {
             Diagnostics.record(category: "biometric", event: "sheet_send_aborted_inactive", fields: [:])
             return
         }
-        guard context.secureInput else {
-            let missing = wakeUnlockCoordinator.missingGates(context: context)
-            Diagnostics.record(
-                category: "biometric",
-                event: "sheet_send_aborted_no_secure_input",
-                fields: wakeUnlockCoordinator.sanitizedDiagnosticFields(context: context)
-            )
-            let message = (missing.first ?? .passwordFieldNotReady).userMessage
-            openNormalRemoteKeyboardForManualUnlock(
-                statusMessage: message,
-                afterSheetDismiss: wasPromptingSheet
-            )
+        let expectedSessionID = currentWakeUnlockSessionID()
+        let expectedGeneration = local.biometricSessionGeneration
+        let expectedHostIdentity = currentWakeUnlockHostIdentity()
+        let isLockedNow = isPositivelyLocked || local.isRemoteScreenLocked
+        let needsWakeNudge = isDisplaysAsleep || (isLockedNow && !secureInput)
+        if needsWakeNudge, let session {
+            tap(.shift, modifiers: [])
+            if isVideo {
+                session.requestKeyframe()
+            } else {
+                session.requestRefresh()
+            }
+            Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(seconds: 0.25)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                self.sendUnlockPasswordDirect(
+                    password,
+                    expectedSessionID: expectedSessionID,
+                    expectedGeneration: expectedGeneration,
+                    expectedHostIdentity: expectedHostIdentity,
+                    source: "unlock_sheet"
+                )
+            }
             return
         }
         sendUnlockPasswordDirect(
             password,
-            expectedSessionID: context.sessionID,
-            expectedGeneration: context.sessionGeneration,
-            expectedHostIdentity: context.hostIdentity,
+            expectedSessionID: expectedSessionID,
+            expectedGeneration: expectedGeneration,
+            expectedHostIdentity: expectedHostIdentity,
             source: "unlock_sheet"
         )
     }
@@ -1031,11 +1304,9 @@ extension SessionController {
             || credentialPrompt != nil
             || alert != nil
             || local.isConfirmingUnverifiedBiometricUnlock
-        let confirmedEpoch = overrideFreshFrameForEpoch ?? wakeUnlockCoordinator.displayedFrameConfirmedEpoch
-        let hasFreshFrame = local.biometricSessionGeneration > 0
+        let hasCurrentPicture = local.biometricSessionGeneration > 0
             && (hasPicture || pipeline.currentPicture.picture == .current)
-            && wakeUnlockCoordinator.lockKnowledge.lockedEpoch != nil
-            && confirmedEpoch == wakeUnlockCoordinator.lockKnowledge.lockedEpoch
+        let hasFreshFrame = hasCurrentPicture || overrideFreshFrameForEpoch != nil
         return WakeUnlockContext(
             isTrustedAppleSession: isPeerAuthenticatedForBiometricUnlock,
             isConnected: !isHeadlessFileTransfer && phase == .connected,
@@ -1058,7 +1329,7 @@ extension SessionController {
 
     private func syncLocalBiometricMirror() {
         let coordinator = wakeUnlockCoordinator
-        local.isUnlockingWithBiometrics = coordinator.isAuthenticating
+        local.isUnlockingWithBiometrics = coordinator.isAuthenticating || local.biometricAuthTask != nil
         local.biometricPasswordSubmitted = coordinator.isPasswordSubmitted
         local.biometricUnlockConfirmed = coordinator.isUnlockConfirmed
         local.isUnlockBannerDismissed = coordinator.isBannerDismissed
@@ -1373,16 +1644,13 @@ extension SessionController {
         expectedHostIdentity: String,
         source: String
     ) {
-        let context = currentWakeUnlockContext()
-        guard context.isTrustedAppleSession,
-              context.isConnected,
-              context.isControlling,
-              context.isVisible,
-              !context.hasCompetingPrompt,
-              context.secureInput,
-              context.sessionID == expectedSessionID,
-              context.sessionGeneration == expectedGeneration,
-              context.hostIdentity == expectedHostIdentity,
+        guard !isHeadlessFileTransfer,
+              phase == .connected,
+              isControlling,
+              !sceneInBackground,
+              currentWakeUnlockSessionID() == expectedSessionID,
+              local.biometricSessionGeneration == expectedGeneration,
+              currentWakeUnlockHostIdentity() == expectedHostIdentity,
               let session
         else {
             Diagnostics.record(category: "biometric", event: "send_aborted_inactive", fields: ["source": source])
@@ -1400,24 +1668,31 @@ extension SessionController {
         do {
             try session.sendText(password)
             tap(.returnKey, modifiers: [])
+            let isLockedNow = isPositivelyLocked || local.isRemoteScreenLocked
             Diagnostics.record(category: "biometric", event: "unlock_sent", fields: [
                 "source": source,
-                "verifiedSecureInput": secureInput ? "true" : "false",
+                "screenLocked": isLockedNow ? "true" : "false",
+                "secureInput": secureInput ? "true" : "false",
             ])
+            if isLockedNow {
+                setBiometricStatus(String(localized: "Password submitted"), autoClear: true, duration: 3.0)
+            } else {
+                setBiometricStatus(String(localized: "Password filled"), autoClear: true, duration: 2.5)
+            }
         } catch {
             Diagnostics.record(category: "biometric", event: "unlock_send_error", fields: ["source": source])
             alert = AlertState(String(localized: "Unlock Failed"), error: error)
         }
     }
 
-    private func setBiometricStatus(_ message: String, autoClear: Bool = true) {
+    private func setBiometricStatus(_ message: String, autoClear: Bool = true, duration: TimeInterval = 4.0) {
         local.biometricStatusClearTask?.cancel()
         local.biometricStatusClearTask = nil
         local.biometricUnlockStatusMessage = message
         guard autoClear else { return }
         local.biometricStatusClearTask = Task { [weak self] in
             do {
-                try await Task.sleep(seconds: 4)
+                try await Task.sleep(seconds: duration)
             } catch {
                 return
             }

@@ -4,158 +4,170 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Canonical deduplicated session overflow menu driven by `SessionMenuHierarchy`.
-/// Every offered `SessionCommand` appears in exactly one semantic group (zero duplicates).
+/// Canonical 2-level session More menu delegating to `SessionMoreMenuContent`.
 struct SessionMoreMenuView: View {
     let controller: SessionController
+    var overflowCommands: [SessionCommand] = []
+    var inBarCommands: [SessionCommand] = []
+    var onDisconnect: (() -> Void)? = nil
 
     var body: some View {
-        WithPerceptionTracking {
-            let groups = SessionMenuHierarchy.canonicalGroups
-            ForEach(groups) { group in
-                let commands = group.commandIDs
-                    .compactMap(SessionCommand.init(rawValue:))
-                    .filter { $0.isOffered(by: controller) }
-                if !commands.isEmpty {
-                    if group.id == "quickActions" {
-                        Section {
-                            ForEach(commands) { command in
-                                SessionCommandView(command: command, controller: controller)
-                            }
-                        }
-                    } else if let category = SessionCommandCategory(rawValue: group.id) {
-                        Menu {
-                            ForEach(commands) { command in
-                                SessionCommandView(command: command, controller: controller)
-                            }
-                        } label: {
-                            Label(String(localized: category.title), systemImage: category.systemImage)
-                        }
-                    }
-                }
-            }
-            Section {
-                CustomizeToolbarButton(controller: controller)
-            }
-        }
+        SessionMoreMenuContent(
+            controller: controller,
+            overflowCommands: overflowCommands,
+            inBarCommands: inBarCommands,
+            onDisconnect: onDisconnect
+        )
     }
 }
 
-/// Customization sheet for the floating toolbar:
-/// - Reorder items (drag or accessibility move up/down)
-/// - Show / hide optional items
-/// - Mandatory core controls (Disconnect & Collapse/Expand) remain locked & always shown
-/// - Reset to Default restores canonical ordering and visibility
+/// Interactive customization sheet for the floating capsule control bar.
+/// Works both live during a session (`controller != nil`) and standalone from Settings (`controller == nil`).
 struct FloatingToolbarCustomizationSheet: View {
-    let controller: SessionController
+    private enum AddControlGroup: String, CaseIterable, Identifiable {
+        case quickActions
+        case inputControl
+        case displayVideo
+        case clipboardDiagnostics
+
+        var id: Self { self }
+
+        var title: String.LocalizationValue {
+            switch self {
+            case .quickActions: "Quick Actions"
+            case .inputControl: "Input & Control"
+            case .displayVideo: "Display & Video"
+            case .clipboardDiagnostics: "Clipboard & Diagnostics"
+            }
+        }
+
+        var commands: [SessionCommand] {
+            switch self {
+            case .quickActions:
+                [.remoteApps, .files, .screenshot, .unlockWithBiometrics, .audio, .sendAudio]
+            case .inputControl:
+                [.observe, .nativeTouch, .pointerLock, .keyboard, .quickInput, .missionControl, .appWindows, .showDesktop, .launchpad]
+            case .displayVideo:
+                [.zoomMode, .scale, .resolution, .displays, .quality, .streamMode, .hdr, .sharpenText, .fullChroma]
+            case .clipboardDiagnostics:
+                [.clipboard, .debugInfo, .diagnostics]
+            }
+        }
+    }
+
+    let controller: SessionController?
     var slots: Int? = nil
     var excluding: Set<SessionCommand> = []
+    var showsDoneButton: Bool = true
+
     private let settings = AppSettings.shared
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedPlatform: RemotePlatform
     @State private var isConfirmingReset = false
 
-    private var platform: RemotePlatform { controller.info.platform }
+    init(
+        controller: SessionController? = nil,
+        slots: Int? = nil,
+        excluding: Set<SessionCommand> = [],
+        platform: RemotePlatform = .mac,
+        showsDoneButton: Bool = true
+    ) {
+        self.controller = controller
+        self.slots = slots
+        self.excluding = excluding
+        self.showsDoneButton = showsDoneButton
+        _selectedPlatform = State(initialValue: controller?.info.platform ?? (platform == .pc ? .pc : .mac))
+    }
+
+    private var activePlatform: RemotePlatform {
+        controller?.info.platform ?? selectedPlatform
+    }
 
     var body: some View {
         WithPerceptionTracking {
+            let platform = activePlatform
             let config = settings.floatingToolbarConfiguration(for: platform)
-            let customItems = config.customizableItems
-            let defaults = FloatingToolbarConfiguration.defaultConfiguration()
-            let isDefault = config.items == defaults.items
             let excludedIDs = Set(excluding.map(\.rawValue))
-            let offeredVisible = config.visibleCommandIDs(excluding: excludedIDs)
+            let pinnedCommands = config.visibleCommandIDs(excluding: excludedIDs)
                 .compactMap(SessionCommand.init(rawValue:))
-                .filter { $0.isOffered(by: controller) && $0.isEnabled(in: controller) }
-            let slotCount = slots.map { min(max($0, 0), offeredVisible.count) } ?? offeredVisible.count
-            let overflowCommands = Set(offeredVisible.dropFirst(slotCount))
+                .filter { $0.applies(to: platform) }
+            let pinnedSet = Set(pinnedCommands)
 
+            // Offered pinned items determine what actually occupies slots on the rail.
+            let effectivePinned: [SessionCommand] = {
+                if let controller {
+                    return pinnedCommands.filter { $0.isOffered(by: controller) }
+                }
+                return pinnedCommands
+            }()
+            let capacity = max(1, slots ?? (settings.floatingToolbarShowDisconnectOnRail ? 5 : 6))
+            let visibleInBar = Array(effectivePinned.prefix(capacity))
+            let overflowCommands = Array(effectivePinned.dropFirst(capacity))
+            let overflowSet = Set(overflowCommands)
+
+            let activePreset = config.matchingPreset(excluding: excludedIDs)
+            let isDefault = activePreset == .balanced
+
+            contentShell(
+                platform: platform,
+                pinnedCommands: pinnedCommands,
+                pinnedSet: pinnedSet,
+                effectivePinnedCount: effectivePinned.count,
+                capacity: capacity,
+                visibleInBar: visibleInBar,
+                overflowCount: overflowCommands.count,
+                overflowSet: overflowSet,
+                activePreset: activePreset,
+                isDefault: isDefault
+            )
+            .confirmationDialog(
+                "Reset to Balanced Preset?",
+                isPresented: $isConfirmingReset,
+                titleVisibility: .visible
+            ) {
+                Button("Reset", role: .destructive) {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14)) {
+                        settings.resetFloatingToolbarConfiguration(for: platform)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func contentShell(
+        platform: RemotePlatform,
+        pinnedCommands: [SessionCommand],
+        pinnedSet: Set<SessionCommand>,
+        effectivePinnedCount: Int,
+        capacity: Int,
+        visibleInBar: [SessionCommand],
+        overflowCount: Int,
+        overflowSet: Set<SessionCommand>,
+        activePreset: FloatingToolbarPreset?,
+        isDefault: Bool
+    ) -> some View {
+        let formContent = formBody(
+            platform: platform,
+            pinnedCommands: pinnedCommands,
+            pinnedSet: pinnedSet,
+            effectivePinnedCount: effectivePinnedCount,
+            capacity: capacity,
+            visibleInBar: visibleInBar,
+            overflowCount: overflowCount,
+            overflowSet: overflowSet,
+            activePreset: activePreset,
+            isDefault: isDefault
+        )
+
+        if showsDoneButton {
             NavigationStackCompat {
-                SheetForm(Text("Customize Floating Toolbar")) {
-                    Section {
-                        coreRow(
-                            title: "Disconnect",
-                            systemImage: "xmark.circle.fill",
-                            subtitle: "Always shown"
-                        )
-                        coreRow(
-                            title: "Collapse / Expand",
-                            systemImage: "sidebar.right",
-                            subtitle: "Always shown"
-                        )
-                    } header: {
-                        Text("Always Shown")
-                    } footer: {
-                        Text("Disconnect and Collapse/Expand stay visible so you can always control or exit the session.")
-                    }
-
-                    Section {
-                        ForEach(customItems) { entry in
-                            if let command = SessionCommand(rawValue: entry.id), command.applies(to: platform) {
-                                HStack(spacing: 10) {
-                                    Toggle(
-                                        isOn: Binding(
-                                            get: { entry.isVisible },
-                                            set: { visible in
-                                                var next = settings.floatingToolbarConfiguration(for: platform)
-                                                next.setVisible(visible, forID: entry.id)
-                                                settings.setFloatingToolbarConfiguration(next, for: platform)
-                                            }
-                                        )
-                                    ) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            HStack(spacing: 6) {
-                                                Label(command.localizedTitle, systemImage: command.systemImage)
-                                                    .foregroundStyle(command.isOffered(by: controller) ? .primary : .secondary)
-                                                if overflowCommands.contains(command) {
-                                                    Text("In More")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            if !command.isOffered(by: controller) {
-                                                Text("Not Available")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                                .accessibilityAction(named: Text("Move Up")) {
-                                    var next = settings.floatingToolbarConfiguration(for: platform)
-                                    next.moveCustomizable(id: entry.id, by: -1)
-                                    settings.setFloatingToolbarConfiguration(next, for: platform)
-                                }
-                                .accessibilityAction(named: Text("Move Down")) {
-                                    var next = settings.floatingToolbarConfiguration(for: platform)
-                                    next.moveCustomizable(id: entry.id, by: 1)
-                                    settings.setFloatingToolbarConfiguration(next, for: platform)
-                                }
-                            }
-                        }
-                        .onMove { source, destination in
-                            var next = settings.floatingToolbarConfiguration(for: platform)
-                            next.moveCustomizable(fromOffsets: Array(source), toOffset: destination)
-                            settings.setFloatingToolbarConfiguration(next, for: platform)
-                        }
-                    } header: {
-                        Text("Toolbar Items")
-                    } footer: {
-                        Text("Drag to reorder. Hidden items remain available in the More menu.")
-                    }
-
-                    Section {
-                        Button("Reset to Default") {
-                            isConfirmingReset = true
-                        }
-                        .disabled(isDefault)
-                        .confirmationDialog("Reset Toolbar?", isPresented: $isConfirmingReset, titleVisibility: .visible) {
-                            Button("Reset", role: .destructive) {
-                                settings.resetFloatingToolbarConfiguration(for: platform)
-                            }
-                            Button("Cancel", role: .cancel) {}
-                        }
-                    }
+                SheetForm(Text("Floating Control Bar")) {
+                    formContent
                 }
                 #if os(iOS)
                 .environment(\.editMode, .constant(.active))
@@ -165,7 +177,7 @@ struct FloatingToolbarCustomizationSheet: View {
                     }
                 }
                 #else
-                .frame(width: 440, height: 580)
+                .frame(width: 480, height: 640)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         CloseButton { dismiss() }
@@ -173,34 +185,593 @@ struct FloatingToolbarCustomizationSheet: View {
                 }
                 #endif
             }
-            .phonePresentationDetents([.medium, .large])
+            .phonePresentationDetents([.large])
+        } else {
+            Form {
+                formContent
+            }
+            #if os(iOS)
+            .environment(\.editMode, .constant(.active))
+            .navigationBarTitleDisplayMode(.inline)
+            #else
+            .formStyle(.grouped)
+            .unboundedFormWidth()
+            #endif
+            .navigationTitle("Floating Control Bar")
         }
     }
 
-    private func coreRow(title: LocalizedStringKey, systemImage: String, subtitle: LocalizedStringKey) -> some View {
-        HStack(spacing: 12) {
-            Label(title, systemImage: systemImage)
-                .foregroundStyle(.primary)
-            Spacer(minLength: 8)
-            Label(subtitle, systemImage: "lock.fill")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    @ViewBuilder
+    private func formBody(
+        platform: RemotePlatform,
+        pinnedCommands: [SessionCommand],
+        pinnedSet: Set<SessionCommand>,
+        effectivePinnedCount: Int,
+        capacity: Int,
+        visibleInBar: [SessionCommand],
+        overflowCount: Int,
+        overflowSet: Set<SessionCommand>,
+        activePreset: FloatingToolbarPreset?,
+        isDefault: Bool
+    ) -> some View {
+        if controller == nil {
+            Section {
+                Picker("Platform", selection: $selectedPlatform) {
+                    Text("Mac").tag(RemotePlatform.mac)
+                    Text("PC").tag(RemotePlatform.pc)
+                }
+                .pickerStyle(.segmented)
+                .deleteDisabled(true)
+                .moveDisabled(true)
+            }
         }
-        .accessibilityElement(children: .combine)
-        .deleteDisabled(true)
-        .moveDisabled(true)
+
+        // Hero: Live Interactive Capsule Preview + Capacity Meter
+        Section {
+            liveCapsuleHero(
+                visibleInBar: visibleInBar,
+                effectivePinnedCount: effectivePinnedCount,
+                capacity: capacity,
+                overflowCount: overflowCount,
+                showsDisconnect: settings.floatingToolbarShowDisconnectOnRail
+            )
+            .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+            .listRowBackground(Color(red: 0.08, green: 0.09, blue: 0.115))
+            .deleteDisabled(true)
+            .moveDisabled(true)
+        }
+
+        // Quick Presets Strip
+        Section {
+            presetsStrip(activePreset: activePreset, platform: platform)
+                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                .deleteDisabled(true)
+                .moveDisabled(true)
+        } header: {
+            HStack {
+                Text("Presets")
+                Spacer()
+                if activePreset == nil {
+                    Text("Custom")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.16), in: Capsule())
+                        .textCase(nil)
+                }
+            }
+        }
+
+        // Pinned to Capsule (drag to reorder + 1-tap remove)
+        Section {
+            if pinnedCommands.isEmpty {
+                Text("No pinned controls. Add controls below or pick a preset.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .deleteDisabled(true)
+                    .moveDisabled(true)
+            } else {
+                ForEach(pinnedCommands, id: \.rawValue) { command in
+                    pinnedRow(
+                        command: command,
+                        platform: platform,
+                        pinnedCommands: pinnedCommands,
+                        isOverflow: overflowSet.contains(command)
+                    )
+                }
+                .onMove { source, destination in
+                    reorderPinned(fromOffsets: source, toOffset: destination, current: pinnedCommands, platform: platform)
+                }
+                .onDelete { offsets in
+                    unpin(atOffsets: offsets, current: pinnedCommands, platform: platform)
+                }
+            }
+        } header: {
+            HStack {
+                Text("Pinned to Capsule")
+                Spacer()
+                Text("\(pinnedCommands.count)")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        } footer: {
+            Text("Drag to reorder. Pinned items beyond the edge slot capacity appear at the top of More.")
+        }
+
+        // Add Controls (Categorized, unpinned only, zero drag handles)
+        let availableGroups: [(group: AddControlGroup, commands: [SessionCommand])] = AddControlGroup.allCases.compactMap { group in
+            let unpinned = group.commands.filter { !pinnedSet.contains($0) && !excluding.contains($0) && $0.applies(to: platform) }
+            return unpinned.isEmpty ? nil : (group, unpinned)
+        }
+        ForEach(availableGroups, id: \.group.id) { entry in
+            Section {
+                ForEach(entry.commands, id: \.rawValue) { command in
+                    unpinnedRow(command: command, platform: platform)
+                        .deleteDisabled(true)
+                        .moveDisabled(true)
+                }
+            } header: {
+                Text(String(localized: entry.group.title))
+            }
+        }
+
+        // Capsule Behavior
+        Section {
+            Picker(
+                selection: Binding(
+                    get: { settings.floatingToolbarAutoHideMode },
+                    set: { settings.floatingToolbarAutoHideMode = $0 }
+                )
+            ) {
+                ForEach(FloatingToolbarAutoHideMode.allCases) { mode in
+                    Text(String(localized: mode.title)).tag(mode)
+                }
+            } label: {
+                Label("Auto-Hide", systemImage: "timer")
+            }
+            .deleteDisabled(true)
+            .moveDisabled(true)
+
+            Toggle(
+                isOn: Binding(
+                    get: { settings.floatingToolbarSingleTapExpand },
+                    set: { settings.floatingToolbarSingleTapExpand = $0 }
+                )
+            ) {
+                Label("Expand on First Tap", systemImage: "hand.tap")
+            }
+            .deleteDisabled(true)
+            .moveDisabled(true)
+
+            Toggle(
+                isOn: Binding(
+                    get: { settings.floatingToolbarShowDisconnectOnRail },
+                    set: { value in
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+                            settings.floatingToolbarShowDisconnectOnRail = value
+                        }
+                    }
+                )
+            ) {
+                Label("Show Disconnect on Rail", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            .deleteDisabled(true)
+            .moveDisabled(true)
+
+            Toggle(
+                isOn: Binding(
+                    get: { settings.floatingToolbarConfirmDisconnect },
+                    set: { settings.floatingToolbarConfirmDisconnect = $0 }
+                )
+            ) {
+                Label("Confirm Before Disconnecting", systemImage: "exclamationmark.shield")
+            }
+            .deleteDisabled(true)
+            .moveDisabled(true)
+
+            Button {
+                settings.resetFloatingToolbarAnchor()
+            } label: {
+                Label("Reset Position", systemImage: "arrow.counterclockwise")
+            }
+            .disabled(settings.floatingToolbarAnchor == FloatingToolbarAnchor())
+            .deleteDisabled(true)
+            .moveDisabled(true)
+        } header: {
+            Text("Capsule Behavior")
+        } footer: {
+            Text("Disconnect always remains available at the bottom of the More menu even when hidden from the rail.")
+        }
+
+        // Reset Controls
+        Section {
+            Button("Reset to Balanced Preset") {
+                isConfirmingReset = true
+            }
+            .disabled(isDefault)
+            .deleteDisabled(true)
+            .moveDisabled(true)
+        }
+    }
+
+    // MARK: - Hero Capsule Preview
+
+    private func liveCapsuleHero(
+        visibleInBar: [SessionCommand],
+        effectivePinnedCount: Int,
+        capacity: Int,
+        overflowCount: Int,
+        showsDisconnect: Bool
+    ) -> some View {
+        let previewSignature = visibleInBar.map(\.rawValue) + [showsDisconnect ? "disconnect" : "no-disconnect", "\(overflowCount)"]
+        return VStack(spacing: 12) {
+            ZStack {
+                // Subtle desktop wallpaper backdrop so Liquid Glass capsules read naturally.
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.12, green: 0.15, blue: 0.22),
+                                Color(red: 0.08, green: 0.10, blue: 0.14),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                    )
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        // Fixed Handle
+                        previewGlassCircle(tint: nil) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+
+                        // Pinned Quick Controls Capsule
+                        if !visibleInBar.isEmpty {
+                            HStack(spacing: 2) {
+                                ForEach(visibleInBar, id: \.rawValue) { command in
+                                    Image(systemName: command.systemImage)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .frame(width: 32, height: 34)
+                                        .transition(.scale(scale: 0.72).combined(with: .opacity))
+                                }
+                            }
+                            .padding(.horizontal, 5)
+                            .background(.white.opacity(0.14), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                            )
+                            .transition(.scale(scale: 0.88).combined(with: .opacity))
+                        }
+
+                        // Fixed More button
+                        previewGlassCircle(tint: nil) {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                        .overlay(alignment: .topTrailing) {
+                            if overflowCount > 0 {
+                                Text("+\(overflowCount)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange, in: Capsule())
+                                    .offset(x: 4, y: -4)
+                                    .transition(.scale.combined(with: .opacity))
+                            }
+                        }
+
+                        // Optional Disconnect at far outer end
+                        if showsDisconnect {
+                            previewGlassCircle(tint: Color(red: 0.78, green: 0.10, blue: 0.15)) {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            .transition(.scale(scale: 0.75).combined(with: .opacity))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+                }
+            }
+            .frame(minHeight: 74)
+            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.16), value: previewSignature)
+
+            // Tabular Slot Capacity Meter
+            VStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    ForEach(0..<capacity, id: \.self) { index in
+                        Capsule()
+                            .fill(index < visibleInBar.count ? Color.accentColor : Color.white.opacity(0.18))
+                            .frame(height: 4)
+                    }
+                    if overflowCount > 0 {
+                        Capsule()
+                            .fill(Color.orange)
+                            .frame(width: 14, height: 4)
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.1), value: previewSignature)
+
+                HStack {
+                    Text(
+                        capacitySummaryText(
+                            visibleCount: visibleInBar.count,
+                            effectivePinnedCount: effectivePinnedCount,
+                            capacity: capacity,
+                            overflowCount: overflowCount
+                        )
+                    )
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(overflowCount > 0 ? Color.orange.opacity(0.95) : Color.white.opacity(0.76))
+                    Spacer(minLength: 8)
+                    Text("\(visibleInBar.count)/\(capacity)")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.56))
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private func previewGlassCircle<Content: View>(tint: Color?, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(width: 34, height: 34)
+            .background(tint ?? Color.white.opacity(0.14), in: Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(tint != nil ? Color.red.opacity(0.45) : Color.white.opacity(0.18), lineWidth: 0.5)
+            )
+    }
+
+    private func capacitySummaryText(
+        visibleCount: Int,
+        effectivePinnedCount: Int,
+        capacity: Int,
+        overflowCount: Int
+    ) -> String {
+        if overflowCount > 0 {
+            if overflowCount == 1 {
+                return String(localized: "\(effectivePinnedCount) pinned · \(visibleCount) fit, 1 overflows to More")
+            }
+            return String(localized: "\(effectivePinnedCount) pinned · \(visibleCount) fit, \(overflowCount) overflow to More")
+        }
+        if controller != nil {
+            return String(localized: "\(visibleCount) of \(capacity) slots fit on current edge")
+        }
+        return String(localized: "\(visibleCount) of \(capacity) slots fit")
+    }
+
+    // MARK: - Quick Presets Strip
+
+    private func presetsStrip(activePreset: FloatingToolbarPreset?, platform: RemotePlatform) -> some View {
+        HStack(spacing: 8) {
+            ForEach(FloatingToolbarPreset.allCases) { preset in
+                let isSelected = activePreset == preset
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14)) {
+                        var next = settings.floatingToolbarConfiguration(for: platform)
+                        next.apply(preset: preset)
+                        settings.setFloatingToolbarConfiguration(next, for: platform)
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: preset.systemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        Text(String(localized: preset.title))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        Text(String(localized: preset.subtitle))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 6)
+                    .background(
+                        isSelected
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)
+                            : Color.secondary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.08),
+                                lineWidth: isSelected ? 1.5 : 0.5
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .selectionFeedbackCompat(trigger: activePreset)
+    }
+
+    // MARK: - Pinned & Unpinned Rows
+
+    private func pinnedRow(
+        command: SessionCommand,
+        platform: RemotePlatform,
+        pinnedCommands: [SessionCommand],
+        isOverflow: Bool
+    ) -> some View {
+        let isOffered = controller.map { command.isOffered(by: $0) } ?? true
+        return HStack(spacing: 10) {
+            #if os(macOS)
+            Button {
+                unpin(command, platform: platform)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .red)
+                    .font(.title3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Remove \(command.localizedTitle)"))
+            #endif
+
+            Image(systemName: command.systemImage)
+                .font(.body.weight(.medium))
+                .foregroundStyle(isOffered ? Color.accentColor : Color.secondary)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(command.localizedTitle)
+                    .foregroundStyle(isOffered ? .primary : .secondary)
+                if !isOffered {
+                    Text("Unavailable in this session")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isOverflow {
+                Text("Overflow → More")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+            }
+
+            #if os(macOS)
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+            #endif
+        }
+        .accessibilityAction(named: Text("Move Up")) {
+            movePinned(command, by: -1, platform: platform)
+        }
+        .accessibilityAction(named: Text("Move Down")) {
+            movePinned(command, by: 1, platform: platform)
+        }
+        .accessibilityAction(named: Text("Remove")) {
+            unpin(command, platform: platform)
+        }
+    }
+
+    private func unpinnedRow(command: SessionCommand, platform: RemotePlatform) -> some View {
+        let isOffered = controller.map { command.isOffered(by: $0) } ?? true
+        return Button {
+            withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+                var next = settings.floatingToolbarConfiguration(for: platform)
+                next.pin(id: command.rawValue)
+                settings.setFloatingToolbarConfiguration(next, for: platform)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "plus.circle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .green)
+                    .font(.title3)
+                    .accessibilityHidden(true)
+
+                Image(systemName: command.systemImage)
+                    .font(.body)
+                    .foregroundStyle(isOffered ? .primary : .secondary)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(command.localizedTitle)
+                        .foregroundStyle(isOffered ? .primary : .secondary)
+                    if !isOffered {
+                        Text("Unavailable in this session")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Add \(command.localizedTitle)"))
+    }
+
+    // MARK: - Mutations
+
+    private func reorderPinned(
+        fromOffsets source: IndexSet,
+        toOffset destination: Int,
+        current: [SessionCommand],
+        platform: RemotePlatform
+    ) {
+        var reordered = current
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let orderedIDs = reordered.map(\.rawValue)
+        let orderedSet = Set(orderedIDs)
+        var next = settings.floatingToolbarConfiguration(for: platform)
+        let excludedIDs = Set(excluding.map(\.rawValue))
+        let hiddenExcludedPinned = next.customizableItems.filter { $0.isVisible && excludedIDs.contains($0.id) }
+        let unpinned = next.customizableItems.filter { !orderedSet.contains($0.id) && !($0.isVisible && excludedIDs.contains($0.id)) }
+        next.items = next.coreItems
+            + orderedIDs.map { FloatingToolbarItemConfig(id: $0, isVisible: true) }
+            + hiddenExcludedPinned
+            + unpinned
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+            settings.setFloatingToolbarConfiguration(next, for: platform)
+        }
+    }
+
+    private func movePinned(_ command: SessionCommand, by offset: Int, platform: RemotePlatform) {
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+            var next = settings.floatingToolbarConfiguration(for: platform)
+            next.movePinned(id: command.rawValue, by: offset)
+            settings.setFloatingToolbarConfiguration(next, for: platform)
+        }
+    }
+
+    private func unpin(atOffsets offsets: IndexSet, current: [SessionCommand], platform: RemotePlatform) {
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+            var next = settings.floatingToolbarConfiguration(for: platform)
+            for index in offsets where current.indices.contains(index) {
+                next.unpin(id: current[index].rawValue)
+            }
+            settings.setFloatingToolbarConfiguration(next, for: platform)
+        }
+    }
+
+    private func unpin(_ command: SessionCommand, platform: RemotePlatform) {
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)) {
+            var next = settings.floatingToolbarConfiguration(for: platform)
+            next.unpin(id: command.rawValue)
+            settings.setFloatingToolbarConfiguration(next, for: platform)
+        }
     }
 }
 
 #if os(iOS)
 /// Floating iOS session rail backed by:
-/// - `FloatingToolbarConfiguration` (upgrade-stable reorder/hide/show + mandatory core controls)
-/// - `SessionMoreMenuView` (deduplicated canonical menu)
-/// - `FloatingPillTransitionLayout` (anchored pill collapse/expand animation + Reduce Motion fallback)
+/// - `FloatingToolbarConfiguration` (upgrade-stable reorder/hide/show + presets)
+/// - `SessionMoreMenuView` (clean 2-level taxonomy with overflow surfacing)
+/// - `FloatingPillTransitionLayout` (anchored pill collapse/expand + outward-from-handle ordering)
 struct AnchoredFloatingRailView: View {
     let controller: SessionController
     let plan: ToolbarPlan
-    let slots: Int
     let onClose: () -> Void
     var safeAreaInsets: DiagnosticEdgeInsets = .zero
 
@@ -214,6 +785,7 @@ struct AnchoredFloatingRailView: View {
         var showingResolution: Bool
         var interaction: Int
         var anchor: FloatingToolbarAnchor
+        var autoHideMode: FloatingToolbarAutoHideMode
     }
 
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
@@ -227,10 +799,39 @@ struct AnchoredFloatingRailView: View {
     @State private var dragStart: CGPoint?
     @State private var dragPoint: CGPoint?
     @State private var barInteractionRevision = 0
+    @State private var isConfirmingDisconnect = false
     private let settings = AppSettings.shared
 
     private var railGlassTint: Color? {
         colorScheme == .dark ? .black.opacity(0.38) : nil
+    }
+
+    private var disconnectGlassTint: Color {
+        Color.red.opacity(colorScheme == .dark ? 0.24 : 0.14)
+    }
+
+    private var hasActiveTouchMode: Bool {
+        controller.isZoomModeOn
+            || controller.mode == .observe
+            || controller.isPointerLockOn
+            || controller.isNativeTouchOn
+    }
+
+    private var activeTouchModeAccessibilityValue: String {
+        var modes: [String] = []
+        if controller.isZoomModeOn { modes.append(String(localized: "Zoom Mode")) }
+        if controller.mode == .observe { modes.append(String(localized: "Observe Mode")) }
+        if controller.isPointerLockOn { modes.append(String(localized: "Pointer Lock")) }
+        if controller.isNativeTouchOn { modes.append(String(localized: "Native Touch")) }
+        return modes.joined(separator: ", ")
+    }
+
+    private func requestDisconnect() {
+        if settings.floatingToolbarConfirmDisconnect {
+            isConfirmingDisconnect = true
+        } else {
+            onClose()
+        }
     }
 
     var body: some View {
@@ -249,7 +850,8 @@ struct AnchoredFloatingRailView: View {
                 stashed: controller.isToolbarStashed,
                 showingResolution: controller.isShowingResolution,
                 interaction: barInteractionRevision,
-                anchor: settings.floatingToolbarAnchor
+                anchor: settings.floatingToolbarAnchor,
+                autoHideMode: settings.floatingToolbarAutoHideMode
             )
         ) {
             if dragPoint != nil || controller.isPointerNearToolbarHandle {
@@ -266,22 +868,34 @@ struct AnchoredFloatingRailView: View {
                         controller.isToolbarStashed = false
                     }
                 }
-                guard !controller.isShowingResolution else { return }
+                guard !controller.isShowingResolution,
+                      let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
+                else { return }
                 do {
-                    try await Task.sleep(seconds: 10.0)
+                    try await Task.sleep(seconds: collapseDelay)
                 } catch { return }
                 withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
                     controller.isToolbarVisible = false
                 }
                 return
             }
-            guard !controller.isToolbarStashed else { return }
+            guard !controller.isToolbarStashed,
+                  let stashDelay = settings.floatingToolbarAutoHideMode.stashDelaySeconds
+            else { return }
             do {
-                try await Task.sleep(seconds: 4.0)
+                try await Task.sleep(seconds: stashDelay)
             } catch { return }
             withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
                 controller.isToolbarStashed = true
             }
+        }
+        .confirmationDialog(
+            "Disconnect from \(controller.title)?",
+            isPresented: $isConfirmingDisconnect,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect", role: .destructive, action: onClose)
+            Button("Cancel", role: .cancel) {}
         }
         .onDisappear {
             controller.toolbarHandleFrame = nil
@@ -293,8 +907,9 @@ struct AnchoredFloatingRailView: View {
     private func railContent(in size: CGSize) -> some View {
         let anchor = settings.floatingToolbarAnchor
         let obstructions = controller.isFullScreen ? controller.screenObstructions : ScreenObstructions()
+        let showsDisconnectOnRail = settings.floatingToolbarShowDisconnectOnRail
 
-        // Use the single-source-of-truth plan computed by SessionView from FloatingToolbarConfiguration.
+        // Single-source-of-truth offered pinned commands from SessionView / FloatingToolbarConfiguration.
         let allCommands = plan.inBar + plan.overflow
 
         let pillEdge: FloatingPillEdge = switch anchor.edge {
@@ -319,7 +934,7 @@ struct AnchoredFloatingRailView: View {
                 margin: margin,
                 gap: gap,
                 capsulePadding: ToolbarLayout.capsuleGroupPadding,
-                includesDisconnect: true,
+                includesDisconnect: showsDisconnectOnRail,
                 alwaysShowsMore: true,
                 reduceMotion: reduceMotion,
                 occlusions: obstructions.occlusions,
@@ -415,12 +1030,13 @@ struct AnchoredFloatingRailView: View {
                     expandedRailBar(
                         plan: resolvedPlan,
                         resolved: resolvedRail,
-                        axis: axis
+                        axis: axis,
+                        showsDisconnect: showsDisconnectOnRail
                     )
                     .transition(barTransition)
                 }
 
-                // Anchored collapse / expand pill handle — always visible and cannot be hidden.
+                // Anchored collapse / expand orb handle — always visible and never collides with More `•••`.
                 Button {
                     withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
                         controller.tapToolbarHandle()
@@ -428,7 +1044,7 @@ struct AnchoredFloatingRailView: View {
                 } label: {
                     ZStack {
                         ZStack {
-                            Image(systemName: controller.isToolbarVisible ? collapseSymbol(for: pillEdge) : "ellipsis")
+                            Image(systemName: controller.isToolbarVisible ? collapseSymbol(for: pillEdge) : "circle.grid.2x2.fill")
                                 .font(.system(size: resolvedItemSize * 0.38, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .opacity(stashedAsTab ? 0 : 1)
@@ -453,11 +1069,20 @@ struct AnchoredFloatingRailView: View {
                         .offset(visualOffset)
                     }
                     .frame(width: hitRect.width, height: hitRect.height)
+                    .overlay(alignment: .topTrailing) {
+                        if !controller.isToolbarVisible && hasActiveTouchMode {
+                            activeModeStatusDot(stashedAsTab: stashedAsTab, edge: anchor.edge, chevronOffset: chevronOffset)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FloatingOrbPressStyle())
                 .opacity(handleOpacity)
                 .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
+                .accessibilityValue(Text(activeTouchModeAccessibilityValue))
+                .contextMenu {
+                    handleContextMenu
+                }
                 .allowsHitTesting(!controller.isPointerLocked)
                 .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { controller.toolbarHandleFrame = $0 }
                 .highPriorityGesture(
@@ -504,63 +1129,111 @@ struct AnchoredFloatingRailView: View {
     }
 
     @ViewBuilder
+    private func activeModeStatusDot(
+        stashedAsTab: Bool,
+        edge: FloatingToolbarEdge,
+        chevronOffset: CGSize
+    ) -> some View {
+        let offset: CGSize = if stashedAsTab {
+            switch edge {
+            case .left: CGSize(width: chevronOffset.width - 5, height: 6)
+            case .right: CGSize(width: chevronOffset.width - 5, height: 6)
+            case .top: CGSize(width: -7, height: chevronOffset.height + 5)
+            case .bottom: CGSize(width: -7, height: chevronOffset.height + 5)
+            }
+        } else {
+            CGSize(width: -4, height: 4)
+        }
+        Circle()
+            .fill(Color.accentColor)
+            .frame(width: 8, height: 8)
+            .overlay(
+                Circle()
+                    .stroke(Color.black.opacity(0.45), lineWidth: 1)
+            )
+            .offset(offset)
+            .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var handleContextMenu: some View {
+        if hasActiveTouchMode {
+            Section {
+                if controller.isZoomModeOn {
+                    Button {
+                        controller.setZoomMode(false)
+                    } label: {
+                        Label("Exit Zoom Mode", systemImage: "minus.magnifyingglass")
+                    }
+                }
+                if controller.mode == .observe && controller.capabilities.contains(.control) {
+                    Button {
+                        controller.setMode(.control)
+                    } label: {
+                        Label("Switch to Control Mode", systemImage: "cursorarrow.rays")
+                    }
+                }
+                if controller.isPointerLockOn {
+                    Button {
+                        controller.setPointerLock(false)
+                    } label: {
+                        Label("Release Pointer Lock", systemImage: "computermouse")
+                    }
+                }
+                if controller.isNativeTouchOn {
+                    Button {
+                        controller.setNativeTouch(false)
+                    } label: {
+                        Label("Exit Native Touch", systemImage: "hand.tap")
+                    }
+                }
+            }
+        }
+
+        Section {
+            Button {
+                controller.isCustomizingToolbar = true
+            } label: {
+                Label("Customize Controls…", systemImage: "slider.horizontal.3")
+            }
+            Button {
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
+                    settings.resetFloatingToolbarAnchor()
+                }
+            } label: {
+                Label("Reset Position", systemImage: "arrow.counterclockwise")
+            }
+            .disabled(settings.floatingToolbarAnchor == FloatingToolbarAnchor())
+        }
+
+        Section {
+            Button(role: .destructive) {
+                requestDisconnect()
+            } label: {
+                Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+        }
+    }
+
+    @ViewBuilder
     private func expandedRailBar(
         plan: ToolbarPlan,
         resolved: FloatingRailResolvedLayout,
-        axis: Axis
+        axis: Axis,
+        showsDisconnect: Bool
     ) -> some View {
+        // Always order segments outward from the anchored handle:
+        // [Handle] -> [Pinned Quick Controls Capsule] -> [More •••] -> optional [Red Disconnect].
+        let reverseOrder = resolved.direction.expandsInReverseStackOrder
         let bar = AxisStack(axis, spacing: ToolbarLayout.capsuleGroupSpacing) {
-            // Mandatory core Disconnect control — always visible and cannot be hidden.
-            Button(role: .closeCompat, action: onClose) {
-                Label("Disconnect", systemImage: "xmark")
-            }
-            .accessibilityShowsLargeContentViewer()
-            .floatingRailSurface(
-                in: Circle(),
-                tint: railGlassTint,
-                interactive: true,
-                opaque: reduceTransparency
-            )
-            .glassEffectIDCompat("floatingRailDisconnect", in: railGlassNamespace)
-
-            if !plan.inBar.isEmpty {
-                AxisStack(axis, spacing: 0) {
-                    ForEach(plan.inBar) { command in
-                        SessionCommandView(command: command, controller: controller, style: .barItem)
-                            .accessibilityShowsLargeContentViewer()
-                    }
-                }
-                .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)
-                .floatingRailSurface(
-                    in: Capsule(),
-                    tint: railGlassTint,
-                    interactive: true,
-                    opaque: reduceTransparency
-                )
-                .glassEffectIDCompat("floatingRailCommands", in: railGlassNamespace)
-            }
-
-            if resolved.showsMore {
-                Menu {
-                    SessionMoreMenuView(controller: controller)
-                } label: {
-                    Label("More", systemImage: "ellipsis")
-                }
-                .resolutionPopover(
-                    controller: controller,
-                    isPresented: Binding(
-                        get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
-                        set: { controller.isShowingResolution = $0 }
-                    )
-                )
-                .accessibilityShowsLargeContentViewer()
-                .floatingRailSurface(
-                    in: Circle(),
-                    tint: railGlassTint,
-                    interactive: true,
-                    opaque: reduceTransparency
-                )
-                .glassEffectIDCompat("floatingRailMore", in: railGlassNamespace)
+            if reverseOrder {
+                if showsDisconnect { disconnectSegment }
+                if resolved.showsMore { moreSegment(plan: plan) }
+                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis) }
+            } else {
+                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis) }
+                if resolved.showsMore { moreSegment(plan: plan) }
+                if showsDisconnect { disconnectSegment }
             }
         }
         .menuOrderFixedCompat()
@@ -591,6 +1264,66 @@ struct AnchoredFloatingRailView: View {
                 .clipped()
                 .offset(x: resolved.expandedFrame.minX, y: resolved.expandedFrame.minY)
         }
+    }
+
+    private func pinnedCapsuleSegment(plan: ToolbarPlan, axis: Axis) -> some View {
+        AxisStack(axis, spacing: 0) {
+            ForEach(plan.inBar) { command in
+                SessionCommandView(command: command, controller: controller, style: .barItem)
+                    .accessibilityShowsLargeContentViewer()
+            }
+        }
+        .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)
+        .floatingRailSurface(
+            in: Capsule(),
+            tint: railGlassTint,
+            interactive: true,
+            opaque: reduceTransparency
+        )
+        .glassEffectIDCompat("floatingRailCommands", in: railGlassNamespace)
+    }
+
+    private func moreSegment(plan: ToolbarPlan) -> some View {
+        Menu {
+            SessionMoreMenuView(
+                controller: controller,
+                overflowCommands: plan.overflow,
+                inBarCommands: plan.inBar,
+                onDisconnect: requestDisconnect
+            )
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .resolutionPopover(
+            controller: controller,
+            isPresented: Binding(
+                get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
+                set: { controller.isShowingResolution = $0 }
+            )
+        )
+        .accessibilityShowsLargeContentViewer()
+        .floatingRailSurface(
+            in: Circle(),
+            tint: railGlassTint,
+            interactive: true,
+            opaque: reduceTransparency
+        )
+        .glassEffectIDCompat("floatingRailMore", in: railGlassNamespace)
+    }
+
+    private var disconnectSegment: some View {
+        Button(action: requestDisconnect) {
+            Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                .foregroundStyle(.white)
+        }
+        .accessibilityShowsLargeContentViewer()
+        .floatingRailSurface(
+            in: Circle(),
+            tint: Color(red: 0.78, green: 0.10, blue: 0.15).opacity(0.94),
+            interactive: true,
+            opaque: reduceTransparency
+        )
+        .glassEffectIDCompat("floatingRailDisconnect", in: railGlassNamespace)
     }
 
     private func collapseSymbol(for edge: FloatingPillEdge) -> String {

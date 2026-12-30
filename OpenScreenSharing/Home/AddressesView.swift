@@ -164,14 +164,14 @@ struct AddressesView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     if let setupNext {
-                        Button("Next", action: setupNext)
+                        Button("Next", role: .confirm, action: setupNext)
                             .disabled(endpoints.isEmpty)
                     }
                 }
             }
             #else
             .sheet(item: $editing) { item in
-                NavigationStackCompat {
+                NavigationStack {
                     if item.isNew {
                         AddressEditorView(
                             endpoint: $newEndpoint,
@@ -205,12 +205,12 @@ struct AddressesView: View {
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Next", action: setupNext)
+                        Button("Next", role: .confirm, action: setupNext)
                             .disabled(endpoints.isEmpty)
                     }
                 } else {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
+                        Button("Done", role: .confirm) { dismiss() }
                     }
                 }
             }
@@ -728,7 +728,7 @@ private struct AddressEditorView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 if isNew {
-                    Button("Add", role: .confirmCompat, action: commit)
+                    Button("Add", role: .confirm, action: commit)
                         .disabled(trimmedAddress.isEmpty)
                 }
             }
@@ -740,12 +740,12 @@ private struct AddressEditorView: View {
                     Button("Cancel", role: .cancel) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add", role: .confirmCompat, action: commit)
+                    Button("Add", role: .confirm, action: commit)
                         .disabled(trimmedAddress.isEmpty)
                 }
             } else {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: commit)
+                    Button("Done", role: .confirm, action: commit)
                 }
             }
         }

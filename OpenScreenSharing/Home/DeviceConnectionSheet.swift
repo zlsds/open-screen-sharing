@@ -128,7 +128,7 @@ struct DeviceConnectionSheet: View {
                         .frame(minHeight: 44)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(SheetPressStyle())
+                .buttonStyle(.plain)
                 .foregroundStyle(.primary)
                 .sheetGlassSurface(in: Capsule(), interactive: true, opaque: usesOpaqueSurfaces)
 
@@ -142,7 +142,7 @@ struct DeviceConnectionSheet: View {
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
-                .buttonStyle(SheetPressStyle())
+                .buttonStyle(.plain)
                 .foregroundStyle(.primary)
                 .sheetGlassSurface(in: Circle(), interactive: true, opaque: usesOpaqueSurfaces)
                 .accessibilityLabel(Text("Close"))
@@ -251,47 +251,30 @@ struct DeviceConnectionSheet: View {
                 .padding(.leading, 14)
                 .padding(.bottom, 8)
 
-            GlassEffectContainer(spacing: 4) {
-                VStack(spacing: 2) {
-                    routeOptionRow(
-                        isSelected: selectedEndpoint == nil,
-                        title: String(localized: "Automatic", table: "DeviceGallery"),
-                        subtitle: String(localized: "Best reachable address", table: "DeviceGallery"),
-                        action: { selectEndpoint(nil) }
-                    ) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 18, weight: .medium))
-                    }
+            VStack(spacing: 2) {
+                routeOptionRow(
+                    isSelected: selectedEndpoint == nil,
+                    title: String(localized: "Automatic", table: "DeviceGallery"),
+                    subtitle: String(localized: "Best reachable address", table: "DeviceGallery"),
+                    action: { selectEndpoint(nil) }
+                ) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 18, weight: .medium))
+                }
 
-                    ForEach(endpoints) { endpoint in
-                        routeOptionRow(
-                            isSelected: selectedEndpoint?.id == endpoint.id,
-                            title: endpointKindTitle(for: endpoint.address.kind),
-                            subtitle: endpoint.address.description(defaultPort: computer.remoteProtocol.defaultPort),
-                            action: { selectEndpoint(endpoint.id) }
-                        ) {
-                            endpointIcon(for: endpoint.address.kind)
-                        }
+                ForEach(endpoints) { endpoint in
+                    routeOptionRow(
+                        isSelected: selectedEndpoint?.id == endpoint.id,
+                        title: endpointKindTitle(for: endpoint.address.kind),
+                        subtitle: endpoint.address.description(defaultPort: computer.remoteProtocol.defaultPort),
+                        action: { selectEndpoint(endpoint.id) }
+                    ) {
+                        endpointIcon(for: endpoint.address.kind)
                     }
                 }
             }
             .padding(5)
-            .background {
-                if usesOpaqueSurfaces {
-                    trackShape
-                        .fill(SheetSurfaceColor.secondaryGroupedBackground)
-                        .overlay(trackShape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
-                } else {
-                    trackShape
-                        .fill(.ultraThinMaterial)
-                        .overlay(
-                            trackShape.strokeBorder(
-                                Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06),
-                                lineWidth: 0.75
-                            )
-                        )
-                }
-            }
+            .sheetGlassSurface(in: trackShape, interactive: false, opaque: usesOpaqueSurfaces)
             .sensoryFeedback(.selection, trigger: selectedEndpointID)
         }
     }
@@ -427,7 +410,7 @@ struct DeviceConnectionSheet: View {
             .frame(minHeight: 54)
             .contentShape(rowShape)
         }
-        .buttonStyle(SheetPressStyle())
+        .buttonStyle(.plain)
         .sheetGlassSurface(in: rowShape, interactive: true, opaque: usesOpaqueSurfaces)
     }
 
@@ -582,17 +565,6 @@ private enum SheetSurfaceColor {
         #else
         Color(nsColor: .controlColor)
         #endif
-    }
-}
-
-private struct SheetPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.8 : 1)
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
-            .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.14), value: configuration.isPressed)
     }
 }
 

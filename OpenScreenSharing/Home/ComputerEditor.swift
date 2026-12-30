@@ -150,21 +150,25 @@ struct ComputerEditor: View {
 
     var body: some View {
         if setup == nil {
-            NavigationStackCompat {
+            NavigationStack {
                 form
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
+                            #if os(iOS)
+                            Button(role: .close) { dismiss() }
+                            #else
                             Button("Cancel", role: .cancel) { dismiss() }
+                            #endif
                         }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Save", role: .confirmCompat, action: save)
+                            Button("Save", role: .confirm, action: save)
                                 .disabled(!isComplete)
                         }
                     }
             }
             #if os(macOS)
             .sheet(isPresented: $isShowingAddresses) {
-                NavigationStackCompat {
+                NavigationStack {
                     AddressesView(
                         endpoints: $endpoints,
                         computerName: resolvedComputerName,
@@ -193,7 +197,7 @@ struct ComputerEditor: View {
                     }
                     #endif
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Connect", role: .confirmCompat, action: save)
+                        Button("Connect", role: .confirm, action: save)
                             .keyboardShortcut(.defaultAction)
                     }
                 }
@@ -517,7 +521,7 @@ struct NearbyDetailsView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStackCompat {
+        NavigationStack {
             SheetForm(Text(verbatim: computer.name)) {
                 Section {
                     LabeledContentCompat("Server Address") {
@@ -534,7 +538,7 @@ struct NearbyDetailsView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    CloseButton { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
             }
         }

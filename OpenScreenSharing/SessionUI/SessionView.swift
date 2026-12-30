@@ -71,10 +71,6 @@ struct SessionView: View {
 
     private var isToolbarDocked: Bool { usesPortraitDock || showsInputToolbar || dock != nil || isSelectedTab != nil }
 
-    private var isFloatingRailActive: Bool {
-        !usesPortraitDock && isSelectedTab == nil && !showsInputToolbar && dock == nil
-    }
-
     private var usesFloatingDiagnosticOverlay: Bool {
         let size = controller.sessionGeometry.size
         return !usesPortraitDock && size.width > 0 && size.height > 0
@@ -145,16 +141,13 @@ struct SessionView: View {
     }
 
     private func unifiedToolbarPlan(slots: Int, excluding: Set<SessionCommand>) -> ToolbarPlan {
-        if isFloatingRailActive {
-            let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
-            let excludedIDs = Set(excluding.map(\.rawValue))
-            let offered = config.visibleCommandIDs(excluding: excludedIDs)
-                .compactMap(SessionCommand.init(rawValue:))
-                .filter { $0.isOffered(by: controller) && $0.isEnabled(in: controller) }
-            let count = min(max(slots, 0), offered.count)
-            return ToolbarPlan(inBar: Array(offered.prefix(count)), overflow: Array(offered.dropFirst(count)))
-        }
-        return ToolbarLayout.layout(for: controller).plan(for: controller, slots: slots, excluding: excluding)
+        let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
+        let excludedIDs = Set(excluding.map(\.rawValue))
+        let offered = config.visibleCommandIDs(excluding: excludedIDs)
+            .compactMap(SessionCommand.init(rawValue:))
+            .filter { $0.isOffered(by: controller) }
+        let count = min(max(slots, 0), offered.count)
+        return ToolbarPlan(inBar: Array(offered.prefix(count)), overflow: Array(offered.dropFirst(count)))
     }
 
     private var toolbarSlots: Int {
@@ -178,7 +171,7 @@ struct SessionView: View {
         let excludedIDs = Set(controller.inputBarCommands.map(\.rawValue))
         let offeredCount = config.visibleCommandIDs(excluding: excludedIDs)
             .compactMap(SessionCommand.init(rawValue:))
-            .filter { $0.isOffered(by: controller) && $0.isEnabled(in: controller) }
+            .filter { $0.isOffered(by: controller) }
             .count
         return FloatingPillTransitionLayout.resolveRail(
             FloatingRailLayoutInput(
@@ -193,7 +186,7 @@ struct SessionView: View {
                 margin: ToolbarLayout.floatingMargin,
                 gap: ToolbarLayout.capsuleGroupSpacing,
                 capsulePadding: ToolbarLayout.capsuleGroupPadding,
-                includesDisconnect: true,
+                includesDisconnect: settings.floatingToolbarShowDisconnectOnRail,
                 alwaysShowsMore: true,
                 reduceMotion: reduceMotion,
                 occlusions: controller.isFullScreen ? controller.screenObstructions.occlusions : [],
@@ -232,7 +225,7 @@ struct SessionView: View {
             || controller.picture == .none
             || controller.isShowingResolution
             || controller.isCustomizingToolbar || controller.isEditingQuickInputs || controller.isShowingFileTransfers
-            || controller.isPromptingUnlockPassword || controller.isConfirmingUnverifiedBiometricUnlock
+            || controller.isPromptingUnlockPassword
             || controller.credentialPrompt != nil || controller.alert != nil
     }
 
@@ -459,7 +452,6 @@ struct SessionView: View {
                                     AnchoredFloatingRailView(
                                         controller: controller,
                                         plan: plan,
-                                        slots: toolbarSlots,
                                         onClose: controller.close,
                                         safeAreaInsets: safeAreaInsets
                                     )
@@ -1119,15 +1111,11 @@ struct SessionView: View {
                 }
                 .sheet(isPresented: $controller.isCustomizingToolbar) {
                     WithPerceptionTracking {
-                        if isFloatingRailActive {
-                            FloatingToolbarCustomizationSheet(
-                                controller: controller,
-                                slots: toolbarSlots,
-                                excluding: controller.inputBarCommands
-                            )
-                        } else {
-                            CustomizeToolbarView(controller: controller, slots: toolbarSlots, excluding: controller.inputBarCommands)
-                        }
+                        FloatingToolbarCustomizationSheet(
+                            controller: controller,
+                            slots: toolbarSlots,
+                            excluding: controller.inputBarCommands
+                        )
                     }
                 }
                 .sheet(isPresented: $controller.isShowingFileTransfers) {
@@ -1166,20 +1154,6 @@ struct SessionView: View {
                     } onCancel: {
                         controller.isPromptingUnlockPassword = false
                     }
-                }
-                .confirmationDialog(
-                    "Lock Screen Not Detected",
-                    isPresented: $controller.isConfirmingUnverifiedBiometricUnlock,
-                    titleVisibility: .visible
-                ) {
-                    Button("Authenticate & Unlock") {
-                        controller.confirmUnverifiedBiometricUnlock()
-                    }
-                    Button("Cancel", role: .cancel) {
-                        controller.cancelUnverifiedBiometricUnlock()
-                    }
-                } message: {
-                    Text("Only continue if your Mac’s lock screen or password field is currently active.")
                 }
                 .modifier(SessionLifecycle(controller: controller, onClose: onClose))
                 .onChangeCompat(of: isToolbarDocked, initial: true) { docked in
@@ -1377,20 +1351,6 @@ struct SessionView: View {
                 } onCancel: {
                     controller.isPromptingUnlockPassword = false
                 }
-            }
-            .confirmationDialog(
-                "Lock Screen Not Detected",
-                isPresented: $controller.isConfirmingUnverifiedBiometricUnlock,
-                titleVisibility: .visible
-            ) {
-                Button("Authenticate & Unlock") {
-                    controller.confirmUnverifiedBiometricUnlock()
-                }
-                Button("Cancel", role: .cancel) {
-                    controller.cancelUnverifiedBiometricUnlock()
-                }
-            } message: {
-                Text("Only continue if your Mac’s lock screen or password field is currently active.")
             }
             .modifier(SessionLifecycle(controller: controller, onClose: onClose))
     }

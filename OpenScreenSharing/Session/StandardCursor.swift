@@ -21,10 +21,14 @@ nonisolated enum StandardCursor: Equatable, Sendable {
     }
 
     var isNonTextPointer: Bool {
-        switch self {
-        case .arrow, .pointingHand, .openHand, .closedHand: true
-        default: false
+        !isTextInput
+    }
+
+    static func isNonTextPointer(kind: StandardCursor?, hasCursor: Bool) -> Bool {
+        if let kind {
+            return kind.isNonTextPointer
         }
+        return hasCursor
     }
 
     var diagnosticName: String {

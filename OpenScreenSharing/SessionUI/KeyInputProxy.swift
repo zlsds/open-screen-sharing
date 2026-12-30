@@ -31,6 +31,8 @@ final class KeyInputProxy: UIView, UITextInput {
     private var systemInput: SystemInput?
     private var systemInputEnd: DispatchWorkItem?
     private var acceptsFocus = false
+    private var isActivatingFirstResponder = false
+    var suppressesSessionEndOnResign = false
     private var pendingTypedText: DispatchWorkItem?
     private var pendingTrimWorkItem: DispatchWorkItem?
     private var accessoryHost: UIHostingController<KeyboardAccessoryBar>?
@@ -131,14 +133,39 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     @objc private func keyboardWillChangeFrame(_ notification: Notification) {
-        guard isFirstResponder, let controller, let window, let screen = window.windowScene?.screen,
+        guard let controller, let window, let screen = window.windowScene?.screen,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
         else { return }
         let barHeight = accessoryHost?.view.bounds.height ?? 0
         let isUp = frame.intersection(screen.bounds).height > barHeight + Self.onScreenKeysHeight
+        let ownsKeyboard = isFirstResponder || isActivatingFirstResponder || (isUp && controller.isKeyboardVisible)
+        guard ownsKeyboard else { return }
         if isUp, controller.softwareKeyboard == nil {
             controller.setUsesHardwareKeyboard(false)
-            updateKeyboardType()
+            updateKeyboardType(deferReload: true)
+        }
+        let wasSoftwareKeyboardUp = controller.keyboardPresentation.hasReceivedFrame || controller.softwareKeyboard != nil
+        if !isUp, isFirstResponder, !isActivatingFirstResponder, !controller.usesHardwareKeyboard, inputView == nil, wasSoftwareKeyboardUp {
+            let applyDismiss = {
+                controller.applyKeyboardFrame(isUp: false, layout: nil, dockedHeight: 0)
+                controller.endKeyboardSession()
+            }
+            if let animation = Self.keyboardAnimation(from: notification.userInfo) {
+                withAnimation(animation, applyDismiss)
+            } else {
+                applyDismiss()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isFirstResponder,
+                      let controller = self.controller,
+                      !controller.usesHardwareKeyboard,
+                      !controller.isKeyboardVisible
+                else { return }
+                if self.screen?.becomeFirstResponder() != true {
+                    self.resignFirstResponder()
+                }
+            }
+            return
         }
         let localFrame = window.convert(frame, from: screen.coordinateSpace)
         let isDocked = isUp && localFrame.maxY >= window.bounds.maxY - 1
@@ -179,11 +206,19 @@ final class KeyInputProxy: UIView, UITextInput {
         updateKeyboardType()
     }
 
-    private func updateKeyboardType() {
+    private func updateKeyboardType(deferReload: Bool = false) {
         let type: UIKeyboardType = !isSystemInput && controller?.usesHardwareKeyboard == true ? .asciiCapable : .default
         guard type != keyboardType else { return }
         keyboardType = type
-        if isFirstResponder { reloadInputViews() }
+        guard isFirstResponder else { return }
+        if deferReload {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isFirstResponder else { return }
+                self.reloadInputViews()
+            }
+        } else {
+            reloadInputViews()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -267,6 +302,9 @@ final class KeyInputProxy: UIView, UITextInput {
         markedRange = nil
         selection = NSRange(location: range.location + (text as NSString).length, length: 0)
         documentDidChange()
+        if !isSystemInput, text.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
+            forgetTypedText()
+        }
     }
 
     func deleteBackward() {
@@ -315,13 +353,21 @@ final class KeyInputProxy: UIView, UITextInput {
         guard let range = nsRange(range) else { return }
         if markedRange == nil, selection == NSRange(location: NSMaxRange(range), length: 0),
            (document as NSString).substring(with: range) == " ", text == "." || text == "。" {
+            insertText(" ")
             return
         }
         let length = (text as NSString).length
+        let delta = length - range.length
         document = (document as NSString).replacingCharacters(in: range, with: text)
-        markedRange = nil
+        if let marked = markedRange {
+            if NSMaxRange(range) <= marked.location {
+                markedRange = NSRange(location: marked.location + delta, length: marked.length)
+            } else if range.location < NSMaxRange(marked) {
+                markedRange = nil
+            }
+        }
         if NSMaxRange(range) <= selection.location {
-            selection.location += length - range.length
+            selection.location += delta
         } else if range.location < NSMaxRange(selection) {
             selection = NSRange(location: range.location + length, length: 0)
         }
@@ -415,28 +461,32 @@ final class KeyInputProxy: UIView, UITextInput {
 
     func forgetTypedText() {
         guard !typedText.isEmpty else { return }
-        guard markedRange == nil else {
-            dropTypedText()
-            return
-        }
-        inputDelegate?.selectionWillChange(self)
-        inputDelegate?.textWillChange(self)
         dropTypedText()
-        inputDelegate?.textDidChange(self)
-        inputDelegate?.selectionDidChange(self)
     }
 
-    private func dropTypedText() {
+    private func dropTypedText(notifyDelegate: Bool = true) {
         cancelPendingTrim()
+        let shouldNotify = notifyDelegate
+            && isFirstResponder
+            && markedRange == nil
+            && (!document.isEmpty || !typedText.isEmpty || selection != NSRange(location: 0, length: 0))
+        if shouldNotify {
+            inputDelegate?.selectionWillChange(self)
+            inputDelegate?.textWillChange(self)
+        }
         typedText = ""
-        guard let marked = markedRange else {
+        if let marked = markedRange {
+            document = (document as NSString).substring(with: marked)
+            markedRange = NSRange(location: 0, length: marked.length)
+            selection = clamped(NSRange(location: selection.location - marked.location, length: selection.length))
+        } else {
             document = ""
             selection = NSRange(location: 0, length: 0)
-            return
         }
-        document = (document as NSString).substring(with: marked)
-        markedRange = NSRange(location: 0, length: marked.length)
-        selection = clamped(NSRange(location: selection.location - marked.location, length: selection.length))
+        if shouldNotify {
+            inputDelegate?.textDidChange(self)
+            inputDelegate?.selectionDidChange(self)
+        }
     }
 
     func text(in range: UITextRange) -> String? {
@@ -575,7 +625,9 @@ final class KeyInputProxy: UIView, UITextInput {
 
     override func becomeFirstResponder() -> Bool {
         updateKeyboardType()
+        isActivatingFirstResponder = true
         let became = super.becomeFirstResponder()
+        isActivatingFirstResponder = false
         if became, !isSystemInput {
             controller?.keyboardVisibilityDidChange(true)
         }
@@ -592,12 +644,18 @@ final class KeyInputProxy: UIView, UITextInput {
         let resigned = super.resignFirstResponder()
         if resigned {
             acceptsFocus = false
-            dropTypedText()
+            dropTypedText(notifyDelegate: false)
             if isSystemInput {
                 systemInput = nil
                 systemInputEnd?.cancel()
                 systemInputEnd = nil
-            } else {
+                if screen?.isReturningFromSystemInputToKeyboard != true,
+                   screen?.keyInput.isFirstResponder != true,
+                   controller?.isKeyboardVisible == true
+                {
+                    controller?.endKeyboardSession()
+                }
+            } else if screen?.isTransitioningToSystemInput != true, !suppressesSessionEndOnResign {
                 controller?.endKeyboardSession()
             }
         }

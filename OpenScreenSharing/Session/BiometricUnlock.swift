@@ -36,6 +36,24 @@ nonisolated enum BiometryKind: Equatable, Sendable {
         }
     }
 
+    var fillPasswordActionTitle: String.LocalizationValue {
+        switch self {
+        case .faceID: "Fill Password with Face ID"
+        case .touchID: "Fill Password with Touch ID"
+        case .opticID: "Fill Password with Optic ID"
+        case .none: "Fill Password"
+        }
+    }
+
+    var fillPasswordBannerTitle: String.LocalizationValue {
+        switch self {
+        case .faceID: "Fill Password with Face ID"
+        case .touchID: "Fill Password with Touch ID"
+        case .opticID: "Fill Password with Optic ID"
+        case .none: "Fill Password"
+        }
+    }
+
     var settingTitle: String.LocalizationValue {
         switch self {
         case .faceID: "Face ID Unlock"
@@ -93,26 +111,53 @@ nonisolated struct BiometricCredentialBinding: Equatable, Hashable, Sendable {
     let trustedFingerprint: String
     let username: String
 
-    init?(computerID: UUID, trustedFingerprint: String, username: String) {
+    init?(computerID: UUID, trustedFingerprint: String = "", username: String) {
         let normalizedFingerprint = trustedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedFingerprint.isEmpty, !normalizedUsername.isEmpty else {
-            return nil
-        }
         self.computerID = computerID
         self.trustedFingerprint = normalizedFingerprint
         self.username = normalizedUsername
     }
 
-    var keychainAccount: String {
+    /// Legacy v2 fingerprint-bound logical account (only available when both fingerprint and username are non-empty).
+    var fingerprintBoundKeychainAccount: String? {
+        guard !trustedFingerprint.isEmpty, !username.isEmpty else {
+            return nil
+        }
         let material = Data("fp:\(trustedFingerprint)|user:\(username)".utf8)
         let digest = SHA256.hash(data: material)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return "v2:\(computerID.uuidString):\(hex)"
     }
 
+    /// Stable `(computerID, normalizedUsername)` logical account that survives Kerberos, SRP-36,
+    /// first connections with empty fingerprint, and RSA key rotations.
+    var stableKeychainAccount: String {
+        let material = Data("cid:\(computerID.uuidString.lowercased())|user:\(username)".utf8)
+        let digest = SHA256.hash(data: material)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "v2:\(computerID.uuidString):acct:\(hex)"
+    }
+
+    var keychainAccount: String {
+        fingerprintBoundKeychainAccount ?? stableKeychainAccount
+    }
+
+    /// Candidate logical accounts in lookup priority order: fingerprint-bound v2 first when available,
+    /// then stable `(computerID, normalizedUsername)` binding.
+    var lookupKeychainAccounts: [String] {
+        if let fpAccount = fingerprintBoundKeychainAccount {
+            return [fpAccount, stableKeychainAccount]
+        }
+        return [stableKeychainAccount]
+    }
+
+    func versionedKeychainAccount(_ logicalAccount: String, revision: UInt64) -> String {
+        "\(logicalAccount):r\(revision)"
+    }
+
     func versionedKeychainAccount(revision: UInt64) -> String {
-        "\(keychainAccount):r\(revision)"
+        versionedKeychainAccount(keychainAccount, revision: revision)
     }
 }
 
@@ -420,17 +465,42 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
         return state.legacyAllRevoked || state.revokedLegacyComputerIDs.contains(normalizedLegacyID(account))
     }
 
-    private func activeBoundSlot(for binding: BiometricCredentialBinding, in state: BiometricRevocationState) -> BiometricActiveBoundSlot? {
-        let logicalAccount = binding.keychainAccount
+    private func activeBoundSlot(
+        forLogicalAccount logicalAccount: String,
+        computerID: UUID,
+        in state: BiometricRevocationState
+    ) -> BiometricActiveBoundSlot? {
         guard !state.failClosedCorrupted,
               !isRevoked(account: logicalAccount, in: state),
               let slot = state.activeBoundSlots[logicalAccount],
               slot.revision >= 1,
-              slot.epoch > state.requiredBoundEpoch(forComputerID: binding.computerID.uuidString)
+              slot.epoch > state.requiredBoundEpoch(forComputerID: computerID.uuidString)
         else {
             return nil
         }
         return slot
+    }
+
+    private func candidateActiveBoundSlots(
+        for binding: BiometricCredentialBinding,
+        in state: BiometricRevocationState
+    ) -> [(logicalAccount: String, slot: BiometricActiveBoundSlot)] {
+        let candidates: [(index: Int, logicalAccount: String, slot: BiometricActiveBoundSlot)] =
+            binding.lookupKeychainAccounts.enumerated().compactMap { index, account in
+                guard let slot = activeBoundSlot(forLogicalAccount: account, computerID: binding.computerID, in: state) else {
+                    return nil
+                }
+                return (index, account, slot)
+            }
+        // Prefer the most recently saved epoch; break ties by lookup order (fingerprint-bound v2 first).
+        return candidates
+            .sorted { lhs, rhs in
+                if lhs.slot.epoch != rhs.slot.epoch {
+                    return lhs.slot.epoch > rhs.slot.epoch
+                }
+                return lhs.index < rhs.index
+            }
+            .map { ($0.logicalAccount, $0.slot) }
     }
 
     private func isIgnoredStatus(_ status: OSStatus) -> Bool {
@@ -482,17 +552,18 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
     }
 
     private func persistBoundSecret(_ data: Data, for binding: BiometricCredentialBinding) -> (status: OSStatus, targetStore: String) {
-        let logicalAccount = binding.keychainAccount
+        let logicalAccount = binding.stableKeychainAccount
         let computerID = binding.computerID.uuidString
         let snapshot = revocationStore.load()
         let rev = max(1, snapshot.nextBoundRevision, (snapshot.activeBoundSlots[logicalAccount]?.revision ?? 0) + 1)
-        let physicalAccount = binding.versionedKeychainAccount(revision: rev)
+        let physicalAccount = binding.versionedKeychainAccount(logicalAccount, revision: rev)
         let (writeStatus, writtenDataProtection, targetStore) = upsertBoundWithFallback(data, account: physicalAccount)
         guard writeStatus == errSecSuccess else {
             return (writeStatus, targetStore)
         }
 
         var committed = false
+        var retiredFingerprintSlot: (account: String, slot: BiometricActiveBoundSlot)?
         let persisted = revocationStore.update { state in
             if let existing = state.activeBoundSlots[logicalAccount], existing.revision >= rev {
                 return
@@ -503,6 +574,13 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
                 revision: rev,
                 dataProtection: writtenDataProtection
             )
+            if let fpAccount = binding.fingerprintBoundKeychainAccount,
+               fpAccount != logicalAccount,
+               let oldSlot = state.activeBoundSlots.removeValue(forKey: fpAccount)
+            {
+                state.activeBoundAccountEpochs.removeValue(forKey: fpAccount)
+                retiredFingerprintSlot = (fpAccount, oldSlot)
+            }
             committed = true
         }
 
@@ -517,6 +595,11 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
             return (errSecIO, targetStore)
         }
 
+        if let retired = retiredFingerprintSlot {
+            let oldPhysical = binding.versionedKeychainAccount(retired.account, revision: retired.slot.revision)
+            _ = backend.delete(baseQuery(account: oldPhysical, service: canonicalService, dataProtection: retired.slot.dataProtection))
+        }
+
         return (errSecSuccess, targetStore)
     }
 
@@ -526,6 +609,7 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
     private func migrateBoundStoreIfNeeded(
         data: Data,
         binding: BiometricCredentialBinding,
+        logicalAccount: String,
         activeSlot: BiometricActiveBoundSlot,
         currentState: BiometricRevocationState
     ) {
@@ -533,10 +617,9 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
         if activeSlot.dataProtection == targetDP {
             return
         }
-        let logicalAccount = binding.keychainAccount
         let computerID = binding.computerID.uuidString
         let nextRev = max(activeSlot.revision + 1, currentState.nextBoundRevision)
-        let nextAccount = binding.versionedKeychainAccount(revision: nextRev)
+        let nextAccount = binding.versionedKeychainAccount(logicalAccount, revision: nextRev)
 
         let writeStatus = upsert(data, account: nextAccount, service: canonicalService, dataProtection: targetDP)
         guard writeStatus == errSecSuccess else {
@@ -629,52 +712,64 @@ nonisolated struct BiometricUnlockKeychainVault: Sendable {
 
     func hasBoundPassword(for binding: BiometricCredentialBinding) -> Bool {
         let revocation = revocationStore.load()
-        guard let activeSlot = activeBoundSlot(for: binding, in: revocation) else {
+        let candidates = candidateActiveBoundSlots(for: binding, in: revocation)
+        guard !candidates.isEmpty else {
             return false
         }
-        let physicalAccount = binding.versionedKeychainAccount(revision: activeSlot.revision)
-        var query = baseQuery(account: physicalAccount, service: canonicalService, dataProtection: activeSlot.dataProtection)
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        query[kSecReturnAttributes] = true
-        let (status, _) = backend.copyMatching(query)
-        if status == errSecSuccess {
-            return true
+        for (logicalAccount, activeSlot) in candidates {
+            let physicalAccount = binding.versionedKeychainAccount(logicalAccount, revision: activeSlot.revision)
+            var query = baseQuery(account: physicalAccount, service: canonicalService, dataProtection: activeSlot.dataProtection)
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            query[kSecReturnAttributes] = true
+            let (status, _) = backend.copyMatching(query)
+            if status == errSecSuccess {
+                return true
+            }
+            if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                continue
+            }
+            onDiagnostic("keychain_lookup_error", [
+                "store": activeSlot.dataProtection ? "dp" : "legacy",
+                "status": "\(status)",
+            ])
         }
-        if status == errSecItemNotFound || status == errSecMissingEntitlement {
-            return false
-        }
-        onDiagnostic("keychain_lookup_error", [
-            "store": activeSlot.dataProtection ? "dp" : "legacy",
-            "status": "\(status)",
-        ])
         return false
     }
 
     func boundPassword(for binding: BiometricCredentialBinding) -> String? {
         let revocation = revocationStore.load()
-        guard let activeSlot = activeBoundSlot(for: binding, in: revocation) else {
+        let candidates = candidateActiveBoundSlots(for: binding, in: revocation)
+        guard !candidates.isEmpty else {
             return nil
         }
-        let physicalAccount = binding.versionedKeychainAccount(revision: activeSlot.revision)
-        var query = baseQuery(account: physicalAccount, service: canonicalService, dataProtection: activeSlot.dataProtection)
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        query[kSecReturnData] = true
-        let (status, result) = backend.copyMatching(query)
-        if status == errSecSuccess,
-           let data = result as? Data,
-           let value = String(data: data, encoding: .utf8),
-           !value.isEmpty
-        {
-            migrateBoundStoreIfNeeded(data: data, binding: binding, activeSlot: activeSlot, currentState: revocation)
-            return value
+        for (logicalAccount, activeSlot) in candidates {
+            let physicalAccount = binding.versionedKeychainAccount(logicalAccount, revision: activeSlot.revision)
+            var query = baseQuery(account: physicalAccount, service: canonicalService, dataProtection: activeSlot.dataProtection)
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            query[kSecReturnData] = true
+            let (status, result) = backend.copyMatching(query)
+            if status == errSecSuccess,
+               let data = result as? Data,
+               let value = String(data: data, encoding: .utf8),
+               !value.isEmpty
+            {
+                migrateBoundStoreIfNeeded(
+                    data: data,
+                    binding: binding,
+                    logicalAccount: logicalAccount,
+                    activeSlot: activeSlot,
+                    currentState: revocation
+                )
+                return value
+            }
+            if status == errSecItemNotFound || status == errSecMissingEntitlement {
+                continue
+            }
+            onDiagnostic("keychain_read_error", [
+                "store": activeSlot.dataProtection ? "dp" : "legacy",
+                "status": "\(status)",
+            ])
         }
-        if status == errSecItemNotFound || status == errSecMissingEntitlement {
-            return nil
-        }
-        onDiagnostic("keychain_read_error", [
-            "store": activeSlot.dataProtection ? "dp" : "legacy",
-            "status": "\(status)",
-        ])
         return nil
     }
 

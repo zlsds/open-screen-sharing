@@ -1,6 +1,7 @@
 import Perception
 import SwiftUI
 #if os(iOS)
+import PhotosUI
 import UIKit
 #else
 import AppKit
@@ -34,22 +35,50 @@ struct ComputersView: View {
     @State private var searchText = ""
     @State private var filter: ConnectionFilter = .all
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.locale) private var locale
-    @State private var margin: CGFloat = 16
+    @State private var isPickingWallpaperPhoto = false
+    @State private var selectedWallpaperPhoto: PhotosPickerItem?
     #else
     @State private var selection: Set<Computer.ID> = []
     @FocusState private var focusedLayout: ComputerLayout?
-    private let margin: CGFloat = 20
     #endif
     @Namespace private var tileMotion
     @Namespace private var filterMotion
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.colorScheme) private var scheme
     @AppStorage("galleryUsesThumbnails") private var usesThumbnails = false
+    @AppStorage(GalleryWallpaper.storageKey) private var galleryWallpaperRaw = GalleryWallpaper.defaultWallpaper.rawValue
+    private let wallpaperStore = GalleryWallpaperStore.shared
     @State private var details: Computer?
     @State private var pendingAction: GalleryAction?
+
+    private var margin: CGFloat {
+        #if os(iOS)
+        sizeClass == .compact ? 16 : 20
+        #else
+        20
+        #endif
+    }
+
+    private var usesOpaqueSurfaces: Bool {
+        reduceTransparency || colorSchemeContrast == .increased
+    }
+
+    private var galleryWallpaperBinding: Binding<GalleryWallpaper> {
+        Binding(
+            get: {
+                let resolved = GalleryWallpaper(rawValue: galleryWallpaperRaw) ?? .defaultWallpaper
+                if resolved == .customPhoto, !wallpaperStore.hasCustomPhoto {
+                    return .defaultWallpaper
+                }
+                return resolved
+            },
+            set: { galleryWallpaperRaw = $0.rawValue }
+        )
+    }
 
     private enum GalleryAction {
         case connect(SessionRoute)
@@ -63,7 +92,6 @@ struct ComputersView: View {
             mainContent
             .background {
                 GalleryScenery()
-                    .overlay(Color.black.opacity(scheme == .dark ? 0.56 : 0))
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
@@ -94,9 +122,6 @@ struct ComputersView: View {
                 }
             }
             .navigationTitle("Connections")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
             .searchable(text: $searchText, prompt: Text("Search Connections", tableName: "DeviceGallery"))
             .primaryActionsCompat {
                 Button(action: newConnection) { Label("New Connection", systemImage: "plus") }
@@ -115,6 +140,50 @@ struct ComputersView: View {
                         }
                     }
                     Section {
+                        Menu {
+                            Picker(selection: galleryWallpaperBinding) {
+                                ForEach(GalleryWallpaper.presets) { preset in
+                                    Label(preset.title, systemImage: preset.systemImage).tag(preset)
+                                }
+                                if wallpaperStore.hasCustomPhoto {
+                                    Label(GalleryWallpaper.customPhoto.title, systemImage: GalleryWallpaper.customPhoto.systemImage)
+                                        .tag(GalleryWallpaper.customPhoto)
+                                }
+                            } label: {
+                                Text("Wallpaper", tableName: "DeviceGallery")
+                            }
+                            .pickerStyle(.inline)
+                            #if os(iOS)
+                            Section {
+                                Button {
+                                    isPickingWallpaperPhoto = true
+                                } label: {
+                                    Label(String(localized: "Choose Photo…", table: "DeviceGallery"), systemImage: "photo.badge.plus")
+                                }
+                                if wallpaperStore.hasCustomPhoto {
+                                    Button(role: .destructive) {
+                                        clearCustomWallpaper()
+                                    } label: {
+                                        Label(String(localized: "Clear Custom Photo", table: "DeviceGallery"), systemImage: "trash")
+                                    }
+                                }
+                            }
+                            #else
+                            if wallpaperStore.hasCustomPhoto {
+                                Section {
+                                    Button(role: .destructive) {
+                                        clearCustomWallpaper()
+                                    } label: {
+                                        Label(String(localized: "Clear Custom Photo", table: "DeviceGallery"), systemImage: "trash")
+                                    }
+                                }
+                            }
+                            #endif
+                        } label: {
+                            Label(String(localized: "Wallpaper", table: "DeviceGallery"), systemImage: "photo.on.rectangle.angled")
+                        }
+                    }
+                    Section {
                         Button {
                             refreshDiscovery()
                         } label: {
@@ -125,6 +194,16 @@ struct ComputersView: View {
                     Label("View As", systemImage: settings.computerLayout == .grid ? "square.grid.2x2" : "list.bullet")
                 }
             }
+            #if os(iOS)
+            .photosPicker(isPresented: $isPickingWallpaperPhoto, selection: $selectedWallpaperPhoto, matching: .images)
+            .onChangeCompat(of: selectedWallpaperPhoto) { item in
+                guard let item else { return }
+                selectedWallpaperPhoto = nil
+                Task {
+                    await importCustomWallpaper(from: item)
+                }
+            }
+            #endif
             .confirmationDialog(
                 "Delete “\(computerToDelete?.displayName ?? "")”?",
                 isPresented: Binding(get: { computerToDelete != nil }, set: { if !$0 { computerToDelete = nil } }),
@@ -148,7 +227,6 @@ struct ComputersView: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { visibleSize = $0 }
-            .background(NavigationBarMarginReader(margin: $margin))
         #else
         VStack(spacing: 0) {
             if showsFilterBar {
@@ -271,7 +349,7 @@ struct ComputersView: View {
 
     private func filterBar(horizontalPadding: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainerCompat(spacing: 8) {
+            GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 4) {
                     filterPill(.all, title: String(localized: "All"), count: store.orderedComputers.count + nearbyUnadded.count)
                     filterPill(.online, title: String(localized: "Online"), count: onlineSavedCount)
@@ -283,7 +361,7 @@ struct ComputersView: View {
                     }
                 }
                 .padding(4)
-                .background(.thinMaterial, in: Capsule())
+                .filterTrackSurface(opaque: usesOpaqueSurfaces)
             }
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, 6)
@@ -293,14 +371,14 @@ struct ComputersView: View {
     private func filterPill(_ item: ConnectionFilter, title: String, count: Int) -> some View {
         let selected = filter == item
         return Button {
-            withAnimation(reduced ? nil : .spring(duration: 0.32, bounce: 0.1)) { filter = item }
+            withAnimation(reduced ? nil : .spring(duration: 0.34, bounce: 0.12)) { filter = item }
         } label: {
             HStack(spacing: 5) {
                 Text(title)
                 if count > 0 {
                     Text(verbatim: "\(count)")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(selected ? Color.white.opacity(0.85) : .secondary)
+                        .foregroundStyle(selected ? Color.white.opacity(0.88) : .secondary)
                 }
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
@@ -309,8 +387,16 @@ struct ComputersView: View {
             .frame(minHeight: 38)
             .background {
                 if selected {
-                    Capsule().fill(Color.accentColor)
-                        .matchedGeometryEffect(id: "filter", in: filterMotion)
+                    if usesOpaqueSurfaces {
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .matchedGeometryEffect(id: "activeFilter", in: filterMotion)
+                    } else {
+                        Capsule()
+                            .fill(.clear)
+                            .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
+                            .glassEffectID("activeFilter", in: filterMotion)
+                    }
                 }
             }
             .contentShape(Capsule())
@@ -333,6 +419,7 @@ struct ComputersView: View {
                         .frame(maxWidth: .infinity, minHeight: max(240, visibleSize.height - 48))
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .refreshable {
                 refreshDiscovery()
                 try? await Task.sleep(seconds: 0.4)
@@ -353,6 +440,7 @@ struct ComputersView: View {
                     }
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .refreshable {
                 refreshDiscovery()
                 try? await Task.sleep(seconds: 0.4)
@@ -392,7 +480,8 @@ struct ComputersView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .listSectionSpacingCompat()
+            .scrollEdgeEffectStyle(.soft, for: .all)
+            .listSectionSpacing(.compact)
             .refreshable {
                 refreshDiscovery()
                 try? await Task.sleep(seconds: 0.4)
@@ -456,7 +545,7 @@ struct ComputersView: View {
             Button(action: newConnection) {
                 Label("Add Computer", systemImage: "plus")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             if !nearby.hasSearched {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -492,7 +581,7 @@ struct ComputersView: View {
                             filter = .all
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
                 }
             }
         }
@@ -630,6 +719,7 @@ struct ComputersView: View {
                 .padding(.vertical, Self.gridPadding)
             }
         }
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .refreshable {
             refreshDiscovery()
             try? await Task.sleep(seconds: 0.4)
@@ -1119,6 +1209,31 @@ struct ComputersView: View {
         }
     }
 
+    #if os(iOS)
+    private func importCustomWallpaper(from item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw GalleryWallpaperStore.WallpaperError.invalidImage
+            }
+            try await wallpaperStore.saveCustomPhoto(from: data)
+            galleryWallpaperRaw = GalleryWallpaper.customPhoto.rawValue
+        } catch {
+            alert = AlertState(String(localized: "Couldn’t Load Photo", table: "DeviceGallery"), error: error)
+        }
+    }
+    #endif
+
+    private func clearCustomWallpaper() {
+        do {
+            try wallpaperStore.clearCustomPhoto()
+            if galleryWallpaperRaw == GalleryWallpaper.customPhoto.rawValue {
+                galleryWallpaperRaw = GalleryWallpaper.defaultWallpaper.rawValue
+            }
+        } catch {
+            alert = AlertState(String(localized: "Delete Failed"), error: error)
+        }
+    }
+
     private func delete(_ computer: Computer) {
         do {
             try ComputerStore.shared.delete(computer.id)
@@ -1129,15 +1244,22 @@ struct ComputersView: View {
     }
 }
 
-#if os(iOS)
 private extension View {
     @ViewBuilder
-    func listSectionSpacingCompat() -> some View {
-        if #available(iOS 17, *) {
-            listSectionSpacing(.compact)
+    func filterTrackSurface(opaque: Bool) -> some View {
+        if opaque {
+            background(Self.opaqueFilterTrackFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
         } else {
-            self
+            glassEffect(.regular, in: Capsule())
         }
     }
+
+    private static var opaqueFilterTrackFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
+    }
 }
-#endif

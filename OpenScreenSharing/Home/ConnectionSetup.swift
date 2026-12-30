@@ -57,7 +57,7 @@ struct ConnectionSetupView: View {
     @State private var detent = SheetDetent.medium
 
     var body: some View {
-        NavigationStackCompat {
+        NavigationStack {
             #if os(macOS)
             macOSContent
             #else
@@ -266,7 +266,7 @@ struct SetupSignInView: View {
             }
             #endif
             ToolbarItem(placement: .confirmationAction) {
-                Button("Next", action: signIn)
+                Button("Next", role: .confirm, action: signIn)
                     .disabled(task != nil || credentials == nil)
             }
         }

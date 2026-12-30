@@ -570,8 +570,18 @@ struct RemoteAppsView: View {
             }
         case .unlockOrSwitch:
             if BiometricUnlock.canAuthenticate {
-                let title = customLabel.isEmpty ? String(localized: "Unlock") : customLabel
-                return ResolvedTile(id: tile.id, title: title, systemImage: BiometricUnlock.biometryKind.systemImage, accessibilityLabel: nil, disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics) {
+                let isLocked = controller.isRemoteScreenLocked || controller.isPositivelyLocked
+                let title = customLabel.isEmpty
+                    ? (isLocked ? String(localized: "Unlock") : String(localized: "Password"))
+                    : customLabel
+                let accessibility = customLabel.isEmpty ? controller.biometricActionTitle : customLabel
+                return ResolvedTile(
+                    id: tile.id,
+                    title: title,
+                    systemImage: controller.biometricActionSystemImage,
+                    accessibilityLabel: accessibility,
+                    disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics
+                ) {
                     controller.unlockMacWithBiometrics(fromMenu: false)
                 }
             } else {

@@ -38,6 +38,9 @@ struct KeyboardAccessoryBar: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     GlassEffectContainerCompat(spacing: gap) {
                         HStack(spacing: gap) {
+                            if controller.canUnlockWithBiometrics {
+                                biometricFillButton
+                            }
                             group {
                                 key("Escape", text: "esc", key: .escape)
                                 if !controller.usesHardwareKeyboard {
@@ -139,6 +142,38 @@ struct KeyboardAccessoryBar: View {
         .contentShape(.hoverEffect, Capsule())
         .hoverEffect()
         .accessibilityShowsLargeContentViewer()
+    }
+
+    private var biometricFillButton: some View {
+        let highlighted = controller.secureInput || controller.isRemoteScreenLocked
+        return Button {
+            controller.unlockMacWithBiometrics(fromMenu: false)
+        } label: {
+            Group {
+                if controller.isUnlockingWithBiometrics {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: controller.biometricActionSystemImage)
+                        .font(.body.weight(highlighted ? .semibold : .medium))
+                        .foregroundStyle(highlighted ? Color.accentColor : Color.primary)
+                }
+            }
+            .frame(width: ToolbarLayout.itemSize, height: keyHeight)
+            .contentShape(Circle())
+        }
+        .glassEffectCompat(
+            tint: highlighted ? Color.accentColor.opacity(0.22) : nil,
+            interactive: true,
+            in: Capsule()
+        )
+        .disabled(controller.isUnlockingWithBiometrics)
+        .accessibilityLabel(Text(controller.biometricActionTitle))
+        .contentShape(.hoverEffect, Circle())
+        .hoverEffect()
+        .accessibilityShowsLargeContentViewer {
+            Label(controller.biometricActionTitle, systemImage: controller.biometricActionSystemImage)
+        }
     }
 
     private func group(@ViewBuilder content: () -> some View) -> some View {

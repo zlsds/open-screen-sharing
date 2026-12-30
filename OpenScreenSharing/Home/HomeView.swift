@@ -64,7 +64,7 @@ struct HomeView: View {
                                 linkLookup = nil
                             }
                             .keyboardShortcut(.cancelAction)
-                            .glassButtonStyleCompat()
+                            .buttonStyle(.glass)
                             .controlSize(.large)
                         }
                         .padding()
@@ -97,10 +97,8 @@ struct HomeView: View {
                     }
                 }
             )) {
-                if #available(iOS 17, *) {
-                    SessionTabsView(tabs: tabs)
-                        .modifier(StorageNoticeAlert())
-                }
+                SessionTabsView(tabs: tabs)
+                    .modifier(StorageNoticeAlert())
             }
             .background {
                 if let session = activeSession ?? tabs.selected {
@@ -175,34 +173,20 @@ struct HomeView: View {
     @ViewBuilder
     private var layout: some View {
         #if os(iOS)
-        if #available(iOS 18, *) {
-            TabView(selection: $selection) {
-                Tab("Connections", systemImage: "desktopcomputer", value: HomeTab.connections) {
-                    NavigationStackCompat {
-                        computersView
-                    }
-                }
-                Tab("Settings", systemImage: "gearshape", value: HomeTab.settings) {
-                    NavigationStackCompat {
-                        SettingsView()
-                    }
-                }
-            }
-            .tabViewStyle(.sidebarAdaptable)
-        } else {
-            TabView(selection: $selection) {
-                NavigationStackCompat {
+        TabView(selection: $selection) {
+            Tab("Connections", systemImage: "desktopcomputer", value: HomeTab.connections) {
+                NavigationStack {
                     computersView
                 }
-                .tabItem { Label("Connections", systemImage: "desktopcomputer") }
-                .tag(HomeTab.connections)
-                NavigationStackCompat {
+            }
+            Tab("Settings", systemImage: "gearshape", value: HomeTab.settings) {
+                NavigationStack {
                     SettingsView()
                 }
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-                .tag(HomeTab.settings)
             }
         }
+        .tabViewStyle(.sidebarAdaptable)
+        .tabBarMinimizeBehavior(.onScrollDown)
         #else
         NavigationSplitView {
             List(selection: Binding(get: { selection }, set: { if let page = $0 { selection = page } })) {

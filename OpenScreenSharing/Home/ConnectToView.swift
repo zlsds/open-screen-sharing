@@ -99,13 +99,20 @@ struct ConnectToView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
+                    #if os(iOS)
+                    Button(role: .close) {
+                        task?.cancel()
+                        close()
+                    }
+                    #else
                     Button("Cancel", role: .cancel) {
                         task?.cancel()
                         close()
                     }
+                    #endif
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Next", action: start)
+                    Button("Next", role: .confirm, action: start)
                         .disabled(typed.isEmpty || isChecking)
                 }
             }
