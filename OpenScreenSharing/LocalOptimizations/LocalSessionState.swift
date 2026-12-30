@@ -64,6 +64,7 @@ final class LocalSessionState {
     @PerceptionIgnored var sshRemoteAppsIconsTask: Task<Void, Never>?
     @PerceptionIgnored var sshRemoteAppsLastRefreshedAt: TimeInterval = 0
     @PerceptionIgnored var sshRemoteAppsGeneration: UInt64 = 0
+    @PerceptionIgnored var sshAXTrusted: Bool?
     var fileTransferAlert: AlertState?
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 
@@ -190,6 +191,9 @@ final class LocalSessionState {
     @PerceptionIgnored var suppressRemotePointerUntil: CFTimeInterval = 0
     @PerceptionIgnored var lastCursorUpdateTime: CFTimeInterval = 0
     @PerceptionIgnored var lastGamingTouchActivityTime: CFTimeInterval = 0
+    @PerceptionIgnored var lastScrollPanEndTime: TimeInterval = 0
+    @PerceptionIgnored var isScrollMomentumActive: Bool = false
+    @PerceptionIgnored var scrollMomentumExpiresAt: TimeInterval = 0
 
     // MARK: - iOS Auto-Keyboard & Pasteboard Observer Internals
     #if os(iOS)
@@ -204,6 +208,9 @@ final class LocalSessionState {
     @PerceptionIgnored var autoKeyboardFollowUpProbeTask: Task<Void, Never>?
     @PerceptionIgnored var autoKeyboardNudgeReturnTask: Task<Void, Never>?
     @PerceptionIgnored var autoKeyboardIBeamConfirmTask: Task<Void, Never>?
+    @PerceptionIgnored var autoKeyboardSSHQueryTask: Task<Void, Never>?
+    @PerceptionIgnored var lastIBeamTapTime: TimeInterval = 0
+    @PerceptionIgnored var lastIBeamTapPoint: CGPoint?
     @PerceptionIgnored var stealthProbeIgnoreHideUntil: CFTimeInterval = 0
     @PerceptionIgnored var autoKeyboardPendingAction: AutoKeyboardPendingAction?
     @PerceptionIgnored var lastTapViewPoint: CGPoint?

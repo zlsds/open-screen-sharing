@@ -29,11 +29,30 @@ struct KeyboardAccessoryBar: View {
         }
     }
 
+    private var showsAppScrubber: Bool {
+        controller.info.platform == .mac && controller.isControlling
+    }
+
     private var accessoryBody: some View {
-        let gap: CGFloat = divided ? ToolbarLayout.capsuleGroupSpacing : 10
+        let gap: CGFloat = divided ? 8 : 10
+        let showsScrubber = showsAppScrubber
+        let compactModifierKeyWidth: CGFloat? = (divided && showsScrubber) ? 35 : nil
         return HStack(spacing: 0) {
                 if #available(iOS 16, *), embedded, !showsCandidates, controller.canPasteImages {
                     PhotoPasteButton(controller: controller)
+                }
+                if showsScrubber {
+                    AppScrubberControl(
+                        controller: controller,
+                        size: keyHeight,
+                        glassTint: nil,
+                        accessibilityID: "KeyboardAccessory.AppScrubber"
+                    )
+                    .padding(.leading, 10)
+                    .opacity(showsCandidates ? 0 : 1)
+                    .allowsHitTesting(!showsCandidates)
+                    .accessibilityHidden(showsCandidates)
+                    .zIndex(100)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     GlassEffectContainerCompat(spacing: gap) {
@@ -41,13 +60,13 @@ struct KeyboardAccessoryBar: View {
                             if controller.canUnlockWithBiometrics {
                                 biometricFillButton
                             }
-                            group {
-                                key("Escape", text: "esc", key: .escape)
+                            group(horizontalPadding: compactModifierKeyWidth != nil ? 4 : nil) {
+                                key("Escape", text: "esc", key: .escape, width: compactModifierKeyWidth)
                                 if !controller.usesHardwareKeyboard {
-                                    key("Tab", systemImage: "arrow.right.to.line") { controller.typeKey(.tab) }
+                                    key("Tab", systemImage: "arrow.right.to.line", width: compactModifierKeyWidth) { controller.typeKey(.tab) }
                                 }
                                 ForEach(controller.info.platform == .pc ? ModifierKey.pcOrder : ModifierKey.allCases, id: \.self) { modifier in
-                                    ModifierKeyButton(controller: controller, modifier: modifier, height: keyHeight)
+                                    ModifierKeyButton(controller: controller, modifier: modifier, height: keyHeight, width: compactModifierKeyWidth ?? ToolbarLayout.itemSize)
                                 }
                             }
                             if showsModifierChords {
@@ -87,8 +106,24 @@ struct KeyboardAccessoryBar: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.leading, showsScrubber ? gap : 12)
+                        .padding(.trailing, divided ? 14 : 12)
                         .padding(.vertical, (barHeight - keyHeight) / 2)
+                    }
+                }
+                .mask {
+                    if divided {
+                        HStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(
+                                colors: [.black, .clear],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: 12)
+                        }
+                    } else {
+                        Color.black
                     }
                 }
                 .opacity(showsCandidates ? 0 : 1)
@@ -100,7 +135,7 @@ struct KeyboardAccessoryBar: View {
                         controller.toggleKeyboard()
                     }
                     .glassEffectCompat(interactive: true, in: Capsule())
-                    .padding(.trailing, 12)
+                    .padding(.trailing, 10)
                 }
             }
             .labelStyle(.iconOnly)
@@ -176,18 +211,18 @@ struct KeyboardAccessoryBar: View {
         }
     }
 
-    private func group(@ViewBuilder content: () -> some View) -> some View {
+    private func group(horizontalPadding: CGFloat? = nil, @ViewBuilder content: () -> some View) -> some View {
         HStack(spacing: ToolbarLayout.accessoryItemSpacing) {
             content()
         }
-        .padding(.horizontal, divided ? ToolbarLayout.capsuleGroupPadding : 6)
+        .padding(.horizontal, horizontalPadding ?? (divided ? ToolbarLayout.capsuleGroupPadding : 6))
         .glassEffectCompat(interactive: true, in: Capsule())
     }
 
-    private func key(_ title: String.LocalizationValue, systemImage: String, action: @escaping () -> Void) -> some View {
+    private func key(_ title: String.LocalizationValue, systemImage: String, width: CGFloat? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(String(localized: title), systemImage: systemImage)
-                .frame(width: ToolbarLayout.itemSize, height: keyHeight)
+                .frame(width: width ?? ToolbarLayout.itemSize, height: keyHeight)
                 .contentShape(Rectangle())
         }
         .contentShape(.hoverEffect, Circle())
@@ -195,13 +230,13 @@ struct KeyboardAccessoryBar: View {
         .accessibilityShowsLargeContentViewer()
     }
 
-    private func key(_ title: String.LocalizationValue, text: String, key: MacKey) -> some View {
+    private func key(_ title: String.LocalizationValue, text: String, key: MacKey, width: CGFloat? = nil) -> some View {
         Button {
             controller.typeKey(key)
         } label: {
             Text(verbatim: text)
                 .font(.subheadline.weight(.semibold))
-                .frame(width: ToolbarLayout.itemSize, height: keyHeight)
+                .frame(width: width ?? ToolbarLayout.itemSize, height: keyHeight)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(Text(String(localized: title)))
@@ -285,6 +320,7 @@ struct ModifierKeyButton: View {
     let controller: SessionController
     let modifier: ModifierKey
     let height: CGFloat
+    var width: CGFloat = ToolbarLayout.itemSize
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -314,7 +350,7 @@ struct ModifierKeyButton: View {
                 Label(String(localized: modifier.title), systemImage: modifier.systemImage)
             }
         }
-        .frame(width: ToolbarLayout.itemSize, height: height)
+        .frame(width: width, height: height)
         .foregroundStyle(isActive ? Color.white : Color.primary)
         .background {
             if isActive {

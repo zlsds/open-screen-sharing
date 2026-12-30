@@ -69,8 +69,10 @@ nonisolated struct DiagnosticPanelPlacementResult: Equatable, Sendable {
 }
 
 nonisolated enum DiagnosticPanelLayout {
-    static let defaultPanelWidthLandscape: CGFloat = 292
-    static let defaultPanelWidthCompact: CGFloat = 264
+    static let defaultPanelWidthLandscape: CGFloat = 300
+    static let defaultPanelWidthCompact: CGFloat = 284
+    static let defaultPopoverMaxHeight: CGFloat = 640
+    static let defaultPopoverCompactHeight: CGFloat = 320
     static let minimumPanelWidth: CGFloat = 200
     static let minimumPanelHeight: CGFloat = 120
     static let defaultRemoteMenuBarReserve: CGFloat = 28

@@ -211,6 +211,8 @@ struct BottomHUDView: View {
                             showsCompactPill: false,
                             usesCardChrome: false
                         )
+                        .preferredColorScheme(.dark)
+                        .presentationBackground(Color(white: 0.09).opacity(0.92))
                         .popoverOnCompact()
                     }
             } else {

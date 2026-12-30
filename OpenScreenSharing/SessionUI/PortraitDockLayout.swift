@@ -377,11 +377,16 @@ struct PortraitBottomDockView<
         controller.info.platform == .pc ? [.control, .option] : [.command, .option]
     }
 
+    private var showsAppScrubberInRail: Bool {
+        controller.info.platform == .mac && controller.isControlling
+    }
+
     private var showsCompactModifiersInRail: Bool {
-        !isExpanded
+        let minWidth: CGFloat = showsAppScrubberInRail ? 370 : PortraitDockMetrics.narrowWidthThreshold
+        return !isExpanded
             && controller.isControlling
             && controller.keyboardDockMode == .hidden
-            && railWidth >= PortraitDockMetrics.narrowWidthThreshold
+            && railWidth >= minWidth
     }
 
     var body: some View {
@@ -392,6 +397,7 @@ struct PortraitBottomDockView<
                 Spacer(minLength: 0)
                     .frame(height: PortraitDockMetrics.railTopPadding)
                 rail(height: isExpanded ? PortraitDockMetrics.expandedRailHeight : PortraitDockMetrics.collapsedRailHeight)
+                    .zIndex(10)
                 if isExpanded {
                     Spacer(minLength: 0)
                         .frame(height: PortraitDockMetrics.railToSwitcherSpacing)
@@ -437,8 +443,14 @@ struct PortraitBottomDockView<
     }
 
     private func rail(height: CGFloat) -> some View {
-        GlassEffectContainerCompat(spacing: 8) {
-            HStack(spacing: 8) {
+        let usesCompactRailSpacing = showsCompactModifiersInRail && showsAppScrubberInRail && railWidth < 420
+        let centerSpacing: CGFloat = usesCompactRailSpacing ? 6 : 8
+        let outerMinGap: CGFloat = usesCompactRailSpacing ? (railWidth < 395 ? 4 : 6) : 8
+        let horizontalPadding: CGFloat = usesCompactRailSpacing ? 10 : 12
+        let modifierKeyWidth: CGFloat = usesCompactRailSpacing ? 42 : ToolbarLayout.itemSize
+
+        return GlassEffectContainerCompat(spacing: centerSpacing) {
+            HStack(spacing: 0) {
                 // Leading cluster: Disconnect + Expand grouped in a single calm glass capsule.
                 HStack(spacing: 0) {
                     Button(action: onClose) {
@@ -472,19 +484,38 @@ struct PortraitBottomDockView<
                 }
                 .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
 
-                Spacer(minLength: 0)
+                Spacer(minLength: outerMinGap)
 
-                // Center group: compact modifiers (when collapsed), dedicated Level-1 biometric
-                // password-fill pill/button, and/or subtle HUD readout, centered symmetrically
-                // between the leading and trailing action clusters.
-                HStack(spacing: 8) {
+                // Center group: live Mac app scrubber, compact modifiers (when collapsed),
+                // dedicated Level-1 biometric password-fill button, and optional HUD readout,
+                // centered symmetrically between the leading and trailing action clusters.
+                HStack(spacing: centerSpacing) {
+                    if showsAppScrubberInRail {
+                        AppScrubberControl(
+                            controller: controller,
+                            size: PortraitDockMetrics.minimumHitTarget,
+                            accessibilityID: "PortraitDock.AppScrubber",
+                            onTap: {
+                                if isExpanded && selectedTab == .apps {
+                                    onToggleExpanded()
+                                } else {
+                                    onSelectTab(.apps)
+                                    if !isExpanded {
+                                        onToggleExpanded()
+                                    }
+                                }
+                            }
+                        )
+                    }
+
                     if showsCompactModifiersInRail {
                         HStack(spacing: 0) {
                             ForEach(compactModifiers, id: \.self) { modifier in
                                 ModifierKeyButton(
                                     controller: controller,
                                     modifier: modifier,
-                                    height: PortraitDockMetrics.minimumHitTarget
+                                    height: PortraitDockMetrics.minimumHitTarget,
+                                    width: modifierKeyWidth
                                 )
                             }
                         }
@@ -498,11 +529,14 @@ struct PortraitBottomDockView<
                         biometricRailButton
                     }
 
-                    hudContent()
-                        .frame(minHeight: PortraitDockMetrics.minimumHitTarget)
+                    if HUDContent.self != EmptyView.self {
+                        hudContent()
+                            .frame(minHeight: PortraitDockMetrics.minimumHitTarget)
+                    }
                 }
+                .zIndex(10)
 
-                Spacer(minLength: 0)
+                Spacer(minLength: outerMinGap)
 
                 // Trailing cluster: Keyboard + More grouped in a symmetric glass capsule.
                 let keyboardVisible = controller.isKeyboardVisible
@@ -537,7 +571,7 @@ struct PortraitBottomDockView<
                 .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, horizontalPadding)
         .frame(maxWidth: .infinity)
         .frame(height: height)
     }

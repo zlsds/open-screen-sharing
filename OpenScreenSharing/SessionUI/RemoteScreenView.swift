@@ -55,6 +55,7 @@ struct RemoteScreenView: UIViewRepresentable {
         view.windowTracker.setVirtualDisplayHeight(virtualDisplayHeight)
         view.windowTracker.setStableVirtualDisplayArea(stableVirtualDisplayArea)
         view.windowTracker.setScaleReferenceHeight(scaleReferenceHeight)
+        view.windowTracker.setAllowsTopOverflowForKeyboard(usesPortraitDock && keyboardDockMode != .hidden)
         view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
     }
 }
@@ -619,11 +620,12 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func keepTextInputVisible() {
+        let portraitKeyboardActive = usesPortraitDock && controller.keyboardDockMode != .hidden
         keepVisible(
             imagePoint: textInputPosition,
             horizontalMargin: 48,
-            topMargin: 28,
-            bottomMargin: 40,
+            topMargin: portraitKeyboardActive ? 58 : 28,
+            bottomMargin: portraitKeyboardActive ? 16 : 40,
             visible: fitArea
         )
     }

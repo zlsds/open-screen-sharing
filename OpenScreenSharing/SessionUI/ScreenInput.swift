@@ -47,6 +47,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private var pendingNativeTouchMove: (touch: RemoteTouch, isScrollPan: Bool)?
     private var lastNativeTouchMoveSendTime: CFTimeInterval = 0
     private var nativeTouchMoveFlushWork: DispatchWorkItem?
+    private var tapStoppedScrollMomentum = false
 
     private var pointerTouches: Set<UITouch> = []
     private var lockedButtons: PointerButtons = []
@@ -142,6 +143,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         }
         nativeTap = nil
         nativePan = nil
+        tapStoppedScrollMomentum = false
         handleTouch = nil
         zoomTouches.removeAll()
         zoomTap = nil
@@ -250,7 +252,13 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?, onTrackpad: Bool = false) {
         guard !drag.isDragging else { return }
         flushAllPendingScrolls()
+        let stoppedMomentum = controller.noteScrollMomentumStopped()
         controller.stopScrollMomentum()
+        if nativeTouches.isEmpty && fingers.isEmpty {
+            tapStoppedScrollMomentum = stoppedMomentum
+        } else if stoppedMomentum {
+            tapStoppedScrollMomentum = true
+        }
         view.takeKeyFocus()
         if onTrackpad {
             if let tap = view.lastNativeTap { controller.movePointer(to: tap) }
@@ -474,6 +482,12 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             isScrollPan: isNativeScrollPan,
             scrollGlideSpeed: glideSpeed
         )
+        if isNativeScrollPan {
+            controller.noteScrollPanEnded()
+            if let speed = glideSpeed, speed > 50 {
+                controller.noteScrollMomentumStarted(pixelsPerSecondSpeed: speed)
+            }
+        }
         var completedTapLocation: CGPoint?
         for touch in touches {
             if phase == .ended, let tap = nativeTap, tap.touch === touch {
@@ -489,15 +503,21 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             }
             nativeTouches[touch] = nil
         }
-        if let completedTapLocation, nativeTouches.isEmpty {
-            guard controller.touchesNatively else { return }
-            let imagePoint = view.imagePoint(for: completedTapLocation)
-            view.lastNativeTap = imagePoint
-            guard !view.hasInputArea else { return }
-            controller.handleNativeTouchTap(
-                at: completedTapLocation,
-                imagePoint: imagePoint
-            )
+        if nativeTouches.isEmpty {
+            let stoppedMomentum = tapStoppedScrollMomentum
+            tapStoppedScrollMomentum = false
+            if let completedTapLocation {
+                guard controller.touchesNatively else { return }
+                let imagePoint = view.imagePoint(for: completedTapLocation)
+                view.lastNativeTap = imagePoint
+                guard !view.hasInputArea else { return }
+                if controller.isKeyboardVisible || (!stoppedMomentum && !controller.isWithinPostScrollAutoKeyboardCooldown) {
+                    controller.handleNativeTouchTap(
+                        at: completedTapLocation,
+                        imagePoint: imagePoint
+                    )
+                }
+            }
         }
     }
 
@@ -644,12 +664,18 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         self.finger = nil
         holdTask?.cancel()
         holdTask = nil
+        let stoppedMomentum = tapStoppedScrollMomentum
+        if fingers.isEmpty {
+            tapStoppedScrollMomentum = false
+        }
         switch finger.phase {
         case .pending:
             guard let time, finger.isTap(endedAt: time), controller.isControlling else { break }
             controller.movePointer(to: finger.startPointer)
             controller.click(.primary)
-            if !view.hasInputArea {
+            if !view.hasInputArea,
+               controller.isKeyboardVisible || (!stoppedMomentum && !controller.isWithinPostScrollAutoKeyboardCooldown)
+            {
                 controller.handleTrackpadPrimaryTap(at: view.viewPoint(for: finger.startPointer))
             }
         case .pointing:
@@ -798,10 +824,16 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         }
         stream.started = false
         controller.scroll(byPixels: .zero, phase: cancelled ? .cancelled : .ended)
+        controller.noteScrollPanEnded()
         if !cancelled {
             let scale = view.displayScale
             if scale > 0 {
-                controller.startScrollMomentum(pixelsPerSecond: CGPoint(x: velocity.x / scale, y: velocity.y / scale))
+                let pixelsPerSecond = CGPoint(x: velocity.x / scale, y: velocity.y / scale)
+                let speed = Double(hypot(pixelsPerSecond.x, pixelsPerSecond.y))
+                if controller.sendsGesturesToMac, speed > 50 {
+                    controller.noteScrollMomentumStarted(pixelsPerSecondSpeed: speed)
+                }
+                controller.startScrollMomentum(pixelsPerSecond: pixelsPerSecond)
             }
         }
     }
@@ -842,8 +874,14 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                 scroll(&twoFingerScroll, kind: .twoFinger, by: delta)
             }
         case .ended:
+            if !twoFingerPansView, !twoFingerScroll.started, twoFingerTranslation != .zero {
+                controller.noteScrollPanEnded()
+            }
             endScroll(&twoFingerScroll, velocity: gesture.velocity(in: view), cancelled: false)
         default:
+            if !twoFingerPansView, !twoFingerScroll.started, twoFingerTranslation != .zero {
+                controller.noteScrollPanEnded()
+            }
             endScroll(&twoFingerScroll, velocity: .zero, cancelled: true)
         }
     }
@@ -1049,6 +1087,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
         guard isPointerLocked else { return }
         flushAllPendingScrolls()
         if pressed {
+            controller.noteScrollMomentumStopped()
             controller.stopScrollMomentum()
             view.takeKeyFocus()
             lockedButtons.insert(button)

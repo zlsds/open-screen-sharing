@@ -1,0 +1,747 @@
+#if os(iOS)
+import Perception
+import SwiftUI
+import UIKit
+
+@MainActor
+private final class AppScrubberIconCache {
+    static let shared = AppScrubberIconCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    init() {
+        cache.countLimit = 128
+    }
+
+    func image(cacheKey: String, dataProvider: () -> Data?) -> UIImage? {
+        let key = cacheKey as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let data = dataProvider(), !data.isEmpty,
+              let decoded = UIImage(data: data) else {
+            return nil
+        }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
+
+/// Tactile iOS 27 Liquid Glass app trigger and dual-axis direction-locked scrubber.
+///
+/// - Displays the live full-color macOS icon of the currently active Mac app.
+/// - Tap: triggers `onTap` (or quick-switches to the previous app / switcher when `onTap == nil`).
+/// - Drag right (horizontal): reveals a floating horizontal Liquid Glass capsule dock above the toolbar
+///   with an external floating app name pill centered above the focused icon.
+/// - Drag up (vertical): reveals a floating vertical Liquid Glass capsule dock stacked bottom-to-top
+///   directly above the trigger with an external floating app name pill tracking on the right.
+/// - Commits app activation only on finger lift so scrubbing never flashes intermediate windows.
+struct AppScrubberControl: View {
+    private enum ScrubAxis: Equatable {
+        case horizontal
+        case vertical
+    }
+
+    private static let maxScrubApps = 7
+    private static let tapMoveThreshold: CGFloat = 10
+    private static let axisLockThreshold: CGFloat = 12
+    private static let horizontalStepDistance: CGFloat = 34
+    private static let verticalStepDistance: CGFloat = 28
+
+    private static let baseIconSize: CGFloat = 38
+    private static let focusedScale: CGFloat = 1.21
+    private static let focusLensSize: CGFloat = 50
+    private static let slotSize: CGFloat = 46
+    private static let dockInset: CGFloat = 10
+    private static let horizontalDockHeight: CGFloat = 62
+    private static let verticalDockWidth: CGFloat = 64
+
+    private static let selectionFeedback = UISelectionFeedbackGenerator()
+    private static let commitFeedback = UIImpactFeedbackGenerator(style: .light)
+    private static let revealFeedback = UIImpactFeedbackGenerator(style: .soft)
+
+    let controller: SessionController
+    var size: CGFloat = 44
+    var glassTint: Color? = .black.opacity(0.24)
+    var accessibilityID: String = "AppScrubberControl"
+    var onTap: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @GestureState private var isGestureActive = false
+    @Namespace private var focusNamespace
+
+    @State private var isTouching = false
+    @State private var didExceedTapThreshold = false
+    @State private var scrubAxis: ScrubAxis?
+    @State private var activeScrubApps: [RemoteSSHAppItem] = []
+    @State private var focusedIndex: Int = 0
+    @State private var triggerGlobalMidX: CGFloat = 0
+
+    private var activeApp: RemoteSSHAppItem? {
+        controller.sshRemoteApps.first(where: \.active) ?? controller.sshRemoteApps.first
+    }
+
+    private var orderedScrubApps: [RemoteSSHAppItem] {
+        let raw = controller.sshRemoteApps
+        guard !raw.isEmpty else { return [] }
+        var seen = Set<String>()
+        var result: [RemoteSSHAppItem] = []
+        if let active = raw.first(where: \.active) {
+            seen.insert(active.bundleID)
+            result.append(active)
+        }
+        for app in raw where !seen.contains(app.bundleID) {
+            seen.insert(app.bundleID)
+            result.append(app)
+            if result.count >= Self.maxScrubApps {
+                break
+            }
+        }
+        return result
+    }
+
+    private var resolvedScreenWidth: CGFloat {
+        let width = controller.sessionGeometry.size.width
+        return width.isFinite && width > 0 ? width : 390
+    }
+
+    private var isInteractiveEnabled: Bool {
+        controller.phase == .connected && !controller.local.isRemoteScreenLocked
+    }
+
+    private var accessibilityTitle: String {
+        if let app = activeApp {
+            return "\(app.name), \(String(localized: "App Switcher"))"
+        }
+        return String(localized: "App Switcher")
+    }
+
+    var body: some View {
+        WithPerceptionTracking {
+            let iconsRevision = controller.sshRemoteAppIconsRevision
+            let currentApp = activeApp
+            let isScrubbing = scrubAxis != nil
+
+            triggerButton(activeApp: currentApp, iconsRevision: iconsRevision, isScrubbing: isScrubbing)
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .updating($isGestureActive) { _, state, _ in
+                            state = true
+                        }
+                        .onChanged { value in
+                            handleDragChanged(value)
+                        }
+                        .onEnded { value in
+                            handleDragEnded(value)
+                        }
+                )
+                .overlay(alignment: .bottom) {
+                    if let axis = scrubAxis, !activeScrubApps.isEmpty {
+                        scrubberOverlay(axis: axis, apps: activeScrubApps, iconsRevision: iconsRevision)
+                            .allowsHitTesting(false)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity)
+                            )
+                    }
+                }
+                .zIndex(isScrubbing ? 100 : 1)
+                .onGeometryChangeCompat(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .global).midX
+                } action: { midX in
+                    if midX.isFinite {
+                        triggerGlobalMidX = midX
+                    }
+                }
+                .onAppear {
+                    requestInitialAppsRefreshIfNeeded()
+                }
+                .onChangeCompat(of: controller.phase) { phase in
+                    if phase == .connected {
+                        requestInitialAppsRefreshIfNeeded()
+                    } else if scrubAxis != nil {
+                        dismissScrubberWithoutCommit()
+                    }
+                }
+                .onChangeCompat(of: controller.computerID) { _ in
+                    dismissScrubberWithoutCommit()
+                    requestInitialAppsRefreshIfNeeded()
+                }
+                .onChangeCompat(of: controller.isControlling) { controlling in
+                    if !controlling {
+                        dismissScrubberWithoutCommit()
+                    }
+                }
+                .onChangeCompat(of: isGestureActive) { active in
+                    if !active && (scrubAxis != nil || isTouching) {
+                        dismissScrubberWithoutCommit()
+                    }
+                }
+                .onDisappear {
+                    dismissScrubberWithoutCommit()
+                }
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: accessibilityTitle))
+                .accessibilityHint(Text("Tap to open apps. Drag right or up to scrub between running Mac apps."))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    handleTap()
+                }
+                .accessibilityIdentifier(accessibilityID)
+        }
+    }
+
+    // MARK: - Trigger Button
+
+    @ViewBuilder
+    private func triggerButton(
+        activeApp: RemoteSSHAppItem?,
+        iconsRevision: Int,
+        isScrubbing: Bool
+    ) -> some View {
+        let iconSize: CGFloat = size >= 40 ? 28 : max(18, size - 8)
+        let cornerRadius: CGFloat = size >= 40 ? 7 : 5
+        let iconShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        ZStack {
+            if let app = activeApp {
+                appIconImage(for: app, iconsRevision: iconsRevision, size: iconSize, cornerRadius: cornerRadius)
+                    .overlay {
+                        iconShape
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(0.22), radius: 2, x: 0, y: 1)
+            } else {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: size >= 40 ? 15 : 13, weight: .semibold))
+                    .foregroundStyle(Color.primary.opacity(0.92))
+            }
+        }
+        .frame(width: size, height: size)
+        .triggerGlassSurface(
+            opaque: reduceTransparency,
+            tint: isScrubbing ? Color.white.opacity(0.24) : glassTint
+        )
+        .scaleEffect(!reduceMotion && isTouching && !isScrubbing ? 0.94 : 1.0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: isTouching)
+        .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: isScrubbing)
+    }
+
+    // MARK: - Floating Liquid Glass Scrubber Overlays
+
+    @ViewBuilder
+    private func scrubberOverlay(
+        axis: ScrubAxis,
+        apps: [RemoteSSHAppItem],
+        iconsRevision: Int
+    ) -> some View {
+        switch axis {
+        case .horizontal:
+            horizontalScrubberOverlay(apps: apps, iconsRevision: iconsRevision)
+        case .vertical:
+            verticalScrubberOverlay(apps: apps, iconsRevision: iconsRevision)
+        }
+    }
+
+    private func horizontalScrubberOverlay(
+        apps: [RemoteSSHAppItem],
+        iconsRevision: Int
+    ) -> some View {
+        let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
+        let dockWidth = CGFloat(apps.count) * Self.slotSize + Self.dockInset * 2
+        let dockOffsetX = horizontalDockOffsetX(dockWidth: dockWidth)
+        let focusedApp = apps[clampedIndex]
+        let pillOffsetX = horizontalPillOffsetX(
+            dockWidth: dockWidth,
+            dockOffsetX: dockOffsetX,
+            focusedIndex: clampedIndex
+        )
+
+        return GlassEffectContainerCompat {
+            // Floating horizontal Liquid Glass capsule dock (pure full-color icons, zero text).
+            HStack(spacing: 0) {
+                ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
+                    scrubberIconSlot(
+                        app: app,
+                        isFocused: index == clampedIndex,
+                        iconsRevision: iconsRevision
+                    )
+                }
+            }
+            .padding(.horizontal, Self.dockInset)
+            .frame(width: dockWidth, height: Self.horizontalDockHeight)
+            .scrubberDockGlassSurface(opaque: reduceTransparency)
+            .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
+            .overlay(alignment: .bottom) {
+                // External floating app name pill centered directly above the focused icon.
+                floatingAppNamePill(name: focusedApp.name)
+                    .fixedSize()
+                    .offset(x: pillOffsetX, y: -(Self.horizontalDockHeight + 10))
+                    .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: clampedIndex)
+            }
+        }
+        .offset(x: dockOffsetX, y: -(size + 21))
+    }
+
+    private func verticalScrubberOverlay(
+        apps: [RemoteSSHAppItem],
+        iconsRevision: Int
+    ) -> some View {
+        let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
+        let dockHeight = CGFloat(apps.count) * Self.slotSize + Self.dockInset * 2
+        let dockOffsetX = verticalDockOffsetX()
+        let focusedApp = apps[clampedIndex]
+        let placesPillOnLeft = shouldPlaceVerticalPillOnLeft(dockOffsetX: dockOffsetX)
+        let focusedSlotBottomOffset = Self.dockInset + CGFloat(clampedIndex) * Self.slotSize
+
+        return GlassEffectContainerCompat {
+            // Floating vertical Liquid Glass capsule dock stacked bottom-to-top (active app at bottom index 0).
+            VStack(spacing: 0) {
+                ForEach(Array(apps.enumerated().reversed()), id: \.element.id) { index, app in
+                    scrubberIconSlot(
+                        app: app,
+                        isFocused: index == clampedIndex,
+                        iconsRevision: iconsRevision
+                    )
+                }
+            }
+            .padding(.vertical, Self.dockInset)
+            .frame(width: Self.verticalDockWidth, height: dockHeight)
+            .scrubberDockGlassSurface(opaque: reduceTransparency)
+            .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
+            .overlay(alignment: placesPillOnLeft ? .bottomTrailing : .bottomLeading) {
+                // External floating app name pill tracking vertically in lockstep with the focused icon.
+                floatingAppNamePill(name: focusedApp.name)
+                    .fixedSize()
+                    .frame(height: Self.slotSize, alignment: .center)
+                    .offset(
+                        x: placesPillOnLeft ? -(Self.verticalDockWidth + 12) : (Self.verticalDockWidth + 12),
+                        y: -focusedSlotBottomOffset
+                    )
+                    .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: clampedIndex)
+            }
+        }
+        .offset(x: dockOffsetX, y: -(size + 14))
+    }
+
+    private func scrubberIconSlot(
+        app: RemoteSSHAppItem,
+        isFocused: Bool,
+        iconsRevision: Int
+    ) -> some View {
+        let iconShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return ZStack {
+            if isFocused {
+                Circle()
+                    .fill(reduceTransparency ? Color.white : Color.white.opacity(0.46))
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.90), Color.white.opacity(0.24)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.0
+                            )
+                    }
+                    .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 3)
+                    .frame(width: Self.focusLensSize, height: Self.focusLensSize)
+                    .matchedGeometryEffect(id: "scrubberFocusLens", in: focusNamespace)
+            }
+
+            appIconImage(for: app, iconsRevision: iconsRevision, size: Self.baseIconSize, cornerRadius: 9)
+                .overlay {
+                    iconShape
+                        .strokeBorder(
+                            Color.white.opacity(isFocused ? 0.34 : 0.14),
+                            lineWidth: isFocused ? 0.75 : 0.5
+                        )
+                        .allowsHitTesting(false)
+                }
+                .scaleEffect(isFocused ? Self.focusedScale : 1.0)
+                .shadow(
+                    color: .black.opacity(isFocused ? 0.26 : 0.10),
+                    radius: isFocused ? 7 : 2,
+                    x: 0,
+                    y: isFocused ? 3 : 1
+                )
+        }
+        .frame(width: Self.slotSize, height: Self.slotSize)
+    }
+
+    private func floatingAppNamePill(name: String) -> some View {
+        Text(verbatim: name)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Color.black.opacity(0.88))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background {
+                if reduceTransparency {
+                    Capsule()
+                        .fill(Color(white: 0.96))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                        }
+                } else {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            Capsule()
+                                .fill(Color.white.opacity(0.78))
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.88), lineWidth: 0.75)
+                        }
+                }
+            }
+            .shadow(color: .black.opacity(0.22), radius: 10, x: 0, y: 4)
+            .environment(\.colorScheme, .light)
+    }
+
+    // MARK: - App Icon Rendering
+
+    @ViewBuilder
+    private func appIconImage(
+        for app: RemoteSSHAppItem,
+        iconsRevision: Int,
+        size: CGFloat,
+        cornerRadius: CGFloat
+    ) -> some View {
+        let _ = iconsRevision
+        let hostPrefix = controller.computerID?.uuidString ?? controller.activeAddress.host
+        let cacheKey = "\(hostPrefix):\(app.bundleID)"
+        let decodedImage = AppScrubberIconCache.shared.image(cacheKey: cacheKey) {
+            controller.cachedRemoteAppIconData(for: app.bundleID)
+        }
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Group {
+            if let decodedImage {
+                Image(uiImage: decodedImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                let tint = Self.fallbackTint(for: app.bundleID)
+                ZStack {
+                    LinearGradient(
+                        colors: [tint.opacity(0.88), tint.opacity(0.58)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: Self.fallbackSymbol(for: app))
+                        .font(.system(size: size * 0.48, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+    }
+
+    // MARK: - Gesture Handling
+
+    private func handleDragChanged(_ value: DragGesture.Value) {
+        if !isTouching {
+            isTouching = true
+            didExceedTapThreshold = false
+        }
+
+        let dx = value.translation.width
+        let dy = value.translation.height
+        let distance = hypot(dx, dy)
+
+        if distance >= Self.tapMoveThreshold {
+            didExceedTapThreshold = true
+        }
+
+        if let axis = scrubAxis {
+            updateFocusedIndex(for: axis, translation: value.translation)
+            return
+        }
+
+        guard distance >= Self.axisLockThreshold, isInteractiveEnabled else { return }
+
+        let nextAxis: ScrubAxis?
+        if dy < -Self.axisLockThreshold && abs(dy) > abs(dx) {
+            nextAxis = .vertical
+        } else if abs(dx) >= abs(dy) && abs(dx) >= Self.axisLockThreshold {
+            nextAxis = .horizontal
+        } else {
+            nextAxis = nil
+        }
+
+        guard let lockedAxis = nextAxis else { return }
+
+        let candidates = orderedScrubApps
+        guard !candidates.isEmpty else {
+            requestInitialAppsRefreshIfNeeded()
+            return
+        }
+
+        activeScrubApps = candidates
+        focusedIndex = 0
+        Self.selectionFeedback.prepare()
+        Self.commitFeedback.prepare()
+        Self.revealFeedback.impactOccurred(intensity: 0.55)
+
+        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.22, bounce: 0.18)) {
+            scrubAxis = lockedAxis
+        }
+        updateFocusedIndex(for: lockedAxis, translation: value.translation)
+    }
+
+    private func updateFocusedIndex(for axis: ScrubAxis, translation: CGSize) {
+        guard !activeScrubApps.isEmpty else { return }
+        let rawStep: Int
+        switch axis {
+        case .horizontal:
+            let travel = max(0, translation.width - Self.axisLockThreshold)
+            rawStep = Int(floor(travel / Self.horizontalStepDistance))
+        case .vertical:
+            let upwardTravel = max(0, -translation.height - Self.axisLockThreshold)
+            rawStep = Int(floor(upwardTravel / Self.verticalStepDistance))
+        }
+        let nextIndex = min(max(rawStep, 0), activeScrubApps.count - 1)
+        if nextIndex != focusedIndex {
+            focusedIndex = nextIndex
+            Self.selectionFeedback.selectionChanged()
+            Self.selectionFeedback.prepare()
+        }
+    }
+
+    private func handleDragEnded(_ value: DragGesture.Value) {
+        let committedAxis = scrubAxis
+        let committedApps = activeScrubApps
+        let committedIndex = focusedIndex
+        let wasDrag = didExceedTapThreshold || committedAxis != nil
+
+        isTouching = false
+        didExceedTapThreshold = false
+
+        if committedAxis != nil {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.18, bounce: 0.08)) {
+                scrubAxis = nil
+            }
+            activeScrubApps = []
+            focusedIndex = 0
+
+            if isInteractiveEnabled, committedApps.indices.contains(committedIndex) {
+                let targetApp = committedApps[committedIndex]
+                if committedIndex > 0 || !targetApp.active {
+                    Self.commitFeedback.impactOccurred()
+                    controller.activateSSHRemoteApp(targetApp)
+                }
+            }
+        } else if !wasDrag {
+            handleTap()
+        }
+    }
+
+    private func dismissScrubberWithoutCommit() {
+        isTouching = false
+        didExceedTapThreshold = false
+        if scrubAxis != nil {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.18, bounce: 0.08)) {
+                scrubAxis = nil
+            }
+        }
+        activeScrubApps = []
+        focusedIndex = 0
+    }
+
+    private func handleTap() {
+        if let onTap {
+            Self.commitFeedback.impactOccurred()
+            onTap()
+            return
+        }
+
+        let apps = orderedScrubApps
+        if isInteractiveEnabled, apps.count >= 2 {
+            Self.commitFeedback.impactOccurred()
+            controller.activateSSHRemoteApp(apps[1])
+        } else if controller.isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked {
+            Self.commitFeedback.impactOccurred()
+            controller.beginOrStepRemoteAppSwitcher(backward: false)
+        } else {
+            controller.refreshSSHRemoteApps(force: true)
+        }
+    }
+
+    private func requestInitialAppsRefreshIfNeeded() {
+        guard controller.info.platform == .mac, controller.phase == .connected else { return }
+        controller.refreshSSHRemoteApps(force: false)
+    }
+
+    // MARK: - Positioning & Screen Clamping
+
+    private func horizontalDockOffsetX(dockWidth: CGFloat) -> CGFloat {
+        guard triggerGlobalMidX > 0 else { return 0 }
+        let screenW = resolvedScreenWidth
+        let margin: CGFloat = 12
+        if dockWidth + margin * 2 >= screenW {
+            return screenW / 2 - triggerGlobalMidX
+        }
+        // Align index 0 above the trigger so rightward thumb movement tracks across icons naturally.
+        let index0LocalX = -dockWidth / 2 + Self.dockInset + Self.slotSize / 2
+        let desiredCenterX = triggerGlobalMidX - index0LocalX
+        let minCenterX = margin + dockWidth / 2
+        let maxCenterX = screenW - margin - dockWidth / 2
+        let clampedCenterX = min(max(desiredCenterX, minCenterX), maxCenterX)
+        return clampedCenterX - triggerGlobalMidX
+    }
+
+    private func horizontalPillOffsetX(
+        dockWidth: CGFloat,
+        dockOffsetX: CGFloat,
+        focusedIndex: Int
+    ) -> CGFloat {
+        let rawLocalX = -dockWidth / 2 + Self.dockInset + (CGFloat(focusedIndex) + 0.5) * Self.slotSize
+        guard triggerGlobalMidX > 0 else { return rawLocalX }
+        let screenW = resolvedScreenWidth
+        let dockGlobalCenterX = triggerGlobalMidX + dockOffsetX
+        let edgeGuard: CGFloat = 58
+        guard screenW > edgeGuard * 2 else { return rawLocalX }
+        let minLocalX = edgeGuard - dockGlobalCenterX
+        let maxLocalX = (screenW - edgeGuard) - dockGlobalCenterX
+        return min(max(rawLocalX, minLocalX), maxLocalX)
+    }
+
+    private func verticalDockOffsetX() -> CGFloat {
+        guard triggerGlobalMidX > 0 else { return 0 }
+        let screenW = resolvedScreenWidth
+        let margin: CGFloat = 12
+        let halfWidth = Self.verticalDockWidth / 2
+        guard screenW > Self.verticalDockWidth + margin * 2 else {
+            return screenW / 2 - triggerGlobalMidX
+        }
+        let clampedCenterX = min(max(triggerGlobalMidX, margin + halfWidth), screenW - margin - halfWidth)
+        return clampedCenterX - triggerGlobalMidX
+    }
+
+    private func shouldPlaceVerticalPillOnLeft(dockOffsetX: CGFloat) -> Bool {
+        guard triggerGlobalMidX > 0 else { return false }
+        let dockRightEdge = triggerGlobalMidX + dockOffsetX + Self.verticalDockWidth / 2
+        return (resolvedScreenWidth - dockRightEdge) < 120
+    }
+
+    // MARK: - Fallback Symbols & Tints
+
+    private static func fallbackSymbol(for app: RemoteSSHAppItem) -> String {
+        let lower = (app.bundleID + " " + app.name).lowercased()
+        if lower.contains("safari") { return "safari" }
+        if lower.contains("finder") { return "folder" }
+        if lower.contains("terminal") || lower.contains("iterm") || lower.contains("ghostty") || lower.contains("warp") { return "terminal" }
+        if lower.contains("xcode") { return "hammer" }
+        if lower.contains("vscode") || lower.contains("code") || lower.contains("cursor") { return "chevron.left.forwardslash.chevron.right" }
+        if lower.contains("chrome") || lower.contains("firefox") || lower.contains("arc") || lower.contains("edge") || lower.contains("brave") { return "globe" }
+        if lower.contains("messages") || lower.contains("imessage") { return "message" }
+        if lower.contains("wechat") || lower.contains("slack") || lower.contains("discord") || lower.contains("telegram") { return "bubble.left.and.bubble.right" }
+        if lower.contains("mail") { return "envelope" }
+        if lower.contains("notes") || lower.contains("obsidian") || lower.contains("notion") { return "note.text" }
+        if lower.contains("calendar") { return "calendar" }
+        if lower.contains("music") || lower.contains("spotify") { return "music.note" }
+        if lower.contains("photos") { return "photo" }
+        if lower.contains("settings") || lower.contains("preferences") { return "gearshape" }
+        if lower.contains("activitymonitor") { return "waveform.path.ecg" }
+        return "app.fill"
+    }
+
+    private static func fallbackTint(for seed: String) -> Color {
+        let palette: [Color] = [.blue, .indigo, .teal, .mint, .orange, .pink, .purple, .cyan]
+        var hash: UInt64 = 5381
+        for byte in seed.utf8 {
+            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
+        }
+        return palette[Int(hash % UInt64(palette.count))]
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func triggerGlassSurface(opaque: Bool, tint: Color?) -> some View {
+        if opaque {
+            background(Color(white: 0.16), in: Circle())
+                .overlay {
+                    if let tint {
+                        Circle()
+                            .fill(tint)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            glassEffectCompat(tint: tint, interactive: true, in: Circle())
+        }
+    }
+
+    @ViewBuilder
+    func scrubberDockGlassSurface(opaque: Bool) -> some View {
+        if opaque {
+            background(Color(white: 0.94), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.26), radius: 18, x: 0, y: 8)
+                .environment(\.colorScheme, .light)
+        } else if #available(iOS 26, *) {
+            glassEffect(.regular.tint(Color.white.opacity(0.22)), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.62), Color.white.opacity(0.16)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.28), radius: 20, x: 0, y: 8)
+                .environment(\.colorScheme, .light)
+        } else {
+            background {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        Capsule()
+                            .fill(Color.white.opacity(0.24))
+                    }
+            }
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.68), Color.white.opacity(0.18)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 20, x: 0, y: 8)
+            .environment(\.colorScheme, .light)
+        }
+    }
+}
+#endif

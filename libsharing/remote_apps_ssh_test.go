@@ -61,6 +61,47 @@ func TestRemoteAppsJXAScriptsContainNoSingleQuotes(t *testing.T) {
 	if strings.Contains(fetchRemoteAppIconsJXAScript, "'") {
 		t.Fatal("fetchRemoteAppIconsJXAScript must not contain single quotes so -e '...' is shell-safe")
 	}
+	if strings.Contains(queryFocusedInputJXAScript, "'") {
+		t.Fatal("queryFocusedInputJXAScript must not contain single quotes so -e '...' is shell-safe")
+	}
+}
+
+func TestParseFocusedInputJSON(t *testing.T) {
+	t.Run("untrusted", func(t *testing.T) {
+		got, err := parseFocusedInputJSON([]byte(`{"trusted":false,"editable":true,"secure":true,"frontmostBundleID":" com.apple.Safari "}`))
+		if err != nil {
+			t.Fatalf("parseFocusedInputJSON failed: %v", err)
+		}
+		if got.Trusted || got.Editable || got.Secure || got.FrontmostBundleID != "com.apple.Safari" {
+			t.Fatalf("unexpected untrusted payload: %+v", got)
+		}
+	})
+
+	t.Run("trusted read-only", func(t *testing.T) {
+		got, err := parseFocusedInputJSON([]byte(`  {"trusted":true,"editable":false,"secure":false,"frontmostBundleID":"com.apple.Preview"}  `))
+		if err != nil {
+			t.Fatalf("parseFocusedInputJSON failed: %v", err)
+		}
+		if !got.Trusted || got.Editable || got.Secure || got.FrontmostBundleID != "com.apple.Preview" {
+			t.Fatalf("unexpected read-only payload: %+v", got)
+		}
+	})
+
+	t.Run("trusted editable and secure", func(t *testing.T) {
+		got, err := parseFocusedInputJSON([]byte(`noise {"trusted":true,"editable":true,"secure":true,"frontmostBundleID":"com.apple.Safari"} trailing`))
+		if err != nil {
+			t.Fatalf("parseFocusedInputJSON failed: %v", err)
+		}
+		if !got.Trusted || !got.Editable || !got.Secure || got.FrontmostBundleID != "com.apple.Safari" {
+			t.Fatalf("unexpected secure payload: %+v", got)
+		}
+	})
+
+	t.Run("invalid JSON", func(t *testing.T) {
+		if _, err := parseFocusedInputJSON([]byte("not json")); err == nil {
+			t.Fatal("expected error for invalid focused input JSON")
+		}
+	})
 }
 
 func TestParseRemoteAppsJSON(t *testing.T) {
@@ -458,6 +499,74 @@ func TestRemoteAppsSSHLoopbackPoolTOFUAndReconnect(t *testing.T) {
 	// 5. Mismatched trustedHostKey is rejected cleanly.
 	_, err = ListRemoteAppsSSH(context.Background(), host, port, "zeng", "hunter2", "SHA256:wrongfingerprint")
 	if err == nil || !strings.Contains(err.Error(), "SSH host key mismatch") {
+		t.Fatalf("expected SSH host key mismatch error, got: %v", err)
+	}
+}
+
+func TestQueryFocusedInputSSHLoopback(t *testing.T) {
+	defaultRemoteAppsSSHPool.closeAll()
+	t.Cleanup(func() { defaultRemoteAppsSSHPool.closeAll() })
+
+	var response atomic.Value
+	response.Store(`{"trusted":false,"editable":false,"secure":false,"frontmostBundleID":"com.apple.Safari"}`)
+
+	host, port, wantFP, connCount, _ := startMockSSHServer(
+		t,
+		"zeng",
+		"hunter2",
+		true,
+		func(cmd string, _ []byte) (string, uint32) {
+			switch {
+			case strings.Contains(cmd, "AXIsProcessTrusted"):
+				out, _ := response.Load().(string)
+				return out, 0
+			case strings.Contains(cmd, "runningApplications"):
+				return `[{"bundleID":"com.apple.Safari","name":"Safari","active":true,"bundlePath":"/Applications/Safari.app"}]`, 0
+			default:
+				return "", 1
+			}
+		},
+	)
+
+	// 1. TOFU query with trusted=false.
+	res, err := QueryFocusedInputSSH(context.Background(), host, port, "zeng", "hunter2", "")
+	if err != nil {
+		t.Fatalf("QueryFocusedInputSSH untrusted failed: %v", err)
+	}
+	if res.HostKeyFingerprint != wantFP || res.Trusted || res.Editable || res.Secure || res.FrontmostBundleID != "com.apple.Safari" {
+		t.Fatalf("unexpected untrusted result: %+v", res)
+	}
+
+	// 2. Trusted read-only element reuses pooled connection.
+	response.Store(`{"trusted":true,"editable":false,"secure":false,"frontmostBundleID":"com.apple.Safari"}`)
+	res, err = QueryFocusedInputSSH(context.Background(), host, port, "zeng", "hunter2", wantFP)
+	if err != nil {
+		t.Fatalf("QueryFocusedInputSSH read-only failed: %v", err)
+	}
+	if !res.Trusted || res.Editable || res.Secure || res.FrontmostBundleID != "com.apple.Safari" {
+		t.Fatalf("unexpected read-only result: %+v", res)
+	}
+
+	// 3. Trusted editable + secure element reuses pooled connection.
+	response.Store(`{"trusted":true,"editable":true,"secure":true,"frontmostBundleID":"com.apple.Terminal"}`)
+	res, err = QueryFocusedInputSSH(context.Background(), host, port, "zeng", "hunter2", wantFP)
+	if err != nil {
+		t.Fatalf("QueryFocusedInputSSH editable+secure failed: %v", err)
+	}
+	if !res.Trusted || !res.Editable || !res.Secure || res.FrontmostBundleID != "com.apple.Terminal" {
+		t.Fatalf("unexpected editable+secure result: %+v", res)
+	}
+
+	// 4. ListRemoteAppsSSH shares the exact same pooled SSH connection.
+	if _, err := ListRemoteAppsSSH(context.Background(), host, port, "zeng", "hunter2", wantFP); err != nil {
+		t.Fatalf("ListRemoteAppsSSH failed: %v", err)
+	}
+	if dials := connCount.Load(); dials != 1 {
+		t.Fatalf("expected 1 pooled SSH connection across QueryFocusedInputSSH + ListRemoteAppsSSH, got %d", dials)
+	}
+
+	// 5. Mismatched host key is rejected.
+	if _, err := QueryFocusedInputSSH(context.Background(), host, port, "zeng", "hunter2", "SHA256:bad"); err == nil || !strings.Contains(err.Error(), "SSH host key mismatch") {
 		t.Fatalf("expected SSH host key mismatch error, got: %v", err)
 	}
 }

@@ -15,7 +15,12 @@ struct DebugInfoView: View {
     var onHeaderDrag: ((CGSize, Bool) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var localExpanded = false
+    @State private var bodyContentHeight: CGFloat = 0
     private let settings = AppSettings.shared
 
     private var isExpanded: Bool {
@@ -54,7 +59,7 @@ struct DebugInfoView: View {
         #endif
     }()
 
-    private var fontSize: CGFloat { horizontalSizeClass == .compact ? 11 : 12 }
+    private var compactPillFontSize: CGFloat { horizontalSizeClass == .compact ? 11 : 12 }
 
     private var cardWidth: CGFloat {
         let preferred = horizontalSizeClass == .compact
@@ -68,9 +73,9 @@ struct DebugInfoView: View {
 
     private var compactSummaryMinWidth: CGFloat {
         #if os(iOS)
-        let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let font = UIFont.monospacedDigitSystemFont(ofSize: compactPillFontSize, weight: .medium)
         #else
-        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: compactPillFontSize, weight: .medium)
         #endif
         return ceil(("120 · ~999 ms" as NSString).size(withAttributes: [.font: font]).width)
     }
@@ -101,15 +106,15 @@ struct DebugInfoView: View {
         BottomHUDFormatter.format(figures: figures).detailStallText
     }
 
-    private var actionButtonSize: CGFloat {
+    private var closeButtonSize: CGFloat {
         #if os(iOS)
-        32
+        30
         #else
         24
         #endif
     }
 
-    private var actionHitTarget: CGFloat {
+    private var closeHitTarget: CGFloat {
         #if os(iOS)
         44
         #else
@@ -117,12 +122,33 @@ struct DebugInfoView: View {
         #endif
     }
 
-    private var diagnosticsMinHeight: CGFloat {
+    private var contentInset: CGFloat {
+        usesCardChrome ? 12 : 14
+    }
+
+    private var chromeHeightAllowance: CGFloat {
         #if os(iOS)
-        36
+        usesCardChrome ? 116 : 120
         #else
-        28
+        100
         #endif
+    }
+
+    private var resolvedScrollMaxHeight: CGFloat? {
+        if let maxHeight, maxHeight > 0 {
+            return max(96, maxHeight - chromeHeightAllowance)
+        }
+        if !usesCardChrome {
+            #if os(iOS)
+            let totalCap: CGFloat = verticalSizeClass == .compact
+                ? DiagnosticPanelLayout.defaultPopoverCompactHeight
+                : DiagnosticPanelLayout.defaultPopoverMaxHeight
+            #else
+            let totalCap: CGFloat = DiagnosticPanelLayout.defaultPopoverMaxHeight
+            #endif
+            return max(96, totalCap - chromeHeightAllowance)
+        }
+        return nil
     }
 
     var body: some View {
@@ -133,8 +159,9 @@ struct DebugInfoView: View {
             let remote = figures?.remoteMilliseconds
             let device = figures?.deviceMilliseconds
             let latency = Self.estimatedLatency(from: figures)
+            let liveDelay = controller.realtimeHUDDelayMilliseconds ?? latency
             let stutters = monitor.stutters
-            let statusColor = healthColor(figures: figures, latency: latency, stutters: stutters)
+            let statusColor = healthColor(figures: figures, latency: liveDelay, stutters: stutters)
             ZStack(alignment: .topTrailing) {
                 if isExpanded {
                     expandedCard(
@@ -195,6 +222,7 @@ struct DebugInfoView: View {
             return Self.semanticValueColor(resolvedDelay, warning: Self.latencyWarning, severe: Self.latencySevere)
         }()
         let summary = display.accessibilitySummary
+        let pillShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         return HStack(spacing: 4) {
             Button {
@@ -209,26 +237,26 @@ struct DebugInfoView: View {
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 0) {
                         Text("FPS")
-                            .font(.system(size: max(9, fontSize - 2), weight: .regular))
+                            .font(.system(size: max(9, compactPillFontSize - 2), weight: .regular))
                             .foregroundStyle(.secondary)
                         Text(verbatim: display.fpsText)
-                            .font(.system(size: fontSize, weight: .semibold))
+                            .font(.system(size: compactPillFontSize, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(fpsColor)
                     }
                     .frame(minWidth: 32, alignment: .leading)
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Delay")
-                            .font(.system(size: max(9, fontSize - 2), weight: .regular))
+                            .font(.system(size: max(9, compactPillFontSize - 2), weight: .regular))
                             .foregroundStyle(.secondary)
                         Text(verbatim: display.latencyText)
-                            .font(.system(size: fontSize, weight: .semibold))
+                            .font(.system(size: compactPillFontSize, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(delayColor)
                     }
                     .frame(minWidth: 56, alignment: .leading)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: max(9, fontSize - 2), weight: .semibold))
+                        .font(.system(size: max(9, compactPillFontSize - 2), weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.leading, 10)
@@ -241,7 +269,6 @@ struct DebugInfoView: View {
             .accessibilityLabel(Text("Expand Debug Panel"))
             .accessibilityValue(Text(verbatim: summary))
 
-            // Liquid Glass strictly on interactive chrome control.
             Button {
                 settings.showsDebugInfo = false
                 if externalExpanded != nil {
@@ -249,24 +276,35 @@ struct DebugInfoView: View {
                 }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: max(10, fontSize - 1), weight: .semibold))
+                    .font(.system(size: max(10, compactPillFontSize - 1), weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: actionButtonSize, height: actionButtonSize)
-                    .glassEffectCompat(interactive: true, in: Circle())
-                    .frame(width: actionHitTarget, height: actionHitTarget)
+                    .frame(width: closeButtonSize, height: closeButtonSize)
+                    .background(Color.white.opacity(0.08), in: Circle())
+                    .frame(width: closeHitTarget, height: closeHitTarget)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .padding(.trailing, 2)
             .accessibilityLabel(Text("Hide Debug Panel"))
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .background {
+            if reduceTransparency {
+                pillShape.fill(Color(white: 0.09))
+            } else {
+                ZStack {
+                    pillShape.fill(.ultraThinMaterial)
+                    pillShape.fill(Color(white: 0.09).opacity(0.88))
+                }
+            }
+        }
+        .clipShape(pillShape)
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            pillShape
+                .strokeBorder(Color.white.opacity(reduceTransparency ? 0.18 : 0.12), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
     }
 
     private func expandedCard(
@@ -282,223 +320,448 @@ struct DebugInfoView: View {
         let dialect = controller.info.dialect
         let isVideo = controller.isVideo
         let diagnosticsOn = settings.collectDiagnostics
-        let hudDisplay = BottomHUDFormatter.format(figures: figures)
+        let hudDisplay = BottomHUDFormatter.format(
+            figures: figures,
+            realtimeFPS: controller.realtimeHUDFPS,
+            realtimeDelayMilliseconds: controller.realtimeHUDDelayMilliseconds
+        )
         let protocolLabel = dialect == .rdp ? "RDP" : isVideo ? "Apple VNC" : "VNC"
-        let codecLabel = (isVideo ? controller.info.videoCodec : figures?.encoding) ?? "—"
+        let codecLabel = isVideo ? controller.info.videoCodec : figures?.encoding
         let stallColor = semanticStallColor(hudDisplay.stallState)
 
-        let bodyGroups = VStack(alignment: .leading, spacing: 8) {
-            metricGroup(title: "Latency") {
-                row(
-                    String(localized: "Estimated delay"),
-                    latency.map { "~" + Self.milliseconds($0) },
-                    color: Self.semanticValueColor(latency, warning: Self.latencyWarning, severe: Self.latencySevere),
-                    emphasized: true
+        let roundedFPS = PresentedFPSWindow.formattedIntegerFPS(controller.realtimeHUDFPS)
+            ?? figures?.shownPerSecond.map { Int($0.rounded()) }
+        let fpsText = roundedFPS.map(String.init) ?? "—"
+        let hasRecentUpdates = figures?.hasRecentFrameUpdates ?? hudDisplay.hasRecentFrameUpdates
+        let fpsColor: Color = {
+            guard let roundedFPS, hasRecentUpdates else { return .secondary }
+            if dropsFrames(figures) { return .orange }
+            return roundedFPS > 0 ? .green : .secondary
+        }()
+
+        let validDelay = (controller.realtimeHUDDelayMilliseconds ?? latency)
+            .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let delayText = validDelay.map(Self.milliseconds) ?? "—"
+        let delayColor = Self.semanticValueColor(
+            validDelay,
+            warning: Self.latencyWarning,
+            severe: Self.latencySevere
+        )
+
+        let bitrateText = figures?.bitsPerSecond.map(Self.bitrate) ?? "—"
+        let bitrateColor: Color = figures?.bitsPerSecond != nil ? .primary : .secondary
+
+        let stutterColor = Self.semanticValueColor(
+            Double(stutters),
+            warning: 1,
+            severe: Self.stutterSevere
+        )
+        let maxStallValue = hudDisplay.stallText == "--" ? "—" : hudDisplay.stallText
+
+        var pipelineRows: [MetricRow] = [
+            MetricRow(
+                id: "remote",
+                label: String(localized: "Remote"),
+                value: remote.map(Self.milliseconds),
+                color: Self.semanticValueColor(remote, warning: Self.remoteWarning, severe: Self.remoteSevere)
+            ),
+            MetricRow(
+                id: "device",
+                label: Self.deviceName,
+                value: device.map(Self.milliseconds),
+                color: Self.semanticValueColor(device, warning: Self.deviceWarning, severe: Self.deviceSevere)
+            ),
+            MetricRow(
+                id: "network",
+                label: String(localized: "Network (RTT/2)"),
+                value: network.map(Self.milliseconds),
+                color: Self.semanticValueColor(network, warning: Self.networkWarning, severe: Self.networkSevere)
+            )
+        ]
+        if figures?.lossy == true {
+            pipelineRows.append(
+                MetricRow(
+                    id: "loss",
+                    label: String(localized: "Packet Loss"),
+                    value: figures?.loss.map { String(format: "%.1f%%", $0 * 100) },
+                    color: Self.semanticValueColor(figures?.loss, warning: Self.lossWarning, severe: Self.lossSevere)
+                )
+            )
+        }
+        pipelineRows.append(
+            MetricRow(
+                id: "cadence",
+                label: String(localized: "Cadence Hit"),
+                value: figures?.hasRecentFrameUpdates == true
+                    ? String(format: "%.0f%%", figures?.cadenceHitPercent ?? 0)
+                    : nil
+            )
+        )
+        pipelineRows.append(
+            MetricRow(
+                id: "judder",
+                label: String(localized: "Judder"),
+                value: figures?.hasRecentFrameUpdates == true
+                    ? "\(figures?.judderCount ?? 0)"
+                    : nil,
+                color: (figures?.judderCount ?? 0) > 0 ? .orange : .primary
+            )
+        )
+
+        var streamRows: [MetricRow] = [
+            MetricRow(
+                id: "codec",
+                label: String(localized: "Codec"),
+                value: codecLabel
+            ),
+            MetricRow(
+                id: "resolution",
+                label: String(localized: "Resolution"),
+                value: imageSize
+            ),
+            MetricRow(
+                id: "audio",
+                label: String(localized: "Audio"),
+                value: controller.receivesAudio ? String(localized: "On") : String(localized: "Off"),
+                color: controller.receivesAudio ? .primary : .secondary
+            )
+        ]
+        if controller.route.remoteProtocol == .rdp {
+            streamRows.append(
+                MetricRow(
+                    id: "sendAudio",
+                    label: String(localized: "Send Audio"),
+                    value: controller.sendsAudio ? String(localized: "On") : String(localized: "Off"),
+                    color: controller.sendsAudio ? .primary : .secondary
+                )
+            )
+        }
+        streamRows.append(
+            MetricRow(
+                id: "clipboard",
+                label: String(localized: "Clipboard"),
+                value: controller.clipboardSharing ? String(localized: "On") : String(localized: "Off"),
+                color: controller.clipboardSharing ? .primary : .secondary
+            )
+        )
+        streamRows.append(
+            MetricRow(
+                id: "input",
+                label: String(localized: "Input"),
+                value: inputModeLabel
+            )
+        )
+
+        let bodyGroups = VStack(alignment: .leading, spacing: 10) {
+            // Hero 3-KPI telemetry strip
+            HStack(spacing: 6) {
+                kpiCard(
+                    value: fpsText,
+                    caption: String(localized: "FPS"),
+                    fontSize: 19,
+                    valueColor: fpsColor
+                )
+                kpiCard(
+                    value: delayText,
+                    caption: String(localized: "Delay"),
+                    fontSize: 19,
+                    valueColor: delayColor
                 )
                 .help(String(localized: "Frame delay estimate, not input RTT"))
                 .accessibilityHint(Text("Frame delay estimate, not input RTT"))
-                row(
-                    String(localized: "Max excess stall"),
-                    hudDisplay.detailStallText,
-                    color: stallColor,
-                    emphasized: true
+                kpiCard(
+                    value: bitrateText,
+                    caption: String(localized: "Bitrate"),
+                    fontSize: 16,
+                    valueColor: bitrateColor
                 )
-                .help(String(localized: "Peak extra gap during active updates"))
-                .accessibilityHint(Text("Peak extra gap during active updates"))
-                row(
-                    remoteName, remote.map(Self.milliseconds),
-                    color: Self.semanticValueColor(remote, warning: Self.remoteWarning, severe: Self.remoteSevere)
-                )
-                row(
-                    Self.deviceName, device.map(Self.milliseconds),
-                    color: Self.semanticValueColor(device, warning: Self.deviceWarning, severe: Self.deviceSevere)
-                )
-                row(
-                    "Stutters", "\(stutters)",
-                    color: Self.semanticValueColor(Double(stutters), warning: 1, severe: Self.stutterSevere)
-                )
+            }
+
+            // Stutter & frame cadence timeline card
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("Stutters:")
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "\(stutters)")
+                            .fontWeight(.semibold)
+                            .monospacedDigit()
+                            .foregroundStyle(stutterColor)
+                    }
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 4) {
+                        Text("Max Stall:")
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: maxStallValue)
+                            .fontWeight(.semibold)
+                            .monospacedDigit()
+                            .foregroundStyle(stallColor)
+                    }
+                    .lineLimit(1)
+                    .help(String(localized: "Peak extra gap during active updates"))
+                }
+                .font(.system(size: 11, weight: .medium))
+
                 StutterTimeline(monitor: monitor)
-                    .frame(height: fontSize * 2.6)
-                    .padding(.top, 2)
+                    .frame(height: 36)
                     .accessibilityHidden(true)
             }
-
-            metricGroup(title: "Connection") {
-                row("Protocol", protocolLabel)
-                row("Codec", codecLabel)
-                row(
-                    "Socket RTT/2", network.map(Self.milliseconds),
-                    color: Self.semanticValueColor(network, warning: Self.networkWarning, severe: Self.networkSevere)
-                )
-                if figures?.lossy == true {
-                    row(
-                        "Packet Loss", figures?.loss.map { String(format: "%.1f%%", $0 * 100) },
-                        color: Self.semanticValueColor(figures?.loss, warning: Self.lossWarning, severe: Self.lossSevere)
-                    )
-                }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(
+                Color.white.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
 
-            metricGroup(title: "Video") {
-                pair {
-                    Text(verbatim: imageSize)
-                        .foregroundStyle(.secondary)
-                } trailing: {
-                    Text(verbatim: figures?.shownPerSecond.map { String(format: "%.0f fps", $0) } ?? "—")
-                        .monospacedDigit()
-                        .foregroundStyle(dropsFrames(figures) ? Color.orange : .primary)
-                }
-                row("Bitrate", figures?.bitsPerSecond.map(Self.bitrate))
-                if let figures, figures.hasRecentFrameUpdates {
-                    row("Cadence Hit", String(format: "%.0f%%", figures.cadenceHitPercent))
-                    row("Judder", "\(figures.judderCount)")
-                } else {
-                    row("Cadence Hit", "—", color: .secondary)
-                }
-            }
-
-            metricGroup(title: "Audio & Input") {
-                row("Receive Audio", controller.receivesAudio ? String(localized: "On") : String(localized: "Off"))
-                if controller.route.remoteProtocol == .rdp {
-                    row("Send Audio", controller.sendsAudio ? String(localized: "On") : String(localized: "Off"))
-                }
-                row("Clipboard", controller.clipboardSharing ? String(localized: "On") : String(localized: "Off"))
-                row("Input Mode", inputModeLabel)
-            }
+            metricSection(title: "Pipeline", rows: pipelineRows)
+            metricSection(title: "Stream", rows: streamRows)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
 
-        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let buttonInset = max(0, (closeHitTarget - closeButtonSize) / 2)
+        let headerTopPadding = max(0, contentInset - buttonInset)
+        let headerTrailingPadding = max(0, contentInset - buttonInset)
+        let headerBottomSpacing = max(2, 10 - buttonInset)
+
+        let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
         let cardContent = VStack(spacing: 0) {
-            // Header chrome: Liquid Glass strictly on interactive icon buttons.
+            // Header row
             HStack(spacing: 6) {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                     Text("Diagnostics")
-                        .font(.system(size: fontSize, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(verbatim: protocolLabel)
-                        .font(.system(size: max(9.5, fontSize - 1.5), weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
                 }
                 .modifier(DiagnosticHeaderDragModifier(onDrag: onHeaderDrag))
+
                 Spacer(minLength: 4)
+
                 Button {
                     withAnimation(.smoothCompat(duration: 0.2)) {
                         isExpanded = false
                     }
                 } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: max(10, fontSize - 1), weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: actionButtonSize, height: actionButtonSize)
-                        .glassEffectCompat(interactive: true, in: Circle())
-                        .frame(width: actionHitTarget, height: actionHitTarget)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .frame(width: closeButtonSize, height: closeButtonSize)
+                        .background(Color.white.opacity(0.09), in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .frame(width: closeHitTarget, height: closeHitTarget)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Collapse Debug Panel"))
+            }
+            .padding(.leading, contentInset)
+            .padding(.trailing, headerTrailingPadding)
+            .padding(.top, headerTopPadding)
+            .padding(.bottom, headerBottomSpacing)
 
-                Button {
-                    settings.showsDebugInfo = false
-                    if externalExpanded != nil {
-                        isExpanded = false
+            // Bounded scroll body (always scrollable in constrained or popover modes)
+            Group {
+                if let scrollMaxHeight = resolvedScrollMaxHeight {
+                    let needsScroll = bodyContentHeight > scrollMaxHeight + 2
+                    ScrollView(.vertical, showsIndicators: needsScroll) {
+                        bodyGroups
+                            .padding(.horizontal, contentInset)
+                            .padding(.vertical, 1)
+                            .onGeometryChangeCompat(for: CGFloat.self, of: { $0.size.height }) { height in
+                                if abs(bodyContentHeight - height) > 1 {
+                                    bodyContentHeight = height
+                                }
+                            }
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: max(10, fontSize - 1), weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: actionButtonSize, height: actionButtonSize)
-                        .glassEffectCompat(interactive: true, in: Circle())
-                        .frame(width: actionHitTarget, height: actionHitTarget)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Hide Debug Panel"))
-            }
-            .padding(.bottom, 6)
-
-            // Data surface uses clean system material without Liquid Glass over text or chart.
-            if let maxHeight, maxHeight > 0 {
-                ScrollView(.vertical, showsIndicators: true) {
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(
+                        maxHeight: bodyContentHeight > 0
+                            ? min(bodyContentHeight, scrollMaxHeight)
+                            : scrollMaxHeight
+                    )
+                } else {
                     bodyGroups
+                        .padding(.horizontal, contentInset)
                 }
-                .frame(maxHeight: max(80, maxHeight - 108))
-            } else {
-                bodyGroups
             }
 
-            Divider()
-                .padding(.vertical, 6)
+            // Hairline separator + inline diagnostics collection toggle
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 0.5)
+                .padding(.horizontal, contentInset)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
-            Button {
-                settings.collectDiagnostics.toggle()
-            } label: {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(diagnosticsOn ? Color.green : Color.secondary.opacity(0.45))
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text(diagnosticsOn ? "Diagnostics: On" : "Diagnostics: Off")
-                        .font(.system(size: max(10.5, fontSize - 0.5), weight: .medium))
+                    Text("Collect Diagnostics")
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: diagnosticsMinHeight, alignment: .leading)
-                .glassEffectCompat(
-                    tint: diagnosticsOn ? Color.green.opacity(0.18) : nil,
-                    interactive: true,
-                    in: Capsule()
+                Spacer(minLength: 4)
+                Toggle(
+                    "Collect Diagnostics",
+                    isOn: Binding(
+                        get: { settings.collectDiagnostics },
+                        set: { settings.collectDiagnostics = $0 }
+                    )
                 )
-                .contentShape(Capsule())
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(.green)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(diagnosticsOn ? "Diagnostics On" : "Diagnostics Off"))
+            .padding(.horizontal, contentInset)
+            .padding(.bottom, contentInset)
         }
-        .font(.system(size: fontSize, weight: .regular))
         .foregroundStyle(.primary)
+        .environment(\.colorScheme, .dark)
         .frame(width: cardWidth)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
 
         return Group {
             if usesCardChrome {
                 cardContent
-                    .background(.regularMaterial, in: cardShape)
+                    .background {
+                        if reduceTransparency {
+                            cardShape.fill(Color(white: 0.09))
+                        } else {
+                            ZStack {
+                                cardShape.fill(.ultraThinMaterial)
+                                cardShape.fill(Color(white: 0.09).opacity(0.92))
+                            }
+                        }
+                    }
+                    .clipShape(cardShape)
                     .overlay {
                         cardShape
-                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            .strokeBorder(Color.white.opacity(reduceTransparency ? 0.18 : 0.12), lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
-                    .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
             } else {
                 cardContent
+                    .preferredColorScheme(.dark)
             }
         }
     }
 
-    private func metricGroup<Content: View>(
-        title: LocalizedStringKey,
-        @ViewBuilder content: () -> Content
+    private func kpiCard(
+        value: String,
+        caption: String,
+        fontSize: CGFloat,
+        valueColor: Color
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: max(9.5, fontSize - 1.5), weight: .semibold))
+        VStack(spacing: 3) {
+            Text(verbatim: value)
+                .font(.system(size: fontSize, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .frame(height: 23, alignment: .bottom)
+            Text(verbatim: caption)
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-            VStack(spacing: 3) {
-                content()
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 9)
+        .background(
+            Color.white.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private struct MetricRow: Identifiable {
+        let id: String
+        let label: String
+        let value: String?
+        var color: Color = .primary
+    }
+
+    private func metricSection(title: LocalizedStringKey, rows: [MetricRow]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: item.label)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(verbatim: item.value ?? "—")
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(item.value == nil ? .secondary : item.color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6.5)
+
+                    if index < rows.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.07))
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 10)
+                    }
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(
+                Color.white.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -512,7 +775,11 @@ struct DebugInfoView: View {
         if controller.isNativeTouchOn {
             return String(localized: "Native Touch")
         }
+        #if os(iOS)
+        return String(localized: "Trackpad")
+        #else
         return String(localized: "Standard")
+        #endif
     }
 
     private func healthColor(
@@ -550,16 +817,9 @@ struct DebugInfoView: View {
         }
     }
 
-    private var remoteName: String {
-        switch controller.info.platform {
-        case .mac: "Mac"
-        case .pc: "PC"
-        }
-    }
-
-    private var imageSize: String {
+    private var imageSize: String? {
         let size = controller.imageSize
-        guard size.width > 0, size.height > 0 else { return "—" }
+        guard size.width > 0, size.height > 0 else { return nil }
         return "\(Int(size.width))×\(Int(size.height))"
     }
 
@@ -572,38 +832,15 @@ struct DebugInfoView: View {
         return ready - shown > Self.dropWarning
     }
 
-    private func pair(@ViewBuilder leading: () -> some View, @ViewBuilder trailing: () -> some View) -> some View {
-        HStack(spacing: 0) {
-            leading()
-            Spacer(minLength: 8)
-            HStack(spacing: 0) {
-                trailing()
-            }
-            .layoutPriority(1)
-        }
-    }
-
-    private func row(_ label: String, _ value: String?, color: Color = .primary, emphasized: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(verbatim: label)
-                .font(.system(size: emphasized ? fontSize + 0.5 : fontSize, weight: emphasized ? .medium : .regular))
-                .foregroundStyle(emphasized ? .primary : .secondary)
-            Spacer(minLength: 0)
-            Text(verbatim: value ?? "—")
-                .font(.system(size: emphasized ? fontSize + 1 : fontSize, weight: emphasized ? .semibold : .medium))
-                .monospacedDigit()
-                .foregroundStyle(value == nil ? .secondary : color)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-    }
-
     private static func semanticValueColor(_ value: Double?, warning: Double, severe: Double) -> Color {
         guard let value else { return .secondary }
         return value >= severe ? .red : value >= warning ? .orange : .primary
     }
 
     private static func bitrate(_ bitsPerSecond: Double) -> String {
-        bitsPerSecond >= 1_000_000 ? String(format: "%.1f Mbps", bitsPerSecond / 1_000_000) : String(format: "%.0f kbps", bitsPerSecond / 1000)
+        bitsPerSecond >= 1_000_000
+            ? String(format: "%.1f Mb/s", bitsPerSecond / 1_000_000)
+            : String(format: "%.0f kb/s", bitsPerSecond / 1000)
     }
 
     private static func milliseconds(_ value: Double) -> String {
@@ -662,7 +899,6 @@ private struct StutterTimeline: View {
     let monitor: DebugInfoMonitor
 
     @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorScheme) private var colorScheme
 
     private static let top = DebugInfoMonitor.stutter * 4
     private static let minutes = DebugInfoMonitor.spans * DebugInfoMonitor.spanSeconds / 60
@@ -670,48 +906,62 @@ private struct StutterTimeline: View {
     var body: some View {
         WithPerceptionTracking {
             let spans = monitor.timeline
-            let gridColor = colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.18)
-            let axisColor = colorScheme == .dark ? Color.white.opacity(0.7) : Color.black.opacity(0.55)
             Canvas { context, size in
                 let pixel = 1 / displayScale
-                var grid = Path()
+                let baselineY = size.height - pixel / 2
+
+                // Subtle minute vertical guides
+                var verticalGuides = Path()
                 for minute in 1..<Self.minutes {
                     let x = size.width * CGFloat(minute) / CGFloat(Self.minutes)
-                    grid.move(to: CGPoint(x: x, y: 0))
-                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                    verticalGuides.move(to: CGPoint(x: x, y: 0))
+                    verticalGuides.addLine(to: CGPoint(x: x, y: size.height))
                 }
-                let stutterLine = (size.height - 1) * (1 - CGFloat(DebugInfoMonitor.stutter / Self.top))
-                grid.move(to: CGPoint(x: 0, y: stutterLine))
-                grid.addLine(to: CGPoint(x: size.width, y: stutterLine))
-                context.stroke(grid, with: .color(gridColor), lineWidth: pixel)
-                var axes = Path()
-                axes.move(to: CGPoint(x: pixel / 2, y: 0))
-                axes.addLine(to: CGPoint(x: pixel / 2, y: size.height - pixel / 2))
-                axes.addLine(to: CGPoint(x: size.width - pixel / 2, y: size.height - pixel / 2))
-                axes.addLine(to: CGPoint(x: size.width - pixel / 2, y: 0))
-                context.stroke(axes, with: .color(axisColor), lineWidth: pixel)
+                context.stroke(verticalGuides, with: .color(Color.white.opacity(0.08)), lineWidth: pixel)
 
-                let width = size.width / CGFloat(DebugInfoMonitor.spans)
+                // Subtle stutter threshold line
+                let stutterLineY = (size.height - pixel) * (1 - CGFloat(DebugInfoMonitor.stutter / Self.top))
+                var threshold = Path()
+                threshold.move(to: CGPoint(x: 0, y: stutterLineY))
+                threshold.addLine(to: CGPoint(x: size.width, y: stutterLineY))
+                context.stroke(
+                    threshold,
+                    with: .color(Color.orange.opacity(0.32)),
+                    style: StrokeStyle(lineWidth: pixel, dash: [3, 3])
+                )
+
+                // Clean bottom baseline
+                var baseline = Path()
+                baseline.move(to: CGPoint(x: 0, y: baselineY))
+                baseline.addLine(to: CGPoint(x: size.width, y: baselineY))
+                context.stroke(baseline, with: .color(Color.white.opacity(0.16)), lineWidth: pixel)
+
+                // Telemetry bars
+                let slotWidth = size.width / CGFloat(DebugInfoMonitor.spans)
+                let barWidth = max(slotWidth - max(pixel * 2, 1.5), pixel)
+                let corner = min(1.5, barWidth / 2)
                 var smooth = Path()
                 var stuttered = Path()
                 for (index, span) in spans.enumerated() {
-                    guard let lateness = span.stutters > 0 ? max(span.lateness ?? 0, DebugInfoMonitor.stutter) : span.lateness else { continue }
-                    let height = max((size.height - 1) * CGFloat(min(lateness / Self.top, 1)), pixel)
-                    let x = size.width - CGFloat(spans.count - index) * width
-                    let bar = CGRect(x: x + pixel, y: size.height - pixel - height, width: max(width - pixel * 2, pixel), height: height)
+                    guard let lateness = span.stutters > 0
+                        ? max(span.lateness ?? 0, DebugInfoMonitor.stutter)
+                        : span.lateness
+                    else { continue }
+                    let height = max((size.height - pixel) * CGFloat(min(lateness / Self.top, 1)), pixel * 2)
+                    let x = size.width - CGFloat(spans.count - index) * slotWidth + (slotWidth - barWidth) / 2
+                    let rect = CGRect(x: x, y: size.height - pixel - height, width: barWidth, height: height)
                     if span.stutters > 0 {
-                        stuttered.addRect(bar)
+                        stuttered.addRoundedRect(in: rect, cornerSize: CGSize(width: corner, height: corner))
                     } else {
-                        smooth.addRect(bar)
+                        smooth.addRoundedRect(in: rect, cornerSize: CGSize(width: corner, height: corner))
                     }
                 }
-                context.fill(smooth, with: .color(.blue))
-                context.fill(stuttered, with: .color(.red))
+                context.fill(smooth, with: .color(Color(red: 0.28, green: 0.64, blue: 1.0).opacity(0.88)))
+                context.fill(stuttered, with: .color(Color(red: 1.0, green: 0.34, blue: 0.30)))
             }
         }
     }
 }
-
 
 private struct DiagnosticHeaderDragModifier: ViewModifier {
     let onDrag: ((CGSize, Bool) -> Void)?

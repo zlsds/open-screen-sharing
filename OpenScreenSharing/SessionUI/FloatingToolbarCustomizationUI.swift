@@ -1055,6 +1055,10 @@ struct AnchoredFloatingRailView: View {
                                 .foregroundStyle(.primary.opacity(0.86))
                                 .offset(chevronOffset)
                                 .opacity(stashedAsTab ? 1 : 0)
+
+                            if !controller.isToolbarVisible && hasActiveTouchMode {
+                                activeModeStatusDot(stashedAsTab: stashedAsTab, edge: anchor.edge, chevronOffset: chevronOffset)
+                            }
                         }
                         .frame(width: visualSize.width, height: visualSize.height)
                         .floatingRailSurface(
@@ -1069,11 +1073,6 @@ struct AnchoredFloatingRailView: View {
                         .offset(visualOffset)
                     }
                     .frame(width: hitRect.width, height: hitRect.height)
-                    .overlay(alignment: .topTrailing) {
-                        if !controller.isToolbarVisible && hasActiveTouchMode {
-                            activeModeStatusDot(stashedAsTab: stashedAsTab, edge: anchor.edge, chevronOffset: chevronOffset)
-                        }
-                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FloatingOrbPressStyle())
@@ -1134,25 +1133,24 @@ struct AnchoredFloatingRailView: View {
         edge: FloatingToolbarEdge,
         chevronOffset: CGSize
     ) -> some View {
-        let offset: CGSize = if stashedAsTab {
-            switch edge {
-            case .left: CGSize(width: chevronOffset.width - 5, height: 6)
-            case .right: CGSize(width: chevronOffset.width - 5, height: 6)
-            case .top: CGSize(width: -7, height: chevronOffset.height + 5)
-            case .bottom: CGSize(width: -7, height: chevronOffset.height + 5)
-            }
-        } else {
-            CGSize(width: -4, height: 4)
-        }
-        Circle()
+        let dot = Circle()
             .fill(Color.accentColor)
-            .frame(width: 8, height: 8)
-            .overlay(
-                Circle()
-                    .stroke(Color.black.opacity(0.45), lineWidth: 1)
-            )
-            .offset(offset)
+            .frame(width: 6, height: 6)
             .allowsHitTesting(false)
+        if stashedAsTab {
+            dot
+                .offset(x: chevronOffset.width, y: chevronOffset.height + 11)
+        } else {
+            VStack {
+                HStack {
+                    Spacer(minLength: 0)
+                    dot
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(8)
+            .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder

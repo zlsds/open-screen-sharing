@@ -17,6 +17,7 @@ final class ScreenWindowTracker {
         var virtualDisplayHeight: CGFloat?
         var stableVirtualDisplayArea: CGSize?
         var scaleReferenceHeight: CGFloat?
+        var allowsTopOverflowForKeyboard: Bool
         var screenArea: CGRect?
         var fitScaleArea: CGRect?
         var virtualDisplayArea: CGRect?
@@ -51,6 +52,7 @@ final class ScreenWindowTracker {
     private var virtualDisplayHeight: CGFloat?
     private var stableVirtualDisplayArea: CGSize?
     private var scaleReferenceHeight: CGFloat?
+    private var allowsTopOverflowForKeyboard = false
     private(set) var fillsScreen = false
     private(set) var obstructions = ScreenObstructions()
     private var obstructionsVersion: UInt64 = 0
@@ -130,12 +132,14 @@ final class ScreenWindowTracker {
             cache.virtualDisplayHeight == virtualDisplayHeight,
             cache.stableVirtualDisplayArea == stableVirtualDisplayArea,
             cache.scaleReferenceHeight == scaleReferenceHeight,
+            cache.allowsTopOverflowForKeyboard == allowsTopOverflowForKeyboard,
             !isPhone || (cache.safeAreaInsets == safeAreaInsets && cache.orientation == orientation)
         {
             return (cache.screenArea, cache.fitScaleArea, cache.virtualDisplayArea)
         }
 
-        var area = windowBounds
+        var baselineArea = windowBounds
+        var screenBoundsArea = windowBounds
         if !effectiveFills {
             var insets = UIEdgeInsets.zero
             if isPhone {
@@ -150,10 +154,10 @@ final class ScreenWindowTracker {
                     insets.right = safeAreaInsets.right
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
-                        if rect.midX < area.midX {
-                            insets.left = max(insets.left, rect.maxX - area.minX)
+                        if rect.midX < baselineArea.midX {
+                            insets.left = max(insets.left, rect.maxX - baselineArea.minX)
                         } else {
-                            insets.right = max(insets.right, area.maxX - rect.minX)
+                            insets.right = max(insets.right, baselineArea.maxX - rect.minX)
                         }
                     }
                 } else {
@@ -162,11 +166,11 @@ final class ScreenWindowTracker {
                     insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
-                        if rect.midY < area.midY {
-                            let bottom = rect.maxY - area.minY
+                        if rect.midY < baselineArea.midY {
+                            let bottom = rect.maxY - baselineArea.minY
                             cutoutBottom = cutoutBottom.map { max($0, bottom) } ?? bottom
                         } else {
-                            insets.bottom = max(insets.bottom, area.maxY - rect.minY)
+                            insets.bottom = max(insets.bottom, baselineArea.maxY - rect.minY)
                         }
                     }
                     if insets.top > 0 {
@@ -186,10 +190,26 @@ final class ScreenWindowTracker {
                 effectiveObstructions.bottomLeft = 0
                 effectiveObstructions.bottomRight = 0
             }
-            area = area.inset(by: effectiveObstructions.clearingCorners(insets))
+            baselineArea = baselineArea.inset(by: effectiveObstructions.clearingCorners(insets))
+
+            if allowsTopOverflowForKeyboard {
+                var overflowInsets = insets
+                overflowInsets.top = 0
+                var overflowObstructions = effectiveObstructions
+                overflowObstructions.topLeft = 0
+                overflowObstructions.topRight = 0
+                overflowObstructions.bottomLeft = 0
+                overflowObstructions.bottomRight = 0
+                screenBoundsArea = screenBoundsArea.inset(by: overflowObstructions.clearingCorners(overflowInsets))
+            } else {
+                screenBoundsArea = baselineArea
+            }
         }
-        let areaInView = view.convert(area, from: window)
-        let visible = areaInView.intersection(viewBounds)
+        let baselineAreaInView = view.convert(baselineArea, from: window)
+        let screenAreaInView = allowsTopOverflowForKeyboard && !effectiveFills
+            ? view.convert(screenBoundsArea, from: window)
+            : baselineAreaInView
+        let visible = screenAreaInView.intersection(viewBounds)
         let screenResult = visible.isNull || visible.isEmpty ? nil : visible
 
         let fitScaleResult: CGRect?
@@ -204,7 +224,7 @@ final class ScreenWindowTracker {
                 width: viewBounds.width,
                 height: scaleReferenceHeight
             )
-            let referenceVisible = areaInView.intersection(targetBounds)
+            let referenceVisible = baselineAreaInView.intersection(targetBounds)
             fitScaleResult = referenceVisible.isNull || referenceVisible.isEmpty ? screenResult : referenceVisible
         } else {
             fitScaleResult = screenResult
@@ -223,7 +243,7 @@ final class ScreenWindowTracker {
                 width: viewBounds.width,
                 height: virtualDisplayHeight
             )
-            let virtualVisible = areaInView.intersection(targetBounds)
+            let virtualVisible = baselineAreaInView.intersection(targetBounds)
             virtualDisplayResult = virtualVisible.isNull || virtualVisible.isEmpty ? nil : virtualVisible
         } else {
             virtualDisplayResult = screenResult
@@ -242,6 +262,7 @@ final class ScreenWindowTracker {
             virtualDisplayHeight: virtualDisplayHeight,
             stableVirtualDisplayArea: stableVirtualDisplayArea,
             scaleReferenceHeight: scaleReferenceHeight,
+            allowsTopOverflowForKeyboard: allowsTopOverflowForKeyboard,
             screenArea: screenResult,
             fitScaleArea: fitScaleResult,
             virtualDisplayArea: virtualDisplayResult
@@ -397,6 +418,13 @@ final class ScreenWindowTracker {
         let sanitized = height.flatMap { $0.isFinite ? $0 : nil }
         guard sanitized != scaleReferenceHeight else { return }
         scaleReferenceHeight = sanitized
+        screenAreaCache = nil
+        view.setNeedsLayout()
+    }
+
+    func setAllowsTopOverflowForKeyboard(_ allowed: Bool) {
+        guard allowed != allowsTopOverflowForKeyboard else { return }
+        allowsTopOverflowForKeyboard = allowed
         screenAreaCache = nil
         view.setNeedsLayout()
     }

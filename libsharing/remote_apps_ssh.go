@@ -18,13 +18,14 @@ import (
 )
 
 const (
-	remoteAppsSSHIdleTTL        = 60 * time.Second
-	remoteAppsSSHMaxPoolEntries = 8
-	remoteAppsSSHIconBatchSize  = 16
-	remoteAppsSSHDialTimeout    = 4 * time.Second
-	remoteAppsSSHCommandTimeout = 8 * time.Second
-	remoteAppsSSHMaxOutputBytes = 4 * 1024 * 1024
-	remoteAppsMaxBundleIDLength = 256
+	remoteAppsSSHIdleTTL                 = 60 * time.Second
+	remoteAppsSSHMaxPoolEntries          = 8
+	remoteAppsSSHIconBatchSize           = 16
+	remoteAppsSSHDialTimeout             = 4 * time.Second
+	remoteAppsSSHCommandTimeout          = 8 * time.Second
+	remoteAppsFocusedInputCommandTimeout = 1200 * time.Millisecond
+	remoteAppsSSHMaxOutputBytes          = 4 * 1024 * 1024
+	remoteAppsMaxBundleIDLength          = 256
 )
 
 const listRemoteAppsJXAScript = `ObjC.import("AppKit");
@@ -88,11 +89,144 @@ for (var i = 0; i < reqs.length; i++) {
 }
 JSON.stringify(result);`
 
+const queryFocusedInputJXAScript = `ObjC.import("AppKit");
+ObjC.import("ApplicationServices");
+ObjC.import("Foundation");
+var ws = $.NSWorkspace.sharedWorkspace;
+var frontApp = ws.frontmostApplication;
+var frontmostBundleID = frontApp ? String(ObjC.unwrap(frontApp.bundleIdentifier) || "") : "";
+var frontPID = frontApp ? Number(frontApp.processIdentifier) : 0;
+var trusted = Boolean($.AXIsProcessTrusted());
+var editable = false;
+var secure = false;
+if (trusted) {
+  var readAttr = function(el, attr) {
+    var ref = Ref();
+    if ($.AXUIElementCopyAttributeValue(el, $(attr), ref) !== 0 || !ref[0]) return null;
+    return ref[0];
+  };
+  var readString = function(el, attr) {
+    var raw = readAttr(el, attr);
+    if (!raw) return "";
+    try {
+      var v = ObjC.unwrap(ObjC.castRefToObject(raw));
+      return v ? String(v) : "";
+    } catch (e) {
+      return "";
+    }
+  };
+  var readBool = function(el, attr) {
+    var raw = readAttr(el, attr);
+    if (!raw) return null;
+    try {
+      var v = ObjC.unwrap(ObjC.castRefToObject(raw));
+      if (v === null || v === undefined) return null;
+      if (typeof v === "boolean") return v;
+      if (typeof v === "number") return v !== 0;
+      if (typeof v === "object" && v.boolValue !== undefined) return Boolean(v.boolValue);
+      return Boolean(v);
+    } catch (e) {
+      return null;
+    }
+  };
+  var isValueSettable = function(el) {
+    var ref = Ref();
+    try {
+      return $.AXUIElementIsAttributeSettable(el, $("AXValue"), ref) === 0 && Boolean(ref[0]);
+    } catch (e) {
+      return false;
+    }
+  };
+  var textRoles = {AXTextField: 1, AXTextArea: 1, AXComboBox: 1, AXSearchField: 1};
+  var terminalRoles = {AXTextArea: 1, AXGroup: 1, AXScrollArea: 1, AXWebArea: 1, AXWindow: 1};
+  var terminalBundles = {
+    "com.apple.Terminal": 1,
+    "com.googlecode.iterm2": 1,
+    "dev.warp.Warp-Stable": 1,
+    "dev.warp.Warp": 1,
+    "com.mitchellh.ghostty": 1,
+    "net.kovidgoyal.kitty": 1,
+    "com.github.wez.wezterm": 1,
+    "io.alacritty": 1,
+    "org.alacritty": 1,
+    "co.zeit.hyper": 1,
+    "com.raphaelamorim.rio": 1,
+    "org.tabby": 1
+  };
+  var nonEditableLeafRoles = {AXButton: 1, AXLink: 1, AXCheckBox: 1, AXRadioButton: 1, AXMenuItem: 1, AXTab: 1};
+  try {
+    var sysWide = $.AXUIElementCreateSystemWide();
+    var el = readAttr(sysWide, "AXFocusedUIElement");
+    if (!el && frontPID > 0) {
+      var appEl = $.AXUIElementCreateApplication(frontPID);
+      if (appEl) el = readAttr(appEl, "AXFocusedUIElement");
+    }
+    if (el) {
+      var role = readString(el, "AXRole");
+      var subrole = readString(el, "AXSubrole");
+      var enabled = readBool(el, "AXEnabled");
+      var settable = isValueSettable(el);
+      var axEditable = readBool(el, "AXEditable");
+      if (subrole === "AXSecureTextField") {
+        secure = true;
+        editable = true;
+      } else if (enabled !== false) {
+        if ((textRoles[role] && (settable || axEditable === true)) || axEditable === true) {
+          editable = true;
+        } else if (terminalBundles[frontmostBundleID] && terminalRoles[role]) {
+          editable = true;
+        } else if (!nonEditableLeafRoles[role]) {
+          var cur = el;
+          for (var depth = 0; depth < 4; depth++) {
+            var parent = readAttr(cur, "AXParent");
+            if (!parent) break;
+            cur = parent;
+            var pEnabled = readBool(cur, "AXEnabled");
+            if (pEnabled === false) break;
+            var pSubrole = readString(cur, "AXSubrole");
+            if (pSubrole === "AXSecureTextField") {
+              secure = true;
+              editable = true;
+              break;
+            }
+            var pRole = readString(cur, "AXRole");
+            if (pRole === "AXWindow" || pRole === "AXApplication") break;
+            var pEditable = readBool(cur, "AXEditable");
+            if (pEditable === true || (textRoles[pRole] && isValueSettable(cur))) {
+              editable = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {}
+}
+JSON.stringify({trusted: trusted, editable: editable, secure: secure, frontmostBundleID: frontmostBundleID});`
+
 // RemoteAppsSSHResult holds the observed SSH host key fingerprint (SHA256:...)
 // and the JSON-encoded array of running macOS GUI applications.
 type RemoteAppsSSHResult struct {
 	HostKeyFingerprint string
 	AppsJSON           string
+}
+
+// FocusedInputSSHResult holds the observed SSH host key fingerprint (SHA256:...),
+// Accessibility trust status, whether the focused element is editable/secure,
+// and the frontmost application's bundle identifier.
+type FocusedInputSSHResult struct {
+	HostKeyFingerprint string
+	Trusted            bool
+	Editable           bool
+	Secure             bool
+	FrontmostBundleID  string
+}
+
+type focusedInputJSONPayload struct {
+	Trusted           bool   `json:"trusted"`
+	Editable          bool   `json:"editable"`
+	Secure            bool   `json:"secure"`
+	FrontmostBundleID string `json:"frontmostBundleID"`
 }
 
 type remoteSSHAppEntry struct {
@@ -480,6 +614,27 @@ func parseRemoteAppIconsJSON(raw []byte) (map[string]string, error) {
 	return parsed, nil
 }
 
+func parseFocusedInputJSON(raw []byte) (focusedInputJSONPayload, error) {
+	trimmed := bytes.TrimSpace(raw)
+	start := bytes.IndexByte(trimmed, '{')
+	end := bytes.LastIndexByte(trimmed, '}')
+	if start < 0 || end < start {
+		return focusedInputJSONPayload{}, errors.New("invalid focused input JSON output")
+	}
+	var parsed focusedInputJSONPayload
+	if err := json.Unmarshal(trimmed[start:end+1], &parsed); err != nil {
+		return focusedInputJSONPayload{}, fmt.Errorf("decode focused input JSON: %w", err)
+	}
+	parsed.FrontmostBundleID = strings.TrimSpace(parsed.FrontmostBundleID)
+	if !parsed.Trusted {
+		parsed.Editable = false
+		parsed.Secure = false
+	} else if parsed.Secure {
+		parsed.Editable = true
+	}
+	return parsed, nil
+}
+
 func effectiveSSHPort(port int32) int {
 	if port <= 0 || port > 65535 {
 		return sshDefaultPort
@@ -554,6 +709,32 @@ func runRemoteAppsSSHCommand(
 	command string,
 	stdin []byte,
 ) ([]byte, string, error) {
+	return runRemoteAppsSSHCommandWithTimeout(
+		ctx,
+		pool,
+		host,
+		port,
+		username,
+		password,
+		trustedHostKey,
+		command,
+		stdin,
+		remoteAppsSSHCommandTimeout,
+	)
+}
+
+func runRemoteAppsSSHCommandWithTimeout(
+	ctx context.Context,
+	pool *remoteAppsSSHClientPool,
+	host string,
+	port int32,
+	username string,
+	password string,
+	trustedHostKey string,
+	command string,
+	stdin []byte,
+	commandTimeout time.Duration,
+) ([]byte, string, error) {
 	trimmedHost := strings.TrimSpace(host)
 	trimmedUser := strings.TrimSpace(username)
 	if trimmedHost == "" {
@@ -583,7 +764,7 @@ func runRemoteAppsSSHCommand(
 			entry = pool.putAndAcquire(dialAddr, trimmedUser, passwordHash, observedFP, client, client)
 		}
 
-		stdout, stderr, transportErr, cmdErr := execSSHCommand(ctx, entry.client, command, stdin)
+		stdout, stderr, transportErr, cmdErr := execSSHCommand(ctx, entry.client, command, stdin, commandTimeout)
 		if transportErr != nil {
 			pool.release(entry, true)
 			if reused && attempt == 0 && ctx.Err() == nil {
@@ -626,8 +807,12 @@ func execSSHCommand(
 	client *ssh.Client,
 	command string,
 	stdin []byte,
+	timeout time.Duration,
 ) (stdout []byte, stderr []byte, transportErr error, cmdErr error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, remoteAppsSSHCommandTimeout)
+	if timeout <= 0 {
+		timeout = remoteAppsSSHCommandTimeout
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	session, err := client.NewSession()
@@ -801,4 +986,42 @@ func ActivateRemoteAppSSH(
 		nil,
 	)
 	return err
+}
+
+//ffi:async
+func QueryFocusedInputSSH(
+	ctx context.Context,
+	host string,
+	port int32,
+	username string,
+	password string,
+	trustedHostKey string,
+) (FocusedInputSSHResult, error) {
+	cmd := "/usr/bin/osascript -l JavaScript -e '" + queryFocusedInputJXAScript + "'"
+	stdout, fingerprint, err := runRemoteAppsSSHCommandWithTimeout(
+		ctx,
+		defaultRemoteAppsSSHPool,
+		host,
+		port,
+		username,
+		password,
+		trustedHostKey,
+		cmd,
+		nil,
+		remoteAppsFocusedInputCommandTimeout,
+	)
+	if err != nil {
+		return FocusedInputSSHResult{}, err
+	}
+	parsed, err := parseFocusedInputJSON(stdout)
+	if err != nil {
+		return FocusedInputSSHResult{}, err
+	}
+	return FocusedInputSSHResult{
+		HostKeyFingerprint: fingerprint,
+		Trusted:            parsed.Trusted,
+		Editable:           parsed.Editable,
+		Secure:             parsed.Secure,
+		FrontmostBundleID:  parsed.FrontmostBundleID,
+	}, nil
 }

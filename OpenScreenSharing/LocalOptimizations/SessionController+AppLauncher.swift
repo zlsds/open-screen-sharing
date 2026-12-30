@@ -16,6 +16,13 @@ nonisolated struct RemoteSSHAppItem: Identifiable, Hashable, Sendable, Decodable
     }
 }
 
+nonisolated struct FocusedInputSSHState: Sendable {
+    let trusted: Bool
+    let editable: Bool
+    let secure: Bool
+    let frontmostBundleID: String
+}
+
 private nonisolated struct RemoteSSHAppIconRequest: Encodable, Sendable {
     let bundleID: String
     let bundlePath: String
@@ -729,6 +736,7 @@ extension SessionController {
     private static let sshRemoteAppsThrottleInterval: TimeInterval = 10.0
     private static let sshRemoteAppsDefaultPort: Int32 = 22
     private static let sshRemoteAppsIconBatchSize = 16
+    private static let sshFocusedInputTimeoutNanoseconds: UInt64 = 450_000_000
 
     var sshRemoteApps: [RemoteSSHAppItem] { local.sshRemoteApps }
     var isLoadingSSHRemoteApps: Bool { local.isLoadingSSHRemoteApps }
@@ -1025,5 +1033,86 @@ extension SessionController {
         }
         local.sshRemoteAppsError = nil
         refreshSSHRemoteApps(force: true)
+    }
+
+    var canQueryFocusedInputViaSSH: Bool {
+        !isHeadlessFileTransfer
+            && phase == .connected
+            && info.platform == .mac
+            && currentSSHRemoteAppsHost() != nil
+            && resolveSSHAccountCredentials() != nil
+    }
+
+    @MainActor
+    func queryFocusedInputViaSSH() async -> FocusedInputSSHState? {
+        guard !isHeadlessFileTransfer, phase == .connected, info.platform == .mac else { return nil }
+        guard let host = currentSSHRemoteAppsHost(),
+              let creds = resolveSSHAccountCredentials()
+        else { return nil }
+
+        let requestHostKey = currentAppLauncherHostKey
+        let hostKeyPrefKey = sshRemoteAppsHostKeyPreferenceKey()
+        let trustedHostKey = hostKeyPrefKey.flatMap { PreferenceStore.shared.value(String.self, for: $0) } ?? ""
+        let port = Self.sshRemoteAppsDefaultPort
+        let timeoutNs = Self.sshFocusedInputTimeoutNanoseconds
+        let username = creds.username
+        let password = creds.password
+
+        let result: Libsharing.FocusedInputSSHResult? = await withTaskGroup(of: Libsharing.FocusedInputSSHResult?.self) { group in
+            group.addTask {
+                try? await Libsharing.queryFocusedInputSSH(
+                    host,
+                    port,
+                    username,
+                    password,
+                    trustedHostKey
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        guard !Task.isCancelled,
+              let result,
+              phase == .connected,
+              info.platform == .mac,
+              currentAppLauncherHostKey == requestHostKey
+        else { return nil }
+
+        let observedFingerprint = result.hostKeyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trustedHostKey.isEmpty, !observedFingerprint.isEmpty, let hostKeyPrefKey {
+            PreferenceStore.shared.set(observedFingerprint, for: hostKeyPrefKey)
+        }
+
+        local.sshAXTrusted = result.trusted
+
+        let frontmostBundleID = result.frontmostBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !frontmostBundleID.isEmpty, !local.sshRemoteApps.isEmpty {
+            let currentActiveID = local.sshRemoteApps.first(where: { $0.active })?.bundleID
+            if currentActiveID != frontmostBundleID,
+               local.sshRemoteApps.contains(where: { $0.bundleID == frontmostBundleID })
+            {
+                local.sshRemoteApps = local.sshRemoteApps.map { item in
+                    RemoteSSHAppItem(
+                        bundleID: item.bundleID,
+                        name: item.name,
+                        active: item.bundleID == frontmostBundleID,
+                        bundlePath: item.bundlePath
+                    )
+                }
+            }
+        }
+
+        return FocusedInputSSHState(
+            trusted: result.trusted,
+            editable: result.editable,
+            secure: result.secure,
+            frontmostBundleID: frontmostBundleID
+        )
     }
 }

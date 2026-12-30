@@ -103,6 +103,35 @@ extension SessionController {
         StandardCursor.isNonTextPointer(kind: local.currentCursorKind, hasCursor: currentCursorHasBitmap)
     }
 
+    func noteScrollPanEnded() {
+        local.lastScrollPanEndTime = CACurrentMediaTime()
+    }
+
+    func noteScrollMomentumStarted(pixelsPerSecondSpeed speed: Double) {
+        guard speed > 50 else { return }
+        let glideDuration = min(
+            max((log(max(speed, 10.0) / 10.0) / -log(0.994)) / 1000.0 + 0.15, 0.25),
+            2.5
+        )
+        local.isScrollMomentumActive = true
+        local.scrollMomentumExpiresAt = CACurrentMediaTime() + glideDuration
+    }
+
+    @discardableResult
+    func noteScrollMomentumStopped() -> Bool {
+        let now = CACurrentMediaTime()
+        let wasActive = local.isScrollMomentumActive
+            && (local.scrollMomentumExpiresAt <= 0 || now < local.scrollMomentumExpiresAt)
+        local.isScrollMomentumActive = false
+        local.scrollMomentumExpiresAt = 0
+        return wasActive
+    }
+
+    var isWithinPostScrollAutoKeyboardCooldown: Bool {
+        let now = CACurrentMediaTime()
+        return local.lastScrollPanEndTime > 0 && now - local.lastScrollPanEndTime < 0.38
+    }
+
     func handle(cursorKind kind: StandardCursor?, hasCursor: Bool = false) {
         let updateTime = CACurrentMediaTime()
         local.currentCursorKind = kind
@@ -116,6 +145,13 @@ extension SessionController {
         if kind?.isTextInput != true, isSettledReply {
             local.autoKeyboardIBeamConfirmTask?.cancel()
             local.autoKeyboardIBeamConfirmTask = nil
+        }
+        if isNonText, isSettledReply {
+            local.keyboardManualDismiss = nil
+            local.lastIBeamTapTime = 0
+            local.lastIBeamTapPoint = nil
+            local.autoKeyboardSSHQueryTask?.cancel()
+            local.autoKeyboardSSHQueryTask = nil
         }
         if !isNonText {
             autoKeyboardNonTextConfirmTask?.cancel()
@@ -134,19 +170,16 @@ extension SessionController {
         switch pending {
         case .show(let tapPoint, let tapTime):
             if kind?.isTextInput == true {
-                let latencyMs = Int(((updateTime - tapTime) * 1000).rounded())
-                Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
-                    "mode": touchesNatively ? "native" : "trackpad",
-                    "trigger": "cursor_update",
-                    "cursorKind": kind?.diagnosticName ?? "nil",
-                    "latencyMs": "\(latencyMs)",
-                ])
-                triggerAutoKeyboardIfAllowed(at: tapPoint)
-            } else if local.autoKeyboardNudgeReturnTask == nil {
-                if isNonText {
-                    autoKeyboardSecureInputConfirmTask?.cancel()
-                    autoKeyboardSecureInputConfirmTask = nil
-                }
+                guard isSettledReply else { return }
+                triggerAutoKeyboardForIBeam(
+                    at: tapPoint,
+                    tapTime: tapTime,
+                    mode: touchesNatively ? "native" : "trackpad",
+                    trigger: "cursor_update"
+                )
+            } else if isNonText, isSettledReply {
+                cancelAutoKeyboardPending()
+            } else if isSettledReply {
                 // First settled probe already elicited a cursor update; skip redundant 95ms follow-up probe.
                 local.autoKeyboardFollowUpProbeTask?.cancel()
                 local.autoKeyboardFollowUpProbeTask = nil
@@ -206,10 +239,17 @@ extension SessionController {
         local.suppressRemotePointerUntil = 0
         local.lastCursorUpdateTime = 0
         local.lastGamingTouchActivityTime = 0
+        local.sshAXTrusted = nil
+        local.lastScrollPanEndTime = 0
+        local.isScrollMomentumActive = false
+        local.scrollMomentumExpiresAt = 0
         #if os(iOS)
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
         local.lastTouchImagePoint = nil
+        local.lastIBeamTapTime = 0
+        local.lastIBeamTapPoint = nil
+        local.keyboardManualDismiss = nil
         local.recentNativeTapTimes.removeAll()
         local.isAutoDismissingKeyboard = false
         softwareKeyboard = nil
@@ -234,6 +274,8 @@ extension SessionController {
         local.autoKeyboardFollowUpProbeTask = nil
         local.autoKeyboardIBeamConfirmTask?.cancel()
         local.autoKeyboardIBeamConfirmTask = nil
+        local.autoKeyboardSSHQueryTask?.cancel()
+        local.autoKeyboardSSHQueryTask = nil
         autoKeyboardNonTextConfirmTask?.cancel()
         autoKeyboardNonTextConfirmTask = nil
         autoKeyboardSecureInputConfirmTask?.cancel()
@@ -285,12 +327,12 @@ extension SessionController {
             guard canAutoShowKeyboard(at: viewPoint) else { return }
             let confirmedTextCursor = local.currentCursorKind?.isTextInput == true
             if confirmedTextCursor {
-                Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
-                    "mode": "trackpad",
-                    "trigger": "cursor_immediate",
-                    "latencyMs": "0",
-                ])
-                setKeyboardVisible(true, automatic: true)
+                triggerAutoKeyboardForIBeam(
+                    at: viewPoint,
+                    tapTime: now,
+                    mode: "trackpad",
+                    trigger: "cursor_immediate"
+                )
             } else {
                 beginAutoKeyboardObservationWindow(action: .show(viewPoint: viewPoint, tapTime: now))
                 if canAutoShowForSecureInput, !currentCursorIsNonTextPointer {
@@ -371,16 +413,15 @@ extension SessionController {
                     self.local.autoKeyboardIBeamConfirmTask = nil
                     guard self.allowsAutoKeyboardForLayout,
                         case .show(let tapPoint, let tapTime) = self.local.autoKeyboardPendingAction,
+                        self.local.autoKeyboardNudgeReturnTask == nil,
                         self.local.currentCursorKind?.isTextInput == true
                     else { return }
-                    let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
-                    Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
-                        "mode": "native",
-                        "trigger": "ibeam_retained",
-                        "cursorKind": self.local.currentCursorKind?.diagnosticName ?? "nil",
-                        "latencyMs": "\(latencyMs)",
-                    ])
-                    self.triggerAutoKeyboardIfAllowed(at: tapPoint)
+                    self.triggerAutoKeyboardForIBeam(
+                        at: tapPoint,
+                        tapTime: tapTime,
+                        mode: "native",
+                        trigger: "ibeam_retained"
+                    )
                 }
             } else if wasSecureInput {
                 scheduleAutoKeyboardSecureInputConfirm(mode: "native")
@@ -509,23 +550,19 @@ extension SessionController {
     }
 
     private func canAutoShowKeyboard(at viewPoint: CGPoint) -> Bool {
+        _ = viewPoint
         guard allowsAutoKeyboardForLayout,
             AppSettings.shared.autoShowKeyboard,
             isControlling,
             !usesHardwareKeyboard,
             !isKeyboardVisible,
-            !sceneInBackground
+            !sceneInBackground,
+            !isWithinPostScrollAutoKeyboardCooldown
         else { return false }
         if let dismiss = local.keyboardManualDismiss {
             let elapsed = ProcessInfo.processInfo.systemUptime - dismiss.time
-            if elapsed < 0.65 {
-                if let dismissPoint = dismiss.point {
-                    if hypot(viewPoint.x - dismissPoint.x, viewPoint.y - dismissPoint.y) <= 36 {
-                        return false
-                    }
-                } else {
-                    return false
-                }
+            if elapsed < 4.0 {
+                return false
             } else {
                 local.keyboardManualDismiss = nil
             }
@@ -546,7 +583,111 @@ extension SessionController {
     private func triggerAutoKeyboardIfAllowed(at viewPoint: CGPoint) {
         cancelAutoKeyboardPending()
         guard canAutoShowKeyboard(at: viewPoint) else { return }
+        local.lastIBeamTapTime = 0
+        local.lastIBeamTapPoint = nil
         setKeyboardVisible(true, automatic: true)
+    }
+
+    private func triggerAutoKeyboardForIBeam(
+        at viewPoint: CGPoint,
+        tapTime: CFTimeInterval,
+        mode: String,
+        trigger: String
+    ) {
+        cancelAutoKeyboardPending()
+        guard canAutoShowKeyboard(at: viewPoint) else { return }
+
+        if canAutoShowForSecureInput {
+            let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+            Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
+                "mode": mode,
+                "trigger": trigger,
+                "gate": "secure_input",
+                "latencyMs": "\(latencyMs)",
+            ])
+            local.lastIBeamTapTime = 0
+            local.lastIBeamTapPoint = nil
+            setKeyboardVisible(true, automatic: true)
+            return
+        }
+
+        if canQueryFocusedInputViaSSH, local.sshAXTrusted != false {
+            let requestHostKey = "\(activeAddress.host.lowercased()):\(activeAddress.port)"
+            local.autoKeyboardSSHQueryTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let state = await self.queryFocusedInputViaSSH()
+                guard !Task.isCancelled else { return }
+                self.local.autoKeyboardSSHQueryTask = nil
+                guard self.phase == .connected,
+                      "\(self.activeAddress.host.lowercased()):\(self.activeAddress.port)" == requestHostKey,
+                      self.canAutoShowKeyboard(at: viewPoint)
+                else { return }
+
+                if let state, state.trusted {
+                    if state.editable || state.secure {
+                        let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+                        Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
+                            "mode": mode,
+                            "trigger": trigger,
+                            "gate": state.secure ? "ssh_ax_secure" : "ssh_ax_editable",
+                            "bundleID": state.frontmostBundleID,
+                            "latencyMs": "\(latencyMs)",
+                        ])
+                        self.local.lastIBeamTapTime = 0
+                        self.local.lastIBeamTapPoint = nil
+                        self.setKeyboardVisible(true, automatic: true)
+                    } else {
+                        Diagnostics.record(category: "keyboard", event: "auto_show_suppressed", fields: [
+                            "mode": mode,
+                            "trigger": trigger,
+                            "reason": "ssh_ax_readonly",
+                            "bundleID": state.frontmostBundleID,
+                        ])
+                    }
+                    return
+                }
+
+                // AX is untrusted (cached in queryFocusedInputViaSSH) or SSH query timed out/failed -> safe non-AX gate.
+                self.applyNonAXIBeamDoubleTapGate(at: viewPoint, tapTime: tapTime, mode: mode, trigger: trigger)
+            }
+            return
+        }
+
+        applyNonAXIBeamDoubleTapGate(at: viewPoint, tapTime: tapTime, mode: mode, trigger: trigger)
+    }
+
+    private func applyNonAXIBeamDoubleTapGate(
+        at viewPoint: CGPoint,
+        tapTime: CFTimeInterval,
+        mode: String,
+        trigger: String
+    ) {
+        let dt = tapTime - local.lastIBeamTapTime
+        if local.lastIBeamTapTime > 0,
+           dt >= 0,
+           dt <= 0.55,
+           let prevPoint = local.lastIBeamTapPoint,
+           hypot(viewPoint.x - prevPoint.x, viewPoint.y - prevPoint.y) <= 44
+        {
+            local.lastIBeamTapTime = 0
+            local.lastIBeamTapPoint = nil
+            let latencyMs = Int(((CACurrentMediaTime() - tapTime) * 1000).rounded())
+            Diagnostics.record(category: "keyboard", event: "auto_show", fields: [
+                "mode": mode,
+                "trigger": trigger,
+                "gate": "ibeam_double_tap",
+                "latencyMs": "\(latencyMs)",
+            ])
+            setKeyboardVisible(true, automatic: true)
+        } else {
+            local.lastIBeamTapTime = tapTime
+            local.lastIBeamTapPoint = viewPoint
+            Diagnostics.record(category: "keyboard", event: "auto_show_suppressed", fields: [
+                "mode": mode,
+                "trigger": trigger,
+                "reason": "ibeam_awaiting_second_tap",
+            ])
+        }
     }
     #endif
 }

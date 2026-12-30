@@ -11,6 +11,7 @@ struct SessionView: View {
     private let isSelectedTab: Bool?
     private let onClose: () -> Void
     @ScaledMetric(relativeTo: .body) private var toolbarItemWidth = ToolbarLayout.itemSize
+    @Namespace private var biometricGlassNamespace
 
     private var dock: ToolbarDock? {
         controller.pictureMatchesWindow || isSelectedTab != nil
@@ -274,10 +275,11 @@ struct SessionView: View {
             .filter { $0.minY <= max(80, topLimit) }
             .map(\.maxY)
             .max() ?? 0
+        let safeTop = safeAreaInsets.top > 0 ? safeAreaInsets.top + 6 : 0
         let topDockBottom = (dock?.edge == .top ? dock?.area.maxY : nil) ?? 0
-        let containerHeight = inputLayout?.screenHeight ?? controller.sessionGeometry.size.height
+        let containerHeight = portraitDockLayout?.screenHeight ?? inputLayout?.screenHeight ?? controller.sessionGeometry.size.height
         let effectiveHeight = containerHeight > 0 ? containerHeight : obstructions.areaHeight
-        let rawInset = max(base, occlusionBottom + 8, topDockBottom + base)
+        let rawInset = max(base, safeTop, occlusionBottom + 10, topDockBottom + base)
         if effectiveHeight > 0 {
             return min(rawInset, max(base, effectiveHeight - 120))
         }
@@ -345,27 +347,8 @@ struct SessionView: View {
                 )
                     .ignoresSafeArea(portraitLayout == nil && split == nil ? .all : [])
                     .overlay(alignment: .top) {
-                        if portraitLayout != nil && controller.keyboardDockMode != .hidden {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0),
-                                    .init(color: .black, location: 50.0 / 68.0),
-                                    .init(color: .clear, location: 1),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: 68)
-                            .ignoresSafeArea(edges: .top)
-                            .allowsHitTesting(false)
-                            .transition(.opacity)
-                        }
-                    }
-                    .overlay(alignment: .top) {
                         VStack(spacing: 8) {
-                            if portraitLayout == nil {
-                                biometricOverlayContent
-                            }
+                            biometricOverlayContent
                             if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
                                 ScreenshotToastView(controller: controller)
                                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -375,21 +358,16 @@ struct SessionView: View {
                         .padding(.horizontal, 16)
                     }
                     .overlay(alignment: .bottom) {
-                        if portraitLayout != nil {
-                            VStack(spacing: 6) {
-                                biometricOverlayContent
-                                if showsDebugHUD {
-                                    HStack {
-                                        Spacer(minLength: 0)
-                                        BottomHUDView(
-                                            controller: controller,
-                                            isExpanded: $isHUDExpanded,
-                                            isCompactIconOnly: false,
-                                            availableWidth: controller.sessionGeometry.size.width,
-                                            style: .minimalStrip
-                                        )
-                                    }
-                                }
+                        if portraitLayout != nil, showsDebugHUD {
+                            HStack {
+                                Spacer(minLength: 0)
+                                BottomHUDView(
+                                    controller: controller,
+                                    isExpanded: $isHUDExpanded,
+                                    isCompactIconOnly: false,
+                                    availableWidth: controller.sessionGeometry.size.width,
+                                    style: .minimalStrip
+                                )
                             }
                             .padding(.horizontal, 12)
                             .padding(.bottom, 6)
@@ -464,8 +442,14 @@ struct SessionView: View {
                         }
                     }
                     .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22), value: isHUDExpanded)
-                    .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
-                    .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
+                    .animation(
+                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
+                        value: controller.showsBiometricUnlockBanner
+                    )
+                    .animation(
+                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
+                        value: controller.biometricUnlockStatusMessage
+                    )
                     .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
                         if !isWaitingForFirstFrame, portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
@@ -530,21 +514,46 @@ struct SessionView: View {
 
     @ViewBuilder
     private var biometricOverlayContent: some View {
-        let isPortraitBottom = portraitDockLayout != nil
-        let edge: Edge = isPortraitBottom ? .bottom : .top
-        if controller.showsBiometricUnlockBanner {
-            BiometricUnlockBottomBanner(controller: controller)
-                .transition(.move(edge: edge).combined(with: .opacity))
-        } else if let status = controller.biometricUnlockStatusMessage {
-            let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
-            let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted && !controller.isKeyboardVisible
-            BiometricUnlockBottomStatusPill(
-                message: status,
-                isWorking: working,
-                onCancel: working ? { controller.cancelBiometricAuth() } : nil,
-                onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
-            )
-            .transition(.move(edge: edge).combined(with: .opacity))
+        let status = controller.biometricUnlockStatusMessage
+        let isSuccessConfirmation = BiometricUnlockBottomStatusPill.successKind(for: status) != nil
+        GlassEffectContainerCompat(spacing: 8) {
+            if isSuccessConfirmation, let status {
+                BiometricUnlockBottomStatusPill(
+                    message: status,
+                    isWorking: false
+                )
+                .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .scale(scale: 0.90, anchor: .top).combined(with: .opacity)
+                )
+            } else if controller.showsBiometricUnlockBanner {
+                BiometricUnlockBottomBanner(
+                    controller: controller,
+                    glassNamespace: biometricGlassNamespace
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .top).combined(with: .opacity)
+                )
+            } else if let status {
+                let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+                let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted && !controller.isKeyboardVisible
+                BiometricUnlockBottomStatusPill(
+                    message: status,
+                    isWorking: working,
+                    onCancel: working ? { controller.cancelBiometricAuth() } : nil,
+                    onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
+                )
+                .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .top).combined(with: .opacity)
+                )
+            }
         }
     }
 
@@ -1299,19 +1308,34 @@ struct SessionView: View {
                             .allowsHitTesting(false)
                             .transition(.opacity)
                     }
-                    if controller.showsBiometricUnlockBanner {
-                        BiometricUnlockBottomBanner(controller: controller)
+                    GlassEffectContainerCompat(spacing: 8) {
+                        let status = controller.biometricUnlockStatusMessage
+                        let isSuccessConfirmation = BiometricUnlockBottomStatusPill.successKind(for: status) != nil
+                        if isSuccessConfirmation, let status {
+                            BiometricUnlockBottomStatusPill(
+                                message: status,
+                                isWorking: false
+                            )
+                            .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                            .transition(.scale(scale: 0.90, anchor: .top).combined(with: .opacity))
+                        } else if controller.showsBiometricUnlockBanner {
+                            BiometricUnlockBottomBanner(
+                                controller: controller,
+                                glassNamespace: biometricGlassNamespace
+                            )
                             .transition(.move(edge: .top).combined(with: .opacity))
-                    } else if let status = controller.biometricUnlockStatusMessage {
-                        let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
-                        let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted
-                        BiometricUnlockBottomStatusPill(
-                            message: status,
-                            isWorking: working,
-                            onCancel: working ? { controller.cancelBiometricAuth() } : nil,
-                            onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
-                        )
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        } else if let status {
+                            let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+                            let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted
+                            BiometricUnlockBottomStatusPill(
+                                message: status,
+                                isWorking: working,
+                                onCancel: working ? { controller.cancelBiometricAuth() } : nil,
+                                onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
+                            )
+                            .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                     }
                     if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
                         ScreenshotToastView(controller: controller)
@@ -1321,8 +1345,8 @@ struct SessionView: View {
                 .padding(.top, macTopBannerInset(dock: dock))
                 .padding(.horizontal, 16)
             }
-            .animation(.smoothCompat(duration: 0.25), value: controller.showsBiometricUnlockBanner)
-            .animation(.smoothCompat(duration: 0.25), value: controller.biometricUnlockStatusMessage)
+            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: controller.showsBiometricUnlockBanner)
+            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: controller.biometricUnlockStatusMessage)
             .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
             .frame(minWidth: minimumWindowSize.width, minHeight: minimumWindowSize.height)
             .navigationTitle(controller.title)
