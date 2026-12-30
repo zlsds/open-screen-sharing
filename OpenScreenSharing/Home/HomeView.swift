@@ -49,8 +49,8 @@ struct HomeView: View {
     @State private var tabs = SessionTabs()
     @State private var sceneRequest = HomeRequest()
     @State private var preparedSession: SessionController?
-    private let sessionActivity = SessionActivity.shared
     #endif
+    private let sessionActivity = SessionActivity.shared
     private let homeRequest = HomeRequest.shared
 
     var body: some View {
@@ -110,7 +110,6 @@ struct HomeView: View {
                 }
             }
             .onChangeCompat(of: tabs.sessions.isEmpty) { watchConnections() }
-            .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
             .onChangeCompat(of: preparedSession == nil) { watchConnections() }
             #endif
             .modifier(StorageNoticeAlert())
@@ -151,6 +150,7 @@ struct HomeView: View {
             }
             .onChangeCompat(of: activeSession == nil) { watchConnections() }
             .onChangeCompat(of: fileTransferSession != nil) { watchConnections() }
+            .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
             .onChangeCompat(of: selection) {
                 linkLookup?.task.cancel()
                 linkLookup = nil
@@ -266,7 +266,9 @@ struct HomeView: View {
             || sessionActivity.hasActiveSessions
         let isWindowActive = scenePhase == .active
         #else
-        let showsSession = activeSession != nil || fileTransferSession != nil
+        let showsSession = activeSession != nil
+            || fileTransferSession != nil
+            || sessionActivity.hasActiveSessions
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
         setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)

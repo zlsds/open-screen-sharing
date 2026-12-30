@@ -1,12 +1,14 @@
 package rfb
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -185,6 +187,212 @@ func appleCooldownRemaining(address string, now time.Time) time.Duration {
 	return wait
 }
 
+var (
+	lookupDialIPAddr = net.DefaultResolver.LookupIPAddr
+	dialTCPContext   = func(ctx context.Context, dialer *net.Dialer, address string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", address)
+	}
+	dialStaggerDelay = 150 * time.Millisecond
+)
+
+func isPeerToPeerZone(zone string) bool {
+	zone = strings.ToLower(strings.TrimSpace(zone))
+	return strings.HasPrefix(zone, "awdl") || strings.HasPrefix(zone, "llw")
+}
+
+func dialAddrRank(addr netip.Addr) int {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		if addr.IsLinkLocalUnicast() {
+			return 4
+		}
+		if addr.IsPrivate() {
+			return 0
+		}
+		return 1
+	}
+	if addr.IsLinkLocalUnicast() {
+		return 3
+	}
+	return 2
+}
+
+func rankDialAddrs(addrs []net.IPAddr) []net.IPAddr {
+	type rankedAddr struct {
+		addr net.IPAddr
+		rank int
+	}
+	candidates := make([]rankedAddr, 0, len(addrs))
+	for _, item := range addrs {
+		if isPeerToPeerZone(item.Zone) {
+			continue
+		}
+		parsed, ok := netip.AddrFromSlice(item.IP)
+		if !ok || !parsed.IsValid() {
+			continue
+		}
+		candidates = append(candidates, rankedAddr{
+			addr: item,
+			rank: dialAddrRank(parsed),
+		})
+	}
+	slices.SortStableFunc(candidates, func(a, b rankedAddr) int {
+		return cmp.Compare(a.rank, b.rank)
+	})
+	ranked := make([]net.IPAddr, len(candidates))
+	for i, item := range candidates {
+		ranked[i] = item.addr
+	}
+	return ranked
+}
+
+func dialTCPAvoidingP2P(ctx context.Context, dialer *net.Dialer, address string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return dialTCPContext(ctx, dialer, address)
+	}
+	trimmedHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmedHost == "" {
+		return dialTCPContext(ctx, dialer, address)
+	}
+	if _, err := netip.ParseAddr(trimmedHost); err == nil {
+		return dialTCPContext(ctx, dialer, address)
+	}
+	addrs, err := lookupDialIPAddr(ctx, trimmedHost)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return dialTCPContext(ctx, dialer, address)
+	}
+	ranked := rankDialAddrs(addrs)
+	if len(ranked) == 0 {
+		return dialTCPContext(ctx, dialer, address)
+	}
+	if len(ranked) == 1 {
+		return dialTCPContext(ctx, dialer, net.JoinHostPort(ranked[0].String(), port))
+	}
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type dialResult struct {
+		idx int
+		err error
+		won bool
+	}
+
+	var (
+		mu     sync.Mutex
+		done   bool
+		winner net.Conn
+	)
+
+	results := make(chan dialResult, len(ranked))
+	startAttempt := func(idx int) {
+		target := net.JoinHostPort(ranked[idx].String(), port)
+		go func() {
+			conn, dialErr := dialTCPContext(dialCtx, dialer, target)
+			won := false
+			if dialErr == nil {
+				mu.Lock()
+				if !done {
+					done = true
+					winner = conn
+					won = true
+					mu.Unlock()
+					cancel()
+				} else {
+					mu.Unlock()
+					_ = conn.Close()
+				}
+			}
+			results <- dialResult{idx: idx, err: dialErr, won: won}
+		}()
+	}
+
+	stagger := dialStaggerDelay
+	if stagger <= 0 {
+		stagger = 150 * time.Millisecond
+	}
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+
+	started := 0
+	finished := 0
+	var primaryErr error
+	var firstErr error
+
+	startAttempt(started)
+	started++
+
+	for finished < len(ranked) {
+		var timerC <-chan time.Time
+		if started < len(ranked) {
+			timerC = timer.C
+		}
+		select {
+		case res := <-results:
+			finished++
+			if res.won {
+				mu.Lock()
+				conn := winner
+				winner = nil
+				mu.Unlock()
+				if conn != nil {
+					return conn, nil
+				}
+			}
+			if res.err != nil {
+				if res.idx == 0 {
+					primaryErr = res.err
+				}
+				if firstErr == nil {
+					firstErr = res.err
+				}
+			}
+			if started < len(ranked) && finished == started {
+				timer.Stop()
+				startAttempt(started)
+				started++
+				if started < len(ranked) {
+					timer.Reset(stagger)
+				}
+			}
+		case <-timerC:
+			if started < len(ranked) {
+				startAttempt(started)
+				started++
+				if started < len(ranked) {
+					timer.Reset(stagger)
+				}
+			}
+		case <-ctx.Done():
+			cancel()
+			mu.Lock()
+			if !done {
+				done = true
+			} else if winner != nil {
+				_ = winner.Close()
+				winner = nil
+			}
+			mu.Unlock()
+			return nil, ctx.Err()
+		}
+	}
+
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, ctx.Err()
+}
+
 func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt func(h *handshake) error) error {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -215,7 +423,7 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 	}
 	var fallback securityFallback
 	for {
-		conn, err := dialer.DialContext(ctx, "tcp", options.Address)
+		conn, err := dialTCPAvoidingP2P(ctx, &dialer, options.Address)
 		if err != nil {
 			return err
 		}

@@ -94,15 +94,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            maxJitterBuffer: 0.075,
-            maxFrameHold: 0.095,
-            interactiveMaxJitterHold: 0.018,
-            maxLateSkip: 0.065,
-            maxScheduled: 8,
-            jitterQuantile: 0.95,
-            decaySlewRate: 0.10,
-            jitterWindow: 2.5,
-            idleResetInterval: 4.0
+            maxJitterBuffer: 0.045,
+            maxFrameHold: 0.060,
+            interactiveMaxJitterHold: 0.014,
+            maxLateSkip: 0.042,
+            maxScheduled: 6,
+            jitterQuantile: 0.90,
+            decaySlewRate: 0.28,
+            jitterWindow: 2.0,
+            idleResetInterval: 2.5
         )
 
         static let lowLatency = PresentationProfile(
@@ -140,9 +140,9 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let interactiveInputWindow: CFTimeInterval = 0.75
     private static let interactiveRampDownMaxStep: TimeInterval = 0.006
     private static let interactiveRampUpMaxStep: TimeInterval = 0.004
-    private static let attackSlewRate = 0.80
-    private static let maxAttackStep: TimeInterval = 0.025
-    private static let maxDecayStep: TimeInterval = 0.004
+    private static let attackSlewRate = 0.38
+    private static let maxAttackStep: TimeInterval = 0.010
+    private static let maxDecayStep: TimeInterval = 0.006
     private static let minWarmupSamples = 6
     private static let maxPresentationSkew: TimeInterval = 0.5
     private static let jitterRingCapacity = 240
@@ -922,7 +922,18 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                 stale += 1
             }
         }
-        let lateDrop = (due >= 2 && stale > 0) ? min(stale + 1, due) : min(1, due)
+        let lateDrop: Int
+        if due >= 2 {
+            if scheduled.count >= 4 {
+                lateDrop = due
+            } else if stale > 0 {
+                lateDrop = min(stale + 1, due)
+            } else {
+                lateDrop = 1
+            }
+        } else {
+            lateDrop = min(1, due)
+        }
         return max(lateDrop, overflow)
     }
 

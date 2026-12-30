@@ -19,6 +19,7 @@ const (
 	quad100IPv6Address      = "fd7a:115c:a1e0::53"
 	magicDNSMaxConcurrency  = 8
 	quad100NegativeCacheTTL = 20 * time.Second
+	localMDNSResolveTimeout = 400 * time.Millisecond
 )
 
 var (
@@ -31,6 +32,7 @@ var (
 	quad100IPv6DNSAddr           = defaultQuad100IPv6DNSAddr
 	routePriorityGrace           = 100 * time.Millisecond
 	lookupHost                   = net.DefaultResolver.LookupHost
+	lookupIPAddr                 = net.DefaultResolver.LookupIPAddr
 	tailnetSuffixLookup          = func(ctx context.Context) string { return discoverTailnetSuffix(ctx, nil) }
 	localTailscaleInterfaceCheck func() bool
 	quad100Now                   = time.Now
@@ -564,6 +566,11 @@ func activeDirectSubnets() []netip.Prefix {
 	return subnets
 }
 
+func isPeerToPeerZone(zone string) bool {
+	zone = strings.ToLower(strings.TrimSpace(zone))
+	return strings.HasPrefix(zone, "awdl") || strings.HasPrefix(zone, "llw")
+}
+
 func isOffSubnetPrivateHost(host string, localSubnets []netip.Prefix) bool {
 	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
 	if trimmed == "" {
@@ -578,6 +585,9 @@ func isOffSubnetPrivateHost(host string, localSubnets []netip.Prefix) bool {
 			}
 		}
 		return false
+	}
+	if isPeerToPeerZone(addr.Zone()) {
+		return true
 	}
 	if addr.IsLinkLocalUnicast() {
 		return false
@@ -614,6 +624,41 @@ func anyFakeIP(addrs []string) bool {
 	return false
 }
 
+func resolveLocalLANIPv4(ctx context.Context, host string) (string, bool) {
+	lookupCtx, cancel := context.WithTimeout(ctx, localMDNSResolveTimeout)
+	addrs, err := lookupIPAddr(lookupCtx, host)
+	cancel()
+	if err != nil || len(addrs) == 0 {
+		return "", false
+	}
+	var fallback string
+	for _, item := range addrs {
+		if isPeerToPeerZone(item.Zone) {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(item.IP)
+		if !ok || !addr.IsValid() {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+			isFakeIPAddr(addr) {
+			continue
+		}
+		if addr.IsPrivate() {
+			return addr.String(), true
+		}
+		if fallback == "" {
+			fallback = addr.String()
+		}
+	}
+	if fallback != "" {
+		return fallback, true
+	}
+	return "", false
+}
+
 func resolveDialHost(ctx context.Context, host string) string {
 	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
 	if trimmed == "" {
@@ -623,7 +668,13 @@ func resolveDialHost(ctx context.Context, host string) string {
 		return host
 	}
 	normalized := normalizeHost(host)
-	if normalized == "" || normalized == "localhost" || strings.HasSuffix(normalized, ".local") {
+	if normalized == "" || normalized == "localhost" {
+		return host
+	}
+	if strings.HasSuffix(normalized, ".local") {
+		if ip, ok := resolveLocalLANIPv4(ctx, trimmed); ok {
+			return ip
+		}
 		return host
 	}
 	if strings.Contains(normalized, ".") && !isTailscaleDomain(normalized) {

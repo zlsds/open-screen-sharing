@@ -41,11 +41,13 @@ struct AppScrubberControl: View {
         case vertical
     }
 
-    private static let maxScrubApps = 7
     private static let tapMoveThreshold: CGFloat = 10
     private static let axisLockThreshold: CGFloat = 12
     private static let horizontalStepDistance: CGFloat = 34
     private static let verticalStepDistance: CGFloat = 28
+    private static let minHorizontalStepDistance: CGFloat = 18
+    private static let minVerticalStepDistance: CGFloat = 16
+    private static let edgeFadeLength: CGFloat = 14
 
     private static let baseIconSize: CGFloat = 38
     private static let focusedScale: CGFloat = 1.21
@@ -94,9 +96,6 @@ struct AppScrubberControl: View {
         for app in raw where !seen.contains(app.bundleID) {
             seen.insert(app.bundleID)
             result.append(app)
-            if result.count >= Self.maxScrubApps {
-                break
-            }
         }
         return result
     }
@@ -104,6 +103,11 @@ struct AppScrubberControl: View {
     private var resolvedScreenWidth: CGFloat {
         let width = controller.sessionGeometry.size.width
         return width.isFinite && width > 0 ? width : 390
+    }
+
+    private var resolvedScreenHeight: CGFloat {
+        let height = controller.sessionGeometry.size.height
+        return height.isFinite && height > 0 ? height : 844
     }
 
     private var isInteractiveEnabled: Bool {
@@ -249,18 +253,58 @@ struct AppScrubberControl: View {
         }
     }
 
+    private struct ScrubberViewport {
+        let visibleCount: Int
+        let dockLength: CGFloat
+        let scrollOffset: CGFloat
+        let maxScrollOffset: CGFloat
+
+        var isScrollable: Bool { maxScrollOffset > 0.5 }
+        var hasLowerIndexOverflow: Bool { scrollOffset > 0.5 }
+        var hasHigherIndexOverflow: Bool { scrollOffset < maxScrollOffset - 0.5 }
+    }
+
+    private func scrubberViewport(
+        appCount: Int,
+        maxDockLength: CGFloat,
+        focusedIndex: Int
+    ) -> ScrubberViewport {
+        let maxVisible = max(4, Int(floor((maxDockLength - Self.dockInset * 2) / Self.slotSize)))
+        let visibleCount = min(appCount, maxVisible)
+        let dockLength = CGFloat(visibleCount) * Self.slotSize + Self.dockInset * 2
+        let maxScrollOffset = CGFloat(max(0, appCount - visibleCount)) * Self.slotSize
+        let viewportLength = CGFloat(visibleCount) * Self.slotSize
+        let idealOffset = (CGFloat(focusedIndex) + 0.5) * Self.slotSize - viewportLength / 2
+        let scrollOffset = min(max(idealOffset, 0), maxScrollOffset)
+        return ScrubberViewport(
+            visibleCount: visibleCount,
+            dockLength: dockLength,
+            scrollOffset: scrollOffset,
+            maxScrollOffset: maxScrollOffset
+        )
+    }
+
     private func horizontalScrubberOverlay(
         apps: [RemoteSSHAppItem],
         iconsRevision: Int
     ) -> some View {
         let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
-        let dockWidth = CGFloat(apps.count) * Self.slotSize + Self.dockInset * 2
+        let maxDockWidth = max(Self.slotSize * 4 + Self.dockInset * 2, resolvedScreenWidth - 24)
+        let viewport = scrubberViewport(
+            appCount: apps.count,
+            maxDockLength: maxDockWidth,
+            focusedIndex: clampedIndex
+        )
+        let dockWidth = viewport.dockLength
         let dockOffsetX = horizontalDockOffsetX(dockWidth: dockWidth)
         let focusedApp = apps[clampedIndex]
+        let positionText = viewport.isScrollable ? "\(clampedIndex + 1)/\(apps.count)" : nil
         let pillOffsetX = horizontalPillOffsetX(
             dockWidth: dockWidth,
             dockOffsetX: dockOffsetX,
-            focusedIndex: clampedIndex
+            focusedIndex: clampedIndex,
+            scrollOffset: viewport.scrollOffset,
+            showsCounter: viewport.isScrollable
         )
 
         return GlassEffectContainerCompat {
@@ -275,12 +319,23 @@ struct AppScrubberControl: View {
                 }
             }
             .padding(.horizontal, Self.dockInset)
-            .frame(width: dockWidth, height: Self.horizontalDockHeight)
+            .fixedSize(horizontal: true, vertical: false)
+            .offset(x: -viewport.scrollOffset)
+            .frame(width: dockWidth, height: Self.horizontalDockHeight, alignment: .leading)
+            .scrubberEdgeFadeMask(
+                isEnabled: viewport.isScrollable,
+                isHorizontal: true,
+                length: dockWidth,
+                fadeStart: viewport.hasLowerIndexOverflow,
+                fadeEnd: viewport.hasHigherIndexOverflow,
+                fadeLength: Self.edgeFadeLength
+            )
+            .clipShape(Capsule())
             .scrubberDockGlassSurface(opaque: reduceTransparency)
             .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
             .overlay(alignment: .bottom) {
                 // External floating app name pill centered directly above the focused icon.
-                floatingAppNamePill(name: focusedApp.name)
+                floatingAppNamePill(name: focusedApp.name, positionText: positionText)
                     .fixedSize()
                     .offset(x: pillOffsetX, y: -(Self.horizontalDockHeight + 10))
                     .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: clampedIndex)
@@ -294,11 +349,18 @@ struct AppScrubberControl: View {
         iconsRevision: Int
     ) -> some View {
         let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
-        let dockHeight = CGFloat(apps.count) * Self.slotSize + Self.dockInset * 2
+        let availableHeight = max(Self.slotSize * 4 + Self.dockInset * 2, resolvedScreenHeight - size - 150)
+        let viewport = scrubberViewport(
+            appCount: apps.count,
+            maxDockLength: availableHeight,
+            focusedIndex: clampedIndex
+        )
+        let dockHeight = viewport.dockLength
         let dockOffsetX = verticalDockOffsetX()
         let focusedApp = apps[clampedIndex]
+        let positionText = viewport.isScrollable ? "\(clampedIndex + 1)/\(apps.count)" : nil
         let placesPillOnLeft = shouldPlaceVerticalPillOnLeft(dockOffsetX: dockOffsetX)
-        let focusedSlotBottomOffset = Self.dockInset + CGFloat(clampedIndex) * Self.slotSize
+        let focusedSlotBottomOffset = Self.dockInset + CGFloat(clampedIndex) * Self.slotSize - viewport.scrollOffset
 
         return GlassEffectContainerCompat {
             // Floating vertical Liquid Glass capsule dock stacked bottom-to-top (active app at bottom index 0).
@@ -312,12 +374,23 @@ struct AppScrubberControl: View {
                 }
             }
             .padding(.vertical, Self.dockInset)
-            .frame(width: Self.verticalDockWidth, height: dockHeight)
+            .fixedSize(horizontal: false, vertical: true)
+            .offset(y: viewport.scrollOffset)
+            .frame(width: Self.verticalDockWidth, height: dockHeight, alignment: .bottom)
+            .scrubberEdgeFadeMask(
+                isEnabled: viewport.isScrollable,
+                isHorizontal: false,
+                length: dockHeight,
+                fadeStart: viewport.hasHigherIndexOverflow,
+                fadeEnd: viewport.hasLowerIndexOverflow,
+                fadeLength: Self.edgeFadeLength
+            )
+            .clipShape(Capsule())
             .scrubberDockGlassSurface(opaque: reduceTransparency)
             .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
             .overlay(alignment: placesPillOnLeft ? .bottomTrailing : .bottomLeading) {
                 // External floating app name pill tracking vertically in lockstep with the focused icon.
-                floatingAppNamePill(name: focusedApp.name)
+                floatingAppNamePill(name: focusedApp.name, positionText: positionText)
                     .fixedSize()
                     .frame(height: Self.slotSize, alignment: .center)
                     .offset(
@@ -376,37 +449,49 @@ struct AppScrubberControl: View {
         .frame(width: Self.slotSize, height: Self.slotSize)
     }
 
-    private func floatingAppNamePill(name: String) -> some View {
-        Text(verbatim: name)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Color.black.opacity(0.88))
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background {
-                if reduceTransparency {
-                    Capsule()
-                        .fill(Color(white: 0.96))
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
-                        }
-                } else {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            Capsule()
-                                .fill(Color.white.opacity(0.78))
-                        }
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.88), lineWidth: 0.75)
-                        }
-                }
+    private func floatingAppNamePill(
+        name: String,
+        positionText: String? = nil
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(verbatim: name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.black.opacity(0.88))
+                .lineLimit(1)
+
+            if let positionText {
+                Text(verbatim: positionText)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color.black.opacity(0.46))
+                    .lineLimit(1)
             }
-            .shadow(color: .black.opacity(0.22), radius: 10, x: 0, y: 4)
-            .environment(\.colorScheme, .light)
+        }
+        .fixedSize()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background {
+            if reduceTransparency {
+                Capsule()
+                    .fill(Color(white: 0.96))
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                    }
+            } else {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        Capsule()
+                            .fill(Color.white.opacity(0.78))
+                    }
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.88), lineWidth: 0.75)
+                    }
+            }
+        }
+        .shadow(color: .black.opacity(0.22), radius: 10, x: 0, y: 4)
+        .environment(\.colorScheme, .light)
     }
 
     // MARK: - App Icon Rendering
@@ -502,16 +587,36 @@ struct AppScrubberControl: View {
         updateFocusedIndex(for: lockedAxis, translation: value.translation)
     }
 
+    private func stepDistance(for axis: ScrubAxis, appCount: Int) -> CGFloat {
+        let steps = max(1, appCount - 1)
+        switch axis {
+        case .horizontal:
+            let sweepBudget: CGFloat
+            if triggerGlobalMidX > 0 {
+                sweepBudget = max(180, resolvedScreenWidth - triggerGlobalMidX - 24 - Self.axisLockThreshold)
+            } else {
+                sweepBudget = max(180, resolvedScreenWidth - 96 - Self.axisLockThreshold)
+            }
+            let idealStep = sweepBudget / CGFloat(steps)
+            return min(Self.horizontalStepDistance, max(Self.minHorizontalStepDistance, idealStep))
+        case .vertical:
+            let sweepBudget = max(160, min(320, resolvedScreenHeight - size - 150) - Self.axisLockThreshold)
+            let idealStep = sweepBudget / CGFloat(steps)
+            return min(Self.verticalStepDistance, max(Self.minVerticalStepDistance, idealStep))
+        }
+    }
+
     private func updateFocusedIndex(for axis: ScrubAxis, translation: CGSize) {
         guard !activeScrubApps.isEmpty else { return }
+        let step = stepDistance(for: axis, appCount: activeScrubApps.count)
         let rawStep: Int
         switch axis {
         case .horizontal:
             let travel = max(0, translation.width - Self.axisLockThreshold)
-            rawStep = Int(floor(travel / Self.horizontalStepDistance))
+            rawStep = Int(floor(travel / step))
         case .vertical:
             let upwardTravel = max(0, -translation.height - Self.axisLockThreshold)
-            rawStep = Int(floor(upwardTravel / Self.verticalStepDistance))
+            rawStep = Int(floor(upwardTravel / step))
         }
         let nextIndex = min(max(rawStep, 0), activeScrubApps.count - 1)
         if nextIndex != focusedIndex {
@@ -606,13 +711,15 @@ struct AppScrubberControl: View {
     private func horizontalPillOffsetX(
         dockWidth: CGFloat,
         dockOffsetX: CGFloat,
-        focusedIndex: Int
+        focusedIndex: Int,
+        scrollOffset: CGFloat,
+        showsCounter: Bool
     ) -> CGFloat {
-        let rawLocalX = -dockWidth / 2 + Self.dockInset + (CGFloat(focusedIndex) + 0.5) * Self.slotSize
+        let rawLocalX = -dockWidth / 2 + Self.dockInset + (CGFloat(focusedIndex) + 0.5) * Self.slotSize - scrollOffset
         guard triggerGlobalMidX > 0 else { return rawLocalX }
         let screenW = resolvedScreenWidth
         let dockGlobalCenterX = triggerGlobalMidX + dockOffsetX
-        let edgeGuard: CGFloat = 58
+        let edgeGuard: CGFloat = showsCounter ? 72 : 58
         guard screenW > edgeGuard * 2 else { return rawLocalX }
         let minLocalX = edgeGuard - dockGlobalCenterX
         let maxLocalX = (screenW - edgeGuard) - dockGlobalCenterX
@@ -670,6 +777,35 @@ struct AppScrubberControl: View {
 }
 
 private extension View {
+    @ViewBuilder
+    func scrubberEdgeFadeMask(
+        isEnabled: Bool,
+        isHorizontal: Bool,
+        length: CGFloat,
+        fadeStart: Bool,
+        fadeEnd: Bool,
+        fadeLength: CGFloat = 14
+    ) -> some View {
+        if isEnabled {
+            let fraction = min(0.25, fadeLength / max(length, 1))
+            let stops: [Gradient.Stop] = [
+                .init(color: fadeStart ? .clear : .black, location: 0),
+                .init(color: .black, location: fraction),
+                .init(color: .black, location: 1 - fraction),
+                .init(color: fadeEnd ? .clear : .black, location: 1)
+            ]
+            mask {
+                LinearGradient(
+                    gradient: Gradient(stops: stops),
+                    startPoint: isHorizontal ? .leading : .top,
+                    endPoint: isHorizontal ? .trailing : .bottom
+                )
+            }
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder
     func triggerGlassSurface(opaque: Bool, tint: Color?) -> some View {
         if opaque {
