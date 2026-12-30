@@ -94,13 +94,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            maxJitterBuffer: 0.045,
-            maxFrameHold: 0.060,
+            maxJitterBuffer: 0.055,
+            maxFrameHold: 0.075,
             interactiveMaxJitterHold: 0.014,
-            maxLateSkip: 0.042,
-            maxScheduled: 6,
+            maxLateSkip: 0.050,
+            maxScheduled: 8,
             jitterQuantile: 0.90,
-            decaySlewRate: 0.28,
+            decaySlewRate: 0.25,
             jitterWindow: 2.0,
             idleResetInterval: 2.5
         )
@@ -924,7 +924,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let lateDrop: Int
         if due >= 2 {
-            if scheduled.count >= 4 {
+            if scheduled.count >= presentationProfile.maxScheduled {
                 lateDrop = due
             } else if stale > 0 {
                 lateDrop = min(stale + 1, due)

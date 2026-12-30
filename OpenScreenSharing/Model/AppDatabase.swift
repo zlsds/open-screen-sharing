@@ -123,6 +123,9 @@ enum AppDatabase {
                 t.add(column: "additionalEndpoints", .text).notNull().defaults(to: "[]")
             }
         }
+        migrator.registerMigration("1.1.0-default-clipboard-audio") { db in
+            try db.execute(sql: "UPDATE computers SET sharesClipboard = 1, receivesAudio = 1")
+        }
         return migrator
     }()
 

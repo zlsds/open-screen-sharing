@@ -551,7 +551,6 @@ final class SessionController: Identifiable {
             decidedClipboardSharing = true
         } else if !decidedClipboardSharing {
             decidedClipboardSharing = true
-            clipboardSharing = clipboardSharing && ClipboardAccess.shared.allowsReading
         }
         refreshUnlockPasswordState()
         if route.pinnedEndpointID != nil {
