@@ -20,6 +20,8 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private static let lanScrollCoalesceInterval: CFTimeInterval = 0.0075
     private static let lanScrollDeferredTargetInterval: CFTimeInterval = 0.008
     private static let scrollMinimumDeferredInterval: CFTimeInterval = 0.002
+    private static let nativeTouchMoveCoalesceInterval: CFTimeInterval = 0.008
+    private static let nativeTouchMoveMinimumDeferredInterval: CFTimeInterval = 0.002
 
     private unowned let view: RemoteScreenUIView
     private unowned let controller: SessionController
@@ -42,6 +44,9 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     private var nextNativeTouchID: Int64 = 0
     private var nativeTap: (touch: UITouch, start: CGPoint, time: TimeInterval, travel: CGFloat)?
     private var nativePan: (touch: UITouch, lastLocation: CGPoint, lastTime: TimeInterval, speed: CGFloat, isPanning: Bool)?
+    private var pendingNativeTouchMove: (touch: RemoteTouch, isScrollPan: Bool)?
+    private var lastNativeTouchMoveSendTime: CFTimeInterval = 0
+    private var nativeTouchMoveFlushWork: DispatchWorkItem?
 
     private var pointerTouches: Set<UITouch> = []
     private var lockedButtons: PointerButtons = []
@@ -108,6 +113,7 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                 twoFingerScroll.cancelFlush()
                 hardwareScroll.cancelFlush()
                 wheelScroll.cancelFlush()
+                cancelPendingNativeTouchMove()
             }
         }
     }
@@ -128,8 +134,11 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             controller.rotate(degrees: 0, phase: .cancelled)
         }
         if !nativeTouches.isEmpty {
+            cancelPendingNativeTouchMove()
             let active = Set(nativeTouches.keys)
             liftNativeTouches(active, phase: .cancelled)
+        } else {
+            cancelPendingNativeTouchMove()
         }
         nativeTap = nil
         nativePan = nil
@@ -260,12 +269,16 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
                     handleTouch = touch
                 } else if controller.touchesNatively {
                     guard view.imageRect.insetBy(dx: -Self.touchMargin, dy: -Self.touchMargin).contains(touch.location(in: view)) else { break }
+                    if !nativeTouches.isEmpty {
+                        flushPendingNativeTouchMove()
+                    }
                     nextNativeTouchID += 1
                     nativeTouches[touch] = nextNativeTouchID
                     if nativeTouches.count == 1 {
                         let location = touch.location(in: view)
                         nativeTap = (touch, location, touch.timestamp, 0)
                         nativePan = (touch, location, touch.timestamp, 0, false)
+                        lastNativeTouchMoveSendTime = CACurrentMediaTime()
                     } else {
                         nativeTap = nil
                         nativePan = nil
@@ -313,7 +326,32 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
             }
             if !movedNative.isEmpty {
                 let isNativeScrollPan = nativePan?.isPanning == true && nativeTouches.count == 1
-                controller.sendTouches(movedNative, isScrollPan: isNativeScrollPan)
+                if movedNative.count == 1, nativeTouches.count == 1 {
+                    let touch = movedNative[0]
+                    let now = CACurrentMediaTime()
+                    let coalesceInterval = controller.usesLowLatencyScrollCoalescing
+                        ? Self.nativeTouchMoveCoalesceInterval
+                        : Self.scrollCoalesceInterval
+                    let elapsed = now - lastNativeTouchMoveSendTime
+                    if elapsed >= coalesceInterval {
+                        cancelPendingNativeTouchMove()
+                        lastNativeTouchMoveSendTime = now
+                        controller.sendTouches([touch], isScrollPan: isNativeScrollPan)
+                    } else {
+                        pendingNativeTouchMove = (touch, isNativeScrollPan)
+                        if nativeTouchMoveFlushWork == nil {
+                            let delay = max(coalesceInterval - elapsed, Self.nativeTouchMoveMinimumDeferredInterval)
+                            let work = DispatchWorkItem { [weak self] in
+                                self?.flushPendingNativeTouchMove()
+                            }
+                            nativeTouchMoveFlushWork = work
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                        }
+                    }
+                } else {
+                    flushPendingNativeTouchMove()
+                    controller.sendTouches(movedNative, isScrollPan: isNativeScrollPan)
+                }
             }
         }
         for touch in touches where zoomTouches[touch] == nil && nativeTouches[touch] == nil {
@@ -400,8 +438,28 @@ final class ScreenInput: NSObject, UIGestureRecognizerDelegate, UIPointerInterac
     }
 
 
+    private func cancelPendingNativeTouchMove() {
+        nativeTouchMoveFlushWork?.cancel()
+        nativeTouchMoveFlushWork = nil
+        pendingNativeTouchMove = nil
+    }
+
+    private func flushPendingNativeTouchMove() {
+        nativeTouchMoveFlushWork?.cancel()
+        nativeTouchMoveFlushWork = nil
+        guard let pending = pendingNativeTouchMove else { return }
+        pendingNativeTouchMove = nil
+        lastNativeTouchMoveSendTime = CACurrentMediaTime()
+        controller.sendTouches([pending.touch], isScrollPan: pending.isScrollPan)
+    }
+
     private func liftNativeTouches(_ touches: Set<UITouch>, phase: TouchPhase) {
         guard !touches.isEmpty else { return }
+        if phase == .ended {
+            flushPendingNativeTouchMove()
+        } else {
+            cancelPendingNativeTouchMove()
+        }
         let isNativeScrollPan = nativePan.map { $0.isPanning && touches.contains($0.touch) && nativeTouches.count == 1 } ?? false
         var glideSpeed: Double?
         if phase == .ended, isNativeScrollPan, let pan = nativePan {

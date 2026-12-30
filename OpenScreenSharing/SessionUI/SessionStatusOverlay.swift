@@ -1,3 +1,4 @@
+import ImageIO
 import Perception
 import SwiftUI
 #if os(iOS)
@@ -5,8 +6,19 @@ import UIKit
 #endif
 
 struct SessionStatusOverlay: View {
+    private static let minimumStatusDwell: TimeInterval = 0.18
+
     let controller: SessionController
     let onClose: () -> Void
+
+    @State private var displayedProgressTitle: String?
+    @State private var lastTitleShownUptime: TimeInterval = 0
+    @State private var titleDebounceTask: Task<Void, Never>?
+
+    private var effectiveProgressTitle: String? {
+        guard let progressTitle else { return nil }
+        return displayedProgressTitle ?? progressTitle
+    }
 
     private var isConnecting: Bool {
         switch controller.phase {
@@ -73,15 +85,27 @@ struct SessionStatusOverlay: View {
     }
 
     private var showsFullScreenConnecting: Bool {
-        waitingForFirstFrame && progressTitle != nil
+        waitingForFirstFrame && effectiveProgressTitle != nil
     }
 
     private var showsCompactStatusPill: Bool {
-        !waitingForFirstFrame && progressTitle != nil
+        !waitingForFirstFrame && effectiveProgressTitle != nil
     }
 
     private var overlayTransitionAnimation: Animation? {
         reduceMotion ? nil : .smooth(duration: 0.22)
+    }
+
+    private var resolvedComputer: Computer? {
+        if let id = controller.computerID ?? controller.route.computerID,
+           let stored = ComputerStore.shared.computers.first(where: { $0.id == id })
+        {
+            return stored
+        }
+        return ComputerStore.shared.computers.first(where: {
+            $0.remoteProtocol == controller.route.remoteProtocol
+                && $0.endpoints.contains { $0.address.matches(controller.route.address) }
+        })
     }
 
     private var resolvedDevice: DeviceAppearance {
@@ -116,6 +140,9 @@ struct SessionStatusOverlay: View {
                 startRadius: 0,
                 endRadius: 350
             )
+            if let thumbnail = resolvedComputer?.thumbnail {
+                ConnectingThumbnailBackdrop(data: thumbnail)
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -214,28 +241,28 @@ struct SessionStatusOverlay: View {
                 .animation(overlayTransitionAnimation, value: waitingForFirstFrame)
 
                 ZStack {
-                    if let progressTitle, waitingForFirstFrame {
-                        fullScreenConnectingLayer(progressTitle)
+                    if let title = effectiveProgressTitle, waitingForFirstFrame {
+                        fullScreenConnectingLayer(title)
                             .transition(.opacity)
                     }
                 }
                 .animation(overlayTransitionAnimation, value: showsFullScreenConnecting)
 
                 ZStack {
-                    if let progressTitle, !waitingForFirstFrame {
-                        compactStatusPillLayer(progressTitle)
+                    if let title = effectiveProgressTitle, !waitingForFirstFrame {
+                        compactStatusPillLayer(title)
                             .transition(.opacity)
                     }
                 }
                 .animation(overlayTransitionAnimation, value: showsCompactStatusPill)
                 #else
-                if let progressTitle {
+                if let title = effectiveProgressTitle {
                     Color.black.opacity(0.55)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                     VStack(spacing: 24) {
                         ProgressView {
-                            Text(progressTitle)
+                            Text(title)
                                 .foregroundStyle(.white)
                         }
                         if controller.local.isWakeOnLANActive {
@@ -258,9 +285,16 @@ struct SessionStatusOverlay: View {
                 #endif
             }
             #if !os(iOS)
-            .animation(.default, value: progressTitle)
+            .animation(.default, value: effectiveProgressTitle)
             #endif
-            .onChangeCompat(of: progressTitle) { title in
+            .onChangeCompat(of: progressTitle, initial: true) { title in
+                syncProgressTitle(title)
+            }
+            .onDisappear {
+                titleDebounceTask?.cancel()
+                titleDebounceTask = nil
+            }
+            .onChangeCompat(of: effectiveProgressTitle) { title in
                 if let title {
                     #if os(iOS)
                     UIAccessibility.post(notification: .announcement, argument: title)
@@ -299,6 +333,45 @@ struct SessionStatusOverlay: View {
             .alert("Connection Closed", isPresented: Binding(get: { isDisconnected }, set: { _ in })) {
                 Button("Close", role: .cancel, action: onClose)
             }
+        }
+    }
+
+    private func syncProgressTitle(_ newTitle: String?) {
+        guard let newTitle else {
+            titleDebounceTask?.cancel()
+            titleDebounceTask = nil
+            displayedProgressTitle = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let current = displayedProgressTitle else {
+            titleDebounceTask?.cancel()
+            titleDebounceTask = nil
+            displayedProgressTitle = newTitle
+            lastTitleShownUptime = now
+            return
+        }
+        guard current != newTitle else {
+            titleDebounceTask?.cancel()
+            titleDebounceTask = nil
+            return
+        }
+        let elapsed = now - lastTitleShownUptime
+        if elapsed >= Self.minimumStatusDwell || controller.phase == .waitingForPermission {
+            titleDebounceTask?.cancel()
+            titleDebounceTask = nil
+            displayedProgressTitle = newTitle
+            lastTitleShownUptime = now
+            return
+        }
+        let remaining = max(0.01, Self.minimumStatusDwell - elapsed)
+        titleDebounceTask?.cancel()
+        titleDebounceTask = Task {
+            try? await Task.sleep(seconds: remaining)
+            guard !Task.isCancelled else { return }
+            displayedProgressTitle = newTitle
+            lastTitleShownUptime = ProcessInfo.processInfo.systemUptime
+            titleDebounceTask = nil
         }
     }
 
@@ -436,3 +509,50 @@ extension AlertState {
         self.init(title: presentation.title, message: reason, actions: [Action(label: closeLabel, role: .cancel, isDefault: true, perform: onClose)])
     }
 }
+
+#if os(iOS)
+private struct ConnectingThumbnailBackdrop: View {
+    let data: Data
+
+    @State private var image: CGImage?
+
+    init(data: Data) {
+        self.data = data
+        _image = State(initialValue: ThumbnailCache.image(for: data))
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                GeometryReader { proxy in
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .blur(radius: 26, opaque: true)
+                        .scaleEffect(1.08)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .overlay(Color.black.opacity(0.55))
+                }
+                .transition(.opacity)
+            }
+        }
+        .task(id: data) {
+            if let cached = ThumbnailCache.image(for: data) {
+                image = cached
+                return
+            }
+            let generation = ThumbnailCache.generation
+            let raw = data
+            let decoded = await Task.detached(priority: .userInitiated) {
+                CGImageSourceCreateWithData(raw as CFData, nil)
+                    .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            ThumbnailCache.insert(decoded, for: raw, generation: generation)
+            image = decoded
+        }
+    }
+}
+#endif

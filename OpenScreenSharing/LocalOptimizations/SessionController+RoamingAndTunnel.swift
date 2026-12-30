@@ -115,12 +115,22 @@ extension SessionController {
         local.activeVideoBands ?? (local.sessionNetworkConfiguration ?? networkConfiguration).bands
     }
 
+    var latestMeasuredRTTMilliseconds: Double? {
+        if let oneWay = debugInfo.latestNetworkMilliseconds, oneWay.isFinite, oneWay >= 0 {
+            return oneWay * 2
+        }
+        if let rtt = local.lastKnownRoundTripMilliseconds, rtt.isFinite, rtt >= 0 {
+            return rtt
+        }
+        return nil
+    }
+
     var usesLowLatencyScrollCoalescing: Bool {
+        if let rtt = latestMeasuredRTTMilliseconds, rtt < 25 {
+            return true
+        }
         let effective = local.sessionNetworkConfiguration ?? networkConfiguration
-        return effective.quality == .localNetwork
-            && !local.isProxyTunnel
-            && activeAddress.kind != .tailscale
-            && !Self.isAmbiguousSingleLabelHost(activeAddress.host)
+        return effective.quality == .localNetwork && !isNetworkExpensiveOrConstrained
     }
 
     private static func isAmbiguousSingleLabelHost(_ host: String) -> Bool {
@@ -367,6 +377,9 @@ extension SessionController {
                 setHDREnabledState(newHDR)
                 session?.setHDR(newHDR)
             }
+            recordConnectRouteDiagnostics(source: "server_info_tunnel_update")
+        } else if !hadServerInfo, info.hasServerInfo {
+            recordConnectRouteDiagnostics(source: "server_info")
         }
         if !hadServerInfo, info.hasServerInfo, phase == .connected {
             maybeScheduleAutoBiometricUnlock()

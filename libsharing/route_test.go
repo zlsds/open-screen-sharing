@@ -74,7 +74,7 @@ func startClosedPort(t *testing.T) (string, int32) {
 }
 
 func TestResolveRoutePrefersHigherPriorityWithinGraceWindow(t *testing.T) {
-	lanHost, lanPort := startFakeRFBServer(t, 80*time.Millisecond, false)
+	lanHost, lanPort := startFakeRFBServer(t, 35*time.Millisecond, false)
 	tsHost, tsPort := startFakeRFBServer(t, 0, false)
 
 	targets := []string{
@@ -503,6 +503,10 @@ func TestIsOffSubnetPrivateHost(t *testing.T) {
 		{name: "fakeIPv4", host: "198.18.0.12", subnets: awaySubnets, want: false},
 		{name: "public IPv4", host: "1.1.1.1", subnets: awaySubnets, want: false},
 		{name: "hostname", host: "mac-mini.local", subnets: awaySubnets, want: false},
+		{name: "dot-local cellular-only", host: "mac-mini.local", subnets: []netip.Prefix{}, want: true},
+		{name: "dot-local trailing dot cellular-only", host: "Mac-Mini.LOCAL.", subnets: []netip.Prefix{}, want: true},
+		{name: "dot-local nil subnets fails open", host: "mac-mini.local", subnets: nil, want: false},
+		{name: "tailscale hostname cellular-only", host: "mac-mini.tailnet.ts.net", subnets: []netip.Prefix{}, want: false},
 		{name: "nil subnets fails open", host: "192.168.173.208", subnets: nil, want: false},
 		{name: "empty non-nil subnets cellular-only", host: "192.168.173.208", subnets: []netip.Prefix{}, want: true},
 	}
@@ -1117,6 +1121,80 @@ func TestResolveRoutePrioritizesSurgeMagicDNSOverOffSubnetPrivateWithinGrace(t *
 	if elapsed >= routePriorityGrace {
 		t.Fatalf("expected resolution within grace window %v, took %v", routePriorityGrace, elapsed)
 	}
+}
+
+func TestResolveRouteDefaultGraceAndSurgeFakeIPNoStallOnOffSubnet(t *testing.T) {
+	if routePriorityGrace != 100*time.Millisecond {
+		t.Fatalf("expected default routePriorityGrace=100ms, got %v", routePriorityGrace)
+	}
+
+	origProbe := probeRFBRoute
+	origGrace := routePriorityGrace
+	origSubnets := routeLocalSubnets
+	t.Cleanup(func() {
+		probeRFBRoute = origProbe
+		routePriorityGrace = origGrace
+		routeLocalSubnets = origSubnets
+	})
+	routePriorityGrace = 250 * time.Millisecond
+
+	t.Run("away Wi-Fi tier-1 Surge Tailscale returns immediately when off-subnet private hangs", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+			if host == "mac-mini.tailnet.ts.net" {
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			}
+			<-ctx.Done()
+			return failedProbe(port, ctx.Err())
+		}
+
+		start := time.Now()
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"192.168.173.208:5900", "mac-mini.tailnet.ts.net:5900"}, "", false)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 1 {
+			t.Fatalf("expected immediate tier-1 Tailscale index 1, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= 80*time.Millisecond {
+			t.Fatalf("expected zero-stall immediate return (<80ms) without waiting grace %v, took %v", routePriorityGrace, elapsed)
+		}
+	})
+
+	t.Run("cellular-only tier-1 Surge Tailscale returns immediately when .local and private IP hang", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{}
+		}
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+			if host == "mac-mini.tailnet.ts.net" {
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: true}
+			}
+			<-ctx.Done()
+			return failedProbe(port, ctx.Err())
+		}
+
+		start := time.Now()
+		res, err := ResolveRoute(
+			context.Background(),
+			ProtocolRFB,
+			[]string{"mac-mini.local:5900", "192.168.173.208:5900", "mac-mini.tailnet.ts.net:5900"},
+			"",
+			false,
+		)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolveRoute returned err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 2 {
+			t.Fatalf("expected immediate tier-1 Tailscale index 2, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= 80*time.Millisecond {
+			t.Fatalf("expected zero-stall immediate return (<80ms) on cellular-only, took %v", elapsed)
+		}
+	})
 }
 
 func TestProbeTailscaleViaMagicDNSSurgeFakeIP(t *testing.T) {

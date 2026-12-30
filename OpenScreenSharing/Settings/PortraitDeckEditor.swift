@@ -339,6 +339,9 @@ struct PortraitDeckEditor: View {
     @ViewBuilder
     private func systemActionEditorRows(tile: PortraitDeckTile) -> some View {
         let currentBuiltIn = tile.action.builtIn ?? .spotlight
+        let pickerActions = PortraitDeckTile.BuiltInAction.allCases.filter { item in
+            (item != .leftClick && item != .rightClick) || item == currentBuiltIn
+        }
         Picker("Command", selection: Binding(
             get: { currentBuiltIn },
             set: { newValue in
@@ -347,7 +350,7 @@ struct PortraitDeckEditor: View {
                 }
             }
         )) {
-            ForEach(PortraitDeckTile.BuiltInAction.allCases) { item in
+            ForEach(pickerActions) { item in
                 Label(item.action.defaultTitle, systemImage: item.action.defaultSystemImage)
                     .tag(item)
             }

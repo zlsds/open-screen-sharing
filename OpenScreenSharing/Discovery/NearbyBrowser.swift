@@ -49,6 +49,7 @@ final class NearbyBrowser {
     @PerceptionIgnored private var isReady = false
     @PerceptionIgnored private var isWindowsReady = false
     @PerceptionIgnored private var isFixed = false
+    @PerceptionIgnored private var resolvedAddresses: [String: Set<Data>] = [:]
     @PerceptionIgnored private var lookupIndex = LookupIndex()
     private var currentResults: Set<RemoteProtocol> = []
 
@@ -58,7 +59,7 @@ final class NearbyBrowser {
         var byRawAddress: [Data: [Int]] = [:]
         var hasUnresolvedVNC = false
 
-        mutating func rebuild(from computers: [NearbyComputer]) {
+        mutating func rebuild(from computers: [NearbyComputer], resolvedAddresses: [String: Set<Data>]) {
             byNormalizedHost.removeAll(keepingCapacity: true)
             byExactName.removeAll(keepingCapacity: true)
             byRawAddress.removeAll(keepingCapacity: true)
@@ -75,7 +76,8 @@ final class NearbyBrowser {
                     byNormalizedHost[normalizedName, default: []].append(index)
                 }
                 byExactName[computer.name, default: []].append(index)
-                for raw in computer.addresses {
+                let rawAddresses = resolvedAddresses[computer.id] ?? computer.addresses
+                for raw in rawAddresses {
                     byRawAddress[raw, default: []].append(index)
                 }
             }
@@ -102,7 +104,7 @@ final class NearbyBrowser {
     private func setComputers(_ updated: [NearbyComputer]) {
         guard updated != computers else { return }
         computers = updated
-        lookupIndex.rebuild(from: updated)
+        lookupIndex.rebuild(from: updated, resolvedAddresses: resolvedAddresses)
     }
 
     func start() {
@@ -110,10 +112,12 @@ final class NearbyBrowser {
         activeClients += 1
         guard browser == nil else { return }
         browse()
-        search = Task {
-            try? await Task.sleep(seconds: Self.searchPresentationDelay)
-            guard !Task.isCancelled else { return }
-            hasSearched = true
+        if !hasSearched {
+            search = Task {
+                try? await Task.sleep(seconds: Self.searchPresentationDelay)
+                guard !Task.isCancelled else { return }
+                hasSearched = true
+            }
         }
     }
 
@@ -193,6 +197,7 @@ final class NearbyBrowser {
             windowsResolvers.removeValue(forKey: name)?.cancel()
             windowsProbes.removeValue(forKey: name)?.cancel()
             windowsAddresses.removeValue(forKey: name)
+            resolvedAddresses.removeValue(forKey: "\(RemoteProtocol.rdp.rawValue):\(name)")
         }
         for name in names where windowsResolvers[name] == nil {
             let resolver = ServiceResolver(name: name, type: "_dosvc._tcp") { [weak self] hostName, _ in
@@ -200,13 +205,10 @@ final class NearbyBrowser {
             } addresses: { [weak self] addresses in
                 guard let self else { return }
                 windowsAddresses[name] = addresses
-                guard let index = computers.firstIndex(where: { $0.remoteProtocol == .rdp && $0.name == name }),
-                    computers[index].addresses != addresses
-                else {
-                    return
-                }
-                computers[index].addresses = addresses
-                lookupIndex.rebuild(from: computers)
+                let key = "\(RemoteProtocol.rdp.rawValue):\(name)"
+                guard resolvedAddresses[key] != addresses else { return }
+                resolvedAddresses[key] = addresses
+                lookupIndex.rebuild(from: computers, resolvedAddresses: resolvedAddresses)
             }
             windowsResolvers[name] = resolver
             resolver.start()
@@ -221,9 +223,11 @@ final class NearbyBrowser {
             guard !Task.isCancelled else { return }
             windowsProbes[name] = nil
             let index = computers.firstIndex { $0.remoteProtocol == .rdp && $0.name == name }
+            let key = "\(RemoteProtocol.rdp.rawValue):\(name)"
             guard answer != .nothing else {
                 windowsResolvers.removeValue(forKey: name)?.cancel()
                 windowsAddresses.removeValue(forKey: name)
+                resolvedAddresses.removeValue(forKey: key)
                 if let index {
                     var updated = computers
                     updated.remove(at: index)
@@ -235,12 +239,14 @@ final class NearbyBrowser {
             computer.hostName = hostName
             computer.port = address.port
             if let addresses = windowsAddresses[name] {
-                computer.addresses = addresses
+                resolvedAddresses[key] = addresses
             }
             if let index {
                 if computers[index] != computer {
                     computers[index] = computer
-                    lookupIndex.rebuild(from: computers)
+                    lookupIndex.rebuild(from: computers, resolvedAddresses: resolvedAddresses)
+                } else {
+                    lookupIndex.rebuild(from: computers, resolvedAddresses: resolvedAddresses)
                 }
             } else {
                 var updated = computers
@@ -268,7 +274,6 @@ final class NearbyBrowser {
         search = nil
         cancelBrowsing()
         state = .idle
-        hasSearched = false
     }
 
     func refreshNow() {
@@ -288,10 +293,12 @@ final class NearbyBrowser {
             reconcilePendingRefresh()
         }
         browse()
-        search = Task {
-            try? await Task.sleep(seconds: Self.searchPresentationDelay)
-            guard !Task.isCancelled else { return }
-            hasSearched = true
+        if !hasSearched {
+            search = Task {
+                try? await Task.sleep(seconds: Self.searchPresentationDelay)
+                guard !Task.isCancelled else { return }
+                hasSearched = true
+            }
         }
     }
 
@@ -301,6 +308,7 @@ final class NearbyBrowser {
         pendingRefreshProtocols.removeAll()
         if clearComputers {
             currentResults.removeAll()
+            resolvedAddresses.removeAll()
             setComputers([])
         }
         browser?.cancel()
@@ -334,6 +342,8 @@ final class NearbyBrowser {
             } else {
                 currentResults.remove(.vnc)
                 serviceModels.removeAll()
+                let vncPrefix = "\(RemoteProtocol.vnc.rawValue):"
+                resolvedAddresses = resolvedAddresses.filter { !$0.key.hasPrefix(vncPrefix) }
                 let updated = computers.filter { $0.remoteProtocol != .vnc }
                 setComputers(updated)
             }
@@ -345,6 +355,8 @@ final class NearbyBrowser {
             windowsProbes.values.forEach { $0.cancel() }
             windowsProbes.removeAll()
             windowsAddresses.removeAll()
+            let rdpPrefix = "\(RemoteProtocol.rdp.rawValue):"
+            resolvedAddresses = resolvedAddresses.filter { !$0.key.hasPrefix(rdpPrefix) }
             let updated = computers.filter { $0.remoteProtocol != .rdp }
             setComputers(updated)
         }
@@ -357,6 +369,8 @@ final class NearbyBrowser {
         if clearResults {
             currentResults.remove(.rdp)
             clearPendingRefresh(.rdp)
+            let rdpPrefix = "\(RemoteProtocol.rdp.rawValue):"
+            resolvedAddresses = resolvedAddresses.filter { !$0.key.hasPrefix(rdpPrefix) }
         }
         windowsBrowser?.cancel()
         windowsBrowser = nil
@@ -516,6 +530,7 @@ final class NearbyBrowser {
             resolvers[name]?.cancel()
             resolvers[name] = nil
             self.models[name] = nil
+            resolvedAddresses.removeValue(forKey: "\(RemoteProtocol.vnc.rawValue):\(name)")
         }
         var existingVNC: [String: NearbyComputer] = [:]
         existingVNC.reserveCapacity(computers.count)
@@ -548,14 +563,14 @@ final class NearbyBrowser {
                     guard computers[index].hostName != hostName || computers[index].port != port else { return }
                     computers[index].hostName = hostName
                     computers[index].port = port
-                    lookupIndex.rebuild(from: computers)
+                    lookupIndex.rebuild(from: computers, resolvedAddresses: resolvedAddresses)
                 },
                 addresses: { [weak self] addresses in
-                    guard let self, let index = computers.firstIndex(where: { $0.remoteProtocol == .vnc && $0.name == name }),
-                        computers[index].addresses != addresses
-                    else { return }
-                    computers[index].addresses = addresses
-                    lookupIndex.rebuild(from: computers)
+                    guard let self else { return }
+                    let key = "\(RemoteProtocol.vnc.rawValue):\(name)"
+                    guard resolvedAddresses[key] != addresses else { return }
+                    resolvedAddresses[key] = addresses
+                    lookupIndex.rebuild(from: computers, resolvedAddresses: resolvedAddresses)
                 },
                 model: modelHandler
             )

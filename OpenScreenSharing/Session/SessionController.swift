@@ -358,8 +358,22 @@ final class SessionController: Identifiable {
     @PerceptionIgnored var reconnectsOnReturn = false
     @PerceptionIgnored var restartsHighPerformanceOnReturn = false
     @PerceptionIgnored var hasConnected = false
+    private struct FastRouteFallback {
+        var credentials: SessionCredentials
+        var primaryEndpoints: [ComputerEndpoint]
+        var fallbackEndpoints: [ComputerEndpoint]
+        var keepsAlive: Bool
+        var disablesUDP: Bool
+    }
+
+    /// Optional shared reference to the app-level `AvailabilityMonitor` so multi-endpoint connects
+    /// can consult fresh per-path reachability hints before issuing a redundant `ResolveRoute` probe.
+    static weak var availabilityMonitor: AvailabilityMonitor?
+    private static var sharedCursorAssetsCache: [String: MacCursorAssets] = [:]
+
     @PerceptionIgnored private var cursorAssets: MacCursorAssets?
     @PerceptionIgnored private var cursorAssetsAttempted = false
+    @PerceptionIgnored private var pendingFastRouteFallback: FastRouteFallback?
     @PerceptionIgnored private var microphoneFormat: AudioFormat?
     @PerceptionIgnored private var microphone: MicrophoneSender?
     @PerceptionIgnored var reconnectAttempts = 0
@@ -488,9 +502,28 @@ final class SessionController: Identifiable {
     }
 
 
+    @PerceptionIgnored private var hasStarted = false
+
+    @MainActor
+    func startFastConnect(screenSize: CGSize, screenScale: CGFloat, isPhone: Bool) {
+        if displayArea == .zero,
+            screenSize.width.isFinite, screenSize.height.isFinite,
+            screenSize.width > 0, screenSize.height > 0
+        {
+            let sanitizedScale = (screenScale.isFinite && screenScale > 0) ? max(1, screenScale) : 2
+            self.screenSize = screenSize
+            self.displayScale = sanitizedScale
+            self.displayArea = (isPhone && screenSize.height > screenSize.width)
+                ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize
+                : screenSize
+        }
+        start()
+    }
+
     func start() {
-        guard session == nil, probeTask == nil else { return }
+        guard !hasStarted, !isClosing, session == nil, probeTask == nil, credentialPrompt == nil else { return }
         if case .failed(let failure) = phase, failure.kind == .drawingFailed { return }
+        hasStarted = true
         local.steppedDownToCoreDevice = false
         local.mode5RecoveryProbesThisPath = 0
         local.inPlaceMediaRestartAttempts = 0
@@ -776,6 +809,7 @@ final class SessionController: Identifiable {
         with credentials: SessionCredentials, resolvedEndpoint: ComputerEndpoint? = nil, viaProxyTunnel: Bool = false
     ) {
         self.credentials = credentials
+        pendingFastRouteFallback = nil
         var keepsAlive = false
         var disablesUDP = false
         let computer = computerID.flatMap { store.computer($0) }
@@ -791,7 +825,7 @@ final class SessionController: Identifiable {
             }
             openSession(
                 endpoint: selected, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                viaProxyTunnel: viaProxyTunnel)
+                viaProxyTunnel: viaProxyTunnel, routeSource: "pinned")
             return
         }
         let endpoints = computer?.endpoints ?? [
@@ -801,15 +835,103 @@ final class SessionController: Identifiable {
         if let resolvedEndpoint {
             openSession(
                 endpoint: resolvedEndpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                viaProxyTunnel: viaProxyTunnel)
+                viaProxyTunnel: viaProxyTunnel, routeSource: "resolved")
             return
         }
         if endpoints.count == 1, let target = endpoints.first {
             openSession(
                 endpoint: target, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                viaProxyTunnel: viaProxyTunnel)
+                viaProxyTunnel: viaProxyTunnel, routeSource: "single_endpoint")
             return
         }
+        var isReconnecting = false
+        if case .reconnecting = phase { isReconnecting = true }
+        if !isReconnecting, local.silentEndpoints.isEmpty,
+            let hinted = fastRouteHint(in: primaryEndpoints)
+        {
+            pendingFastRouteFallback = FastRouteFallback(
+                credentials: credentials,
+                primaryEndpoints: primaryEndpoints,
+                fallbackEndpoints: fallbackEndpoints,
+                keepsAlive: keepsAlive,
+                disablesUDP: disablesUDP
+            )
+            openSession(
+                endpoint: hinted.endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
+                viaProxyTunnel: hinted.viaProxyTunnel, routeSource: hinted.source)
+            return
+        }
+        resolveAndConnect(
+            with: credentials,
+            primaryEndpoints: primaryEndpoints,
+            fallbackEndpoints: fallbackEndpoints,
+            keepsAlive: keepsAlive,
+            disablesUDP: disablesUDP
+        )
+    }
+
+    private func fastRouteHint(
+        in endpoints: [ComputerEndpoint]
+    ) -> (endpoint: ComputerEndpoint, viaProxyTunnel: Bool, source: String)? {
+        guard endpoints.count > 1,
+            let currentPath = NetworkPathMonitor.shared.currentPath,
+            currentPath.isSatisfied
+        else { return nil }
+
+        if let monitor = Self.availabilityMonitor {
+            var availableEndpoints: [ComputerEndpoint] = []
+            var allOthersUnavailable = true
+            for endpoint in endpoints {
+                switch monitor.availability(of: endpoint.address) {
+                case .available:
+                    if route.remoteProtocol == .vnc,
+                        case .expired = monitor.latencyDisplay(of: endpoint.address, remoteProtocol: .vnc)
+                    {
+                        allOthersUnavailable = false
+                        continue
+                    }
+                    availableEndpoints.append(endpoint)
+                case .unavailable:
+                    break
+                case nil:
+                    allOthersUnavailable = false
+                }
+            }
+            if availableEndpoints.count == 1, allOthersUnavailable, let candidate = availableEndpoints.first {
+                let viaProxyTunnel = VerifiedRouteRegistry.shared
+                    .entry(for: candidate.address, on: currentPath)?.viaProxyTunnel ?? false
+                return (candidate, viaProxyTunnel, "availability_monitor")
+            }
+        }
+
+        let verifiedMatches: [(endpoint: ComputerEndpoint, viaProxyTunnel: Bool)] = endpoints.compactMap { endpoint in
+            guard let entry = VerifiedRouteRegistry.shared.entry(for: endpoint.address, on: currentPath) else {
+                return nil
+            }
+            return (endpoint, entry.viaProxyTunnel)
+        }
+        if verifiedMatches.count == 1, let only = verifiedMatches.first {
+            return (only.endpoint, only.viaProxyTunnel, "verified_route")
+        }
+        return nil
+    }
+
+    private static func shouldFallbackFromFastRouteHint(_ kind: SessionFailure.Kind) -> Bool {
+        switch kind {
+        case .unreachable, .hostNotFound, .connectionLost:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func resolveAndConnect(
+        with credentials: SessionCredentials,
+        primaryEndpoints: [ComputerEndpoint],
+        fallbackEndpoints: [ComputerEndpoint],
+        keepsAlive: Bool,
+        disablesUDP: Bool
+    ) {
         hasPicture = false
         pipeline.holdPicture()
         if case .reconnecting = phase {} else {
@@ -832,7 +954,7 @@ final class SessionController: Identifiable {
                 server = resolved.authentication
                 openSession(
                     endpoint: resolved.endpoint, credentials: credentials, keepsAlive: keepsAlive, disablesUDP: disablesUDP,
-                    viaProxyTunnel: resolved.viaProxyTunnel)
+                    viaProxyTunnel: resolved.viaProxyTunnel, routeSource: "resolve_route")
             case .failure(let failure):
                 handle(phase: .failed(failure))
             }
@@ -841,7 +963,7 @@ final class SessionController: Identifiable {
 
     private func openSession(
         endpoint: ComputerEndpoint, credentials: SessionCredentials, keepsAlive: Bool, disablesUDP: Bool,
-        viaProxyTunnel: Bool = false
+        viaProxyTunnel: Bool = false, routeSource: String = "direct"
     ) {
         local.clipboardWriteGuard.withLock { $0.sessionGeneration &+= 1 }
         invalidateRemoteClipboardSyncState(resetAutoSyncSkip: true)
@@ -849,6 +971,7 @@ final class SessionController: Identifiable {
         cancelRemoteSwitcherChordIfActive()
         handleBiometricSessionGenerationAdvanced()
         let effectiveNetwork = configureSessionNetwork(endpoint: endpoint, viaProxyTunnel: viaProxyTunnel)
+        recordConnectRouteDiagnostics(source: routeSource)
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
@@ -1029,6 +1152,7 @@ final class SessionController: Identifiable {
         if cursorAssets == nil {
             cursorAssetsAttempted = false
         }
+        pendingFastRouteFallback = nil
         probeTask?.cancel()
         probeTask = nil
         teardownBiometricState()
@@ -1236,6 +1360,30 @@ final class SessionController: Identifiable {
         let reconnecting = inReconnectingPhase || local.isRecoveringReconnect
         if inReconnectingPhase, newPhase == .connecting || newPhase == .authenticating { return }
         if case .failed(let failure) = newPhase {
+            if let fallback = pendingFastRouteFallback,
+                Self.shouldFallbackFromFastRouteHint(failure.kind)
+            {
+                pendingFastRouteFallback = nil
+                Diagnostics.record(
+                    category: "session",
+                    event: "fast_route_fallback",
+                    fields: [
+                        "sessionID": debugInfo.sessionID,
+                        "failureKind": "\(failure.kind)",
+                        "target": Self.sanitizedDiagnosticTarget(activeAddress),
+                    ]
+                )
+                teardown()
+                resolveAndConnect(
+                    with: fallback.credentials,
+                    primaryEndpoints: fallback.primaryEndpoints,
+                    fallbackEndpoints: fallback.fallbackEndpoints,
+                    keepsAlive: fallback.keepsAlive,
+                    disablesUDP: fallback.disablesUDP
+                )
+                return
+            }
+            pendingFastRouteFallback = nil
             if !Self.shouldReconnect(for: failure.kind) {
                 reconnectTask?.cancel()
                 reconnectTask = nil
@@ -1255,10 +1403,10 @@ final class SessionController: Identifiable {
                 }
             }
         }
-        if newPhase == .connected, prepareCursorAssets() { return }
         phase = newPhase
         switch newPhase {
         case .connected:
+            pendingFastRouteFallback = nil
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             }
@@ -1304,6 +1452,7 @@ final class SessionController: Identifiable {
             }
             requestVirtualDisplay(immediate: true)
             startHighPerformanceIfDisplayReady()
+            prepareCursorAssets()
             closeIfSuspending()
         case .failed(let failure):
             stopDebugSampling(finalizeSession: true)
@@ -1333,25 +1482,41 @@ final class SessionController: Identifiable {
         }
     }
 
-    private func prepareCursorAssets() -> Bool {
-        guard !local.isHeadlessFileTransfer, AppSettings.shared.cursorStyle == .remote, info.dialect == .apple, let session else { return false }
-        if let cursorAssets {
-            session.setCursorAssets(cursorAssets)
-            return false
+    private var cursorAssetsCacheKey: String {
+        let fingerprint = info.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fingerprint.isEmpty {
+            return "fp:\(fingerprint)"
         }
-        guard !cursorAssetsAttempted, capabilities.contains(.fileTransfer), mode.controls else { return false }
-        cursorAssetsAttempted = true
-        phase = .preparingCursors
-        local.cursorAssetsTask?.cancel()
-        local.cursorAssetsTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let assets = try? MacCursorAssets(session: session)
-            guard !Task.isCancelled else { return }
-            await self?.cursorAssetsPrepared(assets, for: session)
+        if let computerID {
+            return "id:\(computerID.uuidString.lowercased())"
         }
-        return true
+        return "addr:\(Self.normalizedAddressKey(activeAddress))"
     }
 
-    private func cursorAssetsPrepared(_ assets: MacCursorAssets?, for targetSession: any RemoteSession) {
+    private func prepareCursorAssets() {
+        guard !local.isHeadlessFileTransfer, AppSettings.shared.cursorStyle == .remote, info.dialect == .apple, let session else { return }
+        if let cursorAssets {
+            session.setCursorAssets(cursorAssets)
+            return
+        }
+        let cacheKey = cursorAssetsCacheKey
+        if let cached = Self.sharedCursorAssetsCache[cacheKey] {
+            cursorAssets = cached
+            cursorAssetsAttempted = true
+            session.setCursorAssets(cached)
+            return
+        }
+        guard !cursorAssetsAttempted, capabilities.contains(.fileTransfer), mode.controls else { return }
+        cursorAssetsAttempted = true
+        local.cursorAssetsTask?.cancel()
+        local.cursorAssetsTask = Task.detached(priority: .utility) { [weak self] in
+            let assets = try? MacCursorAssets(session: session)
+            guard !Task.isCancelled else { return }
+            await self?.cursorAssetsPrepared(assets, cacheKey: cacheKey, for: session)
+        }
+    }
+
+    private func cursorAssetsPrepared(_ assets: MacCursorAssets?, cacheKey: String, for targetSession: any RemoteSession) {
         local.cursorAssetsTask = nil
         guard let currentSession = session, (currentSession as AnyObject) === (targetSession as AnyObject) else {
             if cursorAssets == nil {
@@ -1359,11 +1524,11 @@ final class SessionController: Identifiable {
             }
             return
         }
+        guard let assets else { return }
         cursorAssets = assets
-        if phase == .preparingCursors {
-            handle(phase: .connected)
-        } else if phase == .connected {
-            _ = prepareCursorAssets()
+        Self.sharedCursorAssetsCache[cacheKey] = assets
+        if phase == .connected, AppSettings.shared.cursorStyle == .remote {
+            currentSession.setCursorAssets(assets)
         }
     }
 

@@ -40,6 +40,7 @@ final class AppLaunch {
         DiagnosticsServer.shared.syncWithSettings()
         nearby = Demo.current?.nearby ?? NearbyBrowser()
         availabilityMonitor = AvailabilityMonitor(nearby: nearby)
+        SessionController.availabilityMonitor = availabilityMonitor
         #if (DEBUG || DEMO) && os(iOS)
         Demo.current?.attach(availabilityMonitor: availabilityMonitor)
         #endif

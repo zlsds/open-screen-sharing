@@ -157,19 +157,36 @@ final class ScreenWindowTracker {
                         }
                     }
                 } else {
+                    var cutoutBottom: CGFloat?
                     insets.top = safeAreaInsets.top
                     insets.bottom = safeAreaInsets.bottom
                     for occlusion in obstructions.occlusions {
                         let rect = window.convert(occlusion, from: view)
                         if rect.midY < area.midY {
-                            insets.top = max(insets.top, rect.maxY - area.minY)
+                            let bottom = rect.maxY - area.minY
+                            cutoutBottom = cutoutBottom.map { max($0, bottom) } ?? bottom
                         } else {
                             insets.bottom = max(insets.bottom, area.maxY - rect.minY)
                         }
                     }
+                    if insets.top > 0 {
+                        let reducedSafeTop = max(0, safeAreaInsets.top - 6)
+                        if let cutoutBottom {
+                            insets.top = max(cutoutBottom + 6, reducedSafeTop)
+                        } else {
+                            insets.top = reducedSafeTop
+                        }
+                    } else if let cutoutBottom {
+                        insets.top = max(insets.top, cutoutBottom)
+                    }
                 }
             }
-            area = area.inset(by: obstructions.clearingCorners(insets))
+            var effectiveObstructions = obstructions
+            if viewInWindow.maxY < windowBounds.maxY - 20 {
+                effectiveObstructions.bottomLeft = 0
+                effectiveObstructions.bottomRight = 0
+            }
+            area = area.inset(by: effectiveObstructions.clearingCorners(insets))
         }
         let areaInView = view.convert(area, from: window)
         let visible = areaInView.intersection(viewBounds)

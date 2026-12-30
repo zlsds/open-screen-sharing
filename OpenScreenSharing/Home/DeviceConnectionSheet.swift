@@ -22,6 +22,7 @@ struct DeviceConnectionSheet: View {
     @ScaledMetric(relativeTo: .body) private var tailscaleIconSize: CGFloat = 18
     @Namespace private var routeSelection
     @State private var selectedEndpointID: UUID?
+    @State private var hasTriggeredAction = false
     #if os(macOS)
     @State private var scrollContentHeight: CGFloat?
     @State private var topBarHeight: CGFloat = 60
@@ -67,7 +68,11 @@ struct DeviceConnectionSheet: View {
                 }
 
                 if let onTransfer {
-                    transferActionRow { onTransfer(selectedEndpoint) }
+                    transferActionRow {
+                        guard !hasTriggeredAction else { return }
+                        hasTriggeredAction = true
+                        onTransfer(selectedEndpoint)
+                    }
                         .padding(.top, 14)
                 }
             }
@@ -109,7 +114,11 @@ struct DeviceConnectionSheet: View {
     private var topBar: some View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
-                Button(action: onEdit) {
+                Button {
+                    guard !hasTriggeredAction else { return }
+                    hasTriggeredAction = true
+                    onEdit()
+                } label: {
                     Label("Edit", systemImage: "pencil")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
@@ -411,6 +420,8 @@ struct DeviceConnectionSheet: View {
     private var primaryActionBar: some View {
         VStack(spacing: 0) {
             Button {
+                guard !hasTriggeredAction else { return }
+                hasTriggeredAction = true
                 onConnect(selectedEndpoint)
             } label: {
                 Label {

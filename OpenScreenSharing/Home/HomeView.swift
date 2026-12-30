@@ -1,5 +1,8 @@
 import Perception
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 @Perceptible
 final class HomeRequest {
@@ -45,6 +48,7 @@ struct HomeView: View {
     @State private var tutorials = SessionTutorial.unseen
     @State private var tabs = SessionTabs()
     @State private var sceneRequest = HomeRequest()
+    @State private var preparedSession: SessionController?
     private let sessionActivity = SessionActivity.shared
     #endif
     private let homeRequest = HomeRequest.shared
@@ -107,6 +111,7 @@ struct HomeView: View {
             }
             .onChangeCompat(of: tabs.sessions.isEmpty) { watchConnections() }
             .onChangeCompat(of: sessionActivity.hasActiveSessions) { watchConnections() }
+            .onChangeCompat(of: preparedSession == nil) { watchConnections() }
             #endif
             .modifier(StorageNoticeAlert())
             .alert($alert)
@@ -129,6 +134,12 @@ struct HomeView: View {
             .onDisappear {
                 linkLookup?.task.cancel()
                 linkLookup = nil
+                #if os(iOS)
+                if let prepared = preparedSession {
+                    preparedSession = nil
+                    prepared.close()
+                }
+                #endif
                 setWatchingConnections(false)
             }
             .onChangeCompat(of: scenePhase) {
@@ -212,8 +223,12 @@ struct HomeView: View {
     private var computersView: ComputersView {
         #if os(iOS)
         let openInNewWindow = openSessionWindow
+        let prepareConnectHandler: ((SessionRoute) -> Void)? = { route in prepareConnect(route) }
+        let presentPreparedConnectHandler: ((SessionRoute) -> Void)? = { route in presentPreparedConnect(route) }
         #else
         let openInNewWindow: ((SessionRoute) -> Void)? = nil
+        let prepareConnectHandler: ((SessionRoute) -> Void)? = nil
+        let presentPreparedConnectHandler: ((SessionRoute) -> Void)? = nil
         #endif
         return ComputersView(
             connect: { route in connect(route) },
@@ -236,13 +251,16 @@ struct HomeView: View {
                     }
                 }
                 fileTransferSession = controller
-            }
+            },
+            prepareConnect: prepareConnectHandler,
+            presentPreparedConnect: presentPreparedConnectHandler
         )
     }
 
     private func watchConnections() {
         #if os(iOS)
         let showsSession = activeSession != nil
+            || preparedSession != nil
             || !tabs.sessions.isEmpty
             || fileTransferSession != nil
             || sessionActivity.hasActiveSessions
@@ -281,12 +299,87 @@ struct HomeView: View {
         }
     }
 
+    #if os(iOS)
+    private static func fastConnectMetrics() -> (screenSize: CGSize, screenScale: CGFloat, isPhone: Bool) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let size: CGSize
+        let scale: CGFloat
+        if let window = activeScene?.keyWindow ?? activeScene?.windows.first {
+            size = window.bounds.size
+            scale = window.traitCollection.displayScale > 0
+                ? window.traitCollection.displayScale
+                : (activeScene?.screen.scale ?? 1)
+        } else if let screen = activeScene?.screen {
+            size = screen.bounds.size
+            scale = screen.scale
+        } else {
+            size = CGSize(width: 393, height: 852)
+            scale = 3
+        }
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        return (size, scale, isPhone)
+    }
+
+    private func makeStartedController(for route: SessionRoute) -> SessionController {
+        let controller = SessionController(route: route)
+        let metrics = Self.fastConnectMetrics()
+        controller.startFastConnect(
+            screenSize: metrics.screenSize,
+            screenScale: metrics.screenScale,
+            isPhone: metrics.isPhone
+        )
+        return controller
+    }
+
+    private func prepareConnect(_ route: SessionRoute) {
+        linkLookup?.task.cancel()
+        linkLookup = nil
+        if let stale = preparedSession {
+            preparedSession = nil
+            stale.close()
+        }
+        guard !(SessionTabs.isOffered && AppSettings.shared.usesTabBar) else { return }
+        guard activeSession == nil else { return }
+        preparedSession = makeStartedController(for: route)
+    }
+
+    private func presentPreparedConnect(_ fallbackRoute: SessionRoute) {
+        guard let controller = preparedSession else {
+            connect(fallbackRoute)
+            return
+        }
+        preparedSession = nil
+        if SessionTabs.isOffered, AppSettings.shared.usesTabBar {
+            controller.close()
+            connect(fallbackRoute)
+        } else if activeSession == nil {
+            activeSession = controller
+        } else {
+            controller.close()
+            connect(fallbackRoute)
+        }
+    }
+    #endif
+
     private func connect(_ route: SessionRoute) {
         linkLookup?.task.cancel()
         linkLookup = nil
         #if os(iOS)
+        if let stale = preparedSession {
+            preparedSession = nil
+            stale.close()
+        }
         if SessionTabs.isOffered, AppSettings.shared.usesTabBar {
             tabs.open(route)
+            if let session = tabs.selected {
+                let metrics = Self.fastConnectMetrics()
+                session.startFastConnect(
+                    screenSize: metrics.screenSize,
+                    screenScale: metrics.screenScale,
+                    isPhone: metrics.isPhone
+                )
+            }
         } else if activeSession != nil, let openSessionWindow {
             openSessionWindow(route)
         } else if let existing = activeSession {
@@ -302,7 +395,7 @@ struct HomeView: View {
             existing.close()
             activeSession = nil
         } else {
-            activeSession = SessionController(route: route)
+            activeSession = makeStartedController(for: route)
         }
         #else
         openSessionWindow?(route)

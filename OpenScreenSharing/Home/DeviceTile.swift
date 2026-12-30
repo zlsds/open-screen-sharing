@@ -27,14 +27,27 @@ struct DeviceTile: View {
         ZStack(alignment: .bottomTrailing) {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 4) {
-                    illustration.frame(maxWidth: .infinity, maxHeight: 160)
+                    DeviceTileIllustration(
+                        thumbnail: thumbnail,
+                        device: device,
+                        dimmed: !live && availability == .unavailable,
+                        thumbnailDimmed: availability == .unavailable
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: 160)
                     Text(name)
                         .font(.headline)
                         .lineLimit(size.isAccessibilitySize ? 3 : 1)
                         .minimumScaleFactor(0.85)
                         .truncationMode(.middle)
                         .padding(.trailing, quickConnect == nil ? 0 : 36)
-                    metadata.padding(.trailing, quickConnect == nil ? 0 : 36)
+                    DeviceTileMetadata(
+                        subtitle: subtitle,
+                        availability: availability,
+                        latency: latency,
+                        live: live,
+                        resolving: resolving
+                    )
+                    .padding(.trailing, quickConnect == nil ? 0 : 36)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
@@ -71,20 +84,35 @@ struct DeviceTile: View {
             }
         }
     }
+}
 
-    @ViewBuilder private var illustration: some View {
+private struct DeviceTileIllustration: View {
+    let thumbnail: Data?
+    let device: DeviceAppearance
+    let dimmed: Bool
+    let thumbnailDimmed: Bool
+
+    var body: some View {
         if let thumbnail {
             Color.clear.aspectRatio(1.5, contentMode: .fit)
                 .overlay {
-                    ComputerThumbnail(data: thumbnail, device: device, containerAspectRatio: 1.5, dimmed: availability == .unavailable)
+                    ComputerThumbnail(data: thumbnail, device: device, containerAspectRatio: 1.5, dimmed: thumbnailDimmed)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
         } else {
-            HardwarePortrait(device: device, dimmed: !live && availability == .unavailable)
+            HardwarePortrait(device: device, dimmed: dimmed)
         }
     }
+}
 
-    private var metadata: some View {
+private struct DeviceTileMetadata: View {
+    let subtitle: String
+    let availability: ComputerAvailability?
+    let latency: LatencyDisplay?
+    let live: Bool
+    let resolving: Bool
+
+    var body: some View {
         HStack(spacing: 5) {
             if resolving {
                 ProgressView().controlSize(.mini)

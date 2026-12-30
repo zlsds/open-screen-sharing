@@ -40,6 +40,7 @@ final class AppSettings {
         static let computerRemoteUploadFolders = "computerRemoteUploadFolders"
         static let portraitControlDeckMac = "portraitControlDeckMac"
         static let portraitControlDeckPC = "portraitControlDeckPC"
+        static let portraitControlDeckV2Migrated = "portraitControlDeckV2Migrated"
         static let portraitDockExpanded = "portraitDockExpanded"
         static let portraitDockTab = "portraitDockTab"
     }
@@ -417,10 +418,29 @@ final class AppSettings {
         seenTutorials = store.value(Set<SessionTutorial>.self, for: Key.seenTutorials) ?? []
         defaultRemoteUploadFolder = Self.normalizeRemoteFolder(store.value(String.self, for: Key.defaultRemoteUploadFolder))
         computerRemoteUploadFolders = store.value([String: String].self, for: Key.computerRemoteUploadFolders) ?? [:]
+        let hasMigratedPortraitDeckV2 = store.value(Bool.self, for: Key.portraitControlDeckV2Migrated) ?? false
         let savedMacDeck = store.value([PortraitDeckTile].self, for: Key.portraitControlDeckMac)
-        portraitControlDeckMac = PortraitDeckTile.normalized(savedMacDeck ?? PortraitDeckTile.defaultMacDeck(), fallback: PortraitDeckTile.defaultMacDeck())
         let savedPCDeck = store.value([PortraitDeckTile].self, for: Key.portraitControlDeckPC)
-        portraitControlDeckPC = PortraitDeckTile.normalized(savedPCDeck ?? PortraitDeckTile.defaultPCDeck(), fallback: PortraitDeckTile.defaultPCDeck())
+        if !hasMigratedPortraitDeckV2 {
+            if let savedMacDeck, PortraitDeckTile.matchesLegacyV1MacDefault(savedMacDeck) {
+                let upgraded = PortraitDeckTile.defaultMacDeck()
+                portraitControlDeckMac = upgraded
+                store.set(upgraded, for: Key.portraitControlDeckMac)
+            } else {
+                portraitControlDeckMac = PortraitDeckTile.normalized(savedMacDeck ?? PortraitDeckTile.defaultMacDeck(), fallback: PortraitDeckTile.defaultMacDeck())
+            }
+            if let savedPCDeck, PortraitDeckTile.matchesLegacyV1PCDefault(savedPCDeck) {
+                let upgraded = PortraitDeckTile.defaultPCDeck()
+                portraitControlDeckPC = upgraded
+                store.set(upgraded, for: Key.portraitControlDeckPC)
+            } else {
+                portraitControlDeckPC = PortraitDeckTile.normalized(savedPCDeck ?? PortraitDeckTile.defaultPCDeck(), fallback: PortraitDeckTile.defaultPCDeck())
+            }
+            store.set(true, for: Key.portraitControlDeckV2Migrated)
+        } else {
+            portraitControlDeckMac = PortraitDeckTile.normalized(savedMacDeck ?? PortraitDeckTile.defaultMacDeck(), fallback: PortraitDeckTile.defaultMacDeck())
+            portraitControlDeckPC = PortraitDeckTile.normalized(savedPCDeck ?? PortraitDeckTile.defaultPCDeck(), fallback: PortraitDeckTile.defaultPCDeck())
+        }
         #if os(macOS)
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main

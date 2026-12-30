@@ -29,7 +29,7 @@ var (
 	defaultQuad100IPv6DNSAddr    = net.JoinHostPort(quad100IPv6Address, "53")
 	quad100DNSAddr               = defaultQuad100DNSAddr
 	quad100IPv6DNSAddr           = defaultQuad100IPv6DNSAddr
-	routePriorityGrace           = 250 * time.Millisecond
+	routePriorityGrace           = 100 * time.Millisecond
 	lookupHost                   = net.DefaultResolver.LookupHost
 	tailnetSuffixLookup          = func(ctx context.Context) string { return discoverTailnetSuffix(ctx, nil) }
 	localTailscaleInterfaceCheck func() bool
@@ -236,20 +236,29 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		return a.pos < b.pos
 	}
 	hasPendingBetter := func(best outcome) bool {
-		if outcomeTier(best) > 0 {
-			for _, isPending := range pending {
-				if isPending {
+		switch outcomeTier(best) {
+		case 0:
+			for i := 0; i < best.pos; i++ {
+				if pending[i] && !candidates[i].offSubnetPrivate {
+					return true
+				}
+			}
+			return false
+		case 1:
+			for i, isPending := range pending {
+				if isPending && !candidates[i].offSubnetPrivate {
+					return true
+				}
+			}
+			return false
+		default:
+			for i, isPending := range pending {
+				if isPending && (!candidates[i].offSubnetPrivate || i < best.pos) {
 					return true
 				}
 			}
 			return false
 		}
-		for i := 0; i < best.pos; i++ {
-			if pending[i] && !candidates[i].offSubnetPrivate {
-				return true
-			}
-		}
-		return false
 	}
 
 	var (
@@ -562,6 +571,12 @@ func isOffSubnetPrivateHost(host string, localSubnets []netip.Prefix) bool {
 	}
 	addr, err := netip.ParseAddr(trimmed)
 	if err != nil {
+		if localSubnets != nil && len(localSubnets) == 0 {
+			normalized := normalizeHost(trimmed)
+			if strings.HasSuffix(normalized, ".local") {
+				return true
+			}
+		}
 		return false
 	}
 	if addr.IsLinkLocalUnicast() {

@@ -1,4 +1,107 @@
 import Foundation
+import Libsharing
+
+nonisolated struct RemoteSSHAppItem: Identifiable, Hashable, Sendable, Decodable {
+    let bundleID: String
+    let name: String
+    let active: Bool
+    let bundlePath: String
+    var id: String { bundleID }
+
+    init(bundleID: String, name: String, active: Bool, bundlePath: String) {
+        self.bundleID = bundleID
+        self.name = name
+        self.active = active
+        self.bundlePath = bundlePath
+    }
+}
+
+private nonisolated struct RemoteSSHAppIconRequest: Encodable, Sendable {
+    let bundleID: String
+    let bundlePath: String
+}
+
+private nonisolated final class RemoteAppIconDiskCache: @unchecked Sendable {
+    static let shared = RemoteAppIconDiskCache()
+
+    private let memoryCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    private let directoryURL: URL? = {
+        FileManager.default
+            .urls(for: .cachesDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("RemoteAppIcons", isDirectory: true)
+    }()
+
+    private func safeCacheKey(for bundleID: String) -> String? {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(trimmed.unicodeScalars.count)
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let allowed = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E || v == 0x5F || v == 0x2D
+            scalars.append(allowed ? scalar : "_")
+        }
+        var sanitized = String(scalars)
+        while sanitized.contains("..") {
+            sanitized = sanitized.replacingOccurrences(of: "..", with: "__")
+        }
+        while sanitized.hasPrefix(".") {
+            sanitized.removeFirst()
+        }
+        guard !sanitized.isEmpty else { return nil }
+        return sanitized
+    }
+
+    private func fileURL(for safeKey: String) -> URL? {
+        directoryURL?.appendingPathComponent("\(safeKey).png", isDirectory: false)
+    }
+
+    func hasCachedIcon(for bundleID: String) -> Bool {
+        guard let key = safeCacheKey(for: bundleID) else { return false }
+        if memoryCache.object(forKey: key as NSString) != nil {
+            return true
+        }
+        guard let url = fileURL(for: key) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func data(for bundleID: String) -> Data? {
+        guard let key = safeCacheKey(for: bundleID) else { return nil }
+        if let cached = memoryCache.object(forKey: key as NSString) {
+            return cached as Data
+        }
+        guard let url = fileURL(for: key),
+              let diskData = try? Data(contentsOf: url),
+              !diskData.isEmpty
+        else {
+            return nil
+        }
+        memoryCache.setObject(diskData as NSData, forKey: key as NSString, cost: diskData.count)
+        return diskData
+    }
+
+    func store(_ data: Data, for bundleID: String) {
+        guard !data.isEmpty, let key = safeCacheKey(for: bundleID) else { return }
+        memoryCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+        guard let dir = directoryURL, let url = fileURL(for: key) else { return }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Disk write failures are non-fatal; in-memory cache still serves the icon.
+        }
+    }
+}
 
 nonisolated struct SafeAppLauncherSnapshot: Equatable, Sendable {
     var isConnected: Bool
@@ -619,5 +722,308 @@ extension SessionController {
 
     func releaseRemoteAppSwitcherChordIfNeeded() {
         cancelRemoteAppSwitcher()
+    }
+
+    // MARK: - Built-in Go SSH Live Apps & Real Mac App Icons
+
+    private static let sshRemoteAppsThrottleInterval: TimeInterval = 10.0
+    private static let sshRemoteAppsDefaultPort: Int32 = 22
+    private static let sshRemoteAppsIconBatchSize = 16
+
+    var sshRemoteApps: [RemoteSSHAppItem] { local.sshRemoteApps }
+    var isLoadingSSHRemoteApps: Bool { local.isLoadingSSHRemoteApps }
+    var sshRemoteAppsError: String? { local.sshRemoteAppsError }
+    var hasLoadedSSHRemoteApps: Bool { local.hasLoadedSSHRemoteApps }
+    var sshRemoteAppIconsRevision: Int { local.sshRemoteAppIconsRevision }
+
+    private func sshRemoteAppsHostKeyPreferenceKey() -> String? {
+        guard let computerID else { return nil }
+        return "sshRemoteAppsHostKey.\(computerID.uuidString)"
+    }
+
+    private func currentSSHRemoteAppsHost() -> String? {
+        let primary = activeAddress.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { return primary }
+        let fallback = route.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? nil : fallback
+    }
+
+    private func resolveSSHAccountCredentials() -> (username: String, password: String)? {
+        if let account = credentials?.account {
+            let user = account.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !user.isEmpty, !account.password.isEmpty {
+                return (user, account.password)
+            }
+        }
+        if let account = route.credentials?.account {
+            let user = account.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !user.isEmpty, !account.password.isEmpty {
+                return (user, account.password)
+            }
+        }
+        if let computerID,
+           let stored = store.stored(computerID),
+           let password = stored.password,
+           !password.isEmpty
+        {
+            let storedUser = stored.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let activeUser = (credentials?.username ?? route.username ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !activeUser.isEmpty, !storedUser.isEmpty,
+               activeUser.lowercased() != storedUser.lowercased()
+            {
+                return nil
+            }
+            let resolvedUser = activeUser.isEmpty ? storedUser : activeUser
+            if !resolvedUser.isEmpty {
+                return (resolvedUser, password)
+            }
+        }
+        return nil
+    }
+
+    func refreshSSHRemoteApps(force: Bool = false) {
+        performSSHRemoteAppsRefresh(force: force, silent: false)
+    }
+
+    private func performSSHRemoteAppsRefresh(force: Bool, silent: Bool) {
+        guard !isHeadlessFileTransfer, phase == .connected, info.platform == .mac else {
+            if !silent {
+                local.isLoadingSSHRemoteApps = false
+            }
+            return
+        }
+        guard let host = currentSSHRemoteAppsHost(),
+              let creds = resolveSSHAccountCredentials()
+        else {
+            if !silent {
+                local.isLoadingSSHRemoteApps = false
+                local.sshRemoteAppsError = String(localized: "Sign in with a Mac account to load running apps.")
+            }
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && local.hasLoadedSSHRemoteApps && (now - local.sshRemoteAppsLastRefreshedAt) < Self.sshRemoteAppsThrottleInterval {
+            return
+        }
+        if !force && local.isLoadingSSHRemoteApps {
+            return
+        }
+
+        local.sshRemoteAppsTask?.cancel()
+        local.sshRemoteAppsGeneration &+= 1
+        let generation = local.sshRemoteAppsGeneration
+        let requestHostKey = currentAppLauncherHostKey
+        let hostKeyPrefKey = sshRemoteAppsHostKeyPreferenceKey()
+        let trustedHostKey = hostKeyPrefKey.flatMap { PreferenceStore.shared.value(String.self, for: $0) } ?? ""
+
+        if !silent {
+            local.isLoadingSSHRemoteApps = true
+            local.sshRemoteAppsError = nil
+        }
+
+        local.sshRemoteAppsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.local.sshRemoteAppsGeneration == generation {
+                    self.local.sshRemoteAppsTask = nil
+                }
+            }
+            do {
+                let result = try await Libsharing.listRemoteAppsSSH(
+                    host,
+                    Self.sshRemoteAppsDefaultPort,
+                    creds.username,
+                    creds.password,
+                    trustedHostKey
+                )
+                guard !Task.isCancelled,
+                      self.local.sshRemoteAppsGeneration == generation,
+                      self.phase == .connected,
+                      self.info.platform == .mac,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+
+                let observedFingerprint = result.hostKeyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trustedHostKey.isEmpty, !observedFingerprint.isEmpty, let hostKeyPrefKey {
+                    PreferenceStore.shared.set(observedFingerprint, for: hostKeyPrefKey)
+                }
+                let pinnedHostKey = trustedHostKey.isEmpty ? observedFingerprint : trustedHostKey
+
+                let decoded = try JSONDecoder().decode([RemoteSSHAppItem].self, from: Data(result.appsJSON.utf8))
+                self.local.sshRemoteApps = decoded
+                self.local.hasLoadedSSHRemoteApps = true
+                self.local.sshRemoteAppsError = nil
+                self.local.isLoadingSSHRemoteApps = false
+                self.local.sshRemoteAppsLastRefreshedAt = ProcessInfo.processInfo.systemUptime
+
+                self.fetchMissingSSHRemoteAppIcons(
+                    for: decoded,
+                    host: host,
+                    username: creds.username,
+                    password: creds.password,
+                    trustedHostKey: pinnedHostKey,
+                    generation: generation,
+                    requestHostKey: requestHostKey
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.local.sshRemoteAppsGeneration == generation,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+                if !silent {
+                    self.local.isLoadingSSHRemoteApps = false
+                    self.local.sshRemoteAppsError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func fetchMissingSSHRemoteAppIcons(
+        for apps: [RemoteSSHAppItem],
+        host: String,
+        username: String,
+        password: String,
+        trustedHostKey: String,
+        generation: UInt64,
+        requestHostKey: String
+    ) {
+        let missing: [RemoteSSHAppIconRequest] = apps.compactMap { app in
+            guard !app.bundlePath.isEmpty,
+                  !RemoteAppIconDiskCache.shared.hasCachedIcon(for: app.bundleID)
+            else { return nil }
+            return RemoteSSHAppIconRequest(bundleID: app.bundleID, bundlePath: app.bundlePath)
+        }
+        guard !missing.isEmpty else { return }
+
+        local.sshRemoteAppsIconsTask?.cancel()
+        local.sshRemoteAppsIconsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.local.sshRemoteAppsGeneration == generation {
+                    self.local.sshRemoteAppsIconsTask = nil
+                }
+            }
+
+            var index = 0
+            while index < missing.count {
+                guard !Task.isCancelled,
+                      self.local.sshRemoteAppsGeneration == generation,
+                      self.phase == .connected,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+
+                let end = min(index + Self.sshRemoteAppsIconBatchSize, missing.count)
+                let batch = Array(missing[index..<end])
+                index = end
+
+                guard let encodedData = try? JSONEncoder().encode(batch),
+                      let requestsJSON = String(data: encodedData, encoding: .utf8)
+                else { continue }
+
+                do {
+                    let iconsJSON = try await Libsharing.fetchRemoteAppIconsSSH(
+                        host,
+                        Self.sshRemoteAppsDefaultPort,
+                        username,
+                        password,
+                        trustedHostKey,
+                        requestsJSON
+                    )
+                    guard !Task.isCancelled,
+                          self.local.sshRemoteAppsGeneration == generation,
+                          self.phase == .connected,
+                          self.currentAppLauncherHostKey == requestHostKey
+                    else { return }
+
+                    let iconMap = try JSONDecoder().decode([String: String].self, from: Data(iconsJSON.utf8))
+                    var storedAny = false
+                    for (bundleID, base64PNG) in iconMap {
+                        if let pngData = Data(base64Encoded: base64PNG), !pngData.isEmpty {
+                            RemoteAppIconDiskCache.shared.store(pngData, for: bundleID)
+                            storedAny = true
+                        }
+                    }
+                    if storedAny {
+                        self.local.sshRemoteAppIconsRevision &+= 1
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Icon fetch is best-effort; keep app list usable with fallback symbols.
+                    return
+                }
+            }
+        }
+    }
+
+    func activateSSHRemoteApp(_ app: RemoteSSHAppItem) {
+        guard !isHeadlessFileTransfer, phase == .connected, info.platform == .mac else { return }
+        guard let host = currentSSHRemoteAppsHost(),
+              let creds = resolveSSHAccountCredentials()
+        else { return }
+
+        local.sshRemoteApps = local.sshRemoteApps.map { item in
+            RemoteSSHAppItem(
+                bundleID: item.bundleID,
+                name: item.name,
+                active: item.bundleID == app.bundleID,
+                bundlePath: item.bundlePath
+            )
+        }
+
+        let requestHostKey = currentAppLauncherHostKey
+        let hostKeyPrefKey = sshRemoteAppsHostKeyPreferenceKey()
+        let trustedHostKey = hostKeyPrefKey.flatMap { PreferenceStore.shared.value(String.self, for: $0) } ?? ""
+        let bundleID = app.bundleID
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Libsharing.activateRemoteAppSSH(
+                    host,
+                    Self.sshRemoteAppsDefaultPort,
+                    creds.username,
+                    creds.password,
+                    trustedHostKey,
+                    bundleID
+                )
+                guard !Task.isCancelled,
+                      self.phase == .connected,
+                      self.info.platform == .mac,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+                self.local.sshRemoteAppsError = nil
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled,
+                      self.phase == .connected,
+                      self.info.platform == .mac,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+                self.performSSHRemoteAppsRefresh(force: true, silent: true)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.currentAppLauncherHostKey == requestHostKey
+                else { return }
+                self.local.sshRemoteAppsError = error.localizedDescription
+            }
+        }
+    }
+
+    func cachedRemoteAppIconData(for bundleID: String) -> Data? {
+        RemoteAppIconDiskCache.shared.data(for: bundleID)
+    }
+
+    func resetSSHRemoteAppsHostKey() {
+        if let prefKey = sshRemoteAppsHostKeyPreferenceKey() {
+            PreferenceStore.shared.remove(prefKey)
+        }
+        local.sshRemoteAppsError = nil
+        refreshSSHRemoteApps(force: true)
     }
 }

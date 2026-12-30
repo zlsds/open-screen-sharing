@@ -703,7 +703,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let recentInteractiveInput =
             lastInteractiveInput > 0 && now >= lastInteractiveInput && (now - lastInteractiveInput) < Self.interactiveInputWindow
         let smoothPursuit = currentScrollBlend(at: now) > 0.5
-        let interactiveCapActive = recentInteractiveInput && !smoothPursuit
+        let interactiveCapActive = recentInteractiveInput || smoothPursuit
         let interactiveTarget = min(learnedHold, presentationProfile.interactiveMaxJitterHold)
         let targetHold = interactiveCapActive ? interactiveTarget : learnedHold
         let appliedHold: TimeInterval

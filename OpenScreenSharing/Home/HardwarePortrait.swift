@@ -101,14 +101,15 @@ struct HardwarePortrait: View {
         let rect = laptop
             ? CGRect(x: 84, y: 135.5, width: 232, height: 151)
             : CGRect(x: 19, y: 55, width: 362, height: 203)
+        let screenSize = CGSize(width: rect.width * unit, height: rect.height * unit)
         return Group {
             if laptop {
-                macBookScreen(unit: unit)
+                macBookScreen(unit: unit, size: screenSize)
             } else {
-                iMacScreen(unit: unit)
+                iMacScreen(unit: unit, size: screenSize)
             }
         }
-        .frame(width: rect.width * unit, height: rect.height * unit)
+        .frame(width: screenSize.width, height: screenSize.height)
         .clipShape(RoundedRectangle(cornerRadius: laptop ? 4 * unit : 0))
         .position(x: rect.midX * unit, y: rect.midY * unit)
     }
@@ -117,9 +118,9 @@ struct HardwarePortrait: View {
         GalleryWallpaper(rawValue: galleryWallpaperRaw) ?? .defaultWallpaper
     }
 
-    private func macBookScreen(unit: CGFloat) -> some View {
+    private func macBookScreen(unit: CGFloat, size: CGSize) -> some View {
         ZStack(alignment: .top) {
-            miniatureWallpaperBackdrop
+            miniatureWallpaperBackdrop(size: size)
             screenGlassSheen
             Rectangle()
                 .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.white.opacity(0.28))
@@ -130,9 +131,9 @@ struct HardwarePortrait: View {
         }
     }
 
-    private func iMacScreen(unit: CGFloat) -> some View {
+    private func iMacScreen(unit: CGFloat, size: CGSize) -> some View {
         ZStack(alignment: .top) {
-            miniatureWallpaperBackdrop
+            miniatureWallpaperBackdrop(size: size)
             screenGlassSheen
             Rectangle()
                 .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.30))
@@ -141,18 +142,88 @@ struct HardwarePortrait: View {
     }
 
     @ViewBuilder
-    private var miniatureWallpaperBackdrop: some View {
-        if activeWallpaper == .studioMinimal {
+    private func miniatureWallpaperBackdrop(size: CGSize) -> some View {
+        let isDark = colorScheme == .dark
+        switch activeWallpaper {
+        case .tahoe:
+            if let image = Self.bundledWallpaper(named: isDark ? "GalleryTahoeDark" : "GalleryTahoeLight") {
+                image
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(red: 0.06, green: 0.16, blue: 0.28), Color(red: 0.12, green: 0.34, blue: 0.47), Color(red: 0.04, green: 0.08, blue: 0.15)]
+                        : [Color(red: 0.83, green: 0.92, blue: 0.97), Color(red: 0.56, green: 0.78, blue: 0.91), Color(red: 0.92, green: 0.96, blue: 0.98)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        case .sequoiaDusk:
             LinearGradient(
-                colors: colorScheme == .dark
+                colors: isDark
+                    ? [Color(red: 0.09, green: 0.09, blue: 0.22), Color(red: 0.39, green: 0.20, blue: 0.35), Color(red: 0.08, green: 0.07, blue: 0.15)]
+                    : [Color(red: 0.88, green: 0.90, blue: 0.97), Color(red: 0.96, green: 0.85, blue: 0.81), Color(red: 0.92, green: 0.85, blue: 0.91)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .auroraSilk:
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.04, green: 0.12, blue: 0.20), Color(red: 0.11, green: 0.37, blue: 0.41), Color(red: 0.19, green: 0.17, blue: 0.41)]
+                    : [Color(red: 0.87, green: 0.96, blue: 0.95), Color(red: 0.79, green: 0.89, blue: 0.97), Color(red: 0.87, green: 0.84, blue: 0.97)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .coastalMist:
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.07, green: 0.14, blue: 0.21), Color(red: 0.13, green: 0.25, blue: 0.30), Color(red: 0.37, green: 0.26, blue: 0.25)]
+                    : [Color(red: 0.87, green: 0.94, blue: 0.97), Color(red: 0.96, green: 0.87, blue: 0.79), Color(red: 0.98, green: 0.85, blue: 0.75)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .studioMinimal:
+            LinearGradient(
+                colors: isDark
                     ? [Color(red: 0.14, green: 0.22, blue: 0.34), Color(red: 0.08, green: 0.11, blue: 0.18)]
                     : [Color(red: 0.80, green: 0.89, blue: 0.97), Color(red: 0.92, green: 0.95, blue: 0.99)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-        } else {
-            GalleryScenery(showsLuminanceGuard: false)
+        case .customPhoto:
+            if let custom = GalleryWallpaperStore.shared.customImage {
+                Self.image(from: custom)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else if let image = Self.bundledWallpaper(named: isDark ? "GalleryTahoeDark" : "GalleryTahoeLight") {
+                image
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(red: 0.06, green: 0.16, blue: 0.28), Color(red: 0.12, green: 0.34, blue: 0.47)]
+                        : [Color(red: 0.83, green: 0.92, blue: 0.97), Color(red: 0.56, green: 0.78, blue: 0.91)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
         }
+    }
+
+    private static func bundledWallpaper(named name: String) -> Image? {
+        #if os(macOS)
+        NSImage(named: NSImage.Name(name)).map { Image(nsImage: $0) }
+        #else
+        UIImage(named: name).map { Image(uiImage: $0) }
+        #endif
     }
 
     private var screenGlassSheen: some View {

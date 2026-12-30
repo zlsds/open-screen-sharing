@@ -1,9 +1,36 @@
-import Darwin
+import Foundation
 import Perception
 import SwiftUI
 #if os(iOS)
 import UIKit
+private typealias RemoteAppPlatformImage = UIImage
+#else
+import AppKit
+private typealias RemoteAppPlatformImage = NSImage
 #endif
+
+@MainActor
+private final class RemoteAppIconImageCache {
+    static let shared = RemoteAppIconImageCache()
+    private let cache = NSCache<NSString, RemoteAppPlatformImage>()
+
+    init() {
+        cache.countLimit = 128
+    }
+
+    func image(cacheKey: String, dataProvider: () -> Data?) -> RemoteAppPlatformImage? {
+        let key = cacheKey as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let data = dataProvider(), !data.isEmpty,
+              let decoded = RemoteAppPlatformImage(data: data) else {
+            return nil
+        }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
 
 struct RemoteAppsView: View {
     let controller: SessionController
@@ -12,157 +39,86 @@ struct RemoteAppsView: View {
     var showsBackground: Bool = false
     var showsHeaderEditButton: Bool = true
 
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.scenePhase) private var scenePhase
-    @ScaledMetric(relativeTo: .caption) private var tileWidth: CGFloat = 78
-    @ScaledMetric(relativeTo: .caption) private var shortcutLabelSize: CGFloat = 12
-    private let actionShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    private let bannerShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
     private let settings = AppSettings.shared
-    private let quickInputs = QuickInputs.shared
-
-    @State private var liveAppsPairedSummary: LiveAppsPairedHostSummary?
-    @State private var liveAppsDisplayState = LiveAppsViewDisplayState()
-    @State private var liveAppsTask: Task<Void, Never>?
-    @State private var liveAppsExpiryTask: Task<Void, Never>?
-    @State private var liveAppsStatusMessage: String?
-    @State private var liveAppsHasFetchedOnce = false
-    @State private var liveAppsIsLoading = false
-    @State private var liveAppsActivatingBundleID: String?
-    @State private var isShowingLiveAppsPairSheet = false
-    @State private var isShowingForgetLiveAppsConfirmation = false
-    @State private var liveAppsBoundComputerID: UUID?
-
-    private var liveApps: [LiveAppsAppSummary] {
-        liveAppsDisplayState.apps
-    }
+    private let iconShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    private let bannerShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+    private let actionShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    private let gridColumns = Array(repeating: GridItem(.flexible(minimum: 48), spacing: 10), count: 5)
 
     #if os(iOS)
     private static let clickFeedback = UIImpactFeedbackGenerator(style: .light)
     #endif
 
-    private struct ResolvedTile: Identifiable {
+    private struct PinnedFavoriteApp: Identifiable {
         let id: UUID
-        let title: String
-        let systemImage: String
-        let accessibilityLabel: String?
-        let disabled: Bool
-        let action: () -> Void
+        let name: String
+        let sfSymbol: String
+        let openDelayMs: Int
+    }
+
+    private var isMacHost: Bool {
+        controller.info.platform != .pc
+    }
+
+    private var isControllingUnlocked: Bool {
+        controller.isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked
+    }
+
+    private var pinnedFavoriteApps: [PinnedFavoriteApp] {
+        let sshNames = Set(controller.sshRemoteApps.map { $0.name.lowercased() })
+        return settings.portraitControlDeck(for: controller.info.platform).compactMap { tile in
+            guard case .openApp(let name, let sfSymbol, let openDelayMs, _) = tile.action else {
+                return nil
+            }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !sshNames.contains(trimmed.lowercased()) else {
+                return nil
+            }
+            return PinnedFavoriteApp(
+                id: tile.id,
+                name: trimmed,
+                sfSymbol: sfSymbol.isEmpty ? "app.fill" : sfSymbol,
+                openDelayMs: openDelayMs
+            )
+        }
     }
 
     var body: some View {
         WithPerceptionTracking {
-            // Keep the irreversible confirmation in view, even when favorites scroll.
-            // While a query is pending, avoid leaving unrelated shortcuts next to its Return action.
-            let content = VStack(alignment: .leading, spacing: 8) {
+            let iconsRevision = controller.sshRemoteAppIconsRevision
+            let sshApps = isMacHost ? controller.sshRemoteApps : []
+            let pinnedApps = pinnedFavoriteApps
+
+            let content = ZStack {
                 if let pendingName = controller.local.pendingAppSearchName {
                     pendingSearchBanner(appName: pendingName)
-                        .frame(maxHeight: .infinity, alignment: .top)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else {
-                    switcherStrip
-                    if let status = controller.local.pendingAppSearchStatus {
-                        Text(verbatim: status)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.72))
-                            .padding(.horizontal, 4)
-                    }
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            favoritesSection
-                            if supportsLiveAppsCompanion {
-                                runningAppsSection
-                            }
-                        }
-                    }
+                    mainCanvas(
+                        sshApps: sshApps,
+                        pinnedApps: pinnedApps,
+                        iconsRevision: iconsRevision
+                    )
+                }
+
+                if controller.local.isRemoteSwitcherChordActive {
+                    switcherChordOverlay
+                        .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
             }
-            .padding(.vertical, 2)
             .onAppear {
-                reloadLiveAppsStateAndFetchIfAllowed()
+                if isMacHost {
+                    controller.refreshSSHRemoteApps(force: false)
+                }
             }
             .onChangeCompat(of: controller.computerID) { _ in
-                handleLiveAppsHostChanged()
-            }
-            .onChangeCompat(of: controller.local.isRemoteScreenLocked) { locked in
-                if locked {
-                    clearLiveAppsUIState(
-                        status: liveAppsPairedSummary == nil ? nil : String(localized: "Mac is locked or unavailable."),
-                        reason: "locked"
-                    )
-                    controller.invalidateLiveAppsSession()
+                if isMacHost {
+                    controller.refreshSSHRemoteApps(force: false)
                 }
             }
             .onChangeCompat(of: controller.phase) { phase in
-                if phase != .connected {
-                    clearLiveAppsUIState(
-                        status: liveAppsPairedSummary == nil ? nil : String(localized: "Connect to this Mac to refresh running apps."),
-                        reason: "disconnected"
-                    )
-                    controller.invalidateLiveAppsSession()
-                }
-            }
-            .onChangeCompat(of: scenePhase) { newPhase in
-                if newPhase != .active {
-                    clearLiveAppsUIState(status: nil, reason: "background")
-                    controller.invalidateLiveAppsSession()
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: LiveAppsCompanionClientRegistry.didInvalidateNotification)) { notification in
-                if let invalidatedComputerID = notification.userInfo?["computerID"] as? UUID,
-                   invalidatedComputerID == controller.computerID {
-                    let priorClientID = liveAppsPairedSummary?.clientID
-                    let isForget = (notification.userInfo?["reason"] as? String) == "forget"
-                    let message: String? = (isForget && priorClientID != nil)
-                        ? LiveAppsPairingCopy.forgetDisclosure(clientID: priorClientID)
-                        : nil
-                    clearLiveAppsUIState(status: message ?? liveAppsStatusMessage, reason: isForget ? "forgotten_elsewhere" : "epoch_changed")
-                    if isForget {
-                        liveAppsPairedSummary = nil
-                        liveAppsHasFetchedOnce = false
-                    }
-                } else if let ownerID = notification.userInfo?["ownerID"] as? ObjectIdentifier,
-                          ownerID == ObjectIdentifier(controller) {
-                    let message: String? = liveAppsPairedSummary == nil
-                        ? nil
-                        : (controller.local.isRemoteScreenLocked
-                            ? String(localized: "Mac is locked or unavailable.")
-                            : (controller.sceneInBackground || !controller.screenVisible
-                                ? nil
-                                : String(localized: "Session refreshed. Tap Refresh to load running apps.")))
-                    clearLiveAppsUIState(status: message, reason: "invalidated")
-                }
-            }
-            .onDisappear {
-                clearLiveAppsUIState(status: nil, reason: "disappear")
-            }
-            .confirmationDialog(
-                LiveAppsPairingCopy.forgetConfirmationTitle,
-                isPresented: $isShowingForgetLiveAppsConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button(LiveAppsPairingCopy.forgetActionTitle, role: .destructive) {
-                    forgetLiveAppsPairing()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(verbatim: LiveAppsPairingCopy.forgetDisclosure(clientID: liveAppsPairedSummary?.clientID))
-            }
-            .sheet(isPresented: $isShowingLiveAppsPairSheet) {
-                if let computerID = controller.computerID {
-                    LiveAppsPairingSheet(
-                        computerID: computerID,
-                        suggestedHost: controller.activeAddress.host,
-                        client: liveAppsClient
-                    ) { summary in
-                        liveAppsPairedSummary = summary
-                        liveAppsBoundComputerID = computerID
-                        liveAppsStatusMessage = nil
-                        liveAppsHasFetchedOnce = false
-                        isShowingLiveAppsPairSheet = false
-                        refreshLiveAppsIfAllowed()
-                    } onCancel: {
-                        isShowingLiveAppsPairSheet = false
-                    }
+                if isMacHost, phase == .connected {
+                    controller.refreshSSHRemoteApps(force: false)
                 }
             }
 
@@ -181,108 +137,460 @@ struct RemoteAppsView: View {
         }
     }
 
-    private var switcherStrip: some View {
-        let isControlling = controller.isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked
-        let isPC = controller.info.platform == .pc
-        return Group {
-            if controller.local.isRemoteSwitcherChordActive {
-                GlassEffectContainerCompat(spacing: 6) {
-                    HStack(spacing: 6) {
-                        stripButton(
-                            title: String(localized: "Prev"),
-                            systemImage: "chevron.left",
-                            accessibilityLabel: String(localized: "Previous App"),
-                            disabled: !isControlling,
-                            tint: nil
-                        ) {
-                            triggerHaptic()
-                            controller.beginOrStepRemoteAppSwitcher(backward: true)
+    @ViewBuilder
+    private func mainCanvas(
+        sshApps: [RemoteSSHAppItem],
+        pinnedApps: [PinnedFavoriteApp],
+        iconsRevision: Int
+    ) -> some View {
+        if isMacHost && sshApps.isEmpty && pinnedApps.isEmpty {
+            emptyMacState
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 10) {
+                    LazyVGrid(columns: gridColumns, spacing: 10) {
+                        ForEach(sshApps) { app in
+                            sshAppTile(app, iconsRevision: iconsRevision)
                         }
-                        stripButton(
-                            title: String(localized: "Next"),
-                            systemImage: "chevron.right",
-                            accessibilityLabel: String(localized: "Next App"),
-                            disabled: !isControlling,
-                            tint: nil
-                        ) {
-                            triggerHaptic()
-                            controller.beginOrStepRemoteAppSwitcher(backward: false)
+                        ForEach(pinnedApps) { favorite in
+                            pinnedFavoriteTile(favorite)
                         }
-                        stripButton(
-                            title: String(localized: "Select"),
-                            systemImage: "checkmark",
-                            accessibilityLabel: String(localized: "Select App"),
-                            disabled: false,
-                            tint: .accentColor.opacity(0.42)
-                        ) {
-                            triggerHaptic()
-                            controller.confirmRemoteAppSwitcher()
-                        }
-                        stripButton(
-                            title: String(localized: "Cancel"),
-                            systemImage: "xmark",
-                            accessibilityLabel: String(localized: "Cancel Switcher"),
-                            disabled: false,
-                            tint: nil
-                        ) {
-                            triggerHaptic()
-                            controller.cancelRemoteAppSwitcher()
+                        if isMacHost {
+                            refreshGridTile
+                        } else {
+                            pcSwitcherGridTile
+                            editDeckGridTile
                         }
                     }
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    GlassEffectContainerCompat(spacing: 6) {
-                        HStack(spacing: 6) {
-                            stripButton(
-                                title: isPC ? "Alt+Tab" : "Cmd+Tab",
-                                systemImage: "rectangle.on.rectangle",
-                                accessibilityLabel: isPC ? String(localized: "Switch Windows") : String(localized: "Switch Apps"),
-                                disabled: !isControlling,
-                                tint: nil
-                            ) {
-                                triggerHaptic()
-                                controller.beginOrStepRemoteAppSwitcher(backward: false)
-                            }
-                            if controller.canPerform(.missionControl) {
-                                stripButton(
-                                    title: String(localized: "Mission Control"),
-                                    systemImage: "rectangle.3.group",
-                                    accessibilityLabel: nil,
-                                    disabled: !isControlling,
-                                    tint: nil
-                                ) {
-                                    triggerHaptic()
-                                    controller.perform(.missionControl)
-                                }
-                            }
-                            if controller.canPerform(.appWindows) {
-                                stripButton(
-                                    title: String(localized: "App Windows"),
-                                    systemImage: "rectangle.stack",
-                                    accessibilityLabel: nil,
-                                    disabled: !isControlling,
-                                    tint: nil
-                                ) {
-                                    triggerHaptic()
-                                    controller.perform(.appWindows)
-                                }
-                            }
-                            if showsHeaderEditButton {
-                                stripButton(
-                                    title: String(localized: "Edit"),
-                                    systemImage: "slider.horizontal.3",
-                                    accessibilityLabel: String(localized: "Edit App Shortcuts"),
-                                    disabled: false,
-                                    tint: nil
-                                ) {
-                                    triggerHaptic()
-                                    onEditDeck()
-                                }
-                            }
-                        }
+                    .padding(.horizontal, bodyHeight == nil ? 0 : 4)
+                    .padding(.vertical, 6)
+
+                    if isMacHost && sshApps.isEmpty && controller.sshRemoteAppsError != nil {
+                        sshErrorCompactHint
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyMacState: some View {
+        if controller.isLoadingSSHRemoteApps {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if controller.sshRemoteAppsError != nil {
+            VStack(spacing: 10) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.65))
+                Text(String(localized: "开启 Mac「远程登录 (SSH)」即可自动同步应用与图标"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 12)
+                Button {
+                    triggerHaptic()
+                    controller.refreshSSHRemoteApps(force: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .glassEffectCompat(tint: .black.opacity(0.24), interactive: true, in: Circle())
+                }
+                .buttonStyle(RemoteAppsPressStyle(cornerRadius: 22))
+                .accessibilityLabel(Text("Refresh Apps"))
+                .contextMenu {
+                    utilityContextMenuItems
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Button {
+                triggerHaptic()
+                controller.refreshSSHRemoteApps(force: true)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .glassEffectCompat(tint: .black.opacity(0.24), interactive: true, in: Circle())
+            }
+            .buttonStyle(RemoteAppsPressStyle(cornerRadius: 22))
+            .accessibilityLabel(Text("Refresh Apps"))
+            .contextMenu {
+                utilityContextMenuItems
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var sshErrorCompactHint: some View {
+        HStack(spacing: 8) {
+            Text(String(localized: "开启 Mac「远程登录 (SSH)」即可自动同步应用与图标"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.62))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Button {
+                triggerHaptic()
+                controller.refreshSSHRemoteApps(force: true)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Refresh Apps"))
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func sshAppTile(_ app: RemoteSSHAppItem, iconsRevision: Int) -> some View {
+        let _ = iconsRevision
+        let hostPrefix = controller.computerID?.uuidString ?? controller.activeAddress.host
+        let cacheKey = "\(hostPrefix):\(app.bundleID)"
+        let platformImage = RemoteAppIconImageCache.shared.image(cacheKey: cacheKey) {
+            controller.cachedRemoteAppIconData(for: app.bundleID)
+        }
+        let disabled = controller.phase != .connected || controller.local.isRemoteScreenLocked
+
+        return Button {
+            triggerHaptic()
+            controller.activateSSHRemoteApp(app)
+        } label: {
+            VStack(spacing: 3) {
+                Group {
+                    if let platformImage {
+                        #if os(iOS)
+                        Image(uiImage: platformImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                        #else
+                        Image(nsImage: platformImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                        #endif
+                    } else {
+                        fallbackIconTile(symbol: Self.fallbackSymbol(for: app), tint: Self.fallbackTint(for: app.bundleID))
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+                .overlay {
+                    iconShape
+                        .strokeBorder(
+                            Color.white.opacity(app.active ? 0.28 : 0.10),
+                            lineWidth: app.active ? 1 : 0.5
+                        )
+                        .allowsHitTesting(false)
+                }
+
+                Circle()
+                    .fill(app.active ? Color.white.opacity(0.95) : Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 12))
+        .disabled(disabled)
+        .opacity(disabled ? 0.48 : 1)
+        .accessibilityLabel(Text(verbatim: app.active ? "\(app.name), \(String(localized: "Active"))" : app.name))
+        .contextMenu {
+            Text(verbatim: app.name)
+            Button {
+                triggerHaptic()
+                controller.activateSSHRemoteApp(app)
+            } label: {
+                Label(String(localized: "Switch to \(app.name)"), systemImage: "arrow.up.forward.app")
+            }
+            Divider()
+            utilityContextMenuItems
+        }
+    }
+
+    private func pinnedFavoriteTile(_ favorite: PinnedFavoriteApp) -> some View {
+        let disabled = !isControllingUnlocked
+        return Button {
+            triggerHaptic()
+            controller.beginRemoteAppSearch(named: favorite.name, openDelayMs: favorite.openDelayMs)
+        } label: {
+            VStack(spacing: 3) {
+                fallbackIconTile(symbol: favorite.sfSymbol, tint: Self.fallbackTint(for: favorite.name))
+                    .frame(width: 48, height: 48)
+                    .clipShape(iconShape)
+                    .overlay {
+                        iconShape
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+
+                Circle()
+                    .fill(Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 12))
+        .disabled(disabled)
+        .opacity(disabled ? 0.48 : 1)
+        .accessibilityLabel(Text(verbatim: favorite.name))
+        .contextMenu {
+            Text(verbatim: favorite.name)
+            Button {
+                triggerHaptic()
+                controller.beginRemoteAppSearch(named: favorite.name, openDelayMs: favorite.openDelayMs)
+            } label: {
+                Label(String(localized: "Launch \(favorite.name)"), systemImage: favorite.sfSymbol)
+            }
+            Divider()
+            utilityContextMenuItems
+        }
+    }
+
+    private var refreshGridTile: some View {
+        Button {
+            triggerHaptic()
+            controller.refreshSSHRemoteApps(force: true)
+        } label: {
+            VStack(spacing: 3) {
+                ZStack {
+                    Color.white.opacity(0.08)
+                    if controller.isLoadingSSHRemoteApps {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.82))
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+                .overlay {
+                    iconShape
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
+                Circle()
+                    .fill(Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 12))
+        .disabled(controller.isLoadingSSHRemoteApps)
+        .accessibilityLabel(Text("Refresh Apps"))
+        .contextMenu {
+            utilityContextMenuItems
+        }
+    }
+
+    private var pcSwitcherGridTile: some View {
+        Button {
+            triggerHaptic()
+            controller.beginOrStepRemoteAppSwitcher(backward: false)
+        } label: {
+            VStack(spacing: 3) {
+                ZStack {
+                    Color.white.opacity(0.09)
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.white.opacity(isControllingUnlocked ? 0.90 : 0.35))
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+                .overlay {
+                    iconShape
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
+                Circle()
+                    .fill(Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 12))
+        .disabled(!isControllingUnlocked)
+        .accessibilityLabel(Text("Switch Windows"))
+    }
+
+    private var editDeckGridTile: some View {
+        Button {
+            triggerHaptic()
+            onEditDeck()
+        } label: {
+            VStack(spacing: 3) {
+                ZStack {
+                    Color.white.opacity(0.08)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.84))
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+                .overlay {
+                    iconShape
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
+                Circle()
+                    .fill(Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 12))
+        .accessibilityLabel(Text("Edit App Shortcuts"))
+    }
+
+    private var switcherChordOverlay: some View {
+        GlassEffectContainerCompat(spacing: 8) {
+            HStack(spacing: 8) {
+                chordIconButton(
+                    systemImage: "chevron.left",
+                    accessibilityLabel: String(localized: "Previous App"),
+                    disabled: !isControllingUnlocked,
+                    tint: nil
+                ) {
+                    controller.beginOrStepRemoteAppSwitcher(backward: true)
+                }
+                chordIconButton(
+                    systemImage: "chevron.right",
+                    accessibilityLabel: String(localized: "Next App"),
+                    disabled: !isControllingUnlocked,
+                    tint: nil
+                ) {
+                    controller.beginOrStepRemoteAppSwitcher(backward: false)
+                }
+                chordIconButton(
+                    systemImage: "checkmark",
+                    accessibilityLabel: String(localized: "Select App"),
+                    disabled: false,
+                    tint: Color.accentColor.opacity(0.42)
+                ) {
+                    controller.confirmRemoteAppSwitcher()
+                }
+                chordIconButton(
+                    systemImage: "xmark",
+                    accessibilityLabel: String(localized: "Cancel Switcher"),
+                    disabled: false,
+                    tint: nil
+                ) {
+                    controller.cancelRemoteAppSwitcher()
+                }
+            }
+            .padding(8)
+            .background(Color(white: 0.08).opacity(0.92), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.35))
+    }
+
+    private func chordIconButton(
+        systemImage: String,
+        accessibilityLabel: String,
+        disabled: Bool,
+        tint: Color?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            triggerHaptic()
+            action()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white.opacity(disabled ? 0.35 : 0.96))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .glassEffectCompat(tint: tint, interactive: true, in: Circle())
+        }
+        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 22))
+        .disabled(disabled)
+        .accessibilityLabel(Text(verbatim: accessibilityLabel))
+    }
+
+    @ViewBuilder
+    private var utilityContextMenuItems: some View {
+        if isMacHost {
+            Button {
+                triggerHaptic()
+                controller.refreshSSHRemoteApps(force: true)
+            } label: {
+                Label("Refresh Apps", systemImage: "arrow.clockwise")
+            }
+        }
+
+        Button {
+            triggerHaptic()
+            controller.beginOrStepRemoteAppSwitcher(backward: false)
+        } label: {
+            Label(
+                isMacHost ? String(localized: "Cmd+Tab Switcher") : String(localized: "Alt+Tab Switcher"),
+                systemImage: "rectangle.on.rectangle"
+            )
+        }
+        .disabled(!isControllingUnlocked)
+
+        if controller.canPerform(.missionControl) {
+            Button {
+                triggerHaptic()
+                controller.perform(.missionControl)
+            } label: {
+                Label("Mission Control", systemImage: "rectangle.3.group")
+            }
+            .disabled(!isControllingUnlocked)
+        }
+
+        if controller.canPerform(.appWindows) {
+            Button {
+                triggerHaptic()
+                controller.perform(.appWindows)
+            } label: {
+                Label("App Windows", systemImage: "rectangle.stack")
+            }
+            .disabled(!isControllingUnlocked)
+        }
+
+        Divider()
+
+        Button {
+            triggerHaptic()
+            onEditDeck()
+        } label: {
+            Label("Edit Favorites…", systemImage: "slider.horizontal.3")
+        }
+
+        if isMacHost {
+            Button(role: .destructive) {
+                triggerHaptic()
+                controller.resetSSHRemoteAppsHostKey()
+            } label: {
+                Label("Reset SSH Host Key", systemImage: "key.slash")
             }
         }
     }
@@ -341,667 +649,46 @@ struct RemoteAppsView: View {
         }
     }
 
-    private var favoritesSection: some View {
-        let tiles = settings.portraitControlDeck(for: controller.info.platform)
-        let inputs = quickInputs.inputs
-        let primaryModifier: ModifierKey = controller.info.platform == .pc ? .control : .command
-        let isControlling = controller.isControlling
-        let appAndQuickTiles = tiles.filter {
-            switch $0.action {
-            case .openApp(let name, _, _, _):
-                return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .quickInput:
-                return true
-            default:
-                return false
-            }
-        }
-        let hasConfiguredAppTile = appAndQuickTiles.contains {
-            if case .openApp = $0.action { return true }
-            return false
-        }
-        let resolvedTiles = appAndQuickTiles.compactMap {
-            resolveTile($0, quickInputs: inputs, primaryModifier: primaryModifier, isControlling: isControlling)
-        }
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("Favorites")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.65))
-                .padding(.leading, 2)
-            if !hasConfiguredAppTile {
-                presetSearchRow(isControlling: isControlling)
-            }
-            if !resolvedTiles.isEmpty {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: min(tileWidth, 144), maximum: max(120, min(tileWidth, 144))), spacing: 8)],
-                    spacing: 8
-                ) {
-                    ForEach(resolvedTiles) { tile in
-                        shortcutTileButton(tile)
-                    }
-                }
-            }
+    private func fallbackIconTile(symbol: String, tint: Color) -> some View {
+        ZStack {
+            LinearGradient(
+                colors: [tint.opacity(0.42), tint.opacity(0.22)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: symbol)
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(.white.opacity(0.94))
         }
     }
 
-    private func presetSearchRow(isControlling: Bool) -> some View {
-        let enabled = isControlling && !controller.secureInput && !controller.local.isRemoteScreenLocked
-        return ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainerCompat(spacing: 6) {
-                HStack(spacing: 6) {
-                    ForEach(PortraitDeckTile.appPresets) { preset in
-                        stripButton(
-                            title: preset.label,
-                            systemImage: preset.sfSymbol,
-                            accessibilityLabel: String(localized: "Search \(preset.name)"),
-                            disabled: !enabled,
-                            tint: nil
-                        ) {
-                            triggerHaptic()
-                            controller.beginRemoteAppSearch(named: preset.name)
-                        }
-                    }
-                    stripButton(
-                        title: String(localized: "Edit"),
-                        systemImage: "plus",
-                        accessibilityLabel: String(localized: "Edit App Shortcuts"),
-                        disabled: false,
-                        tint: nil
-                    ) {
-                        triggerHaptic()
-                        onEditDeck()
-                    }
-                }
-            }
+    private static func fallbackSymbol(for app: RemoteSSHAppItem) -> String {
+        let lower = (app.bundleID + " " + app.name).lowercased()
+        if lower.contains("safari") { return "safari" }
+        if lower.contains("finder") { return "folder" }
+        if lower.contains("terminal") || lower.contains("iterm") || lower.contains("ghostty") || lower.contains("warp") { return "terminal" }
+        if lower.contains("xcode") { return "hammer" }
+        if lower.contains("vscode") || lower.contains("code") || lower.contains("cursor") { return "chevron.left.forwardslash.chevron.right" }
+        if lower.contains("chrome") || lower.contains("firefox") || lower.contains("arc") || lower.contains("edge") || lower.contains("brave") { return "globe" }
+        if lower.contains("messages") || lower.contains("imessage") { return "message" }
+        if lower.contains("wechat") || lower.contains("slack") || lower.contains("discord") || lower.contains("telegram") { return "bubble.left.and.bubble.right" }
+        if lower.contains("mail") { return "envelope" }
+        if lower.contains("notes") || lower.contains("obsidian") || lower.contains("notion") { return "note.text" }
+        if lower.contains("calendar") { return "calendar" }
+        if lower.contains("music") || lower.contains("spotify") { return "music.note" }
+        if lower.contains("photos") { return "photo" }
+        if lower.contains("settings") || lower.contains("preferences") { return "gearshape" }
+        if lower.contains("activitymonitor") { return "waveform.path.ecg" }
+        return "app.fill"
+    }
+
+    private static func fallbackTint(for seed: String) -> Color {
+        let palette: [Color] = [.blue, .indigo, .teal, .mint, .orange, .pink, .purple, .cyan]
+        var hash: UInt64 = 5381
+        for byte in seed.utf8 {
+            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
         }
-    }
-
-    private func stripButton(
-        title: String,
-        systemImage: String,
-        accessibilityLabel: String?,
-        disabled: Bool,
-        tint: Color?,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Group {
-                if controller.local.isRemoteSwitcherChordActive {
-                    VStack(spacing: 3) {
-                        Image(systemName: systemImage)
-                            .font(.system(size: 15, weight: .medium))
-                        if !dynamicTypeSize.isAccessibilitySize {
-                            Text(verbatim: title)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                } else {
-                    HStack(spacing: 5) {
-                        Image(systemName: systemImage)
-                            .font(.system(size: 15, weight: .medium))
-                        Text(verbatim: title)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .foregroundStyle(.white.opacity(disabled ? 0.35 : 0.94))
-            .padding(.horizontal, controller.local.isRemoteSwitcherChordActive ? 4 : 12)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Capsule())
-            .glassEffectCompat(tint: tint, interactive: true, in: Capsule())
-            .opacity(disabled ? 0.65 : 1)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .accessibilityLabel(Text(verbatim: accessibilityLabel ?? title))
-    }
-
-    private func shortcutTileButton(_ tile: ResolvedTile) -> some View {
-        Button {
-            triggerHaptic()
-            tile.action()
-        } label: {
-            VStack(spacing: 3) {
-                Image(systemName: tile.systemImage)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white.opacity(tile.disabled ? 0.30 : 0.92))
-                Text(verbatim: tile.title)
-                    .font(.system(size: shortcutLabelSize, weight: .medium))
-                    .foregroundStyle(.white.opacity(tile.disabled ? 0.28 : 0.78))
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                    .truncationMode(.tail)
-            }
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Color(white: 0.14), in: actionShape)
-            .overlay {
-                actionShape
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(actionShape)
-        }
-        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
-        .disabled(tile.disabled)
-        .accessibilityLabel(Text(verbatim: tile.accessibilityLabel ?? tile.title))
-    }
-
-    private func resolveTile(
-        _ tile: PortraitDeckTile,
-        quickInputs: [QuickInput],
-        primaryModifier: ModifierKey,
-        isControlling: Bool
-    ) -> ResolvedTile? {
-        let customLabel = tile.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let displayTitle = tile.displayTitle(quickInputs: quickInputs)
-        switch tile.action {
-        case .empty:
-            return nil
-        case .openApp(let name, let symbol, let openDelayMs, _):
-            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedName.isEmpty else { return nil }
-            return ResolvedTile(
-                id: tile.id,
-                title: displayTitle,
-                systemImage: symbol.isEmpty ? "app.fill" : symbol,
-                accessibilityLabel: String(localized: "Search \(trimmedName)"),
-                disabled: !isControlling || controller.secureInput || controller.local.isRemoteScreenLocked
-            ) {
-                controller.beginRemoteAppSearch(named: trimmedName, openDelayMs: openDelayMs)
-            }
-        case .quickInput(let id):
-            let matched = quickInputs.first(where: { $0.id == id })
-            return ResolvedTile(
-                id: tile.id,
-                title: displayTitle,
-                systemImage: "text.insert",
-                accessibilityLabel: nil,
-                disabled: !isControlling || matched == nil
-            ) {
-                if let matched { controller.perform(matched) }
-            }
-        case .leftClick:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "cursorarrow.click", accessibilityLabel: customLabel.isEmpty ? String(localized: "Left Click") : customLabel, disabled: !isControlling) {
-                controller.click(.primary)
-            }
-        case .rightClick:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "cursorarrow.click.2", accessibilityLabel: customLabel.isEmpty ? String(localized: "Right Click") : customLabel, disabled: !isControlling) {
-                controller.click(.secondary)
-            }
-        case .returnKey:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "return", accessibilityLabel: nil, disabled: !isControlling) {
-                controller.typeKey(.returnKey)
-            }
-        case .deleteKey:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "delete.left", accessibilityLabel: nil, disabled: !isControlling) {
-                controller.typeKey(.backspace)
-            }
-        case .copy:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "doc.on.doc", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("c", modifier: primaryModifier)
-            }
-        case .paste:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "doc.on.clipboard", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("v", modifier: primaryModifier)
-            }
-        case .undo:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "arrow.uturn.backward", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("z", modifier: primaryModifier)
-            }
-        case .selectAll:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "checkmark.square", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("a", modifier: primaryModifier)
-            }
-        case .spotlight:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "magnifyingglass", accessibilityLabel: nil, disabled: !isControlling) {
-                controller.typeKey(.space, modifiers: [.command])
-            }
-        case .missionControl:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "rectangle.3.group", accessibilityLabel: nil, disabled: !isControlling || !controller.canPerform(.missionControl)) {
-                controller.perform(.missionControl)
-            }
-        case .showDesktop:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "menubar.dock.rectangle", accessibilityLabel: nil, disabled: !isControlling || !controller.canPerform(.showDesktop)) {
-                controller.perform(.showDesktop)
-            }
-        case .unlockOrSwitch:
-            if BiometricUnlock.canAuthenticate {
-                let isLocked = controller.isRemoteScreenLocked || controller.isPositivelyLocked
-                let title = customLabel.isEmpty
-                    ? (isLocked ? String(localized: "Unlock") : String(localized: "Password"))
-                    : customLabel
-                let accessibility = customLabel.isEmpty ? controller.biometricActionTitle : customLabel
-                return ResolvedTile(
-                    id: tile.id,
-                    title: title,
-                    systemImage: controller.biometricActionSystemImage,
-                    accessibilityLabel: accessibility,
-                    disabled: !controller.canUnlockWithBiometrics || controller.isUnlockingWithBiometrics
-                ) {
-                    controller.unlockMacWithBiometrics(fromMenu: false)
-                }
-            } else {
-                let title = customLabel.isEmpty ? String(localized: "Switch") : customLabel
-                return ResolvedTile(id: tile.id, title: title, systemImage: "rectangle.on.rectangle", accessibilityLabel: nil, disabled: !isControlling || controller.secureInput || controller.local.isRemoteScreenLocked) {
-                    controller.beginOrStepRemoteAppSwitcher(backward: false)
-                }
-            }
-        case .startMenu:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "magnifyingglass", accessibilityLabel: nil, disabled: !isControlling) {
-                controller.typeKey(.command)
-            }
-        case .switchApp:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "rectangle.on.rectangle", accessibilityLabel: nil, disabled: !isControlling || controller.secureInput || controller.local.isRemoteScreenLocked) {
-                controller.beginOrStepRemoteAppSwitcher(backward: false)
-            }
-        case .closeTab:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "xmark.square", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("w", modifier: primaryModifier)
-            }
-        case .pcDesktop:
-            return ResolvedTile(id: tile.id, title: displayTitle, systemImage: "menubar.dock.rectangle", accessibilityLabel: nil, disabled: !isControlling) {
-                sendDeckShortcut("d", modifier: .command)
-            }
-        }
-    }
-
-    private var supportsLiveAppsCompanion: Bool {
-        controller.computerID != nil && controller.info.platform != .pc
-    }
-
-    private var liveAppsClient: LiveAppsCompanionClient {
-        LiveAppsCompanionClientRegistry.shared.client(for: controller)
-    }
-
-    private var canQueryLiveApps: Bool {
-        controller.computerID != nil
-            && controller.info.platform != .pc
-            && controller.phase == .connected
-            && controller.screenVisible
-            && !controller.sceneInBackground
-            && !controller.local.isRemoteScreenLocked
-    }
-
-    private var runningAppsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Running Apps")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.65))
-                Spacer(minLength: 4)
-                if liveAppsPairedSummary != nil {
-                    Button {
-                        triggerHaptic()
-                        refreshLiveAppsIfAllowed(forceManualMessage: true)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(canQueryLiveApps && !liveAppsIsLoading ? 0.85 : 0.35))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canQueryLiveApps || liveAppsIsLoading)
-                    .accessibilityLabel(Text("Refresh Running Apps"))
-
-                    Button {
-                        triggerHaptic()
-                        isShowingForgetLiveAppsConfirmation = true
-                    } label: {
-                        Text(verbatim: LiveAppsPairingCopy.forgetActionTitle)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.78))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color(white: 0.14), in: Capsule())
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                                    .allowsHitTesting(false)
-                            }
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text(verbatim: LiveAppsPairingCopy.forgetAccessibilityLabel))
-                }
-            }
-            .padding(.leading, 2)
-
-            if liveAppsPairedSummary == nil {
-                if let status = liveAppsStatusMessage, !status.isEmpty {
-                    liveAppsNeutralRow(status)
-                }
-                Button {
-                    triggerHaptic()
-                    isShowingLiveAppsPairSheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.shield")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Pair Live Apps…")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .background(Color(white: 0.14), in: actionShape)
-                    .overlay {
-                        actionShape
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .contentShape(actionShape)
-                }
-                .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
-                .accessibilityLabel(Text("Pair Live Apps"))
-            } else if controller.local.isRemoteScreenLocked {
-                liveAppsNeutralRow(String(localized: "Mac is locked or unavailable."))
-            } else if controller.phase != .connected {
-                liveAppsNeutralRow(String(localized: "Connect to this Mac to refresh running apps."))
-            } else if liveAppsIsLoading && liveApps.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading running apps…")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-            } else {
-                if let status = liveAppsStatusMessage, !status.isEmpty {
-                    liveAppsNeutralRow(status)
-                }
-                if !liveApps.isEmpty {
-                    VStack(spacing: 4) {
-                        ForEach(liveApps) { app in
-                            liveAppRow(app)
-                        }
-                    }
-                } else if liveAppsHasFetchedOnce && liveAppsStatusMessage == nil {
-                    liveAppsNeutralRow(String(localized: "No running GUI apps reported."))
-                }
-            }
-
-            if let summary = liveAppsPairedSummary {
-                Text(verbatim: LiveAppsPairingCopy.forgetDisclosure(clientID: summary.clientID))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
-            }
-        }
-    }
-
-    private func liveAppsNeutralRow(_ message: String) -> some View {
-        Text(verbatim: message)
-            .font(.system(size: 12))
-            .foregroundStyle(.white.opacity(0.62))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(white: 0.105), in: actionShape)
-            .overlay {
-                actionShape
-                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-    }
-
-    private func liveAppRow(_ app: LiveAppsAppSummary) -> some View {
-        let isBusy = liveAppsActivatingBundleID == app.bundleID
-        let disabled = !canQueryLiveApps || liveAppsActivatingBundleID != nil
-        return Button {
-            triggerHaptic()
-            activateLiveApp(bundleID: app.bundleID)
-        } label: {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(app.active ? Color.white.opacity(0.92) : Color.white.opacity(0.24))
-                    .frame(width: 6, height: 6)
-                Text(verbatim: app.displayName)
-                    .font(.system(size: 12, weight: app.active ? .semibold : .medium))
-                    .foregroundStyle(.white.opacity(disabled ? 0.45 : 0.92))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if app.active {
-                    Text("Active")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(Color(white: app.active ? 0.17 : 0.14), in: actionShape)
-            .overlay {
-                actionShape
-                    .strokeBorder(Color.white.opacity(app.active ? 0.14 : 0.08), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(actionShape)
-        }
-        .buttonStyle(RemoteAppsPressStyle(cornerRadius: 14))
-        .disabled(disabled)
-        .accessibilityLabel(Text(verbatim: app.active ? "\(app.displayName), active" : app.displayName))
-    }
-
-    private func clearLiveAppsUIState(status: String?, reason: String = "clear") {
-        liveAppsTask?.cancel()
-        liveAppsTask = nil
-        liveAppsExpiryTask?.cancel()
-        liveAppsExpiryTask = nil
-        liveAppsDisplayState.clear(reason: reason)
-        liveAppsStatusMessage = status
-        liveAppsIsLoading = false
-        liveAppsActivatingBundleID = nil
-    }
-
-    private func scheduleLiveAppsExpiry(validUntilNs: UInt64, generation: UInt64) {
-        liveAppsExpiryTask?.cancel()
-        liveAppsExpiryTask = nil
-        let nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-        guard nowNs < validUntilNs else {
-            if liveAppsDisplayState.generation == generation,
-               liveAppsDisplayState.expireIfNeeded(nowNs: nowNs) {
-                liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
-            }
-            return
-        }
-        liveAppsExpiryTask = Task { @MainActor in
-            while liveAppsDisplayState.generation == generation && !Task.isCancelled {
-                let currentNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-                if liveAppsDisplayState.expireIfNeeded(nowNs: currentNs) {
-                    liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
-                    liveAppsExpiryTask = nil
-                    return
-                }
-                guard let remaining = liveAppsDisplayState.remainingSeconds(nowNs: currentNs),
-                      remaining > 0
-                else {
-                    liveAppsExpiryTask = nil
-                    return
-                }
-                do {
-                    try await Task.sleep(seconds: remaining)
-                } catch {
-                    return
-                }
-            }
-        }
-    }
-
-    private func handleLiveAppsHostChanged() {
-        let currentID = controller.computerID
-        if liveAppsBoundComputerID != currentID {
-            clearLiveAppsUIState(status: nil, reason: "host_switch")
-            liveAppsPairedSummary = nil
-            liveAppsHasFetchedOnce = false
-            controller.invalidateLiveAppsSession()
-            reloadLiveAppsStateAndFetchIfAllowed()
-        }
-    }
-
-    private func reloadLiveAppsStateAndFetchIfAllowed() {
-        guard supportsLiveAppsCompanion, let computerID = controller.computerID else {
-            liveAppsBoundComputerID = nil
-            liveAppsPairedSummary = nil
-            clearLiveAppsUIState(status: nil, reason: "unsupported_host")
-            return
-        }
-        liveAppsBoundComputerID = computerID
-        let client = liveAppsClient
-        Task { @MainActor in
-            do {
-                let summary = try await client.pairedSummary(for: computerID)
-                guard controller.computerID == computerID else { return }
-                liveAppsPairedSummary = summary
-                guard summary != nil else {
-                    clearLiveAppsUIState(status: nil, reason: "not_paired")
-                    liveAppsHasFetchedOnce = false
-                    return
-                }
-                if canQueryLiveApps {
-                    refreshLiveAppsIfAllowed()
-                } else if controller.local.isRemoteScreenLocked {
-                    clearLiveAppsUIState(status: String(localized: "Mac is locked or unavailable."), reason: "locked")
-                } else {
-                    clearLiveAppsUIState(status: String(localized: "Connect to this Mac to refresh running apps."), reason: "disconnected")
-                }
-            } catch {
-                guard controller.computerID == computerID else { return }
-                liveAppsPairedSummary = nil
-                clearLiveAppsUIState(status: String(describing: error), reason: "summary_error")
-            }
-        }
-    }
-
-    private func refreshLiveAppsIfAllowed(forceManualMessage: Bool = false) {
-        guard let computerID = controller.computerID, liveAppsPairedSummary != nil else { return }
-        guard canQueryLiveApps else {
-            if forceManualMessage {
-                let msg = controller.local.isRemoteScreenLocked
-                    ? String(localized: "Mac is locked or unavailable.")
-                    : String(localized: "Connect to this Mac to refresh running apps.")
-                clearLiveAppsUIState(status: msg, reason: "blocked")
-            }
-            return
-        }
-        liveAppsTask?.cancel()
-        liveAppsExpiryTask?.cancel()
-        liveAppsExpiryTask = nil
-        liveAppsActivatingBundleID = nil
-        let fetchGen = liveAppsDisplayState.beginFetch()
-        let client = liveAppsClient
-        liveAppsIsLoading = true
-        liveAppsStatusMessage = nil
-        liveAppsTask = Task { @MainActor in
-            defer {
-                if liveAppsDisplayState.generation == fetchGen {
-                    liveAppsTask = nil
-                }
-            }
-            do {
-                let result = try await client.fetchAppsWithMetadata(for: computerID)
-                guard !Task.isCancelled, controller.computerID == computerID, canQueryLiveApps else {
-                    if liveAppsDisplayState.generation == fetchGen {
-                        clearLiveAppsUIState(status: nil, reason: "blocked_after_fetch")
-                    }
-                    return
-                }
-                let nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-                guard liveAppsDisplayState.publish(result, forGeneration: fetchGen, nowNs: nowNs) else {
-                    if liveAppsDisplayState.generation == fetchGen {
-                        clearLiveAppsUIState(
-                            status: String(localized: "Running apps expired. Tap Refresh to update."),
-                            reason: "expired_on_arrival"
-                        )
-                    }
-                    return
-                }
-                liveAppsHasFetchedOnce = true
-                liveAppsIsLoading = false
-                liveAppsStatusMessage = nil
-                scheduleLiveAppsExpiry(validUntilNs: result.validUntilNs, generation: fetchGen)
-            } catch is CancellationError {
-                guard controller.computerID == computerID, liveAppsDisplayState.generation == fetchGen else { return }
-                clearLiveAppsUIState(status: nil, reason: "cancelled")
-            } catch {
-                guard controller.computerID == computerID, liveAppsDisplayState.generation == fetchGen else { return }
-                liveAppsExpiryTask?.cancel()
-                liveAppsExpiryTask = nil
-                liveAppsDisplayState.clear(reason: "refresh_error")
-                liveAppsHasFetchedOnce = true
-                liveAppsIsLoading = false
-                liveAppsStatusMessage = String(describing: error)
-            }
-        }
-    }
-
-    private func activateLiveApp(bundleID: String) {
-        if liveAppsDisplayState.expireIfNeeded(nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC)) {
-            liveAppsExpiryTask?.cancel()
-            liveAppsExpiryTask = nil
-            liveAppsStatusMessage = String(localized: "Running apps expired. Tap Refresh to update.")
-            return
-        }
-        guard let computerID = controller.computerID,
-              canQueryLiveApps,
-              liveApps.contains(where: { $0.bundleID == bundleID })
-        else { return }
-        let client = liveAppsClient
-        liveAppsActivatingBundleID = bundleID
-        liveAppsStatusMessage = nil
-        Task { @MainActor in
-            defer {
-                if liveAppsActivatingBundleID == bundleID {
-                    liveAppsActivatingBundleID = nil
-                }
-            }
-            do {
-                _ = try await client.activateApp(bundleID: bundleID, for: computerID)
-                guard controller.computerID == computerID, canQueryLiveApps else { return }
-                refreshLiveAppsIfAllowed()
-            } catch {
-                guard controller.computerID == computerID else { return }
-                liveAppsStatusMessage = String(describing: error)
-            }
-        }
-    }
-
-    private func forgetLiveAppsPairing() {
-        guard let computerID = controller.computerID else { return }
-        let summary = liveAppsPairedSummary
-        let client = liveAppsClient
-        clearLiveAppsUIState(status: nil, reason: "forget")
-        liveAppsPairedSummary = nil
-        liveAppsHasFetchedOnce = false
-        Task { @MainActor in
-            let outcome = await client.forgetPairing(for: computerID)
-            guard controller.computerID == computerID else { return }
-            var messages: [String] = []
-            if !outcome.localResult.allSlotsCleared {
-                messages.append(LiveAppsPairingCopy.partialDeleteWarning)
-            }
-            messages.append(LiveAppsPairingCopy.forgetDisclosure(clientID: summary?.clientID))
-            liveAppsStatusMessage = messages.joined(separator: " ")
-        }
-    }
-
-    private func sendDeckShortcut(_ character: Character, modifier: ModifierKey) {
-        guard let (key, shift) = MacKey.usKeystroke(for: character) else { return }
-        var modifiers: Set<ModifierKey> = [modifier]
-        if shift { modifiers.insert(.shift) }
-        controller.typeKey(key, modifiers: modifiers)
+        return palette[Int(hash % UInt64(palette.count))]
     }
 
     private func triggerHaptic() {
@@ -1020,152 +707,14 @@ private struct RemoteAppsPressStyle: ButtonStyle {
         configuration.label
             .overlay {
                 shape
-                    .fill(Color.white.opacity(configuration.isPressed ? 0.10 : 0))
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.12 : 0))
                     .allowsHitTesting(false)
             }
             .clipShape(shape)
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.94 : 1)
             .animation(
-                reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14),
+                reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.16),
                 value: configuration.isPressed
             )
-    }
-}
-
-private struct LiveAppsPairingSheet: View {
-    let computerID: UUID
-    let suggestedHost: String
-    let client: LiveAppsCompanionClient
-    let onPaired: (LiveAppsPairedHostSummary) -> Void
-    let onCancel: () -> Void
-
-    @State private var endpointHost: String = ""
-    @State private var portText: String = "8443"
-    @State private var spkiFingerprint: String = ""
-    @State private var pairingCode: String = ""
-    @State private var expectedHostID: String = ""
-    @State private var isSubmitting = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Pair Live Apps")
-                    .font(.headline)
-                Spacer()
-                Button("Cancel") {
-                    pairingCode = ""
-                    onCancel()
-                }
-                .disabled(isSubmitting)
-            }
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(verbatim: LiveAppsProtocol.independentAccessDisclosure)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    labeledField("Host / IP", placeholder: "192.168.1.10", text: $endpointHost)
-                    labeledField("Port", placeholder: "8443", text: $portText, numeric: true)
-                    labeledField("Server SPKI SHA-256", placeholder: "64 hex characters", text: $spkiFingerprint)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("One-Time Pairing Code")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        SecureField("Pairing code", text: $pairingCode)
-                            .textFieldStyle(.roundedBorder)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                    }
-                    labeledField("Expected Host ID (optional)", placeholder: "host-...", text: $expectedHostID)
-
-                    if let errorMessage {
-                        Text(verbatim: errorMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button {
-                    submitPairing()
-                } label: {
-                    if isSubmitting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("Pair")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting)
-            }
-        }
-        .padding(16)
-        #if os(macOS)
-        .frame(minWidth: 400, idealWidth: 440, minHeight: 420)
-        #endif
-        .onAppear {
-            if endpointHost.isEmpty {
-                endpointHost = suggestedHost
-            }
-        }
-    }
-
-    private func labeledField(
-        _ title: String,
-        placeholder: String,
-        text: Binding<String>,
-        numeric: Bool = false
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.roundedBorder)
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(numeric ? .numberPad : .default)
-                #endif
-                .autocorrectionDisabled()
-        }
-    }
-
-    private func submitPairing() {
-        errorMessage = nil
-        let host = endpointHost
-        let port = portText
-        let spki = spkiFingerprint
-        let code = pairingCode
-        let hostID = expectedHostID.trimmingCharacters(in: .whitespacesAndNewlines)
-        isSubmitting = true
-        Task { @MainActor in
-            do {
-                let summary = try await client.pair(
-                    computerID: computerID,
-                    endpointHost: host,
-                    port: port,
-                    serverSPKISHA256: spki,
-                    pairingCode: code,
-                    expectedHostID: hostID.isEmpty ? nil : hostID,
-                    deviceLabel: "OpenScreenSharing"
-                )
-                pairingCode = ""
-                isSubmitting = false
-                onPaired(summary)
-            } catch {
-                pairingCode = ""
-                isSubmitting = false
-                errorMessage = String(describing: error)
-            }
-        }
     }
 }

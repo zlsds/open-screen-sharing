@@ -398,9 +398,10 @@ final class AvailabilityMonitor {
     private let remoteSampleTTL: TimeInterval
     private let nonAppleCooldown: TimeInterval
 
-    private var servers: [ComputerAddress: RemoteProtocol] = [:]
+    @PerceptionIgnored private var servers: [ComputerAddress: RemoteProtocol] = [:]
     @PerceptionIgnored private var probes: [ComputerAddress: Task<Void, Never>] = [:]
     @PerceptionIgnored private var lastLatencySample: [ComputerAddress: TimeInterval] = [:]
+    @PerceptionIgnored private var sampleFreshnessUptime: [ComputerAddress: TimeInterval] = [:]
     @PerceptionIgnored private var expiryTask: Task<Void, Never>?
     @PerceptionIgnored private var activeClients = 0
     @PerceptionIgnored private var nonAppleServers: Set<String>
@@ -515,7 +516,14 @@ final class AvailabilityMonitor {
     }
 
     private func isExpired(_ sample: LatencySample, for address: ComputerAddress, now: TimeInterval) -> Bool {
-        sample.pathGeneration != pathGeneration || (now - sample.sampledAtUptime) > sampleTTL(for: address)
+        let latestUptime = max(sample.sampledAtUptime, sampleFreshnessUptime[address] ?? sample.sampledAtUptime)
+        return sample.pathGeneration != pathGeneration || (now - latestUptime) > sampleTTL(for: address)
+    }
+
+    private static func latencyToneBucket(_ milliseconds: Int) -> Int {
+        if milliseconds < 40 { return 0 }
+        if milliseconds < 120 { return 1 }
+        return 2
     }
 
     func latencyMs(of address: ComputerAddress) -> Int? {
@@ -655,7 +663,10 @@ final class AvailabilityMonitor {
         // Returning to foreground always triggers a fresh cycle while keeping unexpired cached samples until replaced.
         lastLatencySample.removeAll()
         if !samples.isEmpty {
-            expiryTick &+= 1
+            let now = nowUptime()
+            if samples.contains(where: { isExpired($0.value, for: $0.key, now: now) }) {
+                expiryTick &+= 1
+            }
             scheduleNextExpiry()
         }
         for address in servers.keys {
@@ -697,6 +708,7 @@ final class AvailabilityMonitor {
         availability.removeAll()
         samples.removeAll()
         lastLatencySample.removeAll()
+        sampleFreshnessUptime.removeAll()
         expiryTask?.cancel()
         expiryTask = nil
         verifiedRoutes.clear()
@@ -708,12 +720,14 @@ final class AvailabilityMonitor {
     }
 
     func update(servers: [ComputerAddress: RemoteProtocol]) {
+        guard self.servers != servers else { return }
         for address in self.servers.keys where servers[address] == nil {
             probes[address]?.cancel()
             probes[address] = nil
             availability[address] = nil
             samples[address] = nil
             lastLatencySample[address] = nil
+            sampleFreshnessUptime[address] = nil
         }
         let changed = servers.keys.filter { self.servers[$0] != servers[$0] }
         self.servers = servers
@@ -722,6 +736,7 @@ final class AvailabilityMonitor {
             availability[address] = nil
             samples[address] = nil
             lastLatencySample[address] = nil
+            sampleFreshnessUptime[address] = nil
             probe(address, allowNonAppleProbe: false)
         }
     }
@@ -749,7 +764,8 @@ final class AvailabilityMonitor {
         var earliestRemaining: TimeInterval?
         for (address, sample) in samples {
             guard sample.pathGeneration == pathGeneration else { continue }
-            let remaining = sampleTTL(for: address) - (now - sample.sampledAtUptime)
+            let latestUptime = max(sample.sampledAtUptime, sampleFreshnessUptime[address] ?? sample.sampledAtUptime)
+            let remaining = sampleTTL(for: address) - (now - latestUptime)
             if remaining <= 0 {
                 continue
             }
@@ -856,6 +872,7 @@ final class AvailabilityMonitor {
         let result: ComputerAvailability?
         let viaNearby: Bool
         let sample: AvailabilityProbe.Result?
+        var refreshedAtUptime: TimeInterval? = nil
     }
 
     private func applyOutcome(
@@ -865,13 +882,15 @@ final class AvailabilityMonitor {
         pathGeneration capturedPathGen: UInt64
     ) {
         guard capturedPathGen == pathGeneration else { return }
-        if availability[address] != outcome.result {
+        let availabilityChanged = availability[address] != outcome.result
+        if availabilityChanged {
             availability[address] = outcome.result
         }
         guard remoteProtocol == .vnc else {
             if samples[address] != nil {
                 samples[address] = nil
             }
+            sampleFreshnessUptime[address] = nil
             return
         }
         if outcome.result == .available {
@@ -880,21 +899,46 @@ final class AvailabilityMonitor {
                let ms = probeResult.latencyMs
             {
                 let unverified = verifiedRoutes.isPathUnverified(address: address, on: pathProvider())
-                samples[address] = LatencySample(
-                    milliseconds: ms,
-                    sampledAtUptime: probeResult.sampledAtUptime,
-                    sampledDate: probeResult.sampledAt,
-                    answer: probeResult.answer,
-                    isPathUnverified: unverified,
-                    pathGeneration: capturedPathGen
-                )
+                sampleFreshnessUptime[address] = probeResult.sampledAtUptime
                 lastLatencySample[address] = probeResult.sampledAtUptime
+                let shouldWriteSample: Bool
+                if !availabilityChanged,
+                   let existing = samples[address],
+                   existing.pathGeneration == capturedPathGen,
+                   !isExpired(existing, for: address, now: probeResult.sampledAtUptime),
+                   existing.isPathUnverified == unverified,
+                   existing.answer == probeResult.answer,
+                   abs(ms - existing.milliseconds) < 4,
+                   Self.latencyToneBucket(ms) == Self.latencyToneBucket(existing.milliseconds)
+                {
+                    shouldWriteSample = false
+                } else {
+                    shouldWriteSample = true
+                }
+                if shouldWriteSample {
+                    samples[address] = LatencySample(
+                        milliseconds: ms,
+                        sampledAtUptime: probeResult.sampledAtUptime,
+                        sampledDate: probeResult.sampledAt,
+                        answer: probeResult.answer,
+                        isPathUnverified: unverified,
+                        pathGeneration: capturedPathGen
+                    )
+                }
+                scheduleNextExpiry()
+            } else if let refreshedAt = outcome.refreshedAtUptime,
+                      let existing = samples[address],
+                      existing.pathGeneration == capturedPathGen
+            {
+                sampleFreshnessUptime[address] = refreshedAt
+                scheduleNextExpiry()
             }
         } else if outcome.result == .unavailable {
             if samples[address] != nil {
                 samples[address] = nil
             }
             lastLatencySample[address] = nil
+            sampleFreshnessUptime[address] = nil
         }
     }
 
@@ -943,12 +987,27 @@ final class AvailabilityMonitor {
             lastNonAppleProbeUptime[serverKey] = nowUptime()
         }
         let result = await probeFunction(address, .vnc, probeTimeout)
+        let hasFreshSample: Bool = {
+            guard let existing = samples[address] else { return false }
+            return !isExpired(existing, for: address, now: result.sampledAtUptime)
+        }()
+        let includeSample = shouldMeasureLatency || availability[address] != .available || !hasFreshSample
         switch result.answer {
         case .mac:
-            return CheckOutcome(result: .available, viaNearby: false, sample: result)
+            return CheckOutcome(
+                result: .available,
+                viaNearby: false,
+                sample: includeSample ? result : nil,
+                refreshedAtUptime: result.sampledAtUptime
+            )
         case .otherServer:
             rememberNonAppleServer(serverKey, at: result.sampledAtUptime)
-            return CheckOutcome(result: .available, viaNearby: false, sample: result)
+            return CheckOutcome(
+                result: .available,
+                viaNearby: false,
+                sample: includeSample ? result : nil,
+                refreshedAtUptime: result.sampledAtUptime
+            )
         case .nothing:
             return CheckOutcome(result: .unavailable, viaNearby: false, sample: nil)
         }

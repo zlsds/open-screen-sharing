@@ -132,7 +132,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
     static let tileSpacing: CGFloat = 8
     static let drawerBottomPadding: CGFloat = 8
     static let minimumBottomPadding: CGFloat = 8
-    static let keyboardAccessoryHeight: CGFloat = 56
+    static let keyboardAccessoryHeight: CGFloat = 48
     static let minimumHitTarget: CGFloat = 44
     static let narrowWidthThreshold: CGFloat = 340
     static let gridRows: Int = 3
@@ -191,7 +191,7 @@ nonisolated struct PortraitDockMetrics: Equatable, Sendable {
             + bodyH
             + drawerBottomPadding
             + bottomInset
-        let unobscuredScreenH = max(0, safeTotalHeight - (isExpanded ? expandedDockH : collapsedDockH))
+        let unobscuredScreenH = max(0, safeTotalHeight - collapsedDockH)
 
         let resolvedKeyboardMode: KeyboardDockMode
         if let keyboardDockMode {
@@ -474,8 +474,9 @@ struct PortraitBottomDockView<
 
                 Spacer(minLength: 0)
 
-                // Center group: compact modifiers (when collapsed) and/or subtle HUD readout,
-                // centered symmetrically between the leading and trailing action clusters.
+                // Center group: compact modifiers (when collapsed), dedicated Level-1 biometric
+                // password-fill pill/button, and/or subtle HUD readout, centered symmetrically
+                // between the leading and trailing action clusters.
                 HStack(spacing: 8) {
                     if showsCompactModifiersInRail {
                         HStack(spacing: 0) {
@@ -491,6 +492,10 @@ struct PortraitBottomDockView<
                         .font(.system(size: 15, weight: .medium))
                         .environment(\.colorScheme, .dark)
                         .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency)
+                    }
+
+                    if controller.canUnlockWithBiometrics {
+                        biometricRailButton
                     }
 
                     hudContent()
@@ -535,6 +540,74 @@ struct PortraitBottomDockView<
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)
         .frame(height: height)
+    }
+
+    @ViewBuilder
+    private var biometricRailButton: some View {
+        let highlighted = controller.secureInput || controller.isRemoteScreenLocked
+        let isWorking = controller.isUnlockingWithBiometrics
+        let accentTint: Color? = highlighted ? Color.accentColor.opacity(0.28) : nil
+        let showsCapsuleLabel = isExpanded
+            && railWidth >= PortraitDockMetrics.narrowWidthThreshold
+            && !dynamicTypeSize.isAccessibilitySize
+        let pillLabel = controller.isRemoteScreenLocked
+            ? String(localized: "Unlock")
+            : String(localized: "Fill Password")
+
+        if isExpanded {
+            Button {
+                controller.unlockMacWithBiometrics(fromMenu: true)
+            } label: {
+                HStack(spacing: 6) {
+                    if isWorking {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: controller.biometricActionSystemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    if showsCapsuleLabel {
+                        Text(verbatim: pillLabel)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                }
+                .foregroundStyle(.white.opacity(highlighted ? 0.98 : 0.92))
+                .padding(.horizontal, showsCapsuleLabel ? 14 : 0)
+                .frame(minWidth: PortraitDockMetrics.minimumHitTarget, minHeight: PortraitDockMetrics.minimumHitTarget)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(DockPressStyle())
+            .dockGlassSurface(in: Capsule(), interactive: true, opaque: reduceTransparency, tint: accentTint)
+            .disabled(isWorking)
+            .accessibilityLabel(Text(controller.biometricActionTitle))
+            .accessibilityIdentifier("PortraitDock.BiometricFill")
+        } else {
+            Button {
+                controller.unlockMacWithBiometrics(fromMenu: true)
+            } label: {
+                Group {
+                    if isWorking {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: controller.biometricActionSystemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.white.opacity(highlighted ? 0.98 : 0.92))
+                .frame(width: PortraitDockMetrics.minimumHitTarget, height: PortraitDockMetrics.minimumHitTarget)
+                .contentShape(Circle())
+            }
+            .buttonStyle(DockPressStyle())
+            .dockGlassSurface(in: Circle(), interactive: true, opaque: reduceTransparency, tint: accentTint)
+            .disabled(isWorking)
+            .accessibilityLabel(Text(controller.biometricActionTitle))
+            .accessibilityIdentifier("PortraitDock.BiometricFill")
+        }
     }
 
     private var railClusterDivider: some View {
@@ -660,16 +733,23 @@ private struct DockPressStyle: ButtonStyle {
 
 private extension View {
     @ViewBuilder
-    func dockGlassSurface<S: InsettableShape>(in shape: S, interactive: Bool, opaque: Bool) -> some View {
+    func dockGlassSurface<S: InsettableShape>(in shape: S, interactive: Bool, opaque: Bool, tint: Color? = nil) -> some View {
         if opaque {
             background(Color(white: 0.16), in: shape)
+                .overlay {
+                    if let tint {
+                        shape
+                            .fill(tint)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .overlay(
                     shape
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .strokeBorder(Color.white.opacity(tint != nil ? 0.28 : 0.16), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 )
         } else {
-            glassEffectCompat(tint: .black.opacity(0.24), interactive: interactive, in: shape)
+            glassEffectCompat(tint: tint ?? .black.opacity(0.24), interactive: interactive, in: shape)
         }
     }
 }

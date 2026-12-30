@@ -257,7 +257,7 @@ struct SessionView: View {
         let width = controller.sessionGeometry.size.width
         if width < BottomHUDFormatter.compactIconOnlyThreshold { return true }
         if settings.portraitDockExpanded || !controller.isControlling || controller.keyboardDockMode != .hidden { return true }
-        return width >= 448
+        return width >= 420
     }
 
     private var portraitDockLayout: PortraitDockLayoutState? {
@@ -351,6 +351,23 @@ struct SessionView: View {
                     showsStatusOverlay: !isWaitingForFirstFrame
                 )
                     .ignoresSafeArea(portraitLayout == nil && split == nil ? .all : [])
+                    .overlay(alignment: .top) {
+                        if portraitLayout != nil && controller.keyboardDockMode != .hidden {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0),
+                                    .init(color: .black, location: 50.0 / 68.0),
+                                    .init(color: .clear, location: 1),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 68)
+                            .ignoresSafeArea(edges: .top)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                        }
+                    }
                     .overlay(alignment: .top) {
                         VStack(spacing: 8) {
                             if portraitLayout == nil {
@@ -618,8 +635,12 @@ struct SessionView: View {
                         let width = controller.sessionGeometry.size.width
                         let modifiers = !settings.portraitDockExpanded && controller.isControlling
                             && !controller.isKeyboardVisible && width >= PortraitDockMetrics.narrowWidthThreshold
+                        let biometricWidth: CGFloat = controller.canUnlockWithBiometrics
+                            ? (settings.portraitDockExpanded ? 124 : (8 + PortraitDockMetrics.minimumHitTarget))
+                            : 0
                         let leadingWidth = 2 * PortraitDockMetrics.minimumHitTarget
                             + (modifiers ? (8 + 2 * PortraitDockMetrics.minimumHitTarget) : 0)
+                            + biometricWidth
                         let trailingWidth = 2 * PortraitDockMetrics.minimumHitTarget
                         let occupiedWidth = leadingWidth + trailingWidth + 40
                         BottomHUDView(
@@ -914,6 +935,10 @@ struct SessionView: View {
         let customLabel = tile.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayTitle = tile.displayTitle(quickInputs: quickInputs)
         switch tile.action {
+        case .escapeKey:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "escape", accessibilityLabel: customLabel.isEmpty ? String(localized: "Escape") : customLabel, disabled: !isControlling, isEmpty: false) { controller.typeKey(.escape) }
+        case .tabKey:
+            return ResolvedDeckTile(title: displayTitle, systemImage: "arrow.right.to.line", accessibilityLabel: customLabel.isEmpty ? String(localized: "Tab") : customLabel, disabled: !isControlling, isEmpty: false) { controller.typeKey(.tab) }
         case .leftClick:
             return ResolvedDeckTile(title: displayTitle, systemImage: "cursorarrow.click", accessibilityLabel: customLabel.isEmpty ? String(localized: "Left Click") : customLabel, disabled: !isControlling, isEmpty: false) { controller.click(.primary) }
         case .rightClick:

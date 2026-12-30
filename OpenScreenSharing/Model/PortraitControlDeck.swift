@@ -50,6 +50,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
     ]
 
     enum BuiltInAction: String, CaseIterable, Identifiable, Sendable {
+        case escapeKey
+        case tabKey
         case leftClick
         case rightClick
         case returnKey
@@ -71,6 +73,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
 
         var action: Action {
             switch self {
+            case .escapeKey: .escapeKey
+            case .tabKey: .tabKey
             case .leftClick: .leftClick
             case .rightClick: .rightClick
             case .returnKey: .returnKey
@@ -92,6 +96,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
     }
 
     enum Action: Hashable, Sendable {
+        case escapeKey
+        case tabKey
         case leftClick
         case rightClick
         case returnKey
@@ -114,6 +120,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
 
         var defaultTitle: String {
             switch self {
+            case .escapeKey: String(localized: "Esc")
+            case .tabKey: String(localized: "Tab")
             case .leftClick: String(localized: "Left")
             case .rightClick: String(localized: "Right")
             case .returnKey: String(localized: "Return")
@@ -139,6 +147,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
 
         var defaultSystemImage: String {
             switch self {
+            case .escapeKey: "escape"
+            case .tabKey: "arrow.right.to.line"
             case .leftClick: "cursorarrow.click"
             case .rightClick: "cursorarrow.click.2"
             case .returnKey: "return"
@@ -164,6 +174,8 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
 
         var builtIn: BuiltInAction? {
             switch self {
+            case .escapeKey: .escapeKey
+            case .tabKey: .tabKey
             case .leftClick: .leftClick
             case .rightClick: .rightClick
             case .returnKey: .returnKey
@@ -216,36 +228,67 @@ nonisolated struct PortraitDeckTile: Codable, Hashable, Identifiable, Sendable {
 
     static func defaultMacDeck() -> [PortraitDeckTile] {
         [
-            PortraitDeckTile(action: .leftClick),
-            PortraitDeckTile(action: .rightClick),
+            PortraitDeckTile(action: .escapeKey),
+            PortraitDeckTile(action: .tabKey),
             PortraitDeckTile(action: .returnKey),
             PortraitDeckTile(action: .deleteKey),
             PortraitDeckTile(action: .copy),
             PortraitDeckTile(action: .paste),
             PortraitDeckTile(action: .undo),
-            PortraitDeckTile(action: .selectAll),
+            PortraitDeckTile(action: .closeTab),
+            PortraitDeckTile(action: .switchApp),
             PortraitDeckTile(action: .spotlight),
             PortraitDeckTile(action: .missionControl),
             PortraitDeckTile(action: .showDesktop),
-            PortraitDeckTile(action: .unlockOrSwitch),
         ]
     }
 
     static func defaultPCDeck() -> [PortraitDeckTile] {
         [
-            PortraitDeckTile(action: .leftClick),
-            PortraitDeckTile(action: .rightClick),
+            PortraitDeckTile(action: .escapeKey),
+            PortraitDeckTile(action: .tabKey),
             PortraitDeckTile(action: .returnKey),
             PortraitDeckTile(action: .deleteKey),
             PortraitDeckTile(action: .copy),
             PortraitDeckTile(action: .paste),
             PortraitDeckTile(action: .undo),
-            PortraitDeckTile(action: .selectAll),
-            PortraitDeckTile(action: .startMenu),
-            PortraitDeckTile(action: .switchApp),
             PortraitDeckTile(action: .closeTab),
+            PortraitDeckTile(action: .switchApp),
+            PortraitDeckTile(action: .startMenu),
             PortraitDeckTile(action: .pcDesktop),
+            PortraitDeckTile(action: .selectAll),
         ]
+    }
+
+    static let legacyV1MacDefaultActions: [Action] = [
+        .leftClick, .rightClick, .returnKey, .deleteKey,
+        .copy, .paste, .undo, .selectAll,
+        .spotlight, .missionControl, .showDesktop, .unlockOrSwitch,
+    ]
+
+    static let legacyV1PCDefaultActions: [Action] = [
+        .leftClick, .rightClick, .returnKey, .deleteKey,
+        .copy, .paste, .undo, .selectAll,
+        .startMenu, .switchApp, .closeTab, .pcDesktop,
+    ]
+
+    static func matchesLegacyV1MacDefault(_ tiles: [PortraitDeckTile]) -> Bool {
+        matchesLegacyDefault(tiles, expectedActions: legacyV1MacDefaultActions)
+    }
+
+    static func matchesLegacyV1PCDefault(_ tiles: [PortraitDeckTile]) -> Bool {
+        matchesLegacyDefault(tiles, expectedActions: legacyV1PCDefaultActions)
+    }
+
+    private static func matchesLegacyDefault(_ tiles: [PortraitDeckTile], expectedActions: [Action]) -> Bool {
+        guard tiles.count == expectedActions.count else { return false }
+        for (tile, expectedAction) in zip(tiles, expectedActions) {
+            let customLabel = tile.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !customLabel.isEmpty || tile.action != expectedAction {
+                return false
+            }
+        }
+        return true
     }
 
     static func normalized(_ tiles: [PortraitDeckTile], fallback: [PortraitDeckTile]) -> [PortraitDeckTile] {
@@ -278,6 +321,8 @@ nonisolated extension PortraitDeckTile.Action: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = (try? container.decode(String.self, forKey: .type)) ?? ""
         switch type {
+        case "escapeKey": self = .escapeKey
+        case "tabKey": self = .tabKey
         case "leftClick": self = .leftClick
         case "rightClick": self = .rightClick
         case "returnKey": self = .returnKey
@@ -319,6 +364,8 @@ nonisolated extension PortraitDeckTile.Action: Codable {
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .escapeKey: try container.encode("escapeKey", forKey: .type)
+        case .tabKey: try container.encode("tabKey", forKey: .type)
         case .leftClick: try container.encode("leftClick", forKey: .type)
         case .rightClick: try container.encode("rightClick", forKey: .type)
         case .returnKey: try container.encode("returnKey", forKey: .type)

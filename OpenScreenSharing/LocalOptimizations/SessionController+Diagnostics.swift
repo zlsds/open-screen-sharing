@@ -269,19 +269,7 @@ extension SessionController {
             : nil
 
         let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
-        let connectionMode: String = {
-            if activeAddress.kind == .tailscale {
-                return "tailscale"
-            }
-            if isProxyTunnel {
-                return "proxyTunnel"
-            }
-            switch activeAddress.kind {
-            case .privateNetwork: return "lan"
-            case .tailscale: return "tailscale"
-            case .publicNetwork: return "remote"
-            }
-        }()
+        let connectionMode = diagnosticConnectionMode
         let networkPath: String = isProxyTunnel ? "proxyTunnel" : connectionMode
 
         let remoteProtocol: String = {
@@ -332,13 +320,75 @@ extension SessionController {
         )
     }
 
+    private var diagnosticConnectionMode: String {
+        let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
+        if activeAddress.kind == .tailscale {
+            return "tailscale"
+        }
+        if isProxyTunnel {
+            return "proxyTunnel"
+        }
+        switch activeAddress.kind {
+        case .privateNetwork: return "lan"
+        case .tailscale: return "tailscale"
+        case .publicNetwork: return "remote"
+        }
+    }
+
+    static func sanitizedDiagnosticTarget(_ address: ComputerAddress) -> String {
+        var host = address.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let atIndex = host.lastIndex(of: "@") {
+            host = String(host[host.index(after: atIndex)...])
+        }
+        if let schemeRange = host.range(of: "://") {
+            host = String(host[schemeRange.upperBound...])
+        }
+        if let slashIndex = host.firstIndex(of: "/") {
+            host = String(host[..<slashIndex])
+        }
+        if host.isEmpty {
+            return Diagnostics.noDataValue
+        }
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(formattedHost):\(address.port)"
+    }
+
+    func recordConnectRouteDiagnostics(source: String) {
+        let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
+        let connectionMode = diagnosticConnectionMode
+        let networkPath = isProxyTunnel ? "proxyTunnel" : connectionMode
+        Diagnostics.record(
+            category: "session",
+            event: "connect_route",
+            fields: [
+                "sessionID": debugInfo.sessionID,
+                "hostID": computerID?.uuidString.lowercased() ?? Diagnostics.noDataValue,
+                "source": source,
+                "isProxyTunnel": isProxyTunnel ? "true" : "false",
+                "connectionMode": connectionMode,
+                "networkPath": networkPath,
+                "addressKind": "\(activeAddress.kind)",
+                "target": Self.sanitizedDiagnosticTarget(activeAddress),
+                "singleLabelHost": activeAddress.isSingleLabelHostname ? "true" : "false",
+                "endpointID": local.activeEndpointID?.uuidString.lowercased() ?? Diagnostics.noDataValue,
+            ]
+        )
+    }
+
     func recordPhaseTransition(_ phase: SessionPhase) {
         let name: String
+        let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
+        let connectionMode = diagnosticConnectionMode
         var fields: [String: String] = [
             "sessionID": debugInfo.sessionID,
             "hostID": computerID?.uuidString.lowercased() ?? Diagnostics.noDataValue,
             "isVideo": isVideo ? "true" : "false",
             "touchesNatively": touchesNatively ? "true" : "false",
+            "isProxyTunnel": isProxyTunnel ? "true" : "false",
+            "connectionMode": connectionMode,
+            "networkPath": isProxyTunnel ? "proxyTunnel" : connectionMode,
+            "addressKind": "\(activeAddress.kind)",
+            "target": Self.sanitizedDiagnosticTarget(activeAddress),
         ]
         switch phase {
         case .idle: name = "idle"

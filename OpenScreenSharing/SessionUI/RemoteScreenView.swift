@@ -317,7 +317,13 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func setNeedsRender() {
-        updateLetterbox()
+        renderFrame(updatingLetterbox: true)
+    }
+
+    private func renderFrame(updatingLetterbox: Bool) {
+        if updatingLetterbox {
+            updateLetterbox()
+        }
         var obstructions = windowTracker.obstructions
         obstructions.areaHeight = bounds.height
         if controller.screenObstructions != obstructions {
@@ -333,10 +339,38 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     private func updateLetterbox() {
+        if usesPortraitDock && controller.keyboardDockMode != .hidden {
+            return
+        }
         let letterbox = measureLetterbox()
+        if zoom > 1.01, let current = controller.letterbox, let next = letterbox,
+            Self.letterboxEquivalentlySized(current, next)
+        {
+            return
+        }
         if controller.letterbox != letterbox {
             controller.letterbox = letterbox
         }
+    }
+
+    private static func letterboxEquivalentlySized(_ lhs: Letterbox, _ rhs: Letterbox) -> Bool {
+        let dockThreshold: CGFloat = 24
+        let lhsTopBetween = lhs.topBetweenCorners?.height ?? 0
+        let rhsTopBetween = rhs.topBetweenCorners?.height ?? 0
+        let lhsDockable = lhs.left.width >= dockThreshold || lhs.top.height >= dockThreshold || lhsTopBetween >= dockThreshold
+        let rhsDockable = rhs.left.width >= dockThreshold || rhs.top.height >= dockThreshold || rhsTopBetween >= dockThreshold
+        if !lhsDockable && !rhsDockable {
+            return true
+        }
+        if lhsDockable != rhsDockable {
+            return false
+        }
+        let tolerance: CGFloat = 8
+        return abs(lhs.left.width - rhs.left.width) < tolerance
+            && abs(lhs.left.height - rhs.left.height) < tolerance
+            && abs(lhs.top.width - rhs.top.width) < tolerance
+            && abs(lhs.top.height - rhs.top.height) < tolerance
+            && abs(lhsTopBetween - rhsTopBetween) < tolerance
     }
 
     private func measureLetterbox() -> Letterbox? {
@@ -585,21 +619,49 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     }
 
     func keepTextInputVisible() {
-        keepVisible(imagePoint: textInputPosition, margin: 48, visible: fitArea)
+        keepVisible(
+            imagePoint: textInputPosition,
+            horizontalMargin: 48,
+            topMargin: 28,
+            bottomMargin: 40,
+            visible: fitArea
+        )
     }
 
     private func keepVisible(imagePoint: CGPoint, margin: CGFloat, visible: CGRect) {
+        keepVisible(
+            imagePoint: imagePoint,
+            horizontalMargin: margin,
+            topMargin: margin,
+            bottomMargin: margin,
+            visible: visible
+        )
+    }
+
+    private func keepVisible(
+        imagePoint: CGPoint,
+        horizontalMargin: CGFloat,
+        topMargin: CGFloat,
+        bottomMargin: CGFloat,
+        visible: CGRect
+    ) {
         let overflowsX = imageSize.width * displayScale > visible.width + 1
         let overflowsY = imageSize.height * displayScale > visible.height + 1
         guard zoom > 1.01 || overflowsX || overflowsY else { return }
         let point = viewPoint(for: imagePoint)
-        let inset = visible.insetBy(dx: min(margin, visible.width / 4), dy: min(margin, visible.height / 4))
+        let dx = min(horizontalMargin, visible.width / 4)
+        let top = min(topMargin, visible.height / 4)
+        let bottom = min(bottomMargin, visible.height / 4)
+        let minX = visible.minX + dx
+        let maxX = visible.maxX - dx
+        let minY = visible.minY + top
+        let maxY = visible.maxY - bottom
         var shift = CGPoint.zero
         if overflowsX {
-            if point.x < inset.minX { shift.x = point.x - inset.minX } else if point.x > inset.maxX { shift.x = point.x - inset.maxX }
+            if point.x < minX { shift.x = point.x - minX } else if point.x > maxX { shift.x = point.x - maxX }
         }
         if overflowsY {
-            if point.y < inset.minY { shift.y = point.y - inset.minY } else if point.y > inset.maxY { shift.y = point.y - inset.maxY }
+            if point.y < minY { shift.y = point.y - minY } else if point.y > maxY { shift.y = point.y - maxY }
         }
         guard shift != .zero else { return }
         let scale = displayScale
@@ -616,7 +678,7 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
         let current = viewportCenter ?? currentCenter()
         viewportCenter = CGPoint(x: current.x - delta.x / scale, y: current.y - delta.y / scale)
         clampCenter()
-        setNeedsRender()
+        renderFrame(updatingLetterbox: !(zoom > 1.01 || usesPortraitDock))
     }
 
 

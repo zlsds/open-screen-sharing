@@ -55,6 +55,15 @@ final class LocalSessionState {
     @PerceptionIgnored weak var remoteSwitcherSession: AnyObject?
     @PerceptionIgnored var remoteSwitcherTimeoutTask: Task<Void, Never>?
     var isShowingIPadAppsPopover = false
+    var sshRemoteApps: [RemoteSSHAppItem] = []
+    var isLoadingSSHRemoteApps = false
+    var sshRemoteAppsError: String?
+    var hasLoadedSSHRemoteApps = false
+    var sshRemoteAppIconsRevision: Int = 0
+    @PerceptionIgnored var sshRemoteAppsTask: Task<Void, Never>?
+    @PerceptionIgnored var sshRemoteAppsIconsTask: Task<Void, Never>?
+    @PerceptionIgnored var sshRemoteAppsLastRefreshedAt: TimeInterval = 0
+    @PerceptionIgnored var sshRemoteAppsGeneration: UInt64 = 0
     var fileTransferAlert: AlertState?
     @PerceptionIgnored nonisolated let screenshotToastID = UUID()
 
