@@ -7,6 +7,13 @@ import QuartzCore
 import UIKit
 #endif
 
+nonisolated struct RenderDiagnosticCounters: Equatable, Sendable {
+    var semaphoreTimeouts: UInt64 = 0
+    var drawableUnavailable: UInt64 = 0
+    var renderRetries: UInt64 = 0
+    var maxDrawableWaitMs: Double = 0
+}
+
 nonisolated final class ScreenMetalContext: @unchecked Sendable {
     nonisolated struct Pipelines: @unchecked Sendable {
         var screen1Tap: MTLRenderPipelineState
@@ -976,6 +983,7 @@ final class ScreenRenderer {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let inFlightSemaphore = DispatchSemaphore(value: 3)
+    private nonisolated let diagnosticCounters = LockedState(initialState: RenderDiagnosticCounters())
     private var isHDR = false
     private var didReportHDRPipelineFailure = false
     private(set) var lastRenderAbortedForHDRFailure = false
@@ -1028,6 +1036,29 @@ final class ScreenRenderer {
         renderPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         let status = CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
         guard status == kCVReturnSuccess else { throw MessageError("CVMetalTextureCacheCreate", status: status) }
+    }
+
+    nonisolated var diagnosticCountersSnapshot: RenderDiagnosticCounters {
+        diagnosticCounters.withLock { $0 }
+    }
+
+    nonisolated func recordRenderRetry() {
+        diagnosticCounters.withLock { $0.renderRetries &+= 1 }
+    }
+
+    private func recordSemaphoreTimeout() {
+        diagnosticCounters.withLock { $0.semaphoreTimeouts &+= 1 }
+    }
+
+    private func recordDrawableUnavailable() {
+        diagnosticCounters.withLock { $0.drawableUnavailable &+= 1 }
+    }
+
+    private func recordDrawableWait(_ milliseconds: Double) {
+        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        diagnosticCounters.withLock { counters in
+            counters.maxDrawableWaitMs = max(counters.maxDrawableWaitMs, milliseconds)
+        }
     }
 
     func prewarmHDRIfNeeded() {
@@ -1217,7 +1248,10 @@ final class ScreenRenderer {
             )
         }
         guard !Self.isPresentationProhibited(for: layer) else { return false }
-        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(1)) == .success else { return false }
+        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(1)) == .success else {
+            recordSemaphoreTimeout()
+            return false
+        }
         var semaphoreOwnedByCommandBuffer = false
         defer {
             if !semaphoreOwnedByCommandBuffer {
@@ -1228,8 +1262,12 @@ final class ScreenRenderer {
         let drawableStart = CACurrentMediaTime()
         let drawable = layer.nextDrawable()
         let drawableWaitMs = (CACurrentMediaTime() - drawableStart) * 1000
+        recordDrawableWait(drawableWaitMs)
         onDrawableWait?(drawableWaitMs)
-        guard let drawable else { return false }
+        guard let drawable else {
+            recordDrawableUnavailable()
+            return false
+        }
         if let pendingMipmapTexture {
             guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
             blit.generateMipmaps(for: pendingMipmapTexture)
@@ -2578,11 +2616,22 @@ final class ScreenPresenter {
     }
     #endif
 
+    private func syncRenderDiagnosticCounters() {
+        guard let renderer else { return }
+        controller.debugInfo.updateRenderDiagnosticCounters(renderer.diagnosticCountersSnapshot)
+    }
+
+    private func retryRender() -> RenderResult {
+        renderer?.recordRenderRetry()
+        syncRenderDiagnosticCounters()
+        return .retry
+    }
+
     private func render() -> RenderResult {
         #if os(macOS)
         if drainsNext {
             drainsNext = false
-            return .retry
+            return retryRender()
         }
         #endif
         guard !ScreenRenderer.isPresentationProhibited(for: layer) else {
@@ -2604,10 +2653,10 @@ final class ScreenPresenter {
         let generation = snapshot.pictureGeneration
         let run = controller.debugInfo.presentationRun
         guard CGSize(width: snapshot.width, height: snapshot.height) == controller.imageSize else {
-            return .retry
+            return retryRender()
         }
         guard pipeline.isCurrentPresentation(epoch: epoch) else {
-            return .retry
+            return retryRender()
         }
         let imageRect = screen.imageRect
         let scale = screen.displayScale
@@ -2813,6 +2862,7 @@ final class ScreenPresenter {
             }
         )
         if let fatalPipelineError {
+            syncRenderDiagnosticCounters()
             pause()
             controller.drawingFailed(fatalPipelineError)
             return .deferUntilChanged
@@ -2825,12 +2875,14 @@ final class ScreenPresenter {
             commitsSinceWake &+= 1
             lastCommitTime = committed
             updateCadence(at: committed, pictureGeneration: generation)
+            syncRenderDiagnosticCounters()
             return .rendered
         }
         if renderer.lastRenderAbortedForHDRFailure {
+            syncRenderDiagnosticCounters()
             return .deferUntilChanged
         }
-        return .retry
+        return retryRender()
     }
 }
 

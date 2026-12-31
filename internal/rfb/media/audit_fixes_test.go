@@ -718,10 +718,10 @@ func TestVideoAssemblerNextTickDeadlineExtensionAndMonotonicEpoch(t *testing.T) 
 		if !ok || dl != wantMax {
 			t.Fatalf("single held gap nextTick = (%d, %v), want (%d, true)", dl, ok, wantMax)
 		}
-		// Push strictly newer frame seq 5 (ts 25200): nextTick tightens to newerSingleBandReorderWait (55ms).
+		// Push strictly newer frame seq 5 (ts 25200): nextTick tightens to the clean single-band floor (45ms).
 		assembler.push(rtpPacket{marker: true, payloadType: payloadTypeHEVC, sequence: 5, timestamp: 25200, ssrc: 1, payload: []byte{1 << 1, 1, 5, 0x02}}, t3+int64(time.Millisecond))
 		dl, ok = assembler.nextTick(t3 + int64(time.Millisecond))
-		wantNewer := t3 + int64(newerSingleBandReorderWait)
+		wantNewer := t3 + int64(minAdaptiveSingleBandReorderWait)
 		if !ok || dl != wantNewer {
 			t.Fatalf("newer-frame reorder gap nextTick = (%d, %v), want (%d, true)", dl, ok, wantNewer)
 		}

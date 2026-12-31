@@ -118,11 +118,14 @@ func TestVideoAssemblerReorderFloors(t *testing.T) {
 	if fourBand.losses != 0 || fourBand.wantsKeyframe() {
 		t.Fatalf("4-band triggered loss/keyframe unexpectedly: losses=%d wantsKeyframe=%v", fourBand.losses, fourBand.wantsKeyframe())
 	}
+	if wait := time.Duration(fourBand.giveUpAt(2400, since, false) - since); wait != maxReorderWait {
+		t.Fatalf("4-band non-newer reorder wait = %v, want %v", wait, maxReorderWait)
+	}
 
 	singleBand := newVideoAssembler(CodecHEVC, 1, true, nil, nil, nil)
 	singleBandDeadline := singleBand.giveUpAt(2400, since, true)
-	if wait := time.Duration(singleBandDeadline - since); wait != newerSingleBandReorderWait {
-		t.Fatalf("1-band newer reorder wait = %v, want %v", wait, newerSingleBandReorderWait)
+	if wait := time.Duration(singleBandDeadline - since); wait != minAdaptiveSingleBandReorderWait {
+		t.Fatalf("1-band newer reorder wait = %v, want %v", wait, minAdaptiveSingleBandReorderWait)
 	}
 }
 
@@ -138,10 +141,11 @@ func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
 			owrd time.Duration
 			want time.Duration
 		}{
-			{0, newerSingleBandReorderWait},
-			{-10 * time.Millisecond, newerSingleBandReorderWait},
-			{40 * time.Millisecond, 150 * time.Millisecond},
-			{60 * time.Millisecond, 150 * time.Millisecond},
+			{0, minAdaptiveSingleBandReorderWait},
+			{-10 * time.Millisecond, minAdaptiveSingleBandReorderWait},
+			{25 * time.Millisecond, newerSingleBandReorderWait},
+			{40 * time.Millisecond, 125 * time.Millisecond},
+			{60 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
 			{100 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
 			{500 * time.Millisecond, maxAdaptiveSingleBandReorderWait},
 		}
@@ -154,12 +158,46 @@ func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
 		}
 	})
 
+	t.Run("stretches single-band floor with playout delay and caps at max", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 1, true, nil, nil, nil)
+		tests := []struct {
+			playout int64
+			want    time.Duration
+		}{
+			{0, minAdaptiveSingleBandReorderWait},
+			{int64(40 * time.Millisecond), 105 * time.Millisecond},
+			{int64(70 * time.Millisecond), maxAdaptiveSingleBandReorderWait},
+			{int64(200 * time.Millisecond), maxAdaptiveSingleBandReorderWait},
+		}
+		for _, tc := range tests {
+			assembler.playoutDelay = tc.playout
+			deadline := assembler.giveUpAt(2400, since, true)
+			if got := time.Duration(deadline - since); got != tc.want {
+				t.Errorf("playoutDelay=%v: giveUpAt wait = %v, want %v", time.Duration(tc.playout), got, tc.want)
+			}
+		}
+	})
+
+	t.Run("keeps at least two frame periods on slow clean streams", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 1, true, nil, nil, nil)
+		assembler.framePeriod = 800
+		want := 2 * time.Duration(rtpDuration(assembler.framePeriod))
+		deadline := assembler.giveUpAt(2400, since, true)
+		if got := time.Duration(deadline - since); got != want {
+			t.Fatalf("single-band wait with 30fps frame period = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("4-band assembler keeps fixed minReorderWait regardless of OWRD", func(t *testing.T) {
 		assembler := newVideoAssembler(CodecHEVC, 4, true, nil, nil, nil)
 		assembler.owrdDelay = func() time.Duration { return 60 * time.Millisecond }
-		deadline := assembler.giveUpAt(2400, since, true)
-		if got := time.Duration(deadline - since); got != minReorderWait {
+		assembler.playoutDelay = int64(100 * time.Millisecond)
+		assembler.framePeriod = 800
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != minReorderWait {
 			t.Fatalf("4-band giveUpAt wait = %v, want %v", got, minReorderWait)
+		}
+		if got := time.Duration(assembler.giveUpAt(2400, since, false) - since); got != maxReorderWait {
+			t.Fatalf("4-band non-newer giveUpAt wait = %v, want %v", got, maxReorderWait)
 		}
 	})
 
@@ -173,12 +211,12 @@ func TestVideoAssemblerAdaptiveSingleBandReorderFloor(t *testing.T) {
 		if err != nil || assembler == nil {
 			t.Fatalf("startVideoAssembler = (%v, %v), want non-nil assembler", assembler, err)
 		}
-		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != newerSingleBandReorderWait {
-			t.Fatalf("initial wait = %v, want %v", got, newerSingleBandReorderWait)
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != minAdaptiveSingleBandReorderWait {
+			t.Fatalf("initial wait = %v, want %v", got, minAdaptiveSingleBandReorderWait)
 		}
 		s.owrd.Store(int64(40 * time.Millisecond))
-		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != 150*time.Millisecond {
-			t.Fatalf("wait with 40ms OWRD = %v, want 150ms", got)
+		if got := time.Duration(assembler.giveUpAt(2400, since, true) - since); got != 125*time.Millisecond {
+			t.Fatalf("wait with 40ms OWRD = %v, want 125ms", got)
 		}
 	})
 }

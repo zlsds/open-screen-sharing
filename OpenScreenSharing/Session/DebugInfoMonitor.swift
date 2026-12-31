@@ -79,6 +79,42 @@ final class DebugInfoMonitor {
         var presentation: CFTimeInterval
     }
 
+    private nonisolated struct FreezeAttribution: Sendable {
+        var renderCounters = RenderDiagnosticCounters()
+        var hasRenderCounters = false
+        var scheduledQueueDepth: Int?
+        var jitterHoldMs: Double?
+        var owrdMs: Double?
+        var remoteMs: Double?
+        var deviceMs: Double?
+    }
+
+    private nonisolated struct SessionCounterSnapshot: Sendable {
+        var firCount: Int64?
+        var videoLosses: Int64?
+        var videoLatePackets: Int64?
+        var droppedFrames: Int?
+    }
+
+    private nonisolated struct MonotonicCounter<Value: FixedWidthInteger & Sendable>: Equatable, Sendable {
+        private var lastRaw: Value?
+        private var carryover: Value = 0
+
+        init() {}
+
+        mutating func update(_ raw: Value?) -> Value? {
+            guard let raw else {
+                guard let last = lastRaw else { return nil }
+                return carryover &+ last
+            }
+            if let previousRaw = lastRaw, raw < previousRaw {
+                carryover &+= previousRaw
+            }
+            lastRaw = raw
+            return carryover &+ raw
+        }
+    }
+
     private nonisolated struct TimingState {
         var run = 0
         var startedAt: CFTimeInterval = 0
@@ -181,6 +217,11 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var activeStallHistory: [(at: CFTimeInterval, stallSeconds: TimeInterval)] = []
     @PerceptionIgnored private var windowStart: CFTimeInterval = 0
     @PerceptionIgnored private var previous: SessionStatistics?
+    private nonisolated let freezeAttribution = LockedState(initialState: FreezeAttribution())
+    @PerceptionIgnored private var firCountCounter = MonotonicCounter<Int64>()
+    @PerceptionIgnored private var videoLossesCounter = MonotonicCounter<Int64>()
+    @PerceptionIgnored private var videoLatePacketsCounter = MonotonicCounter<Int64>()
+    @PerceptionIgnored private var droppedFramesCounter = MonotonicCounter<Int>()
 
     @PerceptionIgnored private(set) var presentationRun: Int?
 
@@ -249,13 +290,18 @@ final class DebugInfoMonitor {
     }
 
     func configureDiagnostics(sessionID: String, title: String, hostID: String? = nil, finalizePrevious: Bool = true) {
-        if finalizePrevious && self.sessionID != sessionID {
+        let sessionChanged = self.sessionID != sessionID
+        if finalizePrevious && sessionChanged {
             diagnostics.deleteSessionMetrics(sessionID: self.sessionID)
         }
         self.sessionID = sessionID
         self.sessionTitle = title
         if let hostID {
             self.hostID = hostID
+        }
+        if sessionChanged {
+            resetMonotonicCounters()
+            resetFreezeAttribution()
         }
     }
 
@@ -268,6 +314,8 @@ final class DebugInfoMonitor {
     }
 
     func start(at now: CFTimeInterval) {
+        resetMonotonicCounters()
+        resetFreezeAttribution()
         windowStart = now
         sessionStartedAt = Date()
         if figures != nil {
@@ -438,6 +486,7 @@ final class DebugInfoMonitor {
 
     nonisolated func picturePresented(_ picture: Int, at time: CFTimeInterval, run: Int) {
         guard isRunning.load(ordering: .relaxed), time.isFinite, time > 0 else { return }
+        let attribution = freezeAttribution.withLock { $0 }
         timingState.withLock { state in
             guard run == state.run, time >= state.startedAt else { return }
             if let lastPicture = state.lastPicture, picture <= lastPicture { return }
@@ -568,7 +617,16 @@ final class DebugInfoMonitor {
                             presentDeltaMs: recordedPresentDelta.map { $0 * 1000 },
                             captureDeltaMs: recordedCaptureDelta.map { $0 * 1000 },
                             thresholdMs: Self.longFreezeThreshold * 1000,
-                            queuedBacklog: hasQueuedBacklog
+                            queuedBacklog: hasQueuedBacklog,
+                            scheduledQueueDepth: attribution.scheduledQueueDepth,
+                            semaphoreTimeouts: attribution.hasRenderCounters ? attribution.renderCounters.semaphoreTimeouts : nil,
+                            drawableUnavailable: attribution.hasRenderCounters ? attribution.renderCounters.drawableUnavailable : nil,
+                            renderRetries: attribution.hasRenderCounters ? attribution.renderCounters.renderRetries : nil,
+                            maxDrawableWaitMs: attribution.hasRenderCounters ? attribution.renderCounters.maxDrawableWaitMs : nil,
+                            jitterHoldMs: attribution.jitterHoldMs,
+                            owrdMs: attribution.owrdMs,
+                            remoteMs: attribution.remoteMs,
+                            deviceMs: attribution.deviceMs
                         )
                     )
                 }
@@ -581,6 +639,13 @@ final class DebugInfoMonitor {
 
     func sample(_ statistics: SessionStatistics?, context: SampleContext? = nil) {
         sampleAt(statistics, context: context, now: CACurrentMediaTime())
+    }
+
+    nonisolated func updateRenderDiagnosticCounters(_ counters: RenderDiagnosticCounters) {
+        freezeAttribution.withLock { attribution in
+            attribution.renderCounters = counters
+            attribution.hasRenderCounters = true
+        }
     }
 
     func sampleAt(_ statistics: SessionStatistics?, context: SampleContext? = nil, now: CFTimeInterval) {
@@ -655,6 +720,12 @@ final class DebugInfoMonitor {
         if let stream = statistics.video, let earlier = previous?.video, stream.losses > earlier.losses {
             losses = Int(stream.losses - earlier.losses)
         }
+        let sessionCounters = SessionCounterSnapshot(
+            firCount: firCountCounter.update(statistics.video?.keyframeRequests),
+            videoLosses: videoLossesCounter.update(statistics.video?.losses),
+            videoLatePackets: videoLatePacketsCounter.update(statistics.video?.videoLatePackets),
+            droppedFrames: droppedFramesCounter.update(context?.droppedFrames)
+        )
         let windowDeviceMs: Double? = counters.delayCount > 0
             ? (counters.delaySum / Double(counters.delayCount)) * 1000
             : nil
@@ -667,6 +738,7 @@ final class DebugInfoMonitor {
         if let windowRemoteMs {
             remoteMilliseconds = windowRemoteMs
         }
+        updateFreezeAttribution(context: context, statistics: statistics)
         let cadenceHitPercent = counters.cadenceCount > 0
             ? (Double(counters.cadenceHits) / Double(counters.cadenceCount)) * 100.0
             : 0.0
@@ -738,7 +810,8 @@ final class DebugInfoMonitor {
                 windowRemoteMs: windowRemoteMs,
                 hasCadenceSamples: hasWindowCadenceSamples,
                 statistics: statistics,
-                context: context
+                context: context,
+                sessionCounters: sessionCounters
             )
             return
         }
@@ -801,8 +874,40 @@ final class DebugInfoMonitor {
             windowRemoteMs: windowRemoteMs,
             hasCadenceSamples: hasWindowCadenceSamples,
             statistics: statistics,
-            context: context
+            context: context,
+            sessionCounters: sessionCounters
         )
+    }
+
+    private func resetMonotonicCounters() {
+        firCountCounter = MonotonicCounter<Int64>()
+        videoLossesCounter = MonotonicCounter<Int64>()
+        videoLatePacketsCounter = MonotonicCounter<Int64>()
+        droppedFramesCounter = MonotonicCounter<Int>()
+    }
+
+    private func resetFreezeAttribution() {
+        freezeAttribution.withLock { $0 = FreezeAttribution() }
+    }
+
+    private func updateFreezeAttribution(context: SampleContext?, statistics: SessionStatistics) {
+        let scheduledQueueDepth = context?.scheduledQueueDepth
+        let jitterHoldMs = Self.finiteNonnegative(context?.jitterHoldMs)
+        let owrdMs = Self.finiteNonnegative(statistics.video?.oneWayDelayMilliseconds)
+        let remoteMs = Self.finiteNonnegative(remoteMilliseconds)
+        let deviceMs = Self.finiteNonnegative(deviceMilliseconds)
+        freezeAttribution.withLock { attribution in
+            attribution.scheduledQueueDepth = scheduledQueueDepth
+            attribution.jitterHoldMs = jitterHoldMs
+            attribution.owrdMs = owrdMs
+            attribution.remoteMs = remoteMs
+            attribution.deviceMs = deviceMs
+        }
+    }
+
+    private nonisolated static func finiteNonnegative(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
     }
 
     private func publishDiagnosticsMetrics(
@@ -811,7 +916,8 @@ final class DebugInfoMonitor {
         windowRemoteMs: Double?,
         hasCadenceSamples: Bool,
         statistics: SessionStatistics,
-        context: SampleContext?
+        context: SampleContext?,
+        sessionCounters: SessionCounterSnapshot
     ) {
         guard diagnostics.isEnabled else { return }
         let resolvedHostID = context?.hostID ?? hostID
@@ -841,16 +947,16 @@ final class DebugInfoMonitor {
                 deviceMs: windowDeviceMs,
                 loss: figures.loss,
                 stutters: runningStutters,
-                firCount: statistics.video?.keyframeRequests,
-                videoLosses: statistics.video?.losses,
-                videoLatePackets: statistics.video?.videoLatePackets,
+                firCount: sessionCounters.firCount,
+                videoLosses: sessionCounters.videoLosses,
+                videoLatePackets: sessionCounters.videoLatePackets,
                 owrdMs: statistics.video?.oneWayDelayMilliseconds,
                 jitterHoldMs: context?.jitterHoldMs,
                 baselineDriftMs: context?.baselineDriftMs,
                 jitterQuantileMs: context?.jitterQuantileMs,
                 scheduledQueueDepth: context?.scheduledQueueDepth,
                 drawableWaitMs: context?.drawableWaitMs,
-                droppedFrames: context?.droppedFrames,
+                droppedFrames: sessionCounters.droppedFrames,
                 receivedFrames: figures.totalReceivedFrames,
                 presentedFrames: figures.totalPresentedFrames,
                 judderCount: hasCadenceSamples ? figures.judderCount : nil,

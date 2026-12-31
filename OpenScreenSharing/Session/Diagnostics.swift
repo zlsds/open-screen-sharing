@@ -32,6 +32,15 @@ nonisolated struct DiagnosticLongFreezeEvent: Codable, Sendable, Equatable {
     let captureDeltaMs: Double?
     let thresholdMs: Double
     let queuedBacklog: Bool
+    var scheduledQueueDepth: Int? = nil
+    var semaphoreTimeouts: UInt64? = nil
+    var drawableUnavailable: UInt64? = nil
+    var renderRetries: UInt64? = nil
+    var maxDrawableWaitMs: Double? = nil
+    var jitterHoldMs: Double? = nil
+    var owrdMs: Double? = nil
+    var remoteMs: Double? = nil
+    var deviceMs: Double? = nil
 }
 
 nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
@@ -404,6 +413,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         var events = RingBuffer<DiagnosticEvent>(capacity: Diagnostics.maxEvents)
         var logs = RingBuffer<DiagnosticLogEntry>(capacity: Diagnostics.maxLogs)
         var sessions: [String: DiagnosticSessionMetrics] = [:]
+        var lastStallSamples: [String: DiagnosticSessionMetrics] = [:]
         var finalizedSessionIDs: Set<String> = []
         var finalizedSessionOrder: [String] = []
 
@@ -880,6 +890,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             state.events.removeAll()
             state.logs.removeAll()
             state.sessions.removeAll()
+            state.lastStallSamples.removeAll()
             state.finalizedSessionIDs.removeAll()
             state.finalizedSessionOrder.removeAll()
         }
@@ -1017,6 +1028,33 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         if let captureDeltaMs = freeze.captureDeltaMs, captureDeltaMs.isFinite {
             fields["captureDeltaMs"] = String(format: "%.2f", captureDeltaMs)
         }
+        if let scheduledQueueDepth = freeze.scheduledQueueDepth {
+            fields["scheduledQueueDepth"] = "\(scheduledQueueDepth)"
+        }
+        if let semaphoreTimeouts = freeze.semaphoreTimeouts {
+            fields["semaphoreTimeouts"] = "\(semaphoreTimeouts)"
+        }
+        if let drawableUnavailable = freeze.drawableUnavailable {
+            fields["drawableUnavailable"] = "\(drawableUnavailable)"
+        }
+        if let renderRetries = freeze.renderRetries {
+            fields["renderRetries"] = "\(renderRetries)"
+        }
+        if let maxDrawableWaitMs = freeze.maxDrawableWaitMs, maxDrawableWaitMs.isFinite {
+            fields["maxDrawableWaitMs"] = String(format: "%.2f", maxDrawableWaitMs)
+        }
+        if let jitterHoldMs = freeze.jitterHoldMs, jitterHoldMs.isFinite {
+            fields["jitterHoldMs"] = String(format: "%.2f", jitterHoldMs)
+        }
+        if let owrdMs = freeze.owrdMs, owrdMs.isFinite {
+            fields["owrdMs"] = String(format: "%.2f", owrdMs)
+        }
+        if let remoteMs = freeze.remoteMs, remoteMs.isFinite {
+            fields["remoteMs"] = String(format: "%.2f", remoteMs)
+        }
+        if let deviceMs = freeze.deviceMs, deviceMs.isFinite {
+            fields["deviceMs"] = String(format: "%.2f", deviceMs)
+        }
         recordEvent(category: "stall", event: "long_freeze", fields: fields)
     }
 
@@ -1024,14 +1062,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         guard isEnabled else { return }
         let key = Self.sanitizeText(metrics.sessionID, maxLength: 128)
         let nowMonotonicMs = max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000))
-        let result = state.withLock { state -> (DiagnosticSessionMetrics, UInt64)? in
+        let result = state.withLock { state -> (summary: DiagnosticSessionMetrics, sample: DiagnosticSessionMetrics, UInt64)? in
             guard !state.finalizedSessionIDs.contains(key) else { return nil }
             let previous = state.sessions[key]
             let safeHostID = Self.sanitizeHostID(metrics.hostID) ?? previous?.hostID
             let safeConnectionMode = Self.sanitizeAllowed(metrics.connectionMode, in: Self.allowedConnectionModes) ?? previous?.connectionMode
             let safeNetworkPath = Self.sanitizeAllowed(metrics.networkPath, in: Self.allowedConnectionModes) ?? safeConnectionMode ?? previous?.networkPath
             let safeFreezes = metrics.longFreezeEvents.map { Array($0.suffix(Self.maxLongFreezeEventsPerSample)) }
-            var sanitized = DiagnosticSessionMetrics(
+            var sample = DiagnosticSessionMetrics(
                 sessionID: key,
                 hostID: safeHostID,
                 title: Self.sanitizeText(metrics.title, maxLength: 256),
@@ -1088,13 +1126,18 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 portraitDockMode: Self.sanitizeAllowed(metrics.portraitDockMode, in: Self.allowedPortraitDockModes) ?? previous?.portraitDockMode,
                 longFreezeEvents: safeFreezes
             )
-            sanitized.missingMetrics = Self.computeMissingMetrics(for: sanitized)
-            state.sessions[key] = sanitized
-            return (sanitized, state.clearGeneration)
+            sample.missingMetrics = Self.computeMissingMetrics(for: sample)
+            var summary = sample
+            summary.activeMaxStallMs = Self.maxFinite(previous?.activeMaxStallMs, sample.activeMaxStallMs)
+            summary.activeMaxExcessStallMs = Self.maxFinite(previous?.activeMaxExcessStallMs, sample.activeMaxExcessStallMs)
+            summary.missingMetrics = Self.computeMissingMetrics(for: summary)
+            state.sessions[key] = summary
+            state.lastStallSamples[key] = sample
+            return (summary, sample, state.clearGeneration)
         }
-        guard let (stored, clearGeneration) = result else { return }
-        enqueueLatestSessionSummary(stored, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
-        enqueueStallSampleLine(stored, sessionStatus: "active", clearGeneration: clearGeneration, force: !(stored.longFreezeEvents?.isEmpty ?? true))
+        guard let (summary, sample, clearGeneration) = result else { return }
+        enqueueLatestSessionSummary(summary, isActive: true, endedAt: nil, clearGeneration: clearGeneration, force: false)
+        enqueueStallSampleLine(sample, sessionStatus: "active", clearGeneration: clearGeneration, force: !(sample.longFreezeEvents?.isEmpty ?? true))
     }
 
     func applySessionEnrichment(_ enrichment: DiagnosticSessionEnrichment, sessionID: String, title: String) {
@@ -1130,7 +1173,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             entry.connectionMode = Self.sanitizeAllowed(enrichment.connectionMode, in: Self.allowedConnectionModes)
             entry.networkPath = Self.sanitizeAllowed(enrichment.networkPath, in: Self.allowedConnectionModes) ?? entry.connectionMode
             entry.remoteProtocol = Self.sanitizeAllowed(enrichment.remoteProtocol, in: Self.allowedRemoteProtocols)
-            entry.activeMaxStallMs = Self.finite(enrichment.activeMaxStallMs)
+            entry.activeMaxStallMs = Self.maxFinite(entry.activeMaxStallMs, Self.finite(enrichment.activeMaxStallMs))
             entry.rttProxyMs = Self.finite(enrichment.rttProxyMs)
             entry.wakeUnlockPhase = Self.sanitizeAllowed(enrichment.wakeUnlockPhase, in: Self.allowedWakeUnlockPhases)
             entry.portraitDockMode = Self.sanitizeAllowed(enrichment.portraitDockMode, in: Self.allowedPortraitDockModes)
@@ -1145,14 +1188,16 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     func deleteSessionMetrics(sessionID: String) {
         let key = Self.sanitizeText(sessionID, maxLength: 128)
         let shouldPersist = isEnabled
-        let (removed, didFinalize, clearGeneration) = state.withLock { state -> (DiagnosticSessionMetrics?, Bool, UInt64) in
+        let (removed, lastSample, didFinalize, clearGeneration) = state.withLock {
+            state -> (DiagnosticSessionMetrics?, DiagnosticSessionMetrics?, Bool, UInt64) in
             let item = state.sessions.removeValue(forKey: key)
+            let sample = state.lastStallSamples.removeValue(forKey: key)
             let didFinalize = state.markSessionFinalized(key)
-            return (item, didFinalize, state.clearGeneration)
+            return (item, sample, didFinalize, state.clearGeneration)
         }
         if shouldPersist, didFinalize, let removed {
             let endedAt = Date()
-            enqueueStallSampleLine(removed, sessionStatus: "ended", clearGeneration: clearGeneration, force: true)
+            enqueueStallSampleLine(lastSample ?? removed, sessionStatus: "ended", clearGeneration: clearGeneration, force: true)
             enqueueEndedSessionSummary(removed, endedAt: endedAt, clearGeneration: clearGeneration)
         }
         flushPersistenceAsync()
@@ -1709,6 +1754,12 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private static func finite(_ value: Double?) -> Double? {
         guard let value, value.isFinite else { return nil }
         return value
+    }
+
+    private static func maxFinite(_ lhs: Double?, _ rhs: Double?) -> Double? {
+        guard let lhs = finite(lhs) else { return finite(rhs) }
+        guard let rhs = finite(rhs) else { return lhs }
+        return max(lhs, rhs)
     }
 
     private static func formatFields(_ fields: [String: String]) -> String {

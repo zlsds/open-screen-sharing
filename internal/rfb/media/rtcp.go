@@ -16,10 +16,12 @@ const (
 	senderClockWindow       = 30 * time.Second
 	maxRateLossGaps         = 64
 	maxRateLossExtraGaps    = 512
-	rateLossReorderGrace       = 35 * time.Millisecond
-	maxRateLossReorderGrace    = 95 * time.Millisecond
-	rateFeedbackStaleWindow    = 250 * time.Millisecond
-	singleIntervalBurstLossCap = 3
+	rateLossReorderGrace    = 35 * time.Millisecond
+	maxRateLossReorderGrace = 95 * time.Millisecond
+	rateFeedbackStaleWindow = 250 * time.Millisecond
+	// Severe first-interval bursts report immediately up to 8 packets; sustained
+	// loss (lossStreak >= 2) remains uncapped up to the 15-packet wire limit.
+	singleIntervalBurstLossCap = 8
 )
 
 type receptionStats struct {

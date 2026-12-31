@@ -32,9 +32,11 @@ const (
 	// tail-loss recovery to 220ms and keeping the RTP clock reset threshold at 500ms.
 	// On single-band internet/Tailscale streams, once a strictly newer frame timestamp
 	// arrives while an older packet is still missing, the link is actively delivering
-	// packets rather than stalled, so recover faster (95ms) to cut loss freezes.
+	// packets rather than stalled. Start near 45ms on a clean link and use measured
+	// OWRD/playout jitter to rise toward the previous 95ms reference and 150ms cap.
 	minReorderWait                   = 110 * time.Millisecond
 	maxReorderWait                   = 220 * time.Millisecond
+	minAdaptiveSingleBandReorderWait = 45 * time.Millisecond
 	newerSingleBandReorderWait       = 95 * time.Millisecond
 	maxAdaptiveSingleBandReorderWait = 150 * time.Millisecond
 	clockResetThreshold              = 500 * time.Millisecond
@@ -347,12 +349,20 @@ func (a *videoAssembler) giveUpAt(timestamp uint32, since int64, newer bool) int
 	floor := since + int64(minReorderWait)
 	limit := since + int64(maxReorderWait)
 	if a.bands == 1 && newer {
-		wait := newerSingleBandReorderWait
+		base := minAdaptiveSingleBandReorderWait
+		if a.framePeriod > 0 {
+			base = max(base, 2*time.Duration(rtpDuration(a.framePeriod)))
+		}
+		var extra time.Duration
 		if a.owrdDelay != nil {
 			if owrd := a.owrdDelay(); owrd > 0 {
-				wait = min(newerSingleBandReorderWait+owrd*3/2, maxAdaptiveSingleBandReorderWait)
+				extra = max(extra, owrd*2)
 			}
 		}
+		if a.playoutDelay > 0 {
+			extra = max(extra, time.Duration(a.playoutDelay)*3/2)
+		}
+		wait := min(max(base+extra, minAdaptiveSingleBandReorderWait), maxAdaptiveSingleBandReorderWait)
 		floor = since + int64(wait)
 	}
 	switch {

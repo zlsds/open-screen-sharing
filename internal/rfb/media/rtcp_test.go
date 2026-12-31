@@ -74,6 +74,61 @@ func TestRateFeedbackBurstLoss(t *testing.T) {
 	}
 }
 
+func TestRateFeedbackFirstIntervalBurstLossCap(t *testing.T) {
+	const grace = rateLossReorderGrace
+	tests := []struct {
+		name string
+		lost uint16
+		want uint16
+	}{
+		{name: "small burst reported unchanged", lost: 3, want: 3},
+		{name: "six packet burst reported in full", lost: 6, want: 6},
+		{name: "twelve packet burst capped at eight", lost: 12, want: 8},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			epoch := time.Unix(100, 0)
+			feedback := newRateFeedback(epoch)
+			feedback.videoArrived = true
+			feedback.record(1, 100, 1234, epoch)
+			feedback.record(1, 101+test.lost, 1234, epoch)
+
+			data, ok := feedback.appendReport(nil, 123, epoch.Add(grace))
+			if !ok {
+				t.Fatal("no RCTL report generated")
+			}
+			if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != test.want {
+				t.Fatalf("first-interval burstLoss = %d, want %d", got, test.want)
+			}
+		})
+	}
+
+	t.Run("consecutive twelve packet burst reported in full", func(t *testing.T) {
+		epoch := time.Unix(100, 0)
+		feedback := newRateFeedback(epoch)
+		feedback.videoArrived = true
+		feedback.record(1, 100, 1234, epoch)
+		feedback.record(1, 113, 1234, epoch)
+
+		data, ok := feedback.appendReport(nil, 123, epoch.Add(grace))
+		if !ok {
+			t.Fatal("no first RCTL report generated")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 8 {
+			t.Fatalf("first-interval burstLoss = %d, want 8", got)
+		}
+
+		feedback.record(1, 126, 1234, epoch.Add(10*time.Millisecond))
+		data, ok = feedback.appendReport(nil, 123, epoch.Add(10*time.Millisecond+grace))
+		if !ok {
+			t.Fatal("no second RCTL report generated")
+		}
+		if got := binary.BigEndian.Uint16(data[28:]) >> 12; got != 12 {
+			t.Fatalf("consecutive burstLoss = %d, want 12", got)
+		}
+	})
+}
+
 func TestRateFeedbackRestartDiscardsPendingLoss(t *testing.T) {
 	epoch := time.Unix(100, 0)
 	feedback := newRateFeedback(epoch)
