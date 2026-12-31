@@ -179,6 +179,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var framePresentedHandler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?
     private var dirty = false
     private var hasUnrenderedVideoFrame = false
+    private var unrenderedPictureGeneration: Int?
     private var wakeHandler: (@Sendable () -> Void)?
     private var shown = Shown()
     private var shownHandler: (@Sendable () -> Void)?
@@ -890,6 +891,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private func resetPresentation() {
         scheduled.removeAll(keepingCapacity: true)
         hasUnrenderedVideoFrame = false
+        unrenderedPictureGeneration = nil
         consumedThrough = 0
         presentationLatency = nil
         appliedInteractiveHold = nil
@@ -944,7 +946,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func promoteLocked(_ count: Int, notifyWake: Bool) -> PromotionEffects {
-        let overwritten = hasUnrenderedVideoFrame ? 1 : 0
+        let overwritten = unrenderedPictureGeneration == nil ? 0 : 1
         let skipped = max(count - 1, 0) + overwritten
         if skipped > 0 {
             droppedFrames.wrappingIncrement(by: skipped, ordering: .relaxed)
@@ -961,6 +963,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let epoch = presentationEpoch
         scheduled.removeFirst(count)
         pictureGeneration &+= count
+        unrenderedPictureGeneration = pictureGeneration
         realFrameGeneration &+= 1
         videoFrame = frame.pixelBuffer
         strips = frame.strips
@@ -975,6 +978,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             firstReady: firstReady,
             restReady: restReady
         )
+    }
+
+    func noteFrameCommitted(generation: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if unrenderedPictureGeneration.map({ generation >= $0 }) ?? false {
+            unrenderedPictureGeneration = nil
+        }
     }
 
     private func firePromotionEffects(_ effects: PromotionEffects) {

@@ -141,6 +141,7 @@ final class ComputerStore {
             modify(&saved)
             try saved.save(db)
             StreamBandPreferences.setMode(saved.primaryStreamBandMode, for: saved.id)
+            LocalBitrateCapPreferences.setCap(saved.primaryLocalBitrateCapMbps, for: saved.id)
             RemoteChromaPreferences.setEnabled(saved.primaryInternetFullChroma, for: saved.id)
             return saved
         }
@@ -149,6 +150,7 @@ final class ComputerStore {
     func delete(_ id: UUID) throws {
         _ = try database.write { try Computer.deleteOne($0, key: id) }
         StreamBandPreferences.removeModes(for: [id])
+        LocalBitrateCapPreferences.removeCaps(for: [id])
         RemoteChromaPreferences.removePreferences(for: [id])
         BiometricUnlock.deleteUnlockPassword(for: id)
     }
@@ -190,6 +192,7 @@ final class ComputerStore {
             }
             try computer.save(db)
             StreamBandPreferences.setMode(computer.primaryStreamBandMode, for: computer.id)
+            LocalBitrateCapPreferences.setCap(computer.primaryLocalBitrateCapMbps, for: computer.id)
             RemoteChromaPreferences.setEnabled(computer.primaryInternetFullChroma, for: computer.id)
             return computer.id
         }

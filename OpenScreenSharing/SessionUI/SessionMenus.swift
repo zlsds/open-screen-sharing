@@ -128,6 +128,49 @@ struct StreamModeOptions: View {
     }
 }
 
+struct BitrateLimitOptions: View {
+    let controller: SessionController
+
+    var body: some View {
+        WithPerceptionTracking {
+            Toggle(
+                isOn: Binding(
+                    get: { controller.networkConfiguration.localBitrateCapMbps == nil },
+                    set: { _ in controller.setLocalBitrateCap(nil) }
+                )
+            ) {
+                Text(String(localized: "Auto (Unlimited)", table: "LocalOptimizations"))
+            }
+        }
+        ForEach(NetworkConfiguration.localBitrateCapPresetsMbps, id: \.self) { mbps in
+            WithPerceptionTracking {
+                Toggle(
+                    isOn: Binding(
+                        get: { controller.networkConfiguration.localBitrateCapMbps == mbps },
+                        set: { _ in controller.setLocalBitrateCap(mbps) }
+                    )
+                ) {
+                    Text(verbatim: "\(mbps) Mbps")
+                }
+            }
+        }
+    }
+}
+
+struct BitrateLimitMenu: View {
+    let controller: SessionController
+
+    var body: some View {
+        WithPerceptionTracking {
+            Menu {
+                BitrateLimitOptions(controller: controller)
+            } label: {
+                Label(String(localized: "Bitrate Limit", table: "LocalOptimizations"), systemImage: "speedometer")
+            }
+        }
+    }
+}
+
 struct ResolutionOptions: View {
     let controller: SessionController
 
@@ -469,12 +512,29 @@ struct SessionMoreMenuContent: View {
                 }
                 if !streamDisplay.isEmpty {
                     Section {
-                        items(streamDisplay)
+                        ForEach(streamDisplay) { command in
+                            SessionCommandView(command: command, controller: controller)
+                            if command == .streamMode {
+                                bitrateLimitMenuItem
+                            }
+                        }
+                        if !streamDisplay.contains(.streamMode) {
+                            bitrateLimitMenuItem
+                        }
                     }
                 }
             } label: {
                 Label(String(localized: SessionCommandCategory.view.title), systemImage: SessionCommandCategory.view.systemImage)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var bitrateLimitMenuItem: some View {
+        if controller.usesHighPerformance,
+            controller.networkConfiguration.quality == .localNetwork
+        {
+            BitrateLimitMenu(controller: controller)
         }
     }
 

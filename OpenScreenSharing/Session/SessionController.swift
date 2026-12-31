@@ -4283,6 +4283,59 @@ final class SessionController: Identifiable {
     }
 }
 
+extension SessionController {
+    @MainActor
+    func setLocalBitrateCap(_ capMbps: Int?) {
+        guard networkConfiguration.quality == .localNetwork,
+            !networkConfiguration.isOffSubnetFallback(for: activeAddress)
+        else { return }
+        networkConfiguration.localBitrateCapMbps = capMbps
+        if let computerID {
+            save { try $0.setLocalBitrateCap(capMbps, for: computerID, endpointID: local.activeEndpointID) }
+        } else if let activeEndpointID = local.activeEndpointID {
+            LocalBitrateCapPreferences.setCap(capMbps, for: activeEndpointID)
+        }
+        let previous = local.sessionNetworkConfiguration
+        let isExpensiveOrConstrained = NetworkPathMonitor.shared.isExpensive || NetworkPathMonitor.shared.isConstrained
+        let isConstrained = NetworkPathMonitor.shared.isConstrained
+        var effectiveNetwork = networkConfiguration.effectiveConfiguration(
+            for: activeAddress,
+            viaProxyTunnel: local.isProxyTunnel,
+            isExpensiveOrConstrained: isExpensiveOrConstrained,
+            isConstrained: isConstrained)
+        if local.steppedDownToCoreDevice && effectiveNetwork.quality == .internet && effectiveNetwork.internetHighDefinition {
+            effectiveNetwork.internetHighDefinition = false
+        }
+        let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+        let currentBands = local.activeVideoBands ?? previous?.bands
+        let needsRestart =
+            currentBands != effectiveNetwork.bands
+            || previous?.chroma != effectiveNetwork.chroma
+            || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
+        local.sessionNetworkConfiguration = effectiveNetwork
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        updateAudioJitterProfile()
+        let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
+        if newHDR != hdrEnabled {
+            setHDREnabledState(newHDR)
+            session?.setHDR(newHDR)
+        }
+        if needsRestart && phase == .connected {
+            local.offeredVideoBands = offerNetwork.bands
+            local.serverNegotiatedSingleBand = false
+            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            Diagnostics.record(
+                category: "session", event: "local_bitrate_cap_changed",
+                fields: [
+                    "capMbps": capMbps.map { String($0) } ?? "auto",
+                    "bands": "\(effectiveNetwork.bands)",
+                    "maxBitrateMbps": "\(effectiveNetwork.maximumBitrate / 1_000_000)",
+                    "proxyTunnel": local.isProxyTunnel ? "true" : "false",
+                ])
+        }
+    }
+}
+
 @Perceptible
 final class SessionActivity {
     static let shared = SessionActivity()

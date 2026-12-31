@@ -151,7 +151,7 @@ final class DebugInfoMonitor {
     private nonisolated static let maxActiveStallHistory = 64
     private nonisolated static let maxPendingLongFreezeEvents = 32
     private nonisolated static let judderThreshold: TimeInterval = 0.006
-    private nonisolated static let cadenceHitTolerance: TimeInterval = 0.003
+    private nonisolated static let cadenceHitTolerance: TimeInterval = 0.005
     private nonisolated static let cadenceWindowSize = 120
     private static let minimumPublishInterval: CFTimeInterval = 0.25
 
@@ -529,21 +529,24 @@ final class DebugInfoMonitor {
                     if cadenceError > Self.judderThreshold {
                         state.judderCount += 1
                     }
-                    let isHit = cadenceError <= Self.cadenceHitTolerance
-                    if state.cadenceRing.count == Self.cadenceWindowSize {
-                        if state.cadenceCount == Self.cadenceWindowSize {
-                            if state.cadenceRing[state.cadenceHead] {
-                                state.cadenceHits -= 1
+                    let skippedCapture = captureDelta > 0.028 && presentDelta < captureDelta * 0.65
+                    if !skippedCapture {
+                        let isHit = cadenceError <= Self.cadenceHitTolerance
+                        if state.cadenceRing.count == Self.cadenceWindowSize {
+                            if state.cadenceCount == Self.cadenceWindowSize {
+                                if state.cadenceRing[state.cadenceHead] {
+                                    state.cadenceHits -= 1
+                                }
+                                state.cadenceRing[state.cadenceHead] = isHit
+                                state.cadenceHead = (state.cadenceHead + 1) % Self.cadenceWindowSize
+                            } else {
+                                let idx = (state.cadenceHead + state.cadenceCount) % Self.cadenceWindowSize
+                                state.cadenceRing[idx] = isHit
+                                state.cadenceCount += 1
                             }
-                            state.cadenceRing[state.cadenceHead] = isHit
-                            state.cadenceHead = (state.cadenceHead + 1) % Self.cadenceWindowSize
-                        } else {
-                            let idx = (state.cadenceHead + state.cadenceCount) % Self.cadenceWindowSize
-                            state.cadenceRing[idx] = isHit
-                            state.cadenceCount += 1
-                        }
-                        if isHit {
-                            state.cadenceHits += 1
+                            if isHit {
+                                state.cadenceHits += 1
+                            }
                         }
                     }
                 }

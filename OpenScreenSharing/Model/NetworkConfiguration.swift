@@ -111,6 +111,53 @@ nonisolated enum RemoteChromaPreferences {
     }
 }
 
+nonisolated enum LocalBitrateCapPreferences {
+    private static let defaultsKey = "endpointLocalBitrateCapMbps"
+    private static let lock = NSLock()
+
+    static func cap(for endpointID: UUID) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Int] else { return nil }
+        return map[endpointID.uuidString]
+    }
+
+    static func setCap(_ capMbps: Int?, for endpointID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Int]) ?? [:]
+        if let capMbps {
+            map[endpointID.uuidString] = capMbps
+        } else {
+            map.removeValue(forKey: endpointID.uuidString)
+        }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+
+    static func removeCaps(for endpointIDs: [UUID]) {
+        guard !endpointIDs.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Int] else { return }
+        var changed = false
+        for id in endpointIDs {
+            if map.removeValue(forKey: id.uuidString) != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+}
+
 nonisolated enum ChromaSampling: Sendable {
     case yuv420
     case yuv444
@@ -135,6 +182,7 @@ nonisolated enum ChromaSampling: Sendable {
 nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     static let bandwidthRangeMbps = 5...60
     static let defaultBandwidthMbps = 15
+    static let localBitrateCapPresetsMbps: [Int] = [8, 10, 12, 15, 20, 25, 35]
     static let gamingMaximumBitrateMbps = 35
     static let proxyTunnelMaximumBitrateMbps = 15
     static let expensiveInternetMaximumBitrateMbps = 10
@@ -173,6 +221,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     var internetBandwidthMbps = defaultBandwidthMbps
     var lowLatencyGamingMode = false
     var streamBandMode: StreamBandMode? = nil
+    var localBitrateCapMbps: Int? = nil
     var internetFullChroma: Bool? = nil
     var adaptiveBitrateCapMbps: Int? = nil
 
@@ -182,6 +231,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         internetBandwidthMbps: Int = defaultBandwidthMbps,
         lowLatencyGamingMode: Bool = false,
         streamBandMode: StreamBandMode? = nil,
+        localBitrateCapMbps: Int? = nil,
         internetFullChroma: Bool? = nil,
         adaptiveBitrateCapMbps: Int? = nil
     ) {
@@ -190,12 +240,13 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         self.internetBandwidthMbps = internetBandwidthMbps
         self.lowLatencyGamingMode = lowLatencyGamingMode
         self.streamBandMode = streamBandMode
+        self.localBitrateCapMbps = localBitrateCapMbps
         self.internetFullChroma = internetFullChroma
         self.adaptiveBitrateCapMbps = adaptiveBitrateCapMbps
     }
 
     private enum CodingKeys: String, CodingKey {
-        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode, streamBandMode, internetFullChroma
+        case quality, internetHighDefinition, internetBandwidthMbps, lowLatencyGamingMode, streamBandMode, localBitrateCapMbps, internetFullChroma
     }
 
     init(from decoder: any Decoder) throws {
@@ -212,6 +263,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         } else {
             streamBandMode = nil
         }
+        localBitrateCapMbps = try container.decodeIfPresent(Int.self, forKey: .localBitrateCapMbps)
         internetFullChroma = try container.decodeIfPresent(Bool.self, forKey: .internetFullChroma)
     }
 
@@ -228,6 +280,11 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
 
     var resolvedStreamBandMode: StreamBandMode {
         streamBandMode ?? (lowLatencyGamingMode ? .singleBand : Self.defaultStreamBandMode)
+    }
+
+    var resolvedLocalBitrateCapMbps: Int? {
+        guard let raw = localBitrateCapMbps else { return nil }
+        return min(max(raw, Self.bandwidthRangeMbps.lowerBound), Self.bandwidthRangeMbps.upperBound)
     }
 
     var resolvedInternetFullChroma: Bool {
@@ -328,6 +385,12 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
                     resolved.adaptiveBitrateCapMbps = min(baseCap, resolved.bandwidthMbps)
                 }
             }
+            if let userCap = resolved.resolvedLocalBitrateCapMbps {
+                resolved.adaptiveBitrateCapMbps = resolved.adaptiveBitrateCapMbps.map { min($0, userCap) } ?? userCap
+                if mode == .automatic, !resolved.lowLatencyGamingMode, userCap <= Self.proxyTunnelMaximumBitrateMbps {
+                    resolved.streamBandMode = .singleBand
+                }
+            }
         } else if resolved.quality == .internet && resolved.internetHighDefinition {
             if constrained {
                 resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.constrainedMaximumBitrateMbps)
@@ -365,27 +428,39 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     }
 
     func singleBandMaximumBitrate(isConstrained: Bool) -> Int64 {
+        let bitrate: Int64
         if let adaptiveBitrateCapMbps {
             let cap = isConstrained ? min(adaptiveBitrateCapMbps, Self.constrainedMaximumBitrateMbps) : adaptiveBitrateCapMbps
-            return Int64(min(cap, bandwidthMbps)) * 1_000_000
+            bitrate = Int64(min(cap, bandwidthMbps)) * 1_000_000
+        } else if isConstrained {
+            bitrate = Int64(min(Self.constrainedMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
+        } else if isSingleBandLocal || isLocalGaming {
+            bitrate = Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
+        } else {
+            bitrate = Int64(min(Self.proxyTunnelMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
         }
-        if isConstrained {
-            return Int64(min(Self.constrainedMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
+        if quality == .localNetwork, let userCap = resolvedLocalBitrateCapMbps {
+            return min(bitrate, Int64(userCap) * 1_000_000)
         }
-        if isSingleBandLocal || isLocalGaming {
-            return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
-        }
-        return Int64(min(Self.proxyTunnelMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
+        return bitrate
     }
 
     var maximumBitrate: Int64 {
+        let bitrate: Int64
         if let adaptiveBitrateCapMbps {
-            return Int64(adaptiveBitrateCapMbps) * 1_000_000
+            bitrate = Int64(adaptiveBitrateCapMbps) * 1_000_000
+        } else if isSingleBandLocal || isLocalGaming {
+            bitrate = Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
+        } else if quality == .internet && internetHighDefinition {
+            bitrate = Int64(bandwidthMbps) * 1_000_000
+        } else {
+            bitrate = 0
         }
-        if isSingleBandLocal || isLocalGaming {
-            return Int64(Self.gamingMaximumBitrateMbps) * 1_000_000
+        if quality == .localNetwork, let userCap = resolvedLocalBitrateCapMbps {
+            let cap = Int64(userCap) * 1_000_000
+            return bitrate == 0 ? cap : min(bitrate, cap)
         }
-        return quality == .internet && internetHighDefinition ? Int64(bandwidthMbps) * 1_000_000 : 0
+        return bitrate
     }
 
     /// Mode 5 negotiated 4:2:0 (observed on iPad17,1, iPadOS 27.2 24B5099f).

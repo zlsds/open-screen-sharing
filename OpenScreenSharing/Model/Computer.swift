@@ -9,6 +9,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
     var internetHighDefinition: Bool
     var internetBandwidthMbps: Int
     var streamBandMode: StreamBandMode?
+    var localBitrateCapMbps: Int?
     var internetFullChroma: Bool?
 
     var endpoint: ComputerEndpoint {
@@ -20,6 +21,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
                 internetHighDefinition: internetHighDefinition,
                 internetBandwidthMbps: internetBandwidthMbps,
                 streamBandMode: streamBandMode,
+                localBitrateCapMbps: localBitrateCapMbps,
                 internetFullChroma: internetFullChroma
             )
         )
@@ -33,11 +35,12 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         internetHighDefinition = endpoint.networkConfiguration.internetHighDefinition
         internetBandwidthMbps = endpoint.networkConfiguration.internetBandwidthMbps
         streamBandMode = endpoint.networkConfiguration.streamBandMode
+        localBitrateCapMbps = endpoint.networkConfiguration.localBitrateCapMbps
         internetFullChroma = endpoint.networkConfiguration.internetFullChroma
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps, streamBandMode, internetFullChroma
+        case id, host, port, quality, internetHighDefinition, internetBandwidthMbps, streamBandMode, localBitrateCapMbps, internetFullChroma
     }
 
     init(from decoder: any Decoder) throws {
@@ -49,6 +52,7 @@ nonisolated struct StoredEndpoint: Codable, Hashable, Sendable {
         internetHighDefinition = try container.decode(Bool.self, forKey: .internetHighDefinition)
         internetBandwidthMbps = try container.decode(Int.self, forKey: .internetBandwidthMbps)
         streamBandMode = try container.decodeIfPresent(StreamBandMode.self, forKey: .streamBandMode)
+        localBitrateCapMbps = try container.decodeIfPresent(Int.self, forKey: .localBitrateCapMbps)
         internetFullChroma = try container.decodeIfPresent(Bool.self, forKey: .internetFullChroma)
     }
 }
@@ -99,6 +103,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
     var locksPointer = false
     var usesNativeTouch = true
     var primaryStreamBandMode: StreamBandMode? = nil
+    var primaryLocalBitrateCapMbps: Int? = nil
     var primaryInternetFullChroma: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
@@ -177,6 +182,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
         locksPointer = try container.decode(Bool.self, forKey: .locksPointer)
         usesNativeTouch = try container.decode(Bool.self, forKey: .usesNativeTouch)
         primaryStreamBandMode = StreamBandPreferences.mode(for: id)
+        primaryLocalBitrateCapMbps = LocalBitrateCapPreferences.cap(for: id)
         primaryInternetFullChroma = RemoteChromaPreferences.isEnabled(for: id)
     }
 
@@ -195,6 +201,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
                 internetHighDefinition: internetHighDefinition,
                 internetBandwidthMbps: internetBandwidthMbps,
                 streamBandMode: primaryStreamBandMode,
+                localBitrateCapMbps: primaryLocalBitrateCapMbps,
                 internetFullChroma: primaryInternetFullChroma
             )
         }
@@ -203,6 +210,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
             internetHighDefinition = newValue.internetHighDefinition
             internetBandwidthMbps = newValue.internetBandwidthMbps
             primaryStreamBandMode = newValue.streamBandMode
+            primaryLocalBitrateCapMbps = newValue.localBitrateCapMbps
             primaryInternetFullChroma = newValue.internetFullChroma
         }
     }
@@ -292,6 +300,46 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
         model = device.model
         if !device.enclosureColor.isEmpty {
             enclosureColor = device.enclosureColor
+        }
+    }
+}
+
+extension ComputerStore {
+    func setLocalBitrateCap(_ capMbps: Int?, for computerID: UUID, endpointID: UUID? = nil) throws {
+        try AppDatabase.shared.write { db in
+            guard var computer = try Computer.fetchOne(db, key: computerID) else { return }
+            var updatedPrimary = false
+            var updatedAdditional = false
+            if let endpointID {
+                if endpointID == computer.id {
+                    if computer.networkQuality == .localNetwork {
+                        computer.primaryLocalBitrateCapMbps = capMbps
+                        updatedPrimary = true
+                    }
+                } else if let index = computer.additionalEndpoints.firstIndex(where: { $0.id == endpointID }) {
+                    if computer.additionalEndpoints[index].quality == .localNetwork {
+                        computer.additionalEndpoints[index].localBitrateCapMbps = capMbps
+                        updatedAdditional = true
+                    }
+                } else if computer.networkQuality == .localNetwork {
+                    computer.primaryLocalBitrateCapMbps = capMbps
+                    updatedPrimary = true
+                }
+            } else {
+                if computer.networkQuality == .localNetwork {
+                    computer.primaryLocalBitrateCapMbps = capMbps
+                    updatedPrimary = true
+                }
+                for index in computer.additionalEndpoints.indices where computer.additionalEndpoints[index].quality == .localNetwork {
+                    computer.additionalEndpoints[index].localBitrateCapMbps = capMbps
+                    updatedAdditional = true
+                }
+            }
+            guard updatedPrimary || updatedAdditional else { return }
+            try computer.save(db)
+            if updatedPrimary {
+                LocalBitrateCapPreferences.setCap(computer.primaryLocalBitrateCapMbps, for: computer.id)
+            }
         }
     }
 }

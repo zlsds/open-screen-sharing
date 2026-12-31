@@ -97,6 +97,22 @@
         }
       }
     },
+    "Auto (Unlimited)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto (Unlimited)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（不限）"
+          }
+        }
+      }
+    },
     "Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session." : {
       "localizations" : {
         "en" : {
@@ -125,6 +141,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "“自动”会在直连本地网络时使用 4 条带 4:4:4，经代理隧道连接时使用低延迟单条带。"
+          }
+        }
+      }
+    },
+    "Bitrate Limit" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bitrate Limit"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "码率上限"
           }
         }
       }

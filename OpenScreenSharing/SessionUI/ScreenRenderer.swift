@@ -975,7 +975,7 @@ final class ScreenRenderer {
     private let context: ScreenMetalContext
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let inFlightSemaphore = DispatchSemaphore(value: 2)
+    private let inFlightSemaphore = DispatchSemaphore(value: 3)
     private var isHDR = false
     private var didReportHDRPipelineFailure = false
     private(set) var lastRenderAbortedForHDRFailure = false
@@ -1217,7 +1217,7 @@ final class ScreenRenderer {
             )
         }
         guard !Self.isPresentationProhibited(for: layer) else { return false }
-        guard inFlightSemaphore.wait(timeout: .now()) == .success else { return false }
+        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(1)) == .success else { return false }
         var semaphoreOwnedByCommandBuffer = false
         defer {
             if !semaphoreOwnedByCommandBuffer {
@@ -2373,9 +2373,10 @@ final class ScreenPresenter {
             let duration = interval > 0 ? interval : displayLink.duration
             let highRefreshRate = duration > 0 && duration <= 0.010
             let immediateCutoff = timestamp + min(duration * 0.35, 0.004)
+            let renderTarget = highRefreshRate ? target + min(duration * 0.45, 0.0038) : target
             let result = pipeline.pollForRender(
                 timestamp: timestamp,
-                target: target,
+                target: renderTarget,
                 immediateCutoff: immediateCutoff,
                 highRefreshRate: highRefreshRate,
                 needsRender: needsRender,
@@ -2603,7 +2604,7 @@ final class ScreenPresenter {
         let generation = snapshot.pictureGeneration
         let run = controller.debugInfo.presentationRun
         guard CGSize(width: snapshot.width, height: snapshot.height) == controller.imageSize else {
-            return .deferUntilChanged
+            return .retry
         }
         guard pipeline.isCurrentPresentation(epoch: epoch) else {
             return .retry
@@ -2817,6 +2818,9 @@ final class ScreenPresenter {
             return .deferUntilChanged
         }
         if rendered {
+            if let generation {
+                pipeline.noteFrameCommitted(generation: generation)
+            }
             commits = commit
             commitsSinceWake &+= 1
             lastCommitTime = committed

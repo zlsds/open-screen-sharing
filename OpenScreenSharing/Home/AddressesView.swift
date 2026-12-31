@@ -660,6 +660,22 @@ private struct AddressEditorView: View {
                             }
                         }
                         .pickerStyle(.menu)
+                        Picker(
+                            String(localized: "Bitrate Limit", table: "LocalOptimizations"),
+                            selection: Binding(
+                                get: { endpoint.networkConfiguration.localBitrateCapMbps },
+                                set: {
+                                    customizedNetwork = true
+                                    endpoint.networkConfiguration.localBitrateCapMbps = $0
+                                }
+                            )
+                        ) {
+                            Text(String(localized: "Auto (Unlimited)", table: "LocalOptimizations")).tag(Optional<Int>.none)
+                            ForEach(NetworkConfiguration.localBitrateCapPresetsMbps, id: \.self) { mbps in
+                                Text("\(mbps) Mbps").tag(Optional(mbps))
+                            }
+                        }
+                        .pickerStyle(.menu)
                     } else if endpoint.networkConfiguration.quality == .internet {
                         Toggle(
                             "High Definition",
@@ -794,6 +810,9 @@ extension ComputerEndpoint {
             let local = String(localized: "Local Network")
             let base = kind == .tailscale ? "Tailscale · \(local)" : local
             let mode = String(localized: networkConfiguration.resolvedStreamBandMode.shortTitle, table: "LocalOptimizations")
+            if let cap = networkConfiguration.resolvedLocalBitrateCapMbps {
+                return "\(base) · \(mode) · \(cap) Mbps"
+            }
             return "\(base) · \(mode)"
         case .internet:
             if networkConfiguration.internetHighDefinition {
