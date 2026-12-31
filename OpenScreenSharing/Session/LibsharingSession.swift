@@ -919,8 +919,9 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func onVideoAccessUnit(_ unit: Libsharing.VideoAccessUnit) {
+        guard let delegate, !delegate.shouldDropInboundVideoFrameDuringHold() else { return }
         let now = CACurrentMediaTime()
-        delegate?.sessionReceivedVideo(
+        delegate.sessionReceivedVideo(
             VideoAccessUnit(
                 data: detachFFIData(unit.data),
                 isSync: unit.sync,

@@ -383,8 +383,18 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var assistCursorShown = false
     @PerceptionIgnored private var highPerformanceStartPending = false
     @PerceptionIgnored private var awaitsVirtualDisplay = false {
-        didSet { pipeline.setHoldsVideo(awaitsVirtualDisplay) }
+        didSet {
+            pipeline.setHoldsVideo(awaitsVirtualDisplay)
+            if oldValue && !awaitsVirtualDisplay {
+                debugInfo.resetVideoPendingFrames()
+                sink?.videoHoldDidEnd()
+            }
+        }
     }
+    @PerceptionIgnored private var clipboardInitialSyncDeferred = false
+    @PerceptionIgnored private var clipboardInitialSyncFallbackTask: Task<Void, Never>?
+    @PerceptionIgnored private var cursorAssetsDeferredUntilPicture = false
+    @PerceptionIgnored private var cursorAssetsFallbackTask: Task<Void, Never>?
     @PerceptionIgnored private var awaitsResolutionChange = false {
         didSet {
             if awaitsResolutionChange != oldValue { pipeline.setWaitsForDisplay(awaitsResolutionChange) }
@@ -932,6 +942,8 @@ final class SessionController: Identifiable {
         disablesUDP: Bool
     ) {
         hasPicture = false
+        cancelDeferredClipboardSync()
+        cancelDeferredCursorAssets()
         pipeline.holdPicture()
         if case .reconnecting = phase {} else {
             phase = .connecting
@@ -974,6 +986,8 @@ final class SessionController: Identifiable {
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
+        cancelDeferredClipboardSync()
+        cancelDeferredCursorAssets()
         pipeline.setExpectsVideo(usesHighPerformance)
         pipeline.setSchedulesPresentation(
             effectiveNetwork.schedulesPresentation,
@@ -1143,6 +1157,8 @@ final class SessionController: Identifiable {
         local.pathRoamTask = nil
         local.mode5RecoveryTask?.cancel()
         local.mode5RecoveryTask = nil
+        cancelDeferredClipboardSync()
+        cancelDeferredCursorAssets()
         local.cursorAssetsTask?.cancel()
         local.cursorAssetsTask = nil
         invalidatePendingAppSearch()
@@ -1425,13 +1441,6 @@ final class SessionController: Identifiable {
                 }
             }
             pipeline.setExpectsVideo(usesHighPerformance)
-            let sendsClipboard = sendChangedClipboard { [weak self] sent in
-                guard let self, !sent else { return }
-                session?.setClipboardSharing(clipboardSharing)
-            }
-            if !sendsClipboard {
-                session?.setClipboardSharing(clipboardSharing)
-            }
             refreshUnlockPasswordState()
             if !local.isHeadlessFileTransfer {
                 startConnectLockScreenWindow()
@@ -1449,11 +1458,24 @@ final class SessionController: Identifiable {
                 virtualDisplayDebounceTask = nil
                 virtualDisplayRenegotiationPlanner.reset()
             }
+            if usesHighPerformance && awaitsVirtualDisplay && clipboardSharing {
+                deferInitialClipboardSync()
+            } else {
+                cancelDeferredClipboardSync()
+                syncInitialClipboardSharing()
+            }
             requestVirtualDisplay(immediate: true)
             startHighPerformanceIfDisplayReady()
-            prepareCursorAssets()
+            if usesHighPerformance {
+                deferCursorAssetsUntilPicture()
+            } else {
+                cancelDeferredCursorAssets()
+                prepareCursorAssets()
+            }
             closeIfSuspending()
         case .failed(let failure):
+            cancelDeferredClipboardSync()
+            cancelDeferredCursorAssets()
             stopDebugSampling(finalizeSession: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
@@ -1466,12 +1488,16 @@ final class SessionController: Identifiable {
                 }
             }
         case .disconnected:
+            cancelDeferredClipboardSync()
+            cancelDeferredCursorAssets()
             stopDebugSampling(finalizeSession: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
             cancelRemoteSwitcherChordIfActive()
             releaseAllKeys()
         case .reconnecting:
+            cancelDeferredClipboardSync()
+            cancelDeferredCursorAssets()
             stopHUDFPSSampling(requireFreshNetworkSample: true)
             cancelBiometricAuth()
             invalidatePendingAppSearch()
@@ -1490,6 +1516,68 @@ final class SessionController: Identifiable {
             return "id:\(computerID.uuidString.lowercased())"
         }
         return "addr:\(Self.normalizedAddressKey(activeAddress))"
+    }
+
+    private func syncInitialClipboardSharing() {
+        let sendsClipboard = sendChangedClipboard { [weak self] sent in
+            guard let self, !sent else { return }
+            session?.setClipboardSharing(clipboardSharing)
+        }
+        if !sendsClipboard {
+            session?.setClipboardSharing(clipboardSharing)
+        }
+    }
+
+    private func deferInitialClipboardSync() {
+        clipboardInitialSyncDeferred = true
+        clipboardInitialSyncFallbackTask?.cancel()
+        clipboardInitialSyncFallbackTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 2.5)
+            guard !Task.isCancelled, let self else { return }
+            self.clipboardInitialSyncFallbackTask = nil
+            self.resumeDeferredClipboardSyncIfNeeded()
+        }
+    }
+
+    private func resumeDeferredClipboardSyncIfNeeded() {
+        guard clipboardInitialSyncDeferred else { return }
+        clipboardInitialSyncDeferred = false
+        clipboardInitialSyncFallbackTask?.cancel()
+        clipboardInitialSyncFallbackTask = nil
+        guard phase == .connected else { return }
+        syncInitialClipboardSharing()
+    }
+
+    private func cancelDeferredClipboardSync() {
+        clipboardInitialSyncDeferred = false
+        clipboardInitialSyncFallbackTask?.cancel()
+        clipboardInitialSyncFallbackTask = nil
+    }
+
+    private func deferCursorAssetsUntilPicture() {
+        cursorAssetsDeferredUntilPicture = true
+        cursorAssetsFallbackTask?.cancel()
+        cursorAssetsFallbackTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 1.5)
+            guard !Task.isCancelled, let self else { return }
+            self.cursorAssetsFallbackTask = nil
+            self.resumeDeferredCursorAssetsIfNeeded()
+        }
+    }
+
+    private func resumeDeferredCursorAssetsIfNeeded() {
+        guard cursorAssetsDeferredUntilPicture else { return }
+        cursorAssetsDeferredUntilPicture = false
+        cursorAssetsFallbackTask?.cancel()
+        cursorAssetsFallbackTask = nil
+        guard phase == .connected else { return }
+        prepareCursorAssets()
+    }
+
+    private func cancelDeferredCursorAssets() {
+        cursorAssetsDeferredUntilPicture = false
+        cursorAssetsFallbackTask?.cancel()
+        cursorAssetsFallbackTask = nil
     }
 
     private func prepareCursorAssets() {
@@ -1566,6 +1654,8 @@ final class SessionController: Identifiable {
         self.picture = picture
         if picture == .current {
             hasPicture = true
+            resumeDeferredClipboardSyncIfNeeded()
+            resumeDeferredCursorAssetsIfNeeded()
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             } else {
@@ -2433,6 +2523,7 @@ final class SessionController: Identifiable {
     }
 
     func setClipboardSharing(_ enabled: Bool) {
+        cancelDeferredClipboardSync()
         clipboardSharing = enabled
         rememberState()
         guard enabled, capabilities.contains(.clipboard), !readingClipboard else {
@@ -4267,6 +4358,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     private var audioJitterProfile: AudioPlayer.JitterProfile = .balanced
     private var isVideo = false
     private var sceneInBackground = false
+    private var skippedFramesDuringHold = false
     private var loggedUnknownCursors: Set<UInt64> = []
     weak var session: (any RemoteSession)?
 
@@ -4286,6 +4378,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     func detach() {
         lock.lock()
         detached = true
+        skippedFramesDuringHold = false
         let player = audioPlayer
         audioPlayer = nil
         lock.unlock()
@@ -4358,6 +4451,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         pipeline.attachFramebuffer(framebuffer, generation: sessionGeneration)
         if video {
             pipeline.beginVideo(generation: sessionGeneration)
+            debugInfo.resetVideoPendingFrames()
         }
         onMain { $0.handle(screenWidth: width, height: height, video: video, resized: true) }
         return framebuffer
@@ -4403,6 +4497,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         lock.unlock()
         guard started else { return }
         pipeline.beginVideo(generation: sessionGeneration)
+        debugInfo.resetVideoPendingFrames()
         let size = pipeline.screenSize
         onMain { $0.handle(screenWidth: size.width, height: size.height, video: true, resized: false) }
     }
@@ -4414,12 +4509,14 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
             return
         }
         isVideo = false
+        skippedFramesDuringHold = false
         let player = audioPlayer
         audioPlayer = nil
         lock.unlock()
         decoder.reset()
         player?.stop()
         pipeline.endVideo(generation: sessionGeneration)
+        debugInfo.resetVideoPendingFrames()
         let size = pipeline.screenSize
         onMain { controller in
             controller.handle(screenWidth: size.width, height: size.height, video: false, resized: false)
@@ -4431,7 +4528,28 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionReceivedVideo(_ unit: VideoAccessUnit) {
         guard !isDetached else { return }
+        if shouldDropInboundVideoFrameDuringHold() { return }
         decoder.decode(unit)
+    }
+
+    func shouldDropInboundVideoFrameDuringHold() -> Bool {
+        guard pipeline.isHoldingVideo else { return false }
+        lock.lock()
+        if !detached {
+            skippedFramesDuringHold = true
+        }
+        lock.unlock()
+        return true
+    }
+
+    func videoHoldDidEnd() {
+        lock.lock()
+        let skipped = skippedFramesDuringHold
+        skippedFramesDuringHold = false
+        let detachedNow = detached
+        lock.unlock()
+        guard !detachedNow, skipped else { return }
+        session?.requestKeyframe()
     }
 
     func sessionDecodedVideo(_ frame: DecodedVideoFrame) {

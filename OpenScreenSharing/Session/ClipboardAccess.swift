@@ -365,6 +365,9 @@ final class ClipboardAccess {
     private nonisolated static let ignoredWrapperFlavorIdentifiers: Set<String> = [
         "com.apple.uikit.image",
     ]
+    private nonisolated static let ignoredWrapperFlavorPrefixes: [String] = [
+        "com.apple.coredevice.",
+    ]
     private nonisolated static let concealedFlavorIdentifiers: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -395,7 +398,10 @@ final class ClipboardAccess {
             var flavors: [String: Data] = [:]
             flavors.reserveCapacity(item.count)
             for (type, data) in item {
-                guard !type.hasPrefix("dyn."), !ignoredWrapperFlavorIdentifiers.contains(type) else { continue }
+                guard !type.hasPrefix("dyn."),
+                    !ignoredWrapperFlavorIdentifiers.contains(type),
+                    !ignoredWrapperFlavorPrefixes.contains(where: { type.hasPrefix($0) })
+                else { continue }
                 if type == UTType.tiff.identifier, hasCompressedImage { continue }
                 flavors[type] = data
             }

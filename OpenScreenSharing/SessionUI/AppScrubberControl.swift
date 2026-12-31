@@ -48,6 +48,8 @@ struct AppScrubberControl: View {
     private static let minHorizontalStepDistance: CGFloat = 18
     private static let minVerticalStepDistance: CGFloat = 16
     private static let edgeFadeLength: CGFloat = 14
+    private static let initialAppsRefreshGrace: TimeInterval = 0.8
+    private static let initialAppsRefreshFallback: TimeInterval = 2.5
 
     private static let baseIconSize: CGFloat = 38
     private static let focusedScale: CGFloat = 1.21
@@ -79,6 +81,8 @@ struct AppScrubberControl: View {
     @State private var activeScrubApps: [RemoteSSHAppItem] = []
     @State private var focusedIndex: Int = 0
     @State private var triggerGlobalMidX: CGFloat = 0
+    @State private var initialAppsRefreshTask: Task<Void, Never>?
+    @State private var initialAppsRefreshGeneration: UInt64 = 0
 
     private var activeApp: RemoteSSHAppItem? {
         controller.sshRemoteApps.first(where: \.active) ?? controller.sshRemoteApps.first
@@ -161,18 +165,24 @@ struct AppScrubberControl: View {
                     }
                 }
                 .onAppear {
-                    requestInitialAppsRefreshIfNeeded()
+                    scheduleInitialAppsRefreshIfNeeded()
                 }
                 .onChangeCompat(of: controller.phase) { phase in
                     if phase == .connected {
-                        requestInitialAppsRefreshIfNeeded()
-                    } else if scrubAxis != nil {
-                        dismissScrubberWithoutCommit()
+                        scheduleInitialAppsRefreshIfNeeded()
+                    } else {
+                        cancelInitialAppsRefresh()
+                        if scrubAxis != nil {
+                            dismissScrubberWithoutCommit()
+                        }
                     }
                 }
                 .onChangeCompat(of: controller.computerID) { _ in
                     dismissScrubberWithoutCommit()
-                    requestInitialAppsRefreshIfNeeded()
+                    scheduleInitialAppsRefreshIfNeeded()
+                }
+                .onChangeCompat(of: controller.hasPicture) { _ in
+                    scheduleInitialAppsRefreshIfNeeded()
                 }
                 .onChangeCompat(of: controller.isControlling) { controlling in
                     if !controlling {
@@ -185,6 +195,7 @@ struct AppScrubberControl: View {
                     }
                 }
                 .onDisappear {
+                    cancelInitialAppsRefresh()
                     dismissScrubberWithoutCommit()
                 }
                 .contentShape(.hoverEffect, Circle())
@@ -571,7 +582,7 @@ struct AppScrubberControl: View {
 
         let candidates = orderedScrubApps
         guard !candidates.isEmpty else {
-            requestInitialAppsRefreshIfNeeded()
+            scheduleInitialAppsRefreshIfNeeded()
             return
         }
 
@@ -688,6 +699,29 @@ struct AppScrubberControl: View {
     private func requestInitialAppsRefreshIfNeeded() {
         guard controller.info.platform == .mac, controller.phase == .connected else { return }
         controller.refreshSSHRemoteApps(force: false)
+    }
+
+    private func scheduleInitialAppsRefreshIfNeeded() {
+        guard controller.info.platform == .mac, controller.phase == .connected else {
+            cancelInitialAppsRefresh()
+            return
+        }
+        initialAppsRefreshTask?.cancel()
+        initialAppsRefreshGeneration &+= 1
+        let generation = initialAppsRefreshGeneration
+        let delay = controller.hasPicture ? Self.initialAppsRefreshGrace : Self.initialAppsRefreshFallback
+        initialAppsRefreshTask = Task { @MainActor in
+            try? await Task.sleep(seconds: delay)
+            guard !Task.isCancelled, initialAppsRefreshGeneration == generation else { return }
+            requestInitialAppsRefreshIfNeeded()
+            initialAppsRefreshTask = nil
+        }
+    }
+
+    private func cancelInitialAppsRefresh() {
+        initialAppsRefreshGeneration &+= 1
+        initialAppsRefreshTask?.cancel()
+        initialAppsRefreshTask = nil
     }
 
     // MARK: - Positioning & Screen Clamping

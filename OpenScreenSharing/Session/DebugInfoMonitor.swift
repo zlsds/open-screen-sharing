@@ -391,6 +391,28 @@ final class DebugInfoMonitor {
         }
     }
 
+    nonisolated func resetVideoPendingFrames() {
+        timingState.withLock { state in
+            if state.waitingRing.count != Self.maxWaiting {
+                state.waitingRing = Array(repeating: Ready(picture: 0, arrival: 0, capture: nil, composed: nil), count: Self.maxWaiting)
+            } else {
+                for index in 0..<Self.maxWaiting {
+                    state.waitingRing[index] = Ready(picture: 0, arrival: 0, capture: nil, composed: nil)
+                }
+            }
+            state.waitingHead = 0
+            state.waitingCount = 0
+            state.lastPicture = nil
+            state.lastPresentation = nil
+            state.lastShown = nil
+            state.lateness = nil
+            state.currentWindowActiveMaxStall = nil
+            state.activeCaptureDeltaSum = 0
+            state.activeCaptureDeltaCount = 0
+            state.pendingLongFreezeEvents.removeAll(keepingCapacity: true)
+        }
+    }
+
     nonisolated func pictureReady(_ picture: Int, arrival: CFTimeInterval, capture: CFTimeInterval?, composed: CFTimeInterval?) {
         guard isRunning.load(ordering: .relaxed) else { return }
         timingState.withLock { state in

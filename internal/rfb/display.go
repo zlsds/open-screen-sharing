@@ -35,6 +35,23 @@ const (
 	sessionStateScreenLocked uint32 = 0x08 | 0x10
 )
 
+type autoPasteboardSubscription struct {
+	subscribed   bool
+	sessionKnown bool
+	onConsole    bool
+	screenLocked bool
+}
+
+func (s *autoPasteboardSubscription) observeLayout(layout *DisplayLayout) bool {
+	onConsole := layout.onConsole()
+	screenLocked := layout.ScreenLocked()
+	changed := s.sessionKnown && (s.onConsole != onConsole || s.screenLocked != screenLocked)
+	s.sessionKnown = true
+	s.onConsole = onConsole
+	s.screenLocked = screenLocked
+	return changed
+}
+
 // ScreenSharing reads bit 2 of the session state as being on the console, and trusts it only
 // from layout version 3 (ScreenSharing 786.5, macOS 27.3 26C5035r, UUID 66328DDB-F81D-37BC-8D31-6BF1A28A3E87,
 // -[SSSessionView serverSessionIsOnConsole] 0x22f2575a8, -[SSSession hasReliableVirtualDisplayInfo] 0x22f296bbc,
@@ -137,17 +154,20 @@ func (c *Client) receiveDisplayLayout() error {
 		}
 	}
 	c.handler.DisplaysChanged(layout)
-	if !c.running {
-		return nil
-	}
 	c.access.Lock()
+	sessionChanged := c.autoPasteboard.observeLayout(layout)
+	running := c.running
 	sharedClipboard := c.sharedClipboard
+	subscribe := running && sharedClipboard && (!c.autoPasteboard.subscribed || sessionChanged)
 	c.access.Unlock()
-	if sharedClipboard {
-		err = c.send(autoPasteboardMessage(true))
-		if err != nil {
-			return err
-		}
+	if subscribe {
+		err = c.sendAutoPasteboard(true, sessionChanged)
+	}
+	if err != nil {
+		return err
+	}
+	if !running {
+		return nil
 	}
 	return c.rearm(c.width, c.height)
 }

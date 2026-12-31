@@ -315,6 +315,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return framebufferAcquisitionGeneration
     }
 
+    var isHoldingVideo: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return holdsVideo
+    }
+
     func setFramePresentedHandler(_ handler: (@Sendable (_ sessionGeneration: UInt64, _ frameGeneration: UInt64) -> Void)?) {
         lock.lock()
         framePresentedHandler = handler
@@ -559,7 +565,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     func setVideoFrame(_ frame: DecodedVideoFrame, generation: UInt64? = nil, ready: @escaping @Sendable (_ picture: Int) -> Void) {
         lock.lock()
-        guard isVideo, generation == nil || generation == sessionGeneration else {
+        guard isVideo, generation == nil || generation == sessionGeneration, !holdsVideo else {
             lock.unlock()
             return
         }

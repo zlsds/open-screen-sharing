@@ -117,6 +117,7 @@ type Client struct {
 	mediaStopping     bool
 	preparing         bool
 	sharedClipboard   bool
+	autoPasteboard    autoPasteboardSubscription
 	media             *mediaSession
 	fileCopy          *filecopy.Manager
 	pushing           bool
@@ -298,6 +299,11 @@ func (c *Client) startApple() error {
 	err = c.writer.Write(append([][]byte{prelude}, c.firstMessages()...))
 	if err != nil {
 		return err
+	}
+	if c.options.Clipboard {
+		c.access.Lock()
+		c.autoPasteboard.subscribed = true
+		c.access.Unlock()
 	}
 	c.pendingRekey = true
 	for c.pendingRekey {
@@ -593,7 +599,41 @@ func (c *Client) recordAppleSessionClose() {
 }
 
 func (c *Client) send(message []byte) error {
+	if enabled, ok := autoPasteboardMessageState(message); ok {
+		return c.sendAutoPasteboard(enabled, false)
+	}
 	return c.outbox.Push(message, false)
+}
+
+func autoPasteboardMessageState(message []byte) (bool, bool) {
+	if len(message) != 8 || message[0] != 0x15 || message[1] != 0 || message[2] != 0 ||
+		message[4] != 0 || message[5] != 0 || message[6] != 0 || message[7] != 0 {
+		return false, false
+	}
+	switch message[3] {
+	case 1:
+		return true, true
+	case 2:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func (c *Client) sendAutoPasteboard(enabled, force bool) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if enabled && !c.sharedClipboard {
+		return nil
+	}
+	if !force && c.autoPasteboard.subscribed == enabled {
+		return nil
+	}
+	err := c.outbox.Push(autoPasteboardMessage(enabled), false)
+	if err == nil {
+		c.autoPasteboard.subscribed = enabled
+	}
+	return err
 }
 
 func (c *Client) SendMessage(message []byte) error {
