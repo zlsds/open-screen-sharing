@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -129,15 +130,12 @@ func shellDetectDisplayAsleep(ctx context.Context) bool {
 	return false
 }
 
-// findExternalCaffeinatePIDs scans running `caffeinate` processes excluding ownPID.
-// standalonePIDs contains manual `caffeinate` processes that are NOT watching a
-// specific PID via `-w`.
-func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
-	out, err := runCommandTimeout(ctx, 1500*time.Millisecond, "/bin/ps", "-axo", "pid=,comm=,args=")
-	if err != nil {
-		return nil, nil
-	}
-	for _, line := range strings.Split(string(out), "\n") {
+// parseExternalCaffeinatePIDs parses `ps -axo pid=,args=` output (avoiding BSD
+// ps's 16-char `comm=` truncation) excluding ownPID.
+// standalonePIDs contains standalone `caffeinate` processes that are NOT bound
+// to another PID via `-w`.
+func parseExternalCaffeinatePIDs(output string, ownPID int) (allPIDs []int, standalonePIDs []int) {
+	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
@@ -146,14 +144,28 @@ func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int,
 		if err != nil || pid <= 0 || pid == ownPID {
 			continue
 		}
-		comm := fields[1]
-		if comm != "caffeinate" && !strings.HasSuffix(comm, "/caffeinate") {
+		if filepath.Base(fields[1]) != "caffeinate" {
 			continue
 		}
 		allPIDs = append(allPIDs, pid)
 		hasWaitFlag := false
+		skipNext := false
 		for _, tok := range fields[2:] {
-			if tok == "-w" || (strings.HasPrefix(tok, "-w") && len(tok) > 2) {
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if tok == "--" {
+				break
+			}
+			if tok == "-t" {
+				skipNext = true
+				continue
+			}
+			if !strings.HasPrefix(tok, "-") || tok == "-" {
+				break
+			}
+			if strings.ContainsRune(tok[1:], 'w') {
 				hasWaitFlag = true
 				break
 			}
@@ -165,23 +177,58 @@ func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int,
 	return allPIDs, standalonePIDs
 }
 
+func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
+	out, err := runCommandTimeout(ctx, 1500*time.Millisecond, "/bin/ps", "-axo", "pid=,args=")
+	if err != nil {
+		return nil, nil
+	}
+	return parseExternalCaffeinatePIDs(string(out), ownPID)
+}
+
 func detectExternalCaffeinate(ctx context.Context, ownPID int) (active bool, detail string) {
-	if allPIDs, _ := findExternalCaffeinatePIDs(ctx, ownPID); len(allPIDs) > 0 {
+	// Only report real standalone external `caffeinate` processes (without `-w`).
+	// Do NOT fall back to `pmset -g assertions`, which unrelated always-on apps
+	// (UURemote, AirPlayUIAgent, `caffeinate -i -w <pid>`) hold 24/7 and would
+	// trap the Caffeinate toggle in "Active (Mac)".
+	if _, standalonePIDs := findExternalCaffeinatePIDs(ctx, ownPID); len(standalonePIDs) > 0 {
 		return true, "caffeinate"
 	}
-	out, err := runCommandTimeout(ctx, 1500*time.Millisecond, "/usr/bin/pmset", "-g", "assertions")
-	if err != nil {
-		return false, ""
-	}
-	return parsePmsetAssertions(string(out), ownPID)
+	return false, ""
 }
 
 func stopStandaloneExternalCaffeinate(ctx context.Context, ownPID int) {
 	_, standalone := findExternalCaffeinatePIDs(ctx, ownPID)
+	if len(standalone) == 0 {
+		return
+	}
+	alive := make([]int, 0, len(standalone))
 	for _, pid := range standalone {
 		if proc, err := os.FindProcess(pid); err == nil {
-			_ = proc.Signal(syscall.SIGTERM)
+			if err := proc.Signal(syscall.SIGTERM); err == nil {
+				alive = append(alive, pid)
+			}
 		}
+	}
+	// Wait up to 300ms (polling every 25ms) so the subsequent status read
+	// immediately reflects "off" instead of stale "external".
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for len(alive) > 0 && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
+		remaining := alive[:0]
+		for _, pid := range alive {
+			proc, err := os.FindProcess(pid)
+			if err != nil {
+				continue
+			}
+			if err := proc.Signal(syscall.Signal(0)); err == nil {
+				remaining = append(remaining, pid)
+			}
+		}
+		alive = remaining
 	}
 }
 

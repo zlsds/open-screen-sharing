@@ -126,12 +126,12 @@ func main() {
 			var parts []string
 			parts = append(parts, fmt.Sprintf("session=0x%08x gen=%d", sid, gen))
 			if vm != nil {
-				parts = append(parts, fmt.Sprintf("video[sent=%d parity=%d rtx=%d uplink=%d firCancel=%d fec=8+%d ovhd=%.1f%% act=%s]",
-					vm.Sent, vm.ParitySent, vm.RTXSent, vm.UplinkReceived, vm.FIRCancellations, vm.CurrentM, vm.OverheadPct, vm.RCTL.Action))
+				parts = append(parts, fmt.Sprintf("video[sent=%d frag=%d drop=%d parity=%d rtx=%d uplink=%d firCancel=%d fec=8+%d ovhd=%.1f%% act=%s]",
+					vm.Sent, vm.FragmentedSent, vm.OversizeDrops, vm.ParitySent, vm.RTXSent, vm.UplinkReceived, vm.FIRCancellations, vm.CurrentM, vm.OverheadPct, vm.RCTL.Action))
 			}
 			if am != nil {
-				parts = append(parts, fmt.Sprintf("audio[sent=%d dup=%d rtx=%d uplink=%d]",
-					am.Sent, am.AudioDupSent, am.RTXSent, am.UplinkReceived))
+				parts = append(parts, fmt.Sprintf("audio[sent=%d frag=%d drop=%d dup=%d rtx=%d uplink=%d]",
+					am.Sent, am.FragmentedSent, am.OversizeDrops, am.AudioDupSent, am.RTXSent, am.UplinkReceived))
 			}
 			logger.Printf("stats: %s", strings.Join(parts, " "))
 		}

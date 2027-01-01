@@ -538,6 +538,8 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 		}
 	}
 
+	sessionMaxPayload := effectiveMaxPayloadForPeer(controlPeerIP, d.cfg.MaxPayloadSize)
+
 	// 1. Wire Video SenderRelay on outer AC_VI socket (:5903) for Video1 & Video2.
 	if req.Ports.Video.Enabled || req.Ports.Video2.Enabled {
 		vRelay, err := relay.NewSenderRelay(relay.SenderConfig{
@@ -547,7 +549,7 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 			KeepConnOpen:   true,
 			RemoteAddr:     videoRemote,
 			AllowedPeerIP:  controlPeerIP,
-			MaxPayloadSize: d.cfg.MaxPayloadSize,
+			MaxPayloadSize: sessionMaxPayload,
 			NominalK:       8,
 			MaxM:           4,
 		})
@@ -579,7 +581,7 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 			KeepConnOpen:   true,
 			RemoteAddr:     audioRemote,
 			AllowedPeerIP:  controlPeerIP,
-			MaxPayloadSize: d.cfg.MaxPayloadSize,
+			MaxPayloadSize: sessionMaxPayload,
 			NominalK:       8,
 			MaxM:           4,
 		})
@@ -604,7 +606,7 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 		req.Ports.Video.Port, req.Ports.Video.Enabled,
 		req.Ports.Video2.Port, req.Ports.Video2.Enabled,
 		req.Ports.Audio.Port, req.Ports.Audio.Enabled,
-		d.VideoAddr().Port, d.AudioAddr().Port, d.cfg.MaxPayloadSize)
+		d.VideoAddr().Port, d.AudioAddr().Port, sessionMaxPayload)
 
 	return relay.AnnounceResponse{
 		Accepted:          true,
@@ -612,10 +614,32 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 		Generation:        req.Generation,
 		RelayUDPPort:      uint16(d.VideoAddr().Port),
 		RelayAudioUDPPort: uint16(d.AudioAddr().Port),
-		MaxPayloadSize:    d.cfg.MaxPayloadSize,
+		MaxPayloadSize:    sessionMaxPayload,
 		Mode:              mode,
 		BindingCloser:     binding,
 	}, nil
+}
+
+// effectiveMaxPayloadForPeer caps Tailscale peers (100.64.0.0/10 and fd7a:115c:a1e0::/48)
+// to 1200B inner payload so outer UDP datagrams stay <= 1280B WireGuard MTU over both IPv4 & IPv6.
+func effectiveMaxPayloadForPeer(peerIP net.IP, configured int) int {
+	const tailscaleSafePayload = 1200
+	if peerIP == nil || configured <= tailscaleSafePayload {
+		return configured
+	}
+	if v4 := peerIP.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return tailscaleSafePayload
+		}
+		return configured
+	}
+	if len(peerIP) == net.IPv6len &&
+		peerIP[0] == 0xfd && peerIP[1] == 0x7a &&
+		peerIP[2] == 0x11 && peerIP[3] == 0x5c &&
+		peerIP[4] == 0xa1 && peerIP[5] == 0xe0 {
+		return tailscaleSafePayload
+	}
+	return configured
 }
 
 func (d *Daemon) bindAndAttachLocalLeg(sr *relay.SenderRelay, legID relay.LegID, port uint16, audio bool) error {

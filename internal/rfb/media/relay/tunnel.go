@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -22,6 +23,9 @@ const (
 	defaultFECDecodeGrace     = 3 * time.Millisecond
 	DefaultMaxActiveFECGroups = 128
 	defaultRxFECGroupTTL      = 250 * time.Millisecond
+	maxReassemblyMsgs         = 256
+	defaultReassemblyTTL      = 250 * time.Millisecond
+	ingressErrWarnInterval    = 5 * time.Second
 	DefaultDeliveryQueueSize  = 2048
 	udpSocketBufferBytes      = 2 << 20 // 2 MiB
 	maxRecoveryLatencySamples = 100000
@@ -226,6 +230,8 @@ type SenderConfig struct {
 // SenderMetrics summarizes SenderRelay counters and dual-layer RCTL status.
 type SenderMetrics struct {
 	Sent              uint64
+	FragmentedSent    uint64 // Ingress datagrams > MaxPayloadSize split into relay fragments
+	OversizeDrops     uint64 // Ingress datagrams > MaxIngressDatagramSize dropped
 	ParitySent        uint64
 	RTXSent           uint64
 	AudioDupSent      uint64
@@ -253,6 +259,8 @@ type senderLeg struct {
 	groupBaseSeq  uint32
 	groupOpenedAt   time.Time
 	groupBuf        [][]byte
+	groupFragmented bool
+	nextFragMsgID   uint16
 	frameStartedAt  time.Time
 	lastFrameEndAt  time.Time
 	atFrameBoundary bool
@@ -325,6 +333,8 @@ type SenderRelay struct {
 	legs           [numRelayLegs]*senderLeg
 
 	sent              atomic.Uint64
+	fragmentedSent    atomic.Uint64
+	oversizeDrops     atomic.Uint64
 	paritySent        atomic.Uint64
 	rtxSent           atomic.Uint64
 	audioDupSent      atomic.Uint64
@@ -338,6 +348,7 @@ type SenderRelay struct {
 	payloadBytesSent  atomic.Uint64
 	wireBytesSent     atomic.Uint64
 	pingSeq           atomic.Uint32
+	lastIngressErrNS  atomic.Int64
 
 	// lifecycleMu guards closed + ingressConns registration + wg.Add(1) so
 	// StartIngressUDP / AttachLocalLegUDP never race with Close().
@@ -483,7 +494,7 @@ func (s *SenderRelay) AttachLocalLegUDP(legID LegID, conn *net.UDPConn, targetAd
 
 	go func() {
 		defer s.wg.Done()
-		buf := make([]byte, 2048)
+		buf := make([]byte, MaxIngressDatagramSize)
 		for {
 			n, from, err := conn.ReadFromUDP(buf)
 			if err != nil {
@@ -501,7 +512,13 @@ func (s *SenderRelay) AttachLocalLegUDP(legID LegID, conn *net.UDPConn, targetAd
 			// Detect RTP Marker bit (byte 1, bit 7) as an advisory frame boundary
 			// on non-RTCP packets without mutating any payload byte.
 			frameEnd := !isRTCP && n >= 12 && (pkt[0]>>6) == 2 && (pkt[1]&0x80) != 0
-			_ = s.SendPacket(legID, pkt, isRTCP, frameEnd)
+			if err := s.SendPacket(legID, pkt, isRTCP, frameEnd); err != nil && !s.closed.Load() {
+				nowNS := time.Now().UnixNano()
+				prevNS := s.lastIngressErrNS.Load()
+				if nowNS-prevNS >= ingressErrWarnInterval.Nanoseconds() && s.lastIngressErrNS.CompareAndSwap(prevNS, nowNS) {
+					log.Printf("relay: SendPacket error on leg %s (len=%d): %v", legID, n, err)
+				}
+			}
 		}
 	}()
 	return nil
@@ -563,8 +580,9 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 	if int(legID) >= numRelayLegs {
 		return fmt.Errorf("relay: invalid legID %d", legID)
 	}
-	if len(payload) > s.maxPayloadSize {
-		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), s.maxPayloadSize)
+	if len(payload) > MaxIngressDatagramSize {
+		s.oversizeDrops.Add(1)
+		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), MaxIngressDatagramSize)
 	}
 	remote := s.peer.addr()
 	if remote == nil {
@@ -588,13 +606,6 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 
 	isAudio := legID == LegAudio
 	isVideo := !isRTCP && !isAudio
-	useVideoFEC := s.cfg.Mode == ModePhase2FECRTX && isVideo
-
-	k := s.cfg.NominalK
-	m := 0
-	if useVideoFEC {
-		m = s.rctl.CurrentM()
-	}
 
 	// Frame-boundary staleness guard for video legs:
 	// If an outbound burst/queue stalls past StalenessFlushThreshold (180ms congested /
@@ -609,6 +620,7 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 			droppedGroup := false
 			if len(leg.groupBuf) > 0 && now.Sub(leg.groupOpenedAt) >= threshold {
 				leg.groupBuf = leg.groupBuf[:0]
+				leg.groupFragmented = false
 				leg.groupID++
 				droppedGroup = true
 			}
@@ -625,6 +637,7 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 				droppedGroup := false
 				if len(leg.groupBuf) > 0 {
 					leg.groupBuf = leg.groupBuf[:0]
+					leg.groupFragmented = false
 					leg.groupID++
 					droppedGroup = true
 				}
@@ -632,15 +645,79 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 					s.stalenessFlushes.Add(1)
 				}
 				stalledAtBoundary = true
-				m = 0
 			}
 		}
+	}
+
+	// Fast path: 100% zero overhead when payload fits inside maxPayloadSize.
+	if len(payload) <= s.maxPayloadSize {
+		return s.sendSingleShardLocked(leg, legID, payload, isRTCP, frameEnd, false, stalledAtBoundary, remote, now)
+	}
+
+	// Transparent relay-level fragmentation path for oversized ingress datagrams
+	// (e.g. 1380-1460B LAN or up to 16384B lo0 jumbo UDP packets).
+	maxShardData := s.maxPayloadSize - FragmentHeaderSize
+	fragCount := (len(payload) + maxShardData - 1) / maxShardData
+	if fragCount > 255 {
+		s.oversizeDrops.Add(1)
+		return fmt.Errorf("%w: %d bytes requires %d fragments (> 255)", ErrPayloadTooLarge, len(payload), fragCount)
+	}
+
+	msgID := leg.nextFragMsgID
+	leg.nextFragMsgID++
+
+	var shardBuf [MaxPayloadSize]byte
+	off := 0
+	for idx := 0; idx < fragCount; idx++ {
+		chunk := len(payload) - off
+		if chunk > maxShardData {
+			chunk = maxShardData
+		}
+		shard := AppendFragmentHeader(shardBuf[:0], msgID, uint8(idx), uint8(fragCount))
+		shard = append(shard, payload[off:off+chunk]...)
+		off += chunk
+		shardFrameEnd := frameEnd && idx == fragCount-1
+		if err := s.sendSingleShardLocked(leg, legID, shard, isRTCP, shardFrameEnd, true, stalledAtBoundary, remote, now); err != nil {
+			return err
+		}
+	}
+	s.fragmentedSent.Add(1)
+	return nil
+}
+
+func (s *SenderRelay) sendSingleShardLocked(
+	leg *senderLeg,
+	legID LegID,
+	payload []byte,
+	isRTCP bool,
+	frameEnd bool,
+	isFragmented bool,
+	stalledAtBoundary bool,
+	remote *net.UDPAddr,
+	now time.Time,
+) error {
+	isAudio := legID == LegAudio
+	isVideo := !isRTCP && !isAudio
+	useVideoFEC := s.cfg.Mode == ModePhase2FECRTX && isVideo
+
+	k := s.cfg.NominalK
+	m := 0
+	if useVideoFEC && !stalledAtBoundary {
+		m = s.rctl.CurrentM()
 	}
 
 	// If video FEC transitioned to m == 0 while a partial group was buffered, drop cleanly.
 	if isVideo && m == 0 && len(leg.groupBuf) > 0 {
 		leg.groupBuf = leg.groupBuf[:0]
+		leg.groupFragmented = false
 		leg.groupID++
+	}
+
+	// Keep each RS-FEC group homogeneous (either all fragmented shards or all
+	// unfragmented packets) so TypeFECParity's ExtFlagFragmented bit uniquely
+	// identifies recovered shards on the receiver without extra wire overhead.
+	if m > 0 && len(leg.groupBuf) > 0 && leg.groupFragmented != isFragmented {
+		s.flushGroupLocked(leg, m, remote)
 	}
 
 	seq := leg.nextSeq
@@ -658,6 +735,11 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 	}
 	if s.rctl.CongestionSignal() == CongestionActive {
 		flags |= FlagCongestionECN
+	}
+
+	var reserved uint8
+	if isFragmented {
+		reserved |= ExtFlagFragmented
 	}
 
 	var fecGroupID uint16
@@ -681,6 +763,7 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 		FECIdx:     fecIdx,
 		FECK:       fecK,
 		FECM:       fecM,
+		Reserved:   reserved,
 	}
 
 	var wireBuf [HeaderSize + MaxPayloadSize]byte
@@ -713,12 +796,13 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 		}
 	}
 
-	if m > 0 && !stalledAtBoundary {
+	if m > 0 {
 		pktCopy := make([]byte, len(payload))
 		copy(pktCopy, payload)
 		if len(leg.groupBuf) == 0 {
 			leg.groupBaseSeq = seq
 			leg.groupOpenedAt = now
+			leg.groupFragmented = isFragmented
 		}
 		leg.groupBuf = append(leg.groupBuf, pktCopy)
 		if len(leg.groupBuf) >= k || frameEnd {
@@ -775,6 +859,7 @@ func (s *SenderRelay) FlushAll() {
 				s.flushGroupLocked(leg, m, remote)
 			} else {
 				leg.groupBuf = leg.groupBuf[:0]
+				leg.groupFragmented = false
 				leg.groupID++
 			}
 		}
@@ -805,6 +890,10 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote *net
 		if actualK < s.cfg.NominalK {
 			flags |= FlagPartialFlush
 		}
+		var reserved uint8
+		if leg.groupFragmented {
+			reserved |= ExtFlagFragmented
+		}
 		var wireBuf [ParityHeaderSize + 2 + MaxPayloadSize]byte
 		for pIdx, shard := range parity {
 			hdr := Header{
@@ -819,6 +908,7 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote *net
 				FECIdx:     uint8(pIdx),
 				FECK:       uint8(actualK),
 				FECM:       uint8(actualM),
+				Reserved:   reserved,
 				OrigLen:    uint16(maxOrigLen),
 			}
 			wire, err := AppendPacket(wireBuf[:0], hdr, shard)
@@ -833,6 +923,7 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote *net
 	}
 
 	leg.groupBuf = leg.groupBuf[:0]
+	leg.groupFragmented = false
 	leg.groupID++
 }
 
@@ -950,6 +1041,7 @@ func (s *SenderRelay) recvLoop() {
 				leg.mu.Lock()
 				if len(leg.groupBuf) > 0 {
 					leg.groupBuf = leg.groupBuf[:0]
+					leg.groupFragmented = false
 					leg.groupID++
 				}
 				leg.mu.Unlock()
@@ -1001,6 +1093,7 @@ func (s *SenderRelay) tickLoop() {
 						age := now.Sub(leg.groupOpenedAt)
 						if age >= threshold {
 							leg.groupBuf = leg.groupBuf[:0]
+							leg.groupFragmented = false
 							leg.groupID++
 							leg.rtxBuf.DropOlderThan(now, threshold)
 							s.stalenessFlushes.Add(1)
@@ -1009,6 +1102,7 @@ func (s *SenderRelay) tickLoop() {
 								s.flushGroupLocked(leg, m, remote)
 							} else {
 								leg.groupBuf = leg.groupBuf[:0]
+								leg.groupFragmented = false
 								leg.groupID++
 							}
 						}
@@ -1055,6 +1149,8 @@ func (s *SenderRelay) Metrics() SenderMetrics {
 	snap := s.rctl.Snapshot()
 	return SenderMetrics{
 		Sent:              s.sent.Load(),
+		FragmentedSent:    s.fragmentedSent.Load(),
+		OversizeDrops:     s.oversizeDrops.Load(),
 		ParitySent:        s.paritySent.Load(),
 		RTXSent:           s.rtxSent.Load(),
 		AudioDupSent:      s.audioDupSent.Load(),
@@ -1162,6 +1258,7 @@ type rxFECGroup struct {
 	k              uint8
 	m              uint8
 	kAuthoritative bool
+	fragmented     bool
 	maxOrigLen     int
 	data           [MaxDataShards][]byte
 	parity         [MaxParityShards][]byte
@@ -1172,6 +1269,19 @@ type rxFECGroup struct {
 	decoded        bool
 }
 
+type fragReassemblyEntry struct {
+	msgID        uint16
+	fragCount    uint8
+	received     uint8
+	totalBytes   int
+	shards       [][]byte
+	anyRecovered bool
+	isRTCP       bool
+	frameEnd     bool
+	createdAt    time.Time
+	insertOrder  uint64
+}
+
 type receiverLeg struct {
 	mu             sync.Mutex
 	legID          LegID
@@ -1179,6 +1289,8 @@ type receiverLeg struct {
 	gap            *GapDetector
 	fecGroups      map[uint16]*rxFECGroup
 	nextGroupOrder uint64
+	fragMap        map[uint16]*fragReassemblyEntry
+	nextFragOrder  uint64
 	nextUplinkSeq  atomic.Uint32
 }
 
@@ -1300,6 +1412,7 @@ func NewReceiverRelay(cfg ReceiverConfig) (*ReceiverRelay, error) {
 			dedup:     NewDedupWindow(),
 			gap:       NewGapDetector(cfg.GapConfig),
 			fecGroups: make(map[uint16]*rxFECGroup, min(maxGroups, 128)),
+			fragMap:   make(map[uint16]*fragReassemblyEntry),
 		}
 	}
 
@@ -1558,16 +1671,108 @@ func (r *ReceiverRelay) recvLoop() {
 }
 
 type pendingDelivery struct {
-	seq     uint32
-	payload []byte
-	meta    DeliveryMeta
+	seq        uint32
+	payload    []byte
+	meta       DeliveryMeta
+	fragmented bool
+}
+
+func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, now time.Time) (pendingDelivery, bool) {
+	if !d.fragmented {
+		return d, true
+	}
+	msgID, idx, count, data, ok := ParseFragmentHeader(d.payload)
+	if !ok {
+		return pendingDelivery{}, false
+	}
+
+	leg.mu.Lock()
+	entry, exists := leg.fragMap[msgID]
+	if !exists || entry.fragCount != count {
+		if !exists && len(leg.fragMap) >= maxReassemblyMsgs {
+			var (
+				victimID uint16
+				victim   *fragReassemblyEntry
+			)
+			for id, e := range leg.fragMap {
+				if victim == nil || e.createdAt.Before(victim.createdAt) ||
+					(e.createdAt.Equal(victim.createdAt) && e.insertOrder < victim.insertOrder) {
+					victimID, victim = id, e
+				}
+			}
+			if victim != nil {
+				delete(leg.fragMap, victimID)
+			}
+		}
+		leg.nextFragOrder++
+		entry = &fragReassemblyEntry{
+			msgID:       msgID,
+			fragCount:   count,
+			shards:      make([][]byte, count),
+			createdAt:   now,
+			insertOrder: leg.nextFragOrder,
+		}
+		leg.fragMap[msgID] = entry
+	}
+	if entry.shards[idx] == nil {
+		entry.shards[idx] = data
+		entry.received++
+		entry.totalBytes += len(data)
+	}
+	if d.meta.Recovered {
+		entry.anyRecovered = true
+	}
+	if d.meta.IsRTCP {
+		entry.isRTCP = true
+	}
+	if idx == count-1 && d.meta.FrameEnd {
+		entry.frameEnd = true
+	}
+	if entry.received < entry.fragCount {
+		leg.mu.Unlock()
+		return pendingDelivery{}, false
+	}
+	delete(leg.fragMap, msgID)
+	shards := entry.shards
+	totalBytes := entry.totalBytes
+	anyRecovered := entry.anyRecovered
+	isRTCP := entry.isRTCP
+	frameEnd := entry.frameEnd
+	leg.mu.Unlock()
+
+	if totalBytes > MaxIngressDatagramSize {
+		return pendingDelivery{}, false
+	}
+	full := make([]byte, 0, totalBytes)
+	for _, s := range shards {
+		full = append(full, s...)
+	}
+	if !isRTCP {
+		isRTCP = IsRTCPPayload(full)
+	}
+	meta := d.meta
+	meta.FrameEnd = frameEnd
+	meta.IsRTCP = isRTCP
+	meta.Recovered = anyRecovered
+	meta.CleanForRCTL = !anyRecovered
+	if !anyRecovered {
+		meta.Method = DeliveredOriginal
+	} else if meta.Method == DeliveredOriginal {
+		meta.Method = DeliveredFEC
+	}
+	return pendingDelivery{
+		seq:     d.seq,
+		payload: full,
+		meta:    meta,
+	}, true
 }
 
 func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayload []byte, now time.Time, isRTX bool) {
 	pktCopy := make([]byte, len(rawPayload))
 	copy(pktCopy, rawPayload)
 
-	isRTCP := hdr.Flags&FlagRTCP != 0 || IsRTCPPayload(pktCopy)
+	isFrag := hdr.Reserved&ExtFlagFragmented != 0
+	isRTCP := hdr.Flags&FlagRTCP != 0 || (!isFrag && IsRTCPPayload(pktCopy))
 	isDup := !isRTX && hdr.Flags&FlagDuplicate != 0
 
 	var toDeliver []pendingDelivery
@@ -1582,8 +1787,9 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 			r.delivered.Add(1)
 			r.deliveredOriginal.Add(1)
 			toDeliver = append(toDeliver, pendingDelivery{
-				seq:     hdr.OuterSeq,
-				payload: pktCopy,
+				seq:        hdr.OuterSeq,
+				payload:    pktCopy,
+				fragmented: isFrag,
 				meta: DeliveryMeta{
 					Method:       DeliveredOriginal,
 					FrameEnd:     hdr.Flags&FlagFrameEnd != 0,
@@ -1606,8 +1812,9 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 			r.recordRecoveryLatency(0)
 			r.rctl.OnRecoveredPacket(DeliveredFEC, 0, now)
 			toDeliver = append(toDeliver, pendingDelivery{
-				seq:     hdr.OuterSeq,
-				payload: pktCopy,
+				seq:        hdr.OuterSeq,
+				payload:    pktCopy,
+				fragmented: isFrag,
 				meta: DeliveryMeta{
 					Method:       DeliveredFEC,
 					FrameEnd:     hdr.Flags&FlagFrameEnd != 0,
@@ -1633,8 +1840,9 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 			r.recordRecoveryLatency(recLat)
 			r.rctl.OnRecoveredPacket(DeliveredRTX, recLat, now)
 			toDeliver = append(toDeliver, pendingDelivery{
-				seq:     hdr.OuterSeq,
-				payload: pktCopy,
+				seq:        hdr.OuterSeq,
+				payload:    pktCopy,
+				fragmented: isFrag,
 				meta: DeliveryMeta{
 					Method:          DeliveredRTX,
 					RecoveryLatency: recLat,
@@ -1665,6 +1873,9 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 			grp.k = hdr.FECK
 			grp.m = hdr.FECM
 		}
+		if isFrag {
+			grp.fragmented = true
+		}
 		if grp.data[hdr.FECIdx] == nil {
 			grp.data[hdr.FECIdx] = pktCopy
 			grp.dataCount++
@@ -1678,7 +1889,9 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 	}
 
 	for _, d := range toDeliver {
-		r.emitDelivery(leg.legID, d.seq, d.payload, d.meta)
+		if out, ok := r.routeOrReassemble(leg, d, now); ok {
+			r.emitDelivery(leg.legID, out.seq, out.payload, out.meta)
+		}
 	}
 }
 
@@ -1700,6 +1913,9 @@ func (r *ReceiverRelay) handleParityPacket(leg *receiverLeg, hdr Header, rawPari
 	grp.m = hdr.FECM
 	grp.kAuthoritative = true
 	grp.maxOrigLen = int(hdr.OrigLen)
+	if hdr.Reserved&ExtFlagFragmented != 0 {
+		grp.fragmented = true
+	}
 	if grp.parity[hdr.FECIdx] == nil {
 		grp.parity[hdr.FECIdx] = shardCopy
 		grp.parityCount++
@@ -1708,7 +1924,9 @@ func (r *ReceiverRelay) handleParityPacket(leg *receiverLeg, hdr Header, rawPari
 	leg.mu.Unlock()
 
 	for _, d := range recovered {
-		r.emitDelivery(leg.legID, d.seq, d.payload, d.meta)
+		if out, ok := r.routeOrReassemble(leg, d, now); ok {
+			r.emitDelivery(leg.legID, out.seq, out.payload, out.meta)
+		}
 	}
 }
 
@@ -1829,12 +2047,13 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 			r.recordRecoveryLatency(recLat)
 			r.rctl.OnRecoveredPacket(DeliveredFEC, recLat, now)
 			deliveries = append(deliveries, pendingDelivery{
-				seq:     seq,
-				payload: recPayload,
+				seq:        seq,
+				payload:    recPayload,
+				fragmented: grp.fragmented,
 				meta: DeliveryMeta{
 					Method:          DeliveredFEC,
 					RecoveryLatency: recLat,
-					IsRTCP:          IsRTCPPayload(recPayload),
+					IsRTCP:          !grp.fragmented && IsRTCPPayload(recPayload),
 					Recovered:       true,
 					CleanForRCTL:    false,
 				},
@@ -1912,9 +2131,16 @@ func (r *ReceiverRelay) tickLoop() {
 						delete(leg.fecGroups, id)
 					}
 				}
+				for id, entry := range leg.fragMap {
+					if now.Sub(entry.createdAt) > defaultReassemblyTTL {
+						delete(leg.fragMap, id)
+					}
+				}
 				leg.mu.Unlock()
 				for _, d := range fecDeliveries {
-					r.emitDelivery(leg.legID, d.seq, d.payload, d.meta)
+					if out, ok := r.routeOrReassemble(leg, d, now); ok {
+						r.emitDelivery(leg.legID, out.seq, out.payload, out.meta)
+					}
 				}
 
 				blocks, expired := leg.gap.PollNACKs(now, rtt)

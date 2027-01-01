@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"log"
+	"os/exec"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,4 +130,98 @@ func TestDaemonDeviceControlStatusRPC(t *testing.T) {
 		t.Fatalf("invalid caffeinate state: %q", resp.Status.CaffeinateState)
 	}
 	t.Logf("live darwin relay status: %+v", resp.Status)
+}
+
+func TestParseExternalCaffeinatePIDs(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only ps parser test")
+	}
+	sample := `
+  5470 /usr/bin/caffeinate -dmi
+  5471 /usr/bin/caffeinate
+  5472 /usr/bin/caffeinate -i -w 68819
+  5473 /usr/bin/caffeinate -iw 68819
+  5474 /usr/bin/caffeinate -w68819
+  5475 /usr/bin/caffeinate -d /usr/bin/watch
+  5476 /usr/bin/caffeinate -t 3600
+  5477 /usr/bin/caffeinate -d -- /bin/sh -c "echo -w"
+  5478 /Applications/UURemote.app/Contents/MacOS/UURemote
+  5479 /System/Library/CoreServices/AirPlayUIAgent.app/Contents/MacOS/AirPlayUIAgent
+  5480 /usr/bin/caffeinate -dmi
+`
+	all, standalone := parseExternalCaffeinatePIDs(sample, 5480)
+	wantAll := []int{5470, 5471, 5472, 5473, 5474, 5475, 5476, 5477}
+	wantStandalone := []int{5470, 5471, 5475, 5476, 5477}
+
+	if len(all) != len(wantAll) {
+		t.Fatalf("all PIDs mismatch: got %v want %v", all, wantAll)
+	}
+	for i := range wantAll {
+		if all[i] != wantAll[i] {
+			t.Fatalf("all[%d] = %d, want %d (full=%v)", i, all[i], wantAll[i], all)
+		}
+	}
+	if len(standalone) != len(wantStandalone) {
+		t.Fatalf("standalone PIDs mismatch: got %v want %v", standalone, wantStandalone)
+	}
+	for i := range wantStandalone {
+		if standalone[i] != wantStandalone[i] {
+			t.Fatalf("standalone[%d] = %d, want %d (full=%v)", i, standalone[i], wantStandalone[i], standalone)
+		}
+	}
+}
+
+func TestDaemonDeviceControlCaffeinateToggle(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only caffeinate toggle check")
+	}
+	dc := NewDeviceController(log.New(io.Discard, "", 0))
+	defer dc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Enable OSS caffeinate -> status MUST immediately report "oss".
+	en := true
+	resp, err := dc.Handle(ctx, relay.DeviceControlRequest{
+		Action:  relay.DeviceControlActionSetCaffeinate,
+		Enabled: &en,
+	}, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("SetCaffeinate(true) failed: resp=%+v err=%v", resp, err)
+	}
+	if resp.Status.CaffeinateState != "oss" {
+		t.Fatalf("expected CaffeinateState=oss after enable, got %q (%q)", resp.Status.CaffeinateState, resp.Status.CaffeinateDetail)
+	}
+
+	stResp, err := dc.Handle(ctx, relay.DeviceControlRequest{Action: relay.DeviceControlActionStatus}, nil)
+	if err != nil || stResp.Status.CaffeinateState != "oss" {
+		t.Fatalf("status while enabled: st=%+v err=%v", stResp, err)
+	}
+
+	// Verify pmset reports our active assertion (in CGO mode via IOPMAssertionCreateWithName).
+	if out, perr := exec.CommandContext(ctx, "/usr/bin/pmset", "-g", "assertions").Output(); perr == nil {
+		text := string(out)
+		if !strings.Contains(text, "Open Screen Sharing Caffeinate") && !strings.Contains(text, "caffeinate command-line tool") {
+			t.Logf("warning: pmset assertions did not list OSS assertion:\n%s", text)
+		}
+	}
+
+	// 2. Disable OSS caffeinate -> releases ONLY OSS assertion without touching external user caffeinate.
+	dis := false
+	resp, err = dc.Handle(ctx, relay.DeviceControlRequest{
+		Action:  relay.DeviceControlActionSetCaffeinate,
+		Enabled: &dis,
+	}, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("SetCaffeinate(false) failed: resp=%+v err=%v", resp, err)
+	}
+	_, preExistingStandalone := findExternalCaffeinatePIDs(ctx, 0)
+	wantAfterDisable := "off"
+	if len(preExistingStandalone) > 0 {
+		wantAfterDisable = "external"
+	}
+	if resp.Status.CaffeinateState != wantAfterDisable {
+		t.Fatalf("expected CaffeinateState=%q after disable, got %q (detail=%q)", wantAfterDisable, resp.Status.CaffeinateState, resp.Status.CaffeinateDetail)
+	}
 }

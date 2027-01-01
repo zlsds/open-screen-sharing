@@ -30,6 +30,8 @@ func TestParseRelayPairOutput(t *testing.T) {
 }
 
 func TestParseSSHDeviceStatusOutput(t *testing.T) {
+	// Unrelated pmset assertions (UURemote, AirPlayUIAgent, Amphetamine, caffeinate -w)
+	// must NOT hijack the Caffeinate toggle when EXT_CAFF=0.
 	out := `BRIGHT=65
 VOL=output volume:42, input volume:50, alert volume:0, output muted:true
 ASLEEP=1
@@ -39,7 +41,8 @@ EXT_CAFF=0
 PMSET_BEGIN
 Listed by owning process:
    pid 376(powerd): [0x1] 01:00:00 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"
-   pid 2413(Amphetamine): [0x2] 02:00:00 PreventUserIdleDisplaySleep named: "Keep Awake"
+   pid 2413(UURemote): [0x2] 02:00:00 PreventUserIdleDisplaySleep named: "Keep Awake"
+   pid 2361(AirPlayUIAgent): [0x3] 04:00:00 PreventUserIdleDisplaySleep named: "AirPlay"
 Kernel Assertions: 0x0
 PMSET_END
 `
@@ -47,8 +50,20 @@ PMSET_END
 	if res.BrightnessPct != 65 || res.VolumePct != 42 || !res.Muted || !res.DisplayAsleep {
 		t.Fatalf("unexpected parsed status: %+v", res)
 	}
-	if res.CaffeinateState != "external" || res.CaffeinateDetail != "Amphetamine" {
-		t.Fatalf("expected external Amphetamine, got state=%q detail=%q", res.CaffeinateState, res.CaffeinateDetail)
+	if res.CaffeinateState != "off" || res.CaffeinateDetail != "" {
+		t.Fatalf("expected unrelated pmset apps to report off, got state=%q detail=%q", res.CaffeinateState, res.CaffeinateDetail)
+	}
+
+	extOut := `BRIGHT=-1
+VOL=output volume:50, output muted:false
+ASLEEP=0
+OSS_ALIVE=0
+OSS_PID=0
+EXT_CAFF=1
+`
+	resExt := parseSSHDeviceStatusOutput([]byte(extOut))
+	if resExt.CaffeinateState != "external" || resExt.CaffeinateDetail != "caffeinate" {
+		t.Fatalf("expected external caffeinate when EXT_CAFF=1, got state=%q detail=%q", resExt.CaffeinateState, resExt.CaffeinateDetail)
 	}
 
 	ossOut := `BRIGHT=-1

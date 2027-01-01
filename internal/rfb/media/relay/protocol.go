@@ -53,6 +53,14 @@ const (
 	//       * 1500B LAN IPv6 MTU:       1500 - 72 = 1428B -> 1360B..1400B fits cleanly
 	//       * 1420B Tailscale IPv6 MTU: 1420 - 72 = 1348B -> 1340B fits cleanly (8B margin)
 	//
+	// MaxIngressDatagramSize is the maximum opaque ingress UDP datagram accepted
+	// by SenderRelay and reassembled by ReceiverRelay (matches macOS lo0 MTU 16384).
+	MaxIngressDatagramSize = 16384
+
+	// FragmentHeaderSize is the 4-byte shard header prepended to each shard of a
+	// fragmented ingress datagram: [FragMsgID:2B BE][FragIdx:1B][FragCount:1B].
+	FragmentHeaderSize = 4
+
 	// MaxPayloadSize is the hard protocol upper ceiling (1440B).
 	MaxPayloadSize = 1440
 
@@ -146,6 +154,36 @@ const (
 	FlagFIR           uint8 = 1 << 6 // Uplink keyframe request (cancels stale pre-FIR RTX entries)
 	FlagDuplicate     uint8 = 1 << 7 // 1+1 redundant duplicate (audio or FIR); deduped by OuterSeq
 )
+
+// Extended header flags carried in Header.Reserved (byte 19).
+// All 8 bits of Header.Flags (byte 9) are already assigned.
+const (
+	// ExtFlagFragmented marks a shard belonging to a relay-fragmented ingress
+	// datagram (payload starts with the 4-byte FragmentHeader). When set on a
+	// TypeFECParity packet, all source data shards in that FEC group are fragmented.
+	ExtFlagFragmented uint8 = 1 << 0
+)
+
+// AppendFragmentHeader encodes the 4-byte relay fragment header into dst.
+func AppendFragmentHeader(dst []byte, msgID uint16, idx, count uint8) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, msgID)
+	dst = append(dst, idx, count)
+	return dst
+}
+
+// ParseFragmentHeader decodes the 4-byte relay fragment header from src.
+func ParseFragmentHeader(src []byte) (msgID uint16, idx, count uint8, data []byte, ok bool) {
+	if len(src) < FragmentHeaderSize {
+		return 0, 0, 0, nil, false
+	}
+	msgID = binary.BigEndian.Uint16(src[0:2])
+	idx = src[2]
+	count = src[3]
+	if count == 0 || idx >= count {
+		return 0, 0, 0, nil, false
+	}
+	return msgID, idx, count, src[FragmentHeaderSize:], true
+}
 
 // IsRTCPPayload reports whether an opaque RTP/RTCP datagram has an RFC 5761 RTCP
 // payload type (192..223) without decrypting or modifying any byte.

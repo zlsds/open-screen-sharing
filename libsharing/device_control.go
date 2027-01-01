@@ -153,9 +153,45 @@ func tryRelayDeviceControl(
 	}, nil
 }
 
+const sshCheckOSSAliveSnippet = `OSS_PID=0
+OSS_ALIVE=0
+if [ -f ` + deviceControlSSHCaffeinatePIDFile + ` ]; then
+  OSS_PID=$(tr -dc '0-9' < ` + deviceControlSSHCaffeinatePIDFile + ` 2>/dev/null || echo 0)
+  if [ -n "$OSS_PID" ] && [ "$OSS_PID" -gt 0 ] && kill -0 "$OSS_PID" 2>/dev/null; then
+    ARGV0=$(/bin/ps -p "$OSS_PID" -o args= 2>/dev/null | awk '{print $1}')
+    if [ "$(/usr/bin/basename "$ARGV0" 2>/dev/null)" = "caffeinate" ]; then OSS_ALIVE=1; fi
+  fi
+fi`
+
+const sshDetectStandaloneCaffeinateSnippet = `EXT_CAFF=0
+while read -r pid argv0 rest; do
+  [ -z "$pid" ] && continue
+  [ "$pid" = "$OSS_PID" ] && continue
+  if [ "$(/usr/bin/basename "$argv0" 2>/dev/null)" = "caffeinate" ]; then
+    HAS_W=0
+    SKIP_NEXT=0
+    for tok in $rest; do
+      if [ "$SKIP_NEXT" = "1" ]; then SKIP_NEXT=0; continue; fi
+      case "$tok" in
+        --) break ;;
+        -t) SKIP_NEXT=1 ;;
+        -*)
+          case "$tok" in
+            -*w*) HAS_W=1; break ;;
+          esac
+          ;;
+        *) break ;;
+      esac
+    done
+    if [ "$HAS_W" = "0" ]; then EXT_CAFF=1; break; fi
+  fi
+done <<EOF_CAFF
+$(/bin/ps -axo pid=,args= 2>/dev/null || true)
+EOF_CAFF`
+
 // Single-roundtrip SSH status script: volume, brightness (m1ddc if present),
-// live display sleep state (Apple Silicon + Intel + JXA), and real system-wide
-// caffeinate detection (OSS PID + pgrep + pmset assertions).
+// live display sleep state (Apple Silicon + Intel + JXA), and standalone
+// caffeinate detection via untruncated `ps -axo pid=,args=` (excluding `-w`).
 const sshDeviceStatusScript = `BRIGHT=-1
 for b in /opt/homebrew/bin/m1ddc /usr/local/bin/m1ddc; do
   if [ -x "$b" ]; then
@@ -179,39 +215,13 @@ else
     if [ "$JXA" = "true" ]; then ASLEEP=1; else ASLEEP=0; fi
   fi
 fi
-OSS_PID=0
-OSS_ALIVE=0
-if [ -f ` + deviceControlSSHCaffeinatePIDFile + ` ]; then
-  OSS_PID=$(tr -dc '0-9' < ` + deviceControlSSHCaffeinatePIDFile + ` 2>/dev/null || echo 0)
-  if [ -n "$OSS_PID" ] && [ "$OSS_PID" -gt 0 ] && kill -0 "$OSS_PID" 2>/dev/null; then
-    COMM=$(/bin/ps -p "$OSS_PID" -o comm= 2>/dev/null || true)
-    case "$COMM" in *caffeinate) OSS_ALIVE=1 ;; esac
-  fi
-fi
-EXT_CAFF=0
-for p in $(/usr/bin/pgrep -x caffeinate 2>/dev/null || true); do
-  if [ "$p" != "$OSS_PID" ]; then EXT_CAFF=1; break; fi
-done
-printf 'BRIGHT=%s\nVOL=%s\nASLEEP=%s\nOSS_ALIVE=%s\nOSS_PID=%s\nEXT_CAFF=%s\nPMSET_BEGIN\n' "$BRIGHT" "$VOL" "$ASLEEP" "$OSS_ALIVE" "$OSS_PID" "$EXT_CAFF"
-/usr/bin/pmset -g assertions 2>/dev/null || true
-printf '\nPMSET_END\n'`
+` + sshCheckOSSAliveSnippet + `
+` + sshDetectStandaloneCaffeinateSnippet + `
+printf 'BRIGHT=%s\nVOL=%s\nASLEEP=%s\nOSS_ALIVE=%s\nOSS_PID=%s\nEXT_CAFF=%s\n' "$BRIGHT" "$VOL" "$ASLEEP" "$OSS_ALIVE" "$OSS_PID" "$EXT_CAFF"`
 
-const sshDeviceCaffeinateStatusScript = `OSS_PID=0
-OSS_ALIVE=0
-if [ -f ` + deviceControlSSHCaffeinatePIDFile + ` ]; then
-  OSS_PID=$(tr -dc '0-9' < ` + deviceControlSSHCaffeinatePIDFile + ` 2>/dev/null || echo 0)
-  if [ -n "$OSS_PID" ] && [ "$OSS_PID" -gt 0 ] && kill -0 "$OSS_PID" 2>/dev/null; then
-    COMM=$(/bin/ps -p "$OSS_PID" -o comm= 2>/dev/null || true)
-    case "$COMM" in *caffeinate) OSS_ALIVE=1 ;; esac
-  fi
-fi
-EXT_CAFF=0
-for p in $(/usr/bin/pgrep -x caffeinate 2>/dev/null || true); do
-  if [ "$p" != "$OSS_PID" ]; then EXT_CAFF=1; break; fi
-done
-printf 'OSS_ALIVE=%s\nOSS_PID=%s\nEXT_CAFF=%s\nPMSET_BEGIN\n' "$OSS_ALIVE" "$OSS_PID" "$EXT_CAFF"
-/usr/bin/pmset -g assertions 2>/dev/null || true
-printf '\nPMSET_END\n'`
+const sshDeviceCaffeinateStatusScript = sshCheckOSSAliveSnippet + `
+` + sshDetectStandaloneCaffeinateSnippet + `
+printf 'OSS_ALIVE=%s\nOSS_PID=%s\nEXT_CAFF=%s\n' "$OSS_ALIVE" "$OSS_PID" "$EXT_CAFF"`
 
 var sshIgnoredAssertionProcesses = map[string]bool{
 	"powerd":             true,
@@ -323,10 +333,8 @@ func parseSSHDeviceStatusOutput(out []byte) DeviceControlResult {
 	}
 
 	raw := string(out)
-	var pmsetBuf strings.Builder
 	inPmset := false
 	ossAlive := false
-	ossPID := 0
 	extCaff := false
 
 	for _, rawLine := range strings.Split(raw, "\n") {
@@ -340,8 +348,6 @@ func parseSSHDeviceStatusOutput(out []byte) DeviceControlResult {
 			continue
 		}
 		if inPmset {
-			pmsetBuf.WriteString(line)
-			pmsetBuf.WriteByte('\n')
 			continue
 		}
 		switch {
@@ -355,15 +361,13 @@ func parseSSHDeviceStatusOutput(out []byte) DeviceControlResult {
 			res.DisplayAsleep = strings.TrimSpace(strings.TrimPrefix(line, "ASLEEP=")) == "1"
 		case strings.HasPrefix(line, "OSS_ALIVE="):
 			ossAlive = strings.TrimSpace(strings.TrimPrefix(line, "OSS_ALIVE=")) == "1"
-		case strings.HasPrefix(line, "OSS_PID="):
-			if p, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "OSS_PID="))); err == nil {
-				ossPID = p
-			}
 		case strings.HasPrefix(line, "EXT_CAFF="):
 			extCaff = strings.TrimSpace(strings.TrimPrefix(line, "EXT_CAFF=")) == "1"
 		}
 	}
 
+	// Only report "oss" or a real standalone external `caffeinate` (EXT_CAFF=1).
+	// Ignore unrelated pmset assertions from always-on Mac apps (UURemote, AirPlayUIAgent, etc.).
 	switch {
 	case ossAlive:
 		res.CaffeinateState = "oss"
@@ -371,11 +375,6 @@ func parseSSHDeviceStatusOutput(out []byte) DeviceControlResult {
 	case extCaff:
 		res.CaffeinateState = "external"
 		res.CaffeinateDetail = "caffeinate"
-	default:
-		if ext, detail := parseSSHPmsetAssertions(pmsetBuf.String(), ossPID); ext {
-			res.CaffeinateState = "external"
-			res.CaffeinateDetail = detail
-		}
 	}
 	return res
 }
@@ -616,42 +615,61 @@ func DeviceControlSetCaffeinate(ctx context.Context, target DeviceControlTarget,
 
 	var cmd string
 	if enabled {
-		cmd = `OSS_ALIVE=0
-if [ -f ` + deviceControlSSHCaffeinatePIDFile + ` ]; then
-  OSS_PID=$(tr -dc '0-9' < ` + deviceControlSSHCaffeinatePIDFile + ` 2>/dev/null || echo 0)
-  if [ -n "$OSS_PID" ] && [ "$OSS_PID" -gt 0 ] && kill -0 "$OSS_PID" 2>/dev/null; then
-    COMM=$(/bin/ps -p "$OSS_PID" -o comm= 2>/dev/null || true)
-    case "$COMM" in *caffeinate) OSS_ALIVE=1 ;; esac
-  fi
-fi
+		cmd = sshCheckOSSAliveSnippet + `
 if [ "$OSS_ALIVE" != "1" ]; then
   nohup /usr/bin/caffeinate -dimsu >/dev/null 2>&1 </dev/null &
   echo $! > ` + deviceControlSSHCaffeinatePIDFile + `
 fi
 ` + sshDeviceCaffeinateStatusScript
 	} else {
-		cmd = `STOPPED_OSS=0
+		cmd = `STOPPED_PIDS=""
+` + sshCheckOSSAliveSnippet + `
 if [ -f ` + deviceControlSSHCaffeinatePIDFile + ` ]; then
-  OSS_PID=$(tr -dc '0-9' < ` + deviceControlSSHCaffeinatePIDFile + ` 2>/dev/null || echo 0)
-  if [ -n "$OSS_PID" ] && [ "$OSS_PID" -gt 0 ] && kill -0 "$OSS_PID" 2>/dev/null; then
-    COMM=$(/bin/ps -p "$OSS_PID" -o comm= 2>/dev/null || true)
-    case "$COMM" in *caffeinate) kill "$OSS_PID" 2>/dev/null || true; STOPPED_OSS=1 ;; esac
+  if [ "$OSS_ALIVE" = "1" ]; then
+    kill "$OSS_PID" 2>/dev/null || true
+    STOPPED_PIDS="$OSS_PID"
   fi
   rm -f ` + deviceControlSSHCaffeinatePIDFile + `
 fi
-if [ "$STOPPED_OSS" = "0" ]; then
-  /bin/ps -axo pid=,comm=,args= | while read -r pid comm args; do
-    case "$comm" in
-      caffeinate|*/caffeinate)
-        case " $args " in
-          *" -w "*) ;;
-          *) kill "$pid" 2>/dev/null || true ;;
+if [ -z "$STOPPED_PIDS" ]; then
+  while read -r pid argv0 rest; do
+    [ -z "$pid" ] && continue
+    if [ "$(/usr/bin/basename "$argv0" 2>/dev/null)" = "caffeinate" ]; then
+      HAS_W=0
+      SKIP_NEXT=0
+      for tok in $rest; do
+        if [ "$SKIP_NEXT" = "1" ]; then SKIP_NEXT=0; continue; fi
+        case "$tok" in
+          --) break ;;
+          -t) SKIP_NEXT=1 ;;
+          -*)
+            case "$tok" in
+              -*w*) HAS_W=1; break ;;
+            esac
+            ;;
+          *) break ;;
         esac
-        ;;
-    esac
-  done
+      done
+      if [ "$HAS_W" = "0" ]; then
+        kill "$pid" 2>/dev/null || true
+        STOPPED_PIDS="$STOPPED_PIDS $pid"
+      fi
+    fi
+  done <<EOF_KILL
+$(/bin/ps -axo pid=,args= 2>/dev/null || true)
+EOF_KILL
 fi
-sleep 0.08
+i=0
+while [ -n "$STOPPED_PIDS" ] && [ "$i" -lt 12 ]; do
+  STILL_ALIVE=""
+  for p in $STOPPED_PIDS; do
+    if kill -0 "$p" 2>/dev/null; then STILL_ALIVE="$STILL_ALIVE $p"; fi
+  done
+  STOPPED_PIDS="$STILL_ALIVE"
+  [ -z "$STOPPED_PIDS" ] && break
+  sleep 0.025
+  i=$((i + 1))
+done
 ` + sshDeviceCaffeinateStatusScript
 	}
 

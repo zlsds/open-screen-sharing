@@ -1293,14 +1293,21 @@ func TestHardFECGroupCapacityAndMTUBudget(t *testing.T) {
 	if txDefault.MaxPayloadSize() != DefaultTunnelMaxPayloadSize {
 		t.Fatalf("expected default MaxPayloadSize=%d, got %d", DefaultTunnelMaxPayloadSize, txDefault.MaxPayloadSize())
 	}
-	// Default 1360B rejects 1361B, accepts 1360B.
-	if err := txDefault.Send(LegVideo1, make([]byte, DefaultTunnelMaxPayloadSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
-		t.Fatalf("expected ErrPayloadTooLarge for 1361B on 1360B tunnel, got %v", err)
+	// Default 1360B transparently fragments 1361B (zero drops), accepts 1360B unfragmented,
+	// and rejects payloads exceeding MaxIngressDatagramSize (16384B).
+	if err := txDefault.Send(LegVideo1, make([]byte, DefaultTunnelMaxPayloadSize+1), false); err != nil {
+		t.Fatalf("expected 1361B payload to fragment cleanly on 1360B tunnel, got %v", err)
 	}
 	if err := txDefault.Send(LegVideo1, make([]byte, DefaultTunnelMaxPayloadSize), false); err != nil {
 		t.Fatalf("expected 1360B payload to succeed on default tunnel, got %v", err)
 	}
-	// IPv6 Tailscale 1340B tunnel rejects 1341B.
+	if err := txDefault.Send(LegVideo1, make([]byte, MaxIngressDatagramSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for %dB payload, got %v", MaxIngressDatagramSize+1, err)
+	}
+	if m := txDefault.Metrics(); m.FragmentedSent != 1 || m.OversizeDrops != 1 {
+		t.Fatalf("unexpected fragment/oversize metrics: frag=%d drop=%d", m.FragmentedSent, m.OversizeDrops)
+	}
+	// IPv6 Tailscale 1340B tunnel fragments 1341B cleanly and rejects > MaxIngressDatagramSize.
 	txV6, err := NewSenderRelay(SenderConfig{
 		SessionID:      0x55556666,
 		Mode:           ModePhase2FECRTX,
@@ -1311,8 +1318,11 @@ func TestHardFECGroupCapacityAndMTUBudget(t *testing.T) {
 		t.Fatalf("NewSenderRelay(1340): %v", err)
 	}
 	defer txV6.Close()
-	if err := txV6.Send(LegVideo1, make([]byte, DefaultIPv6TailscaleMaxPayloadSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
-		t.Fatalf("expected ErrPayloadTooLarge for 1341B on 1340B tunnel, got %v", err)
+	if err := txV6.Send(LegVideo1, make([]byte, DefaultIPv6TailscaleMaxPayloadSize+1), false); err != nil {
+		t.Fatalf("expected 1341B payload to fragment cleanly on 1340B tunnel, got %v", err)
+	}
+	if err := txV6.Send(LegVideo1, make([]byte, MaxIngressDatagramSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for %dB on 1340B tunnel, got %v", MaxIngressDatagramSize+1, err)
 	}
 
 	// 2. Hard FEC group capacity limit (MaxActiveFECGroups=32) under a 400-group burst!
@@ -1831,4 +1841,273 @@ func TestNACKCooldownRTTClampingAndStalenessFlush(t *testing.T) {
 			t.Fatal("fresh post-stall seq 4 must remain available in RTXBuffer")
 		}
 	})
+}
+
+func TestFragmentationAndReassemblyUnderLoss(t *testing.T) {
+	const sessionID = uint32(0xF8A61360)
+	sizes := []int{1400, 1460, 2800, 8000}
+
+	// Build expected payloads: 20 rounds mixing unfragmented (500B) and oversized
+	// (1400B, 1460B, 2800B, 8000B) packets to test homogeneous FEC group separation,
+	// FEC shard recovery, RTX shard recovery, zero duplicates, and zero oversize drops.
+	expected := make(map[string]struct{})
+	var ordered [][]byte
+	makePayload := func(id int, size int) []byte {
+		p := make([]byte, size)
+		// Keep byte 1 < 192 so payloads aren't misclassified as RTCP.
+		p[0] = 0x80
+		p[1] = 0x60
+		p[2] = byte(id >> 8)
+		p[3] = byte(id)
+		for i := 4; i < size; i++ {
+			p[i] = byte((id*31 + i*17) & 0xff)
+		}
+		return p
+	}
+	seqID := 0
+	for round := 0; round < 20; round++ {
+		seqID++
+		small := makePayload(seqID, 500)
+		ordered = append(ordered, small)
+		expected[string(small)] = struct{}{}
+		for _, sz := range sizes {
+			seqID++
+			big := makePayload(seqID, sz)
+			ordered = append(ordered, big)
+			expected[string(big)] = struct{}{}
+		}
+	}
+
+	// 10% random forward loss proxy (deterministic PRNG) with 1ms latency.
+	fwdConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwdConn.Close()
+	revConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revConn.Close()
+
+	var (
+		mu         sync.Mutex
+		delivered  = make(map[string]int)
+		duplicates int
+	)
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		SenderAddr:     revConn.LocalAddr().(*net.UDPAddr),
+		MaxPayloadSize: DefaultTunnelMaxPayloadSize,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			if leg != LegVideo1 || isRTCP {
+				return
+			}
+			key := string(payload)
+			mu.Lock()
+			delivered[key]++
+			if delivered[key] > 1 {
+				duplicates++
+			}
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		RemoteAddr:     fwdConn.LocalAddr().(*net.UDPAddr),
+		MaxPayloadSize: DefaultTunnelMaxPayloadSize,
+		NominalK:       8,
+		MaxM:           4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	// Seed RCTL with 10% physical loss so FEC starts active alongside RTX.
+	tx.RCTL().ApplyRemoteTelemetry(TelemetryReport{
+		RawLossPermille: 100,
+		CongestionState: uint8(CongestionNone),
+	}, time.Now())
+
+	// Forward loop: 10% deterministic drop on outer data packets (keep reverse control clean
+	// so RTX completes reliably inside the test window).
+	stopProxy := make(chan struct{})
+	var proxyWg sync.WaitGroup
+	proxyWg.Add(2)
+	go func() {
+		defer proxyWg.Done()
+		buf := make([]byte, 2048)
+		rng := uint32(0x12345678)
+		for {
+			select {
+			case <-stopProxy:
+				return
+			default:
+			}
+			_ = fwdConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, _, err := fwdConn.ReadFromUDP(buf)
+			if err != nil {
+				continue
+			}
+			rng = rng*1664525 + 1013904223
+			if h, _, perr := ParsePacket(buf[:n]); perr == nil && h.Type == TypeData && (rng%10 == 0) {
+				continue
+			}
+			_, _ = revConn.WriteToUDP(buf[:n], rx.LocalAddr())
+		}
+	}()
+	go func() {
+		defer proxyWg.Done()
+		buf := make([]byte, 2048)
+		for {
+			select {
+			case <-stopProxy:
+				return
+			default:
+			}
+			_ = revConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, _, err := revConn.ReadFromUDP(buf)
+			if err != nil {
+				continue
+			}
+			_, _ = fwdConn.WriteToUDP(buf[:n], tx.LocalAddr())
+		}
+	}()
+	defer func() {
+		close(stopProxy)
+		proxyWg.Wait()
+	}()
+
+	for i, pkt := range ordered {
+		frameEnd := (i+1)%5 == 0
+		if err := tx.Send(LegVideo1, pkt, frameEnd); err != nil {
+			t.Fatalf("Send pkt %d (len=%d): %v", i, len(pkt), err)
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	tx.FlushAll()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := len(delivered)
+		mu.Unlock()
+		if got == len(expected) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rx.Drain()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if duplicates != 0 {
+		t.Fatalf("expected 0 duplicate deliveries, got %d", duplicates)
+	}
+	if len(delivered) != len(expected) {
+		t.Fatalf("expected %d/%d bit-exact reassembled payloads under 10%% loss, got %d", len(expected), len(expected), len(delivered))
+	}
+	for k := range expected {
+		if delivered[k] != 1 {
+			t.Fatalf("payload (len=%d) delivered %d times, want 1", len(k), delivered[k])
+		}
+	}
+
+	txM := tx.Metrics()
+	if txM.OversizeDrops != 0 {
+		t.Fatalf("expected 0 oversize drops, got %d", txM.OversizeDrops)
+	}
+	if txM.FragmentedSent != 20*uint64(len(sizes)) {
+		t.Fatalf("expected FragmentedSent=%d, got %d", 20*len(sizes), txM.FragmentedSent)
+	}
+
+	// Verify bounded per-leg reassembly table evicts oldest entry past maxReassemblyMsgs (256).
+	now := time.Now()
+	leg := rx.legs[LegVideo1]
+	for msgID := uint16(1); msgID <= maxReassemblyMsgs+40; msgID++ {
+		shard := AppendFragmentHeader(nil, msgID, 0, 2)
+		shard = append(shard, []byte("half")...)
+		_, _ = rx.routeOrReassemble(leg, pendingDelivery{
+			seq:        uint32(msgID),
+			payload:    shard,
+			fragmented: true,
+		}, now)
+	}
+	leg.mu.Lock()
+	fragLen := len(leg.fragMap)
+	leg.mu.Unlock()
+	if fragLen > maxReassemblyMsgs {
+		t.Fatalf("reassembly table exceeded cap %d: got %d", maxReassemblyMsgs, fragLen)
+	}
+}
+
+func TestAttachLocalLegUDPJumboDatagram(t *testing.T) {
+	const sessionID = uint32(0x1234ABCD)
+	gotCh := make(chan []byte, 1)
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		MaxPayloadSize: DefaultTunnelMaxPayloadSize,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			if leg == LegVideo1 {
+				gotCh <- payload
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		RemoteAddr:     rx.LocalAddr(),
+		MaxPayloadSize: DefaultTunnelMaxPayloadSize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	ingressAddr, err := tx.StartIngressUDP(LegVideo1, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := net.DialUDP("udp", nil, ingressAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	jumbo := make([]byte, 8000)
+	jumbo[0] = 0x80
+	jumbo[1] = 0x60
+	for i := 2; i < len(jumbo); i++ {
+		jumbo[i] = byte(i * 13)
+	}
+	if _, err := cli.Write(jumbo); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-gotCh:
+		if !bytes.Equal(got, jumbo) {
+			t.Fatalf("jumbo ingress datagram mismatch: got len=%d want len=%d", len(got), len(jumbo))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reassembled 8000B ingress UDP datagram")
+	}
+	if m := tx.Metrics(); m.FragmentedSent != 1 || m.OversizeDrops != 0 {
+		t.Fatalf("unexpected metrics: frag=%d drop=%d", m.FragmentedSent, m.OversizeDrops)
+	}
 }
