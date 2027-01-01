@@ -335,6 +335,7 @@ final class SessionController: Identifiable {
     @PerceptionIgnored var nativeTouchIDs: Set<Int64> = []
     @PerceptionIgnored var lastPointerMoveTime: TimeInterval = 0
     @PerceptionIgnored private var displayArea = CGSize.zero
+    @PerceptionIgnored private var hasMeasuredViewDisplayArea = false
     @PerceptionIgnored private(set) var windowSize: CGSize?
     @PerceptionIgnored private var displayScale: CGFloat = 2
     @PerceptionIgnored private var screenSize = CGSize.zero
@@ -397,7 +398,12 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var cursorAssetsFallbackTask: Task<Void, Never>?
     @PerceptionIgnored private var awaitsResolutionChange = false {
         didSet {
-            if awaitsResolutionChange != oldValue { pipeline.setWaitsForDisplay(awaitsResolutionChange) }
+            if awaitsResolutionChange != oldValue {
+                pipeline.setWaitsForDisplay(awaitsResolutionChange)
+                if oldValue && !awaitsResolutionChange {
+                    debugInfo.resetVideoPendingFrames()
+                }
+            }
         }
     }
     private(set) var hasPicture = false
@@ -994,6 +1000,7 @@ final class SessionController: Identifiable {
             quality: effectiveNetwork.quality,
             lowLatency: effectiveNetwork.isLocalGaming
         )
+        let awaitsInitialVirtualDisplay = wantsVirtualDisplay && virtualDisplaySizingSource == .automatic
         let configuration = SessionConfiguration(
             address: activeAddress,
             remoteProtocol: route.remoteProtocol,
@@ -1010,7 +1017,7 @@ final class SessionController: Identifiable {
             sendsAudio: local.isHeadlessFileTransfer ? false : sendsAudio,
             updateRate: local.isHeadlessFileTransfer ? 1 : screenRefreshRate,
             fileTransferOnly: local.isHeadlessFileTransfer,
-            awaitsVirtualDisplay: wantsVirtualDisplay,
+            awaitsVirtualDisplay: awaitsInitialVirtualDisplay,
             networkConfiguration: offerNetworkConfiguration(for: effectiveNetwork),
             keepsAlive: local.isHeadlessFileTransfer ? false : keepsAlive,
             disablesUDP: disablesUDP,
@@ -1027,6 +1034,8 @@ final class SessionController: Identifiable {
         }
         local.waitingForNetworkPath = false
         local.reconnectBackoffActive = false
+        local.mediaConfigGeneration = 0
+        hasMeasuredViewDisplayArea = false
         self.keepsAlive = keepsAlive
         transfers = []
         self.session = session
@@ -1055,7 +1064,7 @@ final class SessionController: Identifiable {
             if hdrEnabled {
                 session.setHDR(true)
             }
-            awaitsVirtualDisplay = wantsVirtualDisplay
+            awaitsVirtualDisplay = awaitsInitialVirtualDisplay
             virtualDisplayRequests.open()
             requestVirtualDisplay(immediate: true)
             if usesHighPerformance {
@@ -1202,7 +1211,9 @@ final class SessionController: Identifiable {
         local.activeVideoBands = nil
         local.offeredVideoBands = nil
         local.serverNegotiatedSingleBand = false
+        local.mediaConfigGeneration = 0
         local.isProxyTunnel = false
+        hasMeasuredViewDisplayArea = false
         sink = nil
         virtualDisplayDebounceTask?.cancel()
         virtualDisplayDebounceTask = nil
@@ -1240,6 +1251,8 @@ final class SessionController: Identifiable {
         sink?.setSceneInBackground(true)
         updateRemoteWakefulness()
         handleBiometricVisibilityChanged(visible: false)
+        virtualDisplayDebounceTask?.cancel()
+        virtualDisplayDebounceTask = nil
         local.videoStabilityTask?.cancel()
         local.videoStabilityTask = nil
         local.pathBandAdaptTask?.cancel()
@@ -1284,6 +1297,9 @@ final class SessionController: Identifiable {
         let restartsHighPerformance = restartsHighPerformanceOnReturn
         restartsHighPerformanceOnReturn = false
         if phase == .connected {
+            if wantsVirtualDisplay, virtualDisplaySizingSource == .automatic {
+                requestVirtualDisplay(holdingPicture: true, immediate: true)
+            }
             if isVideo {
                 session?.requestKeyframe()
                 if picture == .current {
@@ -2429,6 +2445,7 @@ final class SessionController: Identifiable {
             reconnectNow()
             return
         }
+        sink?.setAcceptsAudio(receivesAudio)
         session?.setReceivesAudio(receivesAudio)
     }
 
@@ -2579,7 +2596,13 @@ final class SessionController: Identifiable {
         displayArea = area
         displayScale = scale
         screenSize = screen
-        requestVirtualDisplay(holdingPicture: true, immediate: virtualDisplayRenegotiationPlanner.activeMode == nil)
+        guard !sceneInBackground else { return }
+        let isFirstMeasuredLayout = !hasMeasuredViewDisplayArea
+        hasMeasuredViewDisplayArea = true
+        requestVirtualDisplay(
+            holdingPicture: true,
+            immediate: isFirstMeasuredLayout || virtualDisplayRenegotiationPlanner.activeMode == nil
+        )
     }
 
     func windowSizeDidChange(_ size: CGSize) {
@@ -2647,7 +2670,7 @@ final class SessionController: Identifiable {
             if delay > 0 {
                 try? await Task.sleep(seconds: delay)
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, !self.sceneInBackground else { return }
             self.virtualDisplayDebounceTask = nil
             guard self.virtualDisplayRequests.isOpening || self.phase == .connected && self.capabilities.contains(.virtualDisplay),
                 self.wantsVirtualDisplay,
@@ -4321,15 +4344,13 @@ extension SessionController {
             session?.setHDR(newHDR)
         }
         if needsRestart && phase == .connected {
-            local.offeredVideoBands = offerNetwork.bands
-            local.serverNegotiatedSingleBand = false
-            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            restartMediaWithNetworkConfiguration(offerNetwork)
             Diagnostics.record(
                 category: "session", event: "local_bitrate_cap_changed",
                 fields: [
                     "capMbps": capMbps.map { String($0) } ?? "auto",
-                    "bands": "\(effectiveNetwork.bands)",
-                    "maxBitrateMbps": "\(effectiveNetwork.maximumBitrate / 1_000_000)",
+                    "bands": "\(offerNetwork.bands)",
+                    "maxBitrateMbps": "\(offerNetwork.maximumBitrate / 1_000_000)",
                     "proxyTunnel": local.isProxyTunnel ? "true" : "false",
                 ])
         }
@@ -4405,6 +4426,9 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     private let pipeline: DisplayPipeline
     private let sessionGeneration: UInt64
     private let debugInfo: DebugInfoMonitor
+    private var activeMediaConfigGeneration: UInt64 = 0
+    private var pendingMediaConfigGeneration: UInt64 = 0
+    private var acceptsAudio: Bool
     private var detached = false
     private var decoder: VideoDecoder!
     private var audioPlayer: AudioPlayer?
@@ -4420,6 +4444,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         self.controller = controller
         self.pipeline = pipeline
         self.sessionGeneration = sessionGeneration
+        self.acceptsAudio = !controller.local.isHeadlessFileTransfer && controller.receivesAudio
         debugInfo = controller.debugInfo
         decoder = VideoDecoder(
             output: { [weak self] frame in self?.sessionDecodedVideo(frame) },
@@ -4459,6 +4484,26 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
         audioJitterProfile = profile
         audioPlayer?.setJitterProfile(profile)
         lock.unlock()
+    }
+
+    func expectMediaConfigRestart(generation: UInt64) {
+        lock.lock()
+        pendingMediaConfigGeneration = generation
+        lock.unlock()
+    }
+
+    func setAcceptsAudio(_ accepts: Bool) {
+        lock.lock()
+        acceptsAudio = accepts
+        let player: AudioPlayer?
+        if !accepts {
+            player = audioPlayer
+            audioPlayer = nil
+        } else {
+            player = nil
+        }
+        lock.unlock()
+        player?.stop()
     }
 
     var keepsAppRunning: Bool {
@@ -4533,10 +4578,30 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
     }
 
     func sessionVideoFormatChanged(_ format: VideoFormat) {
-        guard !isDetached else { return }
+        lock.lock()
+        if detached {
+            lock.unlock()
+            return
+        }
+        let generation = activeMediaConfigGeneration
+        lock.unlock()
         decoder.setFormat(format)
         sessionVideoStarted()
-        onMain { $0.handle(videoFormat: format) }
+        onMain { $0.handle(videoFormat: format, mediaConfigGeneration: generation) }
+    }
+
+    func sessionVideoRestarting() {
+        lock.lock()
+        guard !detached else {
+            lock.unlock()
+            return
+        }
+        activeMediaConfigGeneration = pendingMediaConfigGeneration
+        skippedFramesDuringHold = false
+        lock.unlock()
+        decoder.reset()
+        pipeline.restartVideo(generation: sessionGeneration)
+        debugInfo.resetVideoPendingFrames()
     }
 
     func sessionVideoStarted() {
@@ -4561,6 +4626,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
             lock.unlock()
             return
         }
+        activeMediaConfigGeneration = pendingMediaConfigGeneration
         isVideo = false
         skippedFramesDuringHold = false
         let player = audioPlayer
@@ -4615,7 +4681,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionAudioFormatChanged(_ format: AudioFormat) {
         lock.lock()
-        guard !detached else {
+        guard !detached, acceptsAudio else {
             lock.unlock()
             return
         }
@@ -4634,7 +4700,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
             onMain { $0.audioFailed(error) }
         }
         lock.lock()
-        if detached {
+        if detached || !acceptsAudio {
             lock.unlock()
             player?.stop()
             return
@@ -4656,7 +4722,7 @@ nonisolated final class SessionEventSink: @unchecked Sendable {
 
     func sessionReceivedAudio(_ unit: AudioAccessUnit) {
         lock.lock()
-        guard !detached, let player = audioPlayer else {
+        guard !detached, acceptsAudio, let player = audioPlayer else {
             lock.unlock()
             return
         }

@@ -607,7 +607,7 @@ nonisolated enum VirtualDisplayRenegotiationDecision: Equatable, Sendable {
 /// Ensures rapid intermediate geometry callbacks during one rotation trigger at most one renegotiation
 /// and identical dimensions are never re-sent.
 nonisolated struct VirtualDisplayRenegotiationPlanner: Sendable {
-    static let defaultRotationDebounceSeconds: TimeInterval = 0.55
+    static let defaultRotationDebounceSeconds: TimeInterval = 0.95
 
     let debounceSeconds: TimeInterval
     private(set) var activeMode: VirtualDisplayMode?

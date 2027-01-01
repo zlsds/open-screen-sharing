@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 
 	"github.com/sagernet/sing/common/control"
@@ -36,8 +37,29 @@ func isFakeIPv4(addr netip.Addr) bool {
 
 type interfaceCandidate struct {
 	index int
+	name  string
 	flags net.Flags
 	addrs []netip.Prefix
+}
+
+func isExcludedDirectLANInterface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"pdp_ip", "awdl", "llw", "ap", "anpi"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTailscaleInterface(name string, flags net.Flags) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "pdp_ip") {
+		return false
+	}
+	return flags&net.FlagPointToPoint != 0 ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "tailscale")
 }
 
 func selectDirectInterface(local, remote netip.Addr, ifaces []interfaceCandidate) (netip.Addr, int, bool) {
@@ -60,9 +82,12 @@ func selectDirectInterface(local, remote netip.Addr, ifaces []interfaceCandidate
 	)
 
 	for _, iface := range ifaces {
-		if iface.flags&net.FlagUp == 0 || iface.flags&net.FlagLoopback != 0 {
+		if iface.flags&net.FlagUp == 0 || iface.flags&net.FlagRunning == 0 || iface.flags&net.FlagLoopback != 0 {
 			continue
 		}
+		excludedLAN := isExcludedDirectLANInterface(iface.name)
+		tsIface := isTailscaleInterface(iface.name, iface.flags)
+		isCellular := strings.HasPrefix(strings.ToLower(iface.name), "pdp_ip")
 		for _, prefix := range iface.addrs {
 			addr := prefix.Addr().Unmap()
 			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || isFakeIPv4(addr) {
@@ -72,7 +97,7 @@ func selectDirectInterface(local, remote netip.Addr, ifaces []interfaceCandidate
 				continue
 			}
 			normalizedPrefix := netip.PrefixFrom(addr, prefix.Bits())
-			if normalizedPrefix.IsValid() && normalizedPrefix.Contains(remote) {
+			if !excludedLAN && normalizedPrefix.IsValid() && normalizedPrefix.Contains(remote) {
 				if normalizedPrefix.Bits() > bestLANBits {
 					bestLANIP = addr
 					bestLANIndex = iface.index
@@ -81,10 +106,10 @@ func selectDirectInterface(local, remote netip.Addr, ifaces []interfaceCandidate
 				continue
 			}
 			if !bestTSIP.IsValid() {
-				if remoteTS4 && addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100IPv4Addr {
+				if remoteTS4 && tsIface && addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100IPv4Addr {
 					bestTSIP = addr
 					bestTSIndex = iface.index
-				} else if remoteTS6 && addr.Is6() && tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr {
+				} else if remoteTS6 && !isCellular && addr.Is6() && tailscaleIPv6Prefix.Contains(addr) && addr != quad100IPv6Addr {
 					bestTSIP = addr
 					bestTSIndex = iface.index
 				}
@@ -113,7 +138,7 @@ func findDirectInterface(local, remote netip.Addr) (netip.Addr, int, bool) {
 	}
 	candidates := make([]interfaceCandidate, 0, len(ifaces))
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -145,6 +170,7 @@ func findDirectInterface(local, remote netip.Addr) (netip.Addr, int, bool) {
 		}
 		candidates = append(candidates, interfaceCandidate{
 			index: iface.Index,
+			name:  iface.Name,
 			flags: iface.Flags,
 			addrs: prefixes,
 		})

@@ -490,6 +490,16 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         callbacks.shown?()
     }
 
+    func restartVideo(generation: UInt64? = nil) {
+        lock.lock()
+        if let generation, generation != sessionGeneration {
+            lock.unlock()
+            return
+        }
+        resetPresentation()
+        lock.unlock()
+    }
+
     var isSchedulingPresentation: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -920,7 +930,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         guard scheduled[0].due <= time else {
             return max(0, overflow)
         }
-        let lateThreshold = max(presentationProfile.maxLateSkip, cachedJitterQuantile + 0.035)
+        let lateThreshold = min(
+            max(presentationProfile.maxLateSkip, cachedJitterQuantile + 0.010),
+            presentationProfile.maxFrameHold
+        )
         var due = 0
         var stale = 0
         for item in scheduled {
@@ -946,12 +959,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     private func promoteLocked(_ count: Int, notifyWake: Bool) -> PromotionEffects {
-        let overwritten = unrenderedPictureGeneration == nil ? 0 : 1
+        let presentationGated = waitsForDisplay || holdsVideo
+        let overwritten = (!presentationGated && unrenderedPictureGeneration != nil) ? 1 : 0
         let skipped = max(count - 1, 0) + overwritten
         if skipped > 0 {
             droppedFrames.wrappingIncrement(by: skipped, ordering: .relaxed)
         }
-        hasUnrenderedVideoFrame = true
+        hasUnrenderedVideoFrame = !presentationGated
         let firstReady = scheduled[0].ready
         let restReady: [@Sendable (_ picture: Int) -> Void] = count > 1 ? scheduled[1..<count].map(\.ready) : []
         let firstPicture = pictureGeneration &+ 1
@@ -963,7 +977,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let epoch = presentationEpoch
         scheduled.removeFirst(count)
         pictureGeneration &+= count
-        unrenderedPictureGeneration = pictureGeneration
+        unrenderedPictureGeneration = presentationGated ? nil : pictureGeneration
         realFrameGeneration &+= 1
         videoFrame = frame.pixelBuffer
         strips = frame.strips
@@ -1093,13 +1107,22 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     }
 
     func setHoldsVideo(_ holds: Bool) {
-        update { holdsVideo = holds }
+        update {
+            holdsVideo = holds
+            if holds {
+                unrenderedPictureGeneration = nil
+                hasUnrenderedVideoFrame = false
+                scheduled.removeAll(keepingCapacity: true)
+            }
+        }
     }
 
     func setWaitsForDisplay(_ waits: Bool) {
         update {
             if waits {
                 hold(.resize)
+                unrenderedPictureGeneration = nil
+                hasUnrenderedVideoFrame = false
             }
             waitsForDisplay = waits
         }

@@ -166,6 +166,19 @@ func (s *Session) StartHighPerformance(options *HighPerformanceOptions) error {
 	if err != nil {
 		return err
 	}
+	s.access.Lock()
+	if s.restartingMedia {
+		// An active restart worker is already stopping the previous RFB media stream.
+		// Hand off our explicit Start options to that worker instead of bumping
+		// mediaGeneration and failing against the still-running RFB stream.
+		s.pendingMediaRestart = &pending
+		s.access.Unlock()
+		return nil
+	}
+	s.mediaGeneration++
+	s.plannedMediaStop = false
+	s.pendingMediaRestart = nil
+	s.access.Unlock()
 	offer := resolveOfferForProxyTunnel(pending, client.ViaProxyTunnel())
 	return s.startMediaStream(client, offer)
 }

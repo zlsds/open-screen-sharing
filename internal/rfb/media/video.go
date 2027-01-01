@@ -45,10 +45,10 @@ const (
 	playoutSlewDivisor               = 10
 	playoutQuantile                  = 0.9
 	playoutAllowance                 = 4 * time.Millisecond
-	maxPooledUnitBuffers             = 16
+	maxPooledUnitBuffers             = 48
 	maxPooledUnitBytes               = 4 << 20
 	largePooledUnitBytes             = 512 << 10
-	maxLargePooledUnitBuffers        = 2
+	maxLargePooledUnitBuffers        = 4
 )
 
 type depacketizerSlot struct {
@@ -159,6 +159,12 @@ func (a *videoAssembler) expectAnswer(answer *Answer) {
 	if a.haveExpected && (answer.SSRC != a.expectedBase || answer.Width != a.width || answer.Height != a.height) {
 		a.resetStream()
 		a.recovering = false
+		for _, dep := range a.depacketizers {
+			if dep != nil && dep.nalUnits != nil {
+				a.recycleUnitBuffer(dep.nalUnits)
+				dep.nalUnits = nil
+			}
+		}
 		clear(a.depacketizers)
 		clear(a.depacketizerCache[:])
 		a.timestamps = timestampExtender{}
@@ -295,6 +301,13 @@ func (a *videoAssembler) forgetOldestSSRC() {
 			first = false
 		}
 	}
+	if first {
+		return
+	}
+	if dep := a.depacketizers[oldest]; dep != nil && dep.nalUnits != nil {
+		a.recycleUnitBuffer(dep.nalUnits)
+		dep.nalUnits = nil
+	}
 	delete(a.depacketizers, oldest)
 	slot := &a.depacketizerCache[oldest&3]
 	if slot.ssrc == oldest {
@@ -351,7 +364,8 @@ func (a *videoAssembler) giveUpAt(timestamp uint32, since int64, newer bool) int
 	if a.bands == 1 && newer {
 		base := minAdaptiveSingleBandReorderWait
 		if a.framePeriod > 0 {
-			base = max(base, 2*time.Duration(rtpDuration(a.framePeriod)))
+			frameBase := min(2*time.Duration(rtpDuration(a.framePeriod)), 70*time.Millisecond)
+			base = max(base, frameBase)
 		}
 		var extra time.Duration
 		if a.owrdDelay != nil {

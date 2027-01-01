@@ -24,9 +24,11 @@ const (
 	h264NALSPS         = 7
 	h264NALPPS         = 8
 	h264NALIDR         = 5
-	decodeOrderAbsent  = -1
-	maxSparePackets    = 1024
-	maxPFrameTargetCap = 256 << 10
+	decodeOrderAbsent     = -1
+	maxSparePackets       = 1024
+	initialSparePacketCap = 1500
+	maxResetSparePackets  = 64
+	maxPFrameTargetCap    = 256 << 10
 )
 
 type accessUnit struct {
@@ -319,12 +321,18 @@ func (d *ssrcDepacketizer) keep(payload []byte) []byte {
 		d.spare[last] = nil
 		d.spare = d.spare[:last]
 	}
+	if buffer == nil || cap(buffer) < len(payload) {
+		buffer = make([]byte, 0, max(len(payload), initialSparePacketCap))
+	}
 	return append(buffer[:0], payload...)
 }
 
 func (d *ssrcDepacketizer) recycle(payload []byte) {
+	if cap(payload) == 0 || cap(payload) > maxDatagram {
+		return
+	}
 	if len(d.spare) < maxSparePackets {
-		d.spare = append(d.spare, payload)
+		d.spare = append(d.spare, payload[:0])
 	}
 }
 
@@ -452,6 +460,10 @@ func (d *ssrcDepacketizer) reset() {
 	if len(d.held) > initialHeldCap {
 		d.held = nil
 		d.heldBits = nil
+	}
+	if len(d.spare) > maxResetSparePackets {
+		clear(d.spare[maxResetSparePackets:])
+		d.spare = d.spare[:maxResetSparePackets]
 	}
 	d.gapSince = 0
 	d.havePacket = false

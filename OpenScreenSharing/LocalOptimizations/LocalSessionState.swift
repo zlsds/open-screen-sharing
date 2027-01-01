@@ -126,6 +126,7 @@ final class LocalSessionState {
     // MARK: - Roaming, Reconnect & Cursor Assets Internals
     @PerceptionIgnored var offeredVideoBands: Int?
     @PerceptionIgnored var serverNegotiatedSingleBand = false
+    @PerceptionIgnored var mediaConfigGeneration: UInt64 = 0
     @PerceptionIgnored var videoStabilityTask: Task<Void, Never>?
     @PerceptionIgnored var pathBandAdaptTask: Task<Void, Never>?
     @PerceptionIgnored var pathRoamTask: Task<Void, Never>?

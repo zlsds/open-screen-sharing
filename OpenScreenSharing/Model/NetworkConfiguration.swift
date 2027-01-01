@@ -431,7 +431,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         let bitrate: Int64
         if let adaptiveBitrateCapMbps {
             let cap = isConstrained ? min(adaptiveBitrateCapMbps, Self.constrainedMaximumBitrateMbps) : adaptiveBitrateCapMbps
-            bitrate = Int64(min(cap, bandwidthMbps)) * 1_000_000
+            let capped = quality == .internet ? min(cap, bandwidthMbps) : cap
+            bitrate = Int64(capped) * 1_000_000
         } else if isConstrained {
             bitrate = Int64(min(Self.constrainedMaximumBitrateMbps, bandwidthMbps)) * 1_000_000
         } else if isSingleBandLocal || isLocalGaming {

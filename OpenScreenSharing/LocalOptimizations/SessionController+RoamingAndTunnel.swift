@@ -158,6 +158,18 @@ extension SessionController {
         offersRemoteFullChroma && capabilities.contains(.highPerformance)
     }
 
+    func restartMediaWithNetworkConfiguration(
+        _ offerNetwork: NetworkConfiguration,
+        on targetSession: (any RemoteSession)? = nil
+    ) {
+        local.offeredVideoBands = offerNetwork.bands
+        local.activeVideoBands = nil
+        local.serverNegotiatedSingleBand = false
+        local.mediaConfigGeneration &+= 1
+        sink?.expectMediaConfigRestart(generation: local.mediaConfigGeneration)
+        (targetSession ?? session)?.updateNetworkConfiguration(offerNetwork, restart: true)
+    }
+
     func setRemoteFullChroma(_ enabled: Bool) {
         guard offersRemoteFullChroma else { return }
         local.internetFullChroma = enabled
@@ -188,9 +200,7 @@ extension SessionController {
             session?.setHDR(newHDR)
         }
         if needsRestart && phase == .connected {
-            local.offeredVideoBands = offerNetwork.bands
-            local.serverNegotiatedSingleBand = false
-            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            restartMediaWithNetworkConfiguration(offerNetwork)
             Diagnostics.record(
                 category: "session", event: "remote_chroma_changed",
                 fields: [
@@ -235,9 +245,7 @@ extension SessionController {
             session?.setHDR(newHDR)
         }
         if needsRestart && phase == .connected {
-            local.offeredVideoBands = offerNetwork.bands
-            local.serverNegotiatedSingleBand = false
-            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            restartMediaWithNetworkConfiguration(offerNetwork)
             Diagnostics.record(
                 category: "session", event: "stream_band_mode_changed",
                 fields: [
@@ -297,10 +305,7 @@ extension SessionController {
         }
         if needsRestart {
             let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
-            local.offeredVideoBands = offerNetwork.bands
-            local.serverNegotiatedSingleBand = false
-            local.activeVideoBands = nil
-            session?.updateNetworkConfiguration(offerNetwork, restart: true)
+            restartMediaWithNetworkConfiguration(offerNetwork)
             Diagnostics.record(
                 category: "session", event: "stream_band_mode_path_adapted",
                 fields: [
@@ -312,7 +317,10 @@ extension SessionController {
         }
     }
 
-    func handle(videoFormat: VideoFormat) {
+    func handle(videoFormat: VideoFormat, mediaConfigGeneration: UInt64? = nil) {
+        if let mediaConfigGeneration, mediaConfigGeneration != local.mediaConfigGeneration {
+            return
+        }
         local.activeVideoBands = videoFormat.bands
         if videoFormat.bands <= 1 {
             if (local.offeredVideoBands ?? 0) > 1 {
@@ -544,10 +552,7 @@ extension SessionController {
                 current.setHDR(newHDR)
             }
             let offerNetwork = self.offerNetworkConfiguration(for: effectiveNetwork)
-            self.local.offeredVideoBands = offerNetwork.bands
-            self.local.serverNegotiatedSingleBand = false
-            self.local.activeVideoBands = nil
-            current.updateNetworkConfiguration(offerNetwork, restart: true)
+            self.restartMediaWithNetworkConfiguration(offerNetwork, on: current)
             Diagnostics.record(
                 category: "session", event: "mode5_recovery_probe",
                 fields: [

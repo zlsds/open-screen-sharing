@@ -42,32 +42,38 @@ func TestSelectDirectInterface(t *testing.T) {
 	ifaces := []interfaceCandidate{
 		{
 			index: 1,
-			flags: net.FlagUp | net.FlagLoopback,
+			name:  "lo0",
+			flags: net.FlagUp | net.FlagRunning | net.FlagLoopback,
 			addrs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8")},
 		},
 		{
 			index: 2,
-			flags: net.FlagUp,
+			name:  "utun0",
+			flags: net.FlagUp | net.FlagRunning | net.FlagPointToPoint,
 			addrs: []netip.Prefix{netip.MustParsePrefix("198.18.0.1/15")}, // Surge TUN
 		},
 		{
 			index: 3,
+			name:  "en2",
 			flags: 0, // Down interface must be ignored
 			addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.99/24")},
 		},
 		{
 			index: 4,
-			flags: net.FlagUp,
+			name:  "en1",
+			flags: net.FlagUp | net.FlagRunning,
 			addrs: []netip.Prefix{netip.MustParsePrefix("192.168.0.10/16")},
 		},
 		{
 			index: 5,
-			flags: net.FlagUp,
+			name:  "en0",
+			flags: net.FlagUp | net.FlagRunning,
 			addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.12/24")},
 		},
 		{
 			index: 6,
-			flags: net.FlagUp,
+			name:  "utun4",
+			flags: net.FlagUp | net.FlagRunning | net.FlagPointToPoint,
 			addrs: []netip.Prefix{
 				netip.MustParsePrefix("100.100.100.100/32"), // quad100 must be skipped
 				netip.MustParsePrefix("100.64.1.5/32"),
@@ -115,6 +121,97 @@ func TestSelectDirectInterface(t *testing.T) {
 	t.Run("unmatched public IP returns false", func(t *testing.T) {
 		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("8.8.8.8"), ifaces); ok {
 			t.Fatalf("expected no bypass for unmatched remote, got (%v, %d)", ip, idx)
+		}
+	})
+}
+
+func TestSelectDirectInterfaceCellularCGNATAndExcludedInterfaces(t *testing.T) {
+	fakeLocal := netip.MustParseAddr("198.18.0.1")
+
+	t.Run("ignores non-running interfaces", func(t *testing.T) {
+		ifaces := []interfaceCandidate{
+			{
+				index: 10,
+				name:  "en0",
+				flags: net.FlagUp, // missing FlagRunning
+				addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.12/24")},
+			},
+			{
+				index: 11,
+				name:  "utun4",
+				flags: net.FlagUp | net.FlagPointToPoint, // missing FlagRunning
+				addrs: []netip.Prefix{netip.MustParsePrefix("100.64.1.5/32")},
+			},
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("192.168.173.208"), ifaces); ok {
+			t.Fatalf("expected non-running en0 to be skipped, got (%v, %d)", ip, idx)
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("100.100.12.34"), ifaces); ok {
+			t.Fatalf("expected non-running utun4 to be skipped, got (%v, %d)", ip, idx)
+		}
+	})
+
+	t.Run("never matches cellular pdp_ip CGNAT as Tailscale or direct LAN", func(t *testing.T) {
+		ifaces := []interfaceCandidate{
+			{
+				index: 20,
+				name:  "pdp_ip0",
+				flags: net.FlagUp | net.FlagRunning | net.FlagPointToPoint,
+				addrs: []netip.Prefix{
+					netip.MustParsePrefix("100.64.22.10/10"),
+					netip.MustParsePrefix("100.64.22.10/32"),
+					netip.MustParsePrefix("fd7a:115c:a1e0::9/128"),
+					netip.MustParsePrefix("192.168.173.12/24"),
+				},
+			},
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("100.100.12.34"), ifaces); ok {
+			t.Fatalf("pdp_ip0 must never match Tailscale IPv4, got (%v, %d)", ip, idx)
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("fd7a:115c:a1e0::42"), ifaces); ok {
+			t.Fatalf("pdp_ip0 must never match Tailscale IPv6, got (%v, %d)", ip, idx)
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("192.168.173.208"), ifaces); ok {
+			t.Fatalf("pdp_ip0 must never match direct LAN, got (%v, %d)", ip, idx)
+		}
+	})
+
+	t.Run("prefers utun Tailscale over cellular pdp_ip0 CGNAT and requires tunnel for 100.64/10", func(t *testing.T) {
+		ifaces := []interfaceCandidate{
+			{
+				index: 20,
+				name:  "pdp_ip0",
+				flags: net.FlagUp | net.FlagRunning | net.FlagPointToPoint,
+				addrs: []netip.Prefix{netip.MustParsePrefix("100.64.22.10/10")},
+			},
+			{
+				index: 21,
+				name:  "en0",
+				flags: net.FlagUp | net.FlagRunning, // non-tunnel broadcast interface
+				addrs: []netip.Prefix{netip.MustParsePrefix("100.64.99.1/32")},
+			},
+			{
+				index: 22,
+				name:  "tailscale0",
+				flags: net.FlagUp | net.FlagRunning,
+				addrs: []netip.Prefix{netip.MustParsePrefix("100.90.1.5/32")},
+			},
+		}
+		ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("100.100.12.34"), ifaces)
+		if !ok || ip != netip.MustParseAddr("100.90.1.5") || idx != 22 {
+			t.Fatalf("got (%v, %d, %v), want (100.90.1.5, 22, true)", ip, idx, ok)
+		}
+	})
+
+	t.Run("skips awdl, llw, ap, anpi for direct LAN matching", func(t *testing.T) {
+		ifaces := []interfaceCandidate{
+			{index: 30, name: "awdl0", flags: net.FlagUp | net.FlagRunning, addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.2/24")}},
+			{index: 31, name: "llw0", flags: net.FlagUp | net.FlagRunning, addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.3/24")}},
+			{index: 32, name: "ap1", flags: net.FlagUp | net.FlagRunning, addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.4/24")}},
+			{index: 33, name: "anpi0", flags: net.FlagUp | net.FlagRunning, addrs: []netip.Prefix{netip.MustParsePrefix("192.168.173.5/24")}},
+		}
+		if ip, idx, ok := selectDirectInterface(fakeLocal, netip.MustParseAddr("192.168.173.208"), ifaces); ok {
+			t.Fatalf("excluded LAN interface matched unexpectedly: (%v, %d)", ip, idx)
 		}
 	})
 }

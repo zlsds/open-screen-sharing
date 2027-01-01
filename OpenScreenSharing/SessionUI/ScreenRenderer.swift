@@ -1042,6 +1042,10 @@ final class ScreenRenderer {
         diagnosticCounters.withLock { $0 }
     }
 
+    nonisolated func resetDiagnosticCounters() {
+        diagnosticCounters.withLock { $0 = RenderDiagnosticCounters() }
+    }
+
     nonisolated func recordRenderRetry() {
         diagnosticCounters.withLock { $0.renderRetries &+= 1 }
     }
@@ -1097,6 +1101,7 @@ final class ScreenRenderer {
             cachedColorAttachments = nil
             cachedAttachedColorSpaceName = nil
             cursorTextures.removeAll(keepingCapacity: false)
+            resetDiagnosticCounters()
         }
         if let textureCache {
             CVMetalTextureCacheFlush(textureCache, 0)
@@ -2217,6 +2222,8 @@ final class ScreenPresenter {
         lastArrivalInterval = .infinity
         lastPictureGeneration = nil
         lowCadenceStreak = 0
+        renderer?.resetDiagnosticCounters()
+        syncRenderDiagnosticCounters()
         if controller.displaySupportsHDR {
             renderer?.prewarmHDRIfNeeded()
         }
@@ -2246,6 +2253,7 @@ final class ScreenPresenter {
         lastGPUErrorEpoch = -1
         gpuErrorPendingReset.store(false, ordering: .releasing)
         renderer?.flushCache(releaseBuffers: true)
+        syncRenderDiagnosticCounters()
     }
 
     func setRefreshRate(_ rate: Int) {
@@ -2354,6 +2362,7 @@ final class ScreenPresenter {
         displayLinkRunning.store(false, ordering: .sequentiallyConsistent)
         lastSnapshot = nil
         renderer?.flushCache(releaseBuffers: true)
+        syncRenderDiagnosticCounters()
     }
 
     func setNeedsRender() {

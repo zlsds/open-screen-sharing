@@ -36,6 +36,7 @@ var (
 	tailnetSuffixLookup          = func(ctx context.Context) string { return discoverTailnetSuffix(ctx, nil) }
 	localTailscaleInterfaceCheck func() bool
 	quad100Now                   = time.Now
+	listLocalInterfaces          = snapshotLocalInterfaces
 	routeLocalSubnets            = activeDirectSubnets
 	probeRFBRoute                = probeServer
 	probeRDPRoute                = probeRDP
@@ -72,27 +73,89 @@ func isFakeIPAddr(addr netip.Addr) bool {
 	return addr.IsValid() && addr.Is4() && fakeIPv4Prefix.Contains(addr)
 }
 
-func localTailscaleInterfaceAddrs() []netip.Addr {
-	addresses, err := net.InterfaceAddrs()
+type localInterfaceSnapshot struct {
+	name  string
+	flags net.Flags
+	addrs []netip.Addr
+}
+
+func snapshotLocalInterfaces() []localInterfaceSnapshot {
+	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
+	snapshots := make([]localInterfaceSnapshot, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&(net.FlagUp|net.FlagRunning) != net.FlagUp|net.FlagRunning {
+			continue
+		}
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		rawAddrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		addrs := make([]netip.Addr, 0, len(rawAddrs))
+		for _, item := range rawAddrs {
+			ipNet, ok := item.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			addrs = append(addrs, addr.Unmap())
+		}
+		snapshots = append(snapshots, localInterfaceSnapshot{
+			name:  iface.Name,
+			flags: iface.Flags,
+			addrs: addrs,
+		})
+	}
+	return snapshots
+}
+
+func isTailscaleTunnelInterface(name string, flags net.Flags) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "pdp_ip") {
+		return false
+	}
+	return flags&net.FlagPointToPoint != 0 ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "tailscale")
+}
+
+func tailscaleInterfaceAddrsFromSnapshots(ifaces []localInterfaceSnapshot) []netip.Addr {
 	var found []netip.Addr
-	for _, item := range addresses {
-		ipNet, ok := item.(*net.IPNet)
-		if !ok {
+	for _, iface := range ifaces {
+		if iface.flags&(net.FlagUp|net.FlagRunning) != net.FlagUp|net.FlagRunning {
 			continue
 		}
-		addr, ok := netip.AddrFromSlice(ipNet.IP)
-		if !ok {
+		if iface.flags&net.FlagLoopback != 0 {
 			continue
 		}
-		addr = addr.Unmap()
-		if isTailscaleIP(addr) {
+		if strings.HasPrefix(strings.ToLower(iface.name), "pdp_ip") {
+			continue
+		}
+		tunnel := isTailscaleTunnelInterface(iface.name, iface.flags)
+		for _, addr := range iface.addrs {
+			addr = addr.Unmap()
+			if !isTailscaleIP(addr) {
+				continue
+			}
+			if addr.Is4() && !tunnel {
+				continue
+			}
 			found = append(found, addr)
 		}
 	}
 	return found
+}
+
+func localTailscaleInterfaceAddrs() []netip.Addr {
+	return tailscaleInterfaceAddrsFromSnapshots(listLocalInterfaces())
 }
 
 func detectLocalTailscaleInterface() bool {
@@ -167,6 +230,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		host             string
 		port             int32
 		offSubnetPrivate bool
+		p2p              bool
 	}
 	localSubnets := routeLocalSubnets()
 	var candidates []candidate
@@ -184,6 +248,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			host:             host,
 			port:             int32(port),
 			offSubnetPrivate: isOffSubnetPrivateHost(host, localSubnets),
+			p2p:              isPeerToPeerHost(host),
 		})
 	}
 	if len(candidates) == 0 {
@@ -197,6 +262,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		pos              int
 		index            int
 		offSubnetPrivate bool
+		p2p              bool
 		probe            ServerProbe
 	}
 	rfbProbe := probeRFBRoute
@@ -213,7 +279,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			} else {
 				probe = rfbProbe(probeCtx, entry.host, entry.port, checksOwnScreen)
 			}
-			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, probe: probe}
+			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, p2p: entry.p2p, probe: probe}
 		}(pos, entry)
 	}
 
@@ -223,12 +289,29 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 	}
 	outcomeTier := func(item outcome) int {
 		if !item.probe.ViaProxyTunnel {
+			if item.p2p {
+				return 2
+			}
 			return 0
 		}
-		if !item.offSubnetPrivate {
+		if !item.offSubnetPrivate && !item.p2p {
 			return 1
 		}
-		return 2
+		return 3
+	}
+	minPossibleTier := func(entry candidate) int {
+		if entry.p2p {
+			return 2
+		}
+		// Off-subnet private LAN/mDNS candidates are intentionally excluded from
+		// stalling a ready Tier-1 Tailscale/proxy route on away Wi-Fi or cellular
+		// where the home LAN IP blackholes for the full grace window (see
+		// TestResolveRouteDefaultGraceAndSurgeFakeIPNoStallOnOffSubnet). If a
+		// multi-VLAN direct gateway route completes first, outcomeTier still awards Tier 0.
+		if entry.offSubnetPrivate {
+			return 3
+		}
+		return 0
 	}
 	isBetterOutcome := func(a, b outcome) bool {
 		aTier, bTier := outcomeTier(a), outcomeTier(b)
@@ -238,29 +321,17 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		return a.pos < b.pos
 	}
 	hasPendingBetter := func(best outcome) bool {
-		switch outcomeTier(best) {
-		case 0:
-			for i := 0; i < best.pos; i++ {
-				if pending[i] && !candidates[i].offSubnetPrivate {
-					return true
-				}
+		bestTier := outcomeTier(best)
+		for i, isPending := range pending {
+			if !isPending {
+				continue
 			}
-			return false
-		case 1:
-			for i, isPending := range pending {
-				if isPending && !candidates[i].offSubnetPrivate {
-					return true
-				}
+			candidateTier := minPossibleTier(candidates[i])
+			if candidateTier < bestTier || (candidateTier == bestTier && i < best.pos) {
+				return true
 			}
-			return false
-		default:
-			for i, isPending := range pending {
-				if isPending && (!candidates[i].offSubnetPrivate || i < best.pos) {
-					return true
-				}
-			}
-			return false
 		}
+		return false
 	}
 
 	var (
@@ -571,6 +642,18 @@ func isPeerToPeerZone(zone string) bool {
 	return strings.HasPrefix(zone, "awdl") || strings.HasPrefix(zone, "llw")
 }
 
+func isPeerToPeerHost(host string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return false
+	}
+	return isPeerToPeerZone(addr.Zone())
+}
+
 func isOffSubnetPrivateHost(host string, localSubnets []netip.Prefix) bool {
 	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
 	if trimmed == "" {
@@ -631,7 +714,11 @@ func resolveLocalLANIPv4(ctx context.Context, host string) (string, bool) {
 	if err != nil || len(addrs) == 0 {
 		return "", false
 	}
-	var fallback string
+	localSubnets := routeLocalSubnets()
+	var (
+		offSubnetPrivate string
+		fallback         string
+	)
 	for _, item := range addrs {
 		if isPeerToPeerZone(item.Zone) {
 			continue
@@ -647,11 +734,22 @@ func resolveLocalLANIPv4(ctx context.Context, host string) (string, bool) {
 			continue
 		}
 		if addr.IsPrivate() {
-			return addr.String(), true
+			for _, prefix := range localSubnets {
+				if prefix.Contains(addr) {
+					return addr.String(), true
+				}
+			}
+			if offSubnetPrivate == "" {
+				offSubnetPrivate = addr.String()
+			}
+			continue
 		}
 		if fallback == "" {
 			fallback = addr.String()
 		}
+	}
+	if offSubnetPrivate != "" {
+		return offSubnetPrivate, true
 	}
 	if fallback != "" {
 		return fallback, true

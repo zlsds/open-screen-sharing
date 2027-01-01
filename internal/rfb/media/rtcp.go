@@ -303,6 +303,10 @@ func (w *rateLossWindow) record(sequence uint16, arrival time.Duration) {
 	}
 }
 
+func (w *rateLossWindow) hasPendingGaps() bool {
+	return w.gapLen > 0 || len(w.extra) > 0
+}
+
 func (w *rateLossWindow) takeBurst(now time.Duration, grace time.Duration) uint32 {
 	var burst uint32
 	kept := 0
@@ -421,15 +425,19 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 		grace = min(rateLossReorderGrace+extra, maxRateLossReorderGrace)
 	}
 	var burstLoss uint32
+	pendingGaps := false
 	for _, window := range f.sequences {
 		burstLoss = max(burstLoss, window.takeBurst(now.Sub(f.epoch), grace))
+		if window.hasPendingGaps() {
+			pendingGaps = true
+		}
 	}
 	if burstLoss > 0 {
 		f.lossStreak++
 		if f.lossStreak == 1 && burstLoss > singleIntervalBurstLossCap {
 			burstLoss = singleIntervalBurstLossCap
 		}
-	} else {
+	} else if !pendingGaps {
 		f.lossStreak = 0
 	}
 	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))

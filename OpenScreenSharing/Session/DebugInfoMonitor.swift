@@ -444,13 +444,18 @@ final class DebugInfoMonitor {
             if state.waitingRing.count != Self.maxWaiting {
                 state.waitingRing = Array(repeating: Ready(picture: 0, arrival: 0, capture: nil, composed: nil), count: Self.maxWaiting)
             } else {
+                var maxQueuedPicture = state.lastPicture
+                for offset in 0..<state.waitingCount {
+                    let entry = state.waitingRing[(state.waitingHead &+ offset) & Self.waitingMask]
+                    maxQueuedPicture = maxQueuedPicture.map { max($0, entry.picture) } ?? entry.picture
+                }
+                state.lastPicture = maxQueuedPicture
                 for index in 0..<Self.maxWaiting {
                     state.waitingRing[index] = Ready(picture: 0, arrival: 0, capture: nil, composed: nil)
                 }
             }
             state.waitingHead = 0
             state.waitingCount = 0
-            state.lastPicture = nil
             state.lastPresentation = nil
             state.lastShown = nil
             state.lateness = nil
@@ -492,7 +497,6 @@ final class DebugInfoMonitor {
             if let lastPicture = state.lastPicture, picture <= lastPicture { return }
             if let lastPresentation = state.lastPresentation, time <= lastPresentation { return }
             let prevPresentation = state.lastPresentation
-            let queueCountBeforePop = state.waitingCount
             state.lastPicture = picture
             state.lastPresentation = time
             state.hasEverReceivedOrPresentedPicture = true
@@ -503,6 +507,7 @@ final class DebugInfoMonitor {
             var late: TimeInterval = 0
             var recordedPresentDelta: TimeInterval? = nil
             var recordedCaptureDelta: TimeInterval? = nil
+            var poppedCount = 0
             var keptCount = 0
             var newHead = state.waitingHead
             var compacted = false
@@ -512,6 +517,7 @@ final class DebugInfoMonitor {
                 let waited = state.waitingRing[readIndex]
                 readIndex = (readIndex &+ 1) & Self.waitingMask
                 if waited.picture <= picture {
+                    poppedCount += 1
                     if waited.arrival.isFinite {
                         let delay = time - waited.arrival
                         if delay.isFinite {
@@ -550,7 +556,7 @@ final class DebugInfoMonitor {
             }
             state.waitingHead = newHead
             state.waitingCount = keptCount
-            let hasQueuedBacklog = queueCountBeforePop > 1 || keptCount > 0
+            let hasQueuedBacklog = poppedCount > 1
             let interPresentDelta = prevPresentation.map { time - $0 }
             var isActiveTransition = (interPresentDelta.map { $0 >= 0 && $0 <= Self.activeTransitionMaxInterval } ?? false) || hasQueuedBacklog
             guard let newest else { return }
@@ -568,7 +574,7 @@ final class DebugInfoMonitor {
                 recordedPresentDelta = presentDelta
                 recordedCaptureDelta = captureDelta
                 late = max(presentDelta - captureDelta, 0)
-                isActiveTransition = (captureDelta >= 0 && captureDelta <= Self.activeTransitionMaxInterval) || hasQueuedBacklog
+                isActiveTransition = captureDelta >= 0 && captureDelta <= Self.activeTransitionMaxInterval
                 if captureDelta > 0 && captureDelta <= Self.activeTransitionMaxInterval {
                     state.activeCaptureDeltaSum += captureDelta
                     state.activeCaptureDeltaCount += 1
@@ -606,6 +612,8 @@ final class DebugInfoMonitor {
             if isActiveTransition && late.isFinite && late >= 0 {
                 state.currentWindowActiveMaxStall = max(state.currentWindowActiveMaxStall ?? 0, late)
                 if late >= Self.longFreezeThreshold {
+                    let liveRemoteMs = newest.composed.flatMap { Self.finiteNonnegative((newest.arrival - $0) * 1000) } ?? attribution.remoteMs
+                    let liveDeviceMs = Self.finiteNonnegative((time - newest.arrival) * 1000) ?? attribution.deviceMs
                     if state.pendingLongFreezeEvents.count >= Self.maxPendingLongFreezeEvents {
                         state.pendingLongFreezeEvents.removeFirst()
                     }
@@ -625,8 +633,8 @@ final class DebugInfoMonitor {
                             maxDrawableWaitMs: attribution.hasRenderCounters ? attribution.renderCounters.maxDrawableWaitMs : nil,
                             jitterHoldMs: attribution.jitterHoldMs,
                             owrdMs: attribution.owrdMs,
-                            remoteMs: attribution.remoteMs,
-                            deviceMs: attribution.deviceMs
+                            remoteMs: liveRemoteMs,
+                            deviceMs: liveDeviceMs
                         )
                     )
                 }

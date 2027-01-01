@@ -750,7 +750,10 @@ type asyncAudioSink struct {
 }
 
 func (s asyncAudioSink) AudioFormat(AudioFormat)        {}
-func (s asyncAudioSink) AudioPacket(packet AudioPacket) { s.packets <- packet }
+func (s asyncAudioSink) AudioPacket(packet AudioPacket) {
+	packet.Data = bytes.Clone(packet.Data)
+	s.packets <- packet
+}
 func (s asyncAudioSink) StreamStopped(error)            {}
 
 func TestReceiveAudioZeroPollReorderAndClose(t *testing.T) {
@@ -1670,6 +1673,91 @@ func TestStreamOversizedDropRateLimitedWarning(t *testing.T) {
 	if got := handler.warns.Load(); got != 2 {
 		t.Fatalf("warns after 5s window = %d, want 2", got)
 	}
+}
+
+func TestVideoBufferPoolingAndDepacketizerSpareLimits(t *testing.T) {
+	if maxPooledUnitBuffers != 48 {
+		t.Fatalf("maxPooledUnitBuffers = %d, want 48", maxPooledUnitBuffers)
+	}
+	if maxLargePooledUnitBuffers != 4 {
+		t.Fatalf("maxLargePooledUnitBuffers = %d, want 4", maxLargePooledUnitBuffers)
+	}
+
+	t.Run("expectAnswer recycles depacketizer nalUnits before clearing", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 1, true, &poolCheckSink{}, &senderClock{}, func() {})
+		assembler.expectAnswer(&Answer{SSRC: 100, Width: 1920, Height: 1080})
+		dep := newSSRCDepacketizer(CodecHEVC, false, 100, assembler.accept)
+		dep.nalUnits = make([]byte, 0, 64<<10)
+		assembler.depacketizers[100] = dep
+
+		assembler.expectAnswer(&Answer{SSRC: 200, Width: 1920, Height: 1080})
+		if len(assembler.depacketizers) != 0 {
+			t.Fatalf("depacketizers len = %d, want 0", len(assembler.depacketizers))
+		}
+		if len(assembler.unitPool) != 1 || cap(assembler.unitPool[0]) != 64<<10 {
+			t.Fatalf("expected dep.nalUnits recycled into unitPool, got len=%d", len(assembler.unitPool))
+		}
+	})
+
+	t.Run("forgetOldestSSRC recycles evicted depacketizer nalUnits", func(t *testing.T) {
+		assembler := newVideoAssembler(CodecHEVC, 1, true, &poolCheckSink{}, &senderClock{}, func() {})
+		oldDep := newSSRCDepacketizer(CodecHEVC, false, 1, assembler.accept)
+		oldDep.lastSeen = 10
+		oldDep.nalUnits = make([]byte, 0, 32<<10)
+		newDep := newSSRCDepacketizer(CodecHEVC, false, 2, assembler.accept)
+		newDep.lastSeen = 20
+		newDep.nalUnits = make([]byte, 0, 48<<10)
+		assembler.depacketizers[1] = oldDep
+		assembler.depacketizers[2] = newDep
+
+		assembler.forgetOldestSSRC()
+		if _, exists := assembler.depacketizers[1]; exists {
+			t.Fatal("expected oldest SSRC 1 to be evicted")
+		}
+		if len(assembler.unitPool) != 1 || cap(assembler.unitPool[0]) != 32<<10 {
+			t.Fatalf("expected evicted dep.nalUnits (32 KiB) recycled into unitPool, got len=%d", len(assembler.unitPool))
+		}
+	})
+
+	t.Run("depacketizer keep/recycle/reset enforce capacity and spare limits", func(t *testing.T) {
+		dep := newSSRCDepacketizer(CodecHEVC, false, 1, func(accessUnit, bool) {})
+
+		small := dep.keep([]byte("hello"))
+		if string(small) != "hello" {
+			t.Fatalf("keep(small) = %q, want hello", small)
+		}
+		if cap(small) != 1500 {
+			t.Fatalf("cap(keep(small)) = %d, want 1500", cap(small))
+		}
+
+		largePayload := make([]byte, 2000)
+		large := dep.keep(largePayload)
+		if len(large) != 2000 || cap(large) != 2000 {
+			t.Fatalf("keep(2000) len=%d cap=%d, want 2000/2000", len(large), cap(large))
+		}
+
+		// Oversized buffers (> maxDatagram) must not be retained in spare.
+		dep.recycle(make([]byte, 100, maxDatagram+1))
+		if len(dep.spare) != 0 {
+			t.Fatalf("spare len after oversized recycle = %d, want 0", len(dep.spare))
+		}
+		dep.recycle(make([]byte, 100, maxDatagram))
+		if len(dep.spare) != 1 {
+			t.Fatalf("spare len after maxDatagram recycle = %d, want 1", len(dep.spare))
+		}
+
+		// reset() trims spare to at most 64 slices.
+		for range 100 {
+			dep.recycle(make([]byte, 0, 1500))
+		}
+		if len(dep.spare) <= 64 {
+			t.Fatalf("expected >64 spare slices before reset, got %d", len(dep.spare))
+		}
+		dep.reset()
+		if len(dep.spare) != 64 {
+			t.Fatalf("spare len after reset = %d, want 64", len(dep.spare))
+		}
+	})
 }
 
 func BenchmarkVideoAssemblerPooled(b *testing.B) {

@@ -272,6 +272,17 @@ func NewOffer(options OfferOptions) (*Offer, error) {
 	return offer, nil
 }
 
+func (o *Offer) CloneFresh() (*Offer, error) {
+	fresh, err := NewOffer(o.options)
+	if err != nil {
+		return nil, err
+	}
+	fresh.videoMode = o.videoMode
+	fresh.hdr.Store(o.hdr.Load())
+	fresh.decoderDimensions.Store(o.decoderDimensions.Load())
+	return fresh, nil
+}
+
 func (o *Offer) LegacyFallback() (*Offer, error) {
 	if o.videoMode != negotiatorModeNearbyScreenSharing {
 		return nil, nil

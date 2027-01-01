@@ -955,10 +955,14 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
 
     func onMediaStopped(_ errorCode: Int32, _ message: String) {
         onMediaStopped?(errorCode)
+        if errorCode == MediaErrorRestarting {
+            delegate?.sessionVideoRestarting()
+            return
+        }
         updateInfo { $0.videoCodec = nil }
         let kind: MediaFailure.Kind? =
             switch errorCode {
-            case MediaErrorNone, MediaErrorRestarting: nil
+            case MediaErrorNone: nil
             case MediaErrorBusy: .busy
             case MediaErrorNetwork: .network
             case MediaErrorRefused: .refused

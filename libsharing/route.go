@@ -625,34 +625,28 @@ func isTailnetHintHost(host string) bool {
 }
 
 func queryQuad100SelfIP(ctx context.Context) netip.Addr {
-	if conn, err := net.Dial("udp4", net.JoinHostPort(quad100Address, "53")); err == nil {
-		localAddr, _ := conn.LocalAddr().(*net.UDPAddr)
-		_ = conn.Close()
-		if localAddr != nil {
-			if addr, ok := netip.AddrFromSlice(localAddr.IP); ok {
-				addr = addr.Unmap()
-				if addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100Addr {
-					return addr
-				}
-			}
-		}
-	}
-	if addresses, err := net.InterfaceAddrs(); err == nil {
-		for _, item := range addresses {
-			ipNet, ok := item.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
-				addr = addr.Unmap()
-				if addr.Is4() && tailscaleIPv4Prefix.Contains(addr) && addr != quad100Addr {
-					return addr
-				}
-			}
-		}
-	}
 	if !hasLocalTailscaleInterface() {
 		return netip.Addr{}
+	}
+	tsAddrs := localTailscaleInterfaceAddrs()
+	if len(tsAddrs) > 0 {
+		if conn, err := net.Dial("udp4", net.JoinHostPort(quad100Address, "53")); err == nil {
+			localAddr, _ := conn.LocalAddr().(*net.UDPAddr)
+			_ = conn.Close()
+			if localAddr != nil {
+				if addr, ok := netip.AddrFromSlice(localAddr.IP); ok {
+					addr = addr.Unmap()
+					if addr.Is4() && slices.Contains(tsAddrs, addr) {
+						return addr
+					}
+				}
+			}
+		}
+		for _, addr := range tsAddrs {
+			if addr.Is4() {
+				return addr
+			}
+		}
 	}
 	httpCtx, cancel := context.WithTimeout(ctx, quad100HTTPTimeout)
 	defer cancel()

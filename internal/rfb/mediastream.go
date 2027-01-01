@@ -14,24 +14,26 @@ import (
 )
 
 type mediaSession struct {
-	options         media.OfferOptions
-	hasOptions      bool
-	offer           *media.Offer
-	stream          *media.Stream
-	sink            media.Sink
-	starting        bool
-	reconfiguring   bool
-	renegotiating   bool
-	inPlaceRestarts int
-	unanswered      bool
-	reoffer         bool
-	portsSeen       bool
-	portsPayload    []byte
-	ports           media.Ports
-	videoArrived    atomic.Bool
-	suppressStopped atomic.Bool
-	stopMu          sync.Mutex
-	stopped         bool
+	options             media.OfferOptions
+	hasOptions          bool
+	offer               *media.Offer
+	stream              *media.Stream
+	sink                media.Sink
+	starting            bool
+	reconfiguring       bool
+	renegotiating       bool
+	inPlaceRestarts     int
+	unanswered          bool
+	reoffer             bool
+	portsSeen           bool
+	portsPayload        []byte
+	ports               media.Ports
+	pendingPortsPayload []byte
+	pendingPorts        *media.Ports
+	videoArrived        atomic.Bool
+	suppressStopped     atomic.Bool
+	stopMu              sync.Mutex
+	stopped             bool
 }
 
 func (s *mediaSession) notifyStopped(err error) {
@@ -335,6 +337,83 @@ func (c *Client) MediaStream() *media.Stream {
 	return c.media.stream
 }
 
+func portsRequireNewStream(next *media.Ports, bound media.Ports) bool {
+	if next == nil {
+		return true
+	}
+	return next.Video.Port != bound.Video.Port ||
+		next.Audio.Port != bound.Audio.Port ||
+		next.Audio.Enabled != bound.Audio.Enabled
+}
+
+func (c *Client) reofferMediaSession(session *mediaSession, pendingPayload []byte, pendingPorts *media.Ports, boundPorts media.Ports) error {
+	if len(pendingPayload) == 0 || !portsRequireNewStream(pendingPorts, boundPorts) {
+		if len(pendingPayload) > 0 {
+			if err := session.stream.HandleRectangle(pendingPayload); err != nil {
+				c.logger.Warn("media stream failed", "error", err)
+				return nil
+			}
+		}
+		c.access.Lock()
+		if c.media != session {
+			c.access.Unlock()
+			return nil
+		}
+		if len(pendingPayload) > 0 {
+			session.portsPayload = append([]byte(nil), pendingPayload...)
+			session.ports = *pendingPorts
+		}
+		session.unanswered = true
+		c.access.Unlock()
+		c.sizeOfferForDisplay(session.offer)
+		c.access.Lock()
+		defer c.access.Unlock()
+		if c.media != session {
+			return nil
+		}
+		return c.send(session.offer.Message())
+	}
+
+	c.mediaLifecycle.Lock()
+	c.access.Lock()
+	if c.media != session || c.closed.Load() || c.mediaStopping {
+		c.access.Unlock()
+		c.mediaLifecycle.Unlock()
+		return nil
+	}
+	offer := session.offer
+	sink := session.sink
+	options := session.options
+	hasOptions := session.hasOptions
+	inPlaceRestarts := session.inPlaceRestarts
+	videoArrived := session.videoArrived.Load()
+	session.suppressStopped.Store(true)
+	session.portsPayload = append([]byte(nil), pendingPayload...)
+	if pendingPorts != nil {
+		session.ports = *pendingPorts
+	}
+	c.access.Unlock()
+
+	_ = session.stream.Close()
+	freshOffer, err := offer.CloneFresh()
+	var replacement *mediaSession
+	if err == nil {
+		replacement, err = c.startMediaSessionLocked(freshOffer, sink, session, options, hasOptions, inPlaceRestarts)
+	}
+	if err == nil && videoArrived {
+		replacement.videoArrived.Store(true)
+	}
+	c.mediaLifecycle.Unlock()
+	if err != nil {
+		if replacement != nil {
+			_ = replacement.stream.Close()
+		}
+		c.logger.Warn("media stream reoffer failed", "error", err)
+		session.notifyStopped(err)
+	}
+	return nil
+}
+
 func (c *Client) receiveMediaStream() error {
 	// ScreenSharing dispatches media subtypes 1/2/3 as ports/answer/error
 	// (ScreenSharing 776.27, macOS 27.0.1 26A434, UUID EC0B2C20-F816-3FCE-822D-F9403C09EB50,
@@ -361,9 +440,17 @@ func (c *Client) receiveMediaStream() error {
 	c.access.Lock()
 	session := c.media
 	sendOffer := false
+	skipHandle := false
+	reoffer := false
+	var (
+		pendingPayload []byte
+		pendingPorts   *media.Ports
+		boundPorts     media.Ports
+	)
 	if session != nil {
 		switch messageType {
 		case 1:
+			alreadyBound := session.portsSeen && len(session.portsPayload) > 0
 			session.portsSeen = true
 			session.reconfiguring = false
 			// ScreenSharing ignores a ports message while mediaStreamMessage1Received is set,
@@ -374,35 +461,66 @@ func (c *Client) receiveMediaStream() error {
 			// -[SSSession handleAVCMediaEncoding:] 0x22e527960..0x22e527964,
 			// 0x22e527a58..0x22e527a68).
 			if session.unanswered {
+				session.pendingPortsPayload = append([]byte(nil), payload...)
+				if ports != nil {
+					copied := *ports
+					session.pendingPorts = &copied
+				} else {
+					session.pendingPorts = nil
+				}
 				if ports == nil || *ports != session.ports {
 					session.reoffer = true
 				}
+				skipHandle = true
+			} else if alreadyBound && ports != nil && portsRequireNewStream(ports, session.ports) {
+				pendingPayload = append([]byte(nil), payload...)
+				copied := *ports
+				pendingPorts = &copied
+				boundPorts = session.ports
+				reoffer = true
+				skipHandle = true
 			} else {
 				session.unanswered, sendOffer = true, true
 			}
-		case 2, 3:
-			if messageType == 2 && !session.portsSeen {
+		case 2:
+			if !session.portsSeen {
 				c.access.Unlock()
 				return nil
 			}
+		case 3:
 			session.starting, session.unanswered = false, false
 			if session.reoffer {
-				session.reoffer, session.unanswered, sendOffer = false, true, true
-			} else if messageType == 2 {
-				err = c.releaseDisplayChangesLocked()
+				session.reoffer = false
+				pendingPayload = session.pendingPortsPayload
+				pendingPorts = session.pendingPorts
+				session.pendingPortsPayload = nil
+				session.pendingPorts = nil
+				boundPorts = session.ports
+				reoffer = true
+				skipHandle = true
 			}
 		}
 	}
 	c.access.Unlock()
-	if err != nil {
-		return err
-	}
-	c.logger.Debug("media stream message", "type", messageType, "bytes", len(payload), "offer", sendOffer)
+	c.logger.Debug("media stream message", "type", messageType, "bytes", len(payload), "offer", sendOffer || reoffer)
 	if session == nil {
+		return nil
+	}
+	if reoffer {
+		return c.reofferMediaSession(session, pendingPayload, pendingPorts, boundPorts)
+	}
+	if skipHandle {
 		return nil
 	}
 	err = session.stream.HandleRectangle(payload)
 	if err != nil {
+		if messageType == 2 {
+			c.access.Lock()
+			if c.media == session {
+				session.starting, session.unanswered = false, false
+			}
+			c.access.Unlock()
+		}
 		c.logger.Warn("media stream failed", "error", err)
 		return nil
 	}
@@ -413,6 +531,29 @@ func (c *Client) receiveMediaStream() error {
 			session.ports = *ports
 		}
 		c.access.Unlock()
+	} else if messageType == 2 {
+		c.access.Lock()
+		if c.media == session {
+			session.starting, session.unanswered = false, false
+			if session.reoffer {
+				session.reoffer = false
+				pendingPayload = session.pendingPortsPayload
+				pendingPorts = session.pendingPorts
+				session.pendingPortsPayload = nil
+				session.pendingPorts = nil
+				boundPorts = session.ports
+				reoffer = true
+			} else {
+				err = c.releaseDisplayChangesLocked()
+			}
+		}
+		c.access.Unlock()
+		if err != nil {
+			return err
+		}
+		if reoffer {
+			return c.reofferMediaSession(session, pendingPayload, pendingPorts, boundPorts)
+		}
 	}
 	if sendOffer {
 		c.sizeOfferForDisplay(session.offer)

@@ -575,6 +575,15 @@ func (s *Stream) currentOWRD() time.Duration {
 	return time.Duration(s.owrd.Load())
 }
 
+func (s *Stream) videoOWRD() time.Duration {
+	if updated := s.owrdUpdatedAt.Load(); updated != 0 {
+		if delta := time.Duration(s.monoNano(time.Now()) - updated); delta < 0 || delta > owrdFreshnessWindow {
+			return 0
+		}
+	}
+	return s.currentOWRD()
+}
+
 func (s *Stream) audioOWRD() time.Duration {
 	if updated := s.owrdUpdatedAt.Load(); updated != 0 {
 		if delta := time.Duration(s.monoNano(time.Now()) - updated); delta >= 0 && delta <= owrdFreshnessWindow {
@@ -1270,7 +1279,7 @@ func (s *Stream) startVideoAssembler(video *leg, packet rtpPacket, answer *Answe
 		s.requestKeyframe(video)
 	})
 	assembler.epoch = s.epoch
-	assembler.owrdDelay = s.currentOWRD
+	assembler.owrdDelay = s.videoOWRD
 	assembler.nextKeyframe = s.nextKeyframeDeadline
 	assembler.onSync = func() {
 		s.access.Lock()

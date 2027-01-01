@@ -203,6 +203,9 @@ func isPeerToPeerZone(zone string) bool {
 func dialAddrRank(addr netip.Addr) int {
 	addr = addr.Unmap()
 	if addr.Is4() {
+		if fakeIPv4Prefix.Contains(addr) {
+			return 5
+		}
 		if addr.IsLinkLocalUnicast() {
 			return 4
 		}

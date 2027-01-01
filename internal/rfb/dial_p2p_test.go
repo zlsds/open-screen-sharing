@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -75,6 +76,51 @@ func TestRankDialAddrs(t *testing.T) {
 	})
 	if len(onlyP2P) != 0 {
 		t.Fatalf("rankDialAddrs(onlyP2P) = %v, want empty", onlyP2P)
+	}
+}
+
+func TestDialAddrRankFakeIP(t *testing.T) {
+	cases := []struct {
+		addr string
+		want int
+	}{
+		{"192.168.1.20", 0},
+		{"100.64.0.10", 1},
+		{"2001:db8::1", 2},
+		{"fe80::3", 3},
+		{"169.254.1.2", 4},
+		{"198.18.0.42", 5},
+		{"198.19.255.254", 5},
+		{"::ffff:198.18.1.9", 5},
+	}
+	for _, tc := range cases {
+		if got := dialAddrRank(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Fatalf("dialAddrRank(%q) = %d, want %d", tc.addr, got, tc.want)
+		}
+	}
+
+	ranked := rankDialAddrs([]net.IPAddr{
+		{IP: net.ParseIP("198.18.0.42")},
+		{IP: net.ParseIP("fe80::3"), Zone: "en0"},
+		{IP: net.ParseIP("2001:db8::1")},
+		{IP: net.ParseIP("198.19.1.5")},
+		{IP: net.ParseIP("100.64.0.10")},
+		{IP: net.ParseIP("192.168.1.20")},
+	})
+	got := make([]string, len(ranked))
+	for i, item := range ranked {
+		got[i] = item.String()
+	}
+	want := []string{
+		"192.168.1.20",
+		"100.64.0.10",
+		"2001:db8::1",
+		"fe80::3%en0",
+		"198.18.0.42",
+		"198.19.1.5",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rankDialAddrs() = %v, want %v", got, want)
 	}
 }
 

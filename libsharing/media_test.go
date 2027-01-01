@@ -1,13 +1,20 @@
 package libsharing
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nekohasekai/open-screen-sharing/internal/bgra"
+	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 )
 
@@ -1073,4 +1080,134 @@ func TestStopHighPerformanceInvalidatesInFlightRestartWorker(t *testing.T) {
 			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
 		}
 	})
+}
+
+type mockRFBHandler struct {
+	*sessionEvents
+}
+
+func (mockRFBHandler) ResizeFramebuffer(width, height int) (*bgra.Image, error) {
+	return bgra.New(width, height), nil
+}
+
+func dialMockRFBClient(t *testing.T) *rfb.Client {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte("RFB 003.008\n"))
+		var clientVer [12]byte
+		if _, err := io.ReadFull(conn, clientVer[:]); err != nil {
+			return
+		}
+		// Offer SecurityNone (1)
+		_, _ = conn.Write([]byte{1, 1})
+		var secChoice [1]byte
+		if _, err := io.ReadFull(conn, secChoice[:]); err != nil {
+			return
+		}
+		// SecurityResult OK (0)
+		_, _ = conn.Write([]byte{0, 0, 0, 0})
+		var clientInit [1]byte
+		if _, err := io.ReadFull(conn, clientInit[:]); err != nil {
+			return
+		}
+		// ServerInit: 64x64 + 16-byte pixel format + 4-byte name len (0)
+		var serverInit [24]byte
+		binary.BigEndian.PutUint16(serverInit[0:], 64)
+		binary.BigEndian.PutUint16(serverInit[2:], 64)
+		serverInit[4] = 32
+		serverInit[5] = 24
+		serverInit[7] = 1
+		binary.BigEndian.PutUint16(serverInit[8:], 255)
+		binary.BigEndian.PutUint16(serverInit[10:], 255)
+		binary.BigEndian.PutUint16(serverInit[12:], 255)
+		_, _ = conn.Write(serverInit[:])
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client, err := rfb.Dial(ctx, rfb.Options{
+		Address: ln.Addr().String(),
+		Methods: []rfb.Method{{Type: rfb.SecurityNone}},
+		Logger:  slog.New(slog.DiscardHandler),
+	}, mockRFBHandler{sessionEvents: &sessionEvents{session: &Session{handler: &stubSessionHandler{}, done: make(chan struct{})}}})
+	if err != nil {
+		t.Fatalf("rfb.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestStartHighPerformanceHandsOffToInFlightRestartWorker(t *testing.T) {
+	client := dialMockRFBClient(t)
+	handler := &stubSessionHandler{}
+	s := &Session{
+		options:         SessionOptions{Protocol: ProtocolRFB},
+		handler:         handler,
+		done:            make(chan struct{}),
+		remote:          rfbRemote{Client: client},
+		restartingMedia: true,
+		pendingMediaRestart: &pendingHighPerformance{
+			offer: media.OfferOptions{Codecs: []media.Codec{media.CodecHEVC}, TilesPerFrame: 1},
+		},
+	}
+
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	var startOffers []media.OfferOptions
+	var startMu sync.Mutex
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		s.runMediaRestartsWithStart(
+			func() error {
+				close(stopEntered)
+				<-releaseStop
+				return nil
+			},
+			func(offer media.OfferOptions, _ *media.OfferOptions, _ uint64) error {
+				startMu.Lock()
+				startOffers = append(startOffers, offer)
+				startMu.Unlock()
+				return nil
+			},
+			func() bool { return false },
+		)
+	}()
+
+	<-stopEntered
+	opts := NewHighPerformanceOptions()
+	opts.MaximumBitrate = 12_000_000
+	if err := s.StartHighPerformance(opts); err != nil {
+		t.Fatalf("StartHighPerformance during in-flight restart: %v", err)
+	}
+	close(releaseStop)
+	<-workerDone
+
+	startMu.Lock()
+	defer startMu.Unlock()
+	if len(startOffers) != 1 {
+		t.Fatalf("restart worker start called %d times, want 1", len(startOffers))
+	}
+	if startOffers[0].MaximumBitrate != 12_000_000 {
+		t.Fatalf("started MaximumBitrate = %d, want 12000000", startOffers[0].MaximumBitrate)
+	}
+	s.access.Lock()
+	restarting := s.restartingMedia
+	pending := s.pendingMediaRestart
+	s.access.Unlock()
+	if restarting || pending != nil {
+		t.Fatalf("expected restart worker state cleared: restarting=%v pending=%v", restarting, pending)
+	}
 }

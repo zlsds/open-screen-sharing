@@ -531,10 +531,11 @@ struct SessionMoreMenuContent: View {
 
     @ViewBuilder
     private var bitrateLimitMenuItem: some View {
-        if controller.usesHighPerformance,
+        if controller.offersStreamBandMode,
             controller.networkConfiguration.quality == .localNetwork
         {
             BitrateLimitMenu(controller: controller)
+                .disabled(!controller.canSwitchStreamBandMode || controller.phase != .connected)
         }
     }
 
