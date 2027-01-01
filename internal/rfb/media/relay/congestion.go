@@ -84,6 +84,7 @@ type RCTLSnapshot struct {
 	PeakM            int
 	CongestionEvents uint64
 	FECBackoffCount  uint64
+	RouteStepResets  uint64
 	Action           string
 }
 
@@ -93,13 +94,25 @@ type RCTLConfig struct {
 	NominalK               int           // Default 8
 	MaxM                   int           // Default 4 (supports up to MaxParityShards=8)
 	ElevatedQueueThreshold time.Duration // Default 16ms
-	ActiveQueueThreshold   time.Duration // Default 28ms
+	ActiveQueueThreshold   time.Duration // Default 30ms (requires loss > ActiveLossThreshold)
+	SevereQueueThreshold   time.Duration // Default 50ms (triggers active congestion regardless of loss)
+	ActiveLossThreshold    float64       // Default 0.06 (6%)
 	ClearQueueThreshold    time.Duration // Default 10ms
 	ElevatedSustain        time.Duration // Default 80ms
 	ActiveSustain          time.Duration // Default 120ms
 	ClearSustain           time.Duration // Default 250ms
 	RampDownHold           time.Duration // Default 400ms
+	RouteStepSustain       time.Duration // Default 350ms
 }
+
+const (
+	routeStepMinOWD      = 20 * time.Millisecond
+	routeStepMinDelta    = 42 * time.Millisecond
+	routeStepMaxLoss     = 0.025
+	routeStepMinRatio    = 1.4
+	routeStepMaxRatio    = 2.55
+	defaultRouteStepHold = 350 * time.Millisecond
+)
 
 func defaultRCTLConfig(cfg RCTLConfig) RCTLConfig {
 	if cfg.NominalK <= 0 || cfg.NominalK > MaxDataShards {
@@ -112,7 +125,16 @@ func defaultRCTLConfig(cfg RCTLConfig) RCTLConfig {
 		cfg.ElevatedQueueThreshold = 16 * time.Millisecond
 	}
 	if cfg.ActiveQueueThreshold <= 0 {
-		cfg.ActiveQueueThreshold = 28 * time.Millisecond
+		cfg.ActiveQueueThreshold = 30 * time.Millisecond
+	}
+	if cfg.SevereQueueThreshold <= 0 {
+		cfg.SevereQueueThreshold = 50 * time.Millisecond
+	}
+	if cfg.SevereQueueThreshold < cfg.ActiveQueueThreshold {
+		cfg.SevereQueueThreshold = cfg.ActiveQueueThreshold
+	}
+	if cfg.ActiveLossThreshold <= 0 {
+		cfg.ActiveLossThreshold = 0.06
 	}
 	if cfg.ClearQueueThreshold <= 0 {
 		cfg.ClearQueueThreshold = 10 * time.Millisecond
@@ -128,6 +150,9 @@ func defaultRCTLConfig(cfg RCTLConfig) RCTLConfig {
 	}
 	if cfg.RampDownHold <= 0 {
 		cfg.RampDownHold = 400 * time.Millisecond
+	}
+	if cfg.RouteStepSustain <= 0 {
+		cfg.RouteStepSustain = defaultRouteStepHold
 	}
 	return cfg
 }
@@ -145,9 +170,14 @@ type owrdTracker struct {
 }
 
 func (o *owrdTracker) observe(sendTimeNS, recvTimeNS int64, now time.Time) time.Duration {
+	owrd, _ := o.observeWithRawQueue(sendTimeNS, recvTimeNS, now)
+	return owrd
+}
+
+func (o *owrdTracker) observeWithRawQueue(sendTimeNS, recvTimeNS int64, now time.Time) (time.Duration, time.Duration) {
 	rawOWDMS := float64(recvTimeNS-sendTimeNS) / 1e6
 	if math.IsNaN(rawOWDMS) || math.IsInf(rawOWDMS, 0) {
-		return time.Duration(o.currentMS * float64(time.Millisecond))
+		return time.Duration(o.currentMS * float64(time.Millisecond)), 0
 	}
 	if !o.started {
 		o.started = true
@@ -157,7 +187,7 @@ func (o *owrdTracker) observe(sendTimeNS, recvTimeNS int64, now time.Time) time.
 		o.currentMS = 0
 		o.sampleCnt = 1
 		o.lastSample = now
-		return 0
+		return 0, 0
 	}
 	// Latch onto true minimum propagation delay; allow very slow upward drift
 	// only if baseline has shifted over long sessions.
@@ -184,7 +214,20 @@ func (o *owrdTracker) observe(sendTimeNS, recvTimeNS int64, now time.Time) time.
 	o.currentMS = owrd
 	o.sampleCnt++
 	o.lastSample = now
-	return time.Duration(o.currentMS * float64(time.Millisecond))
+	return time.Duration(o.currentMS * float64(time.Millisecond)), time.Duration(queueMS * float64(time.Millisecond))
+}
+
+// shiftBaseline advances the minimum propagation delay baseline after a
+// confirmed symmetric path/route step without leaving residual queuing delay.
+func (o *owrdTracker) shiftBaseline(step time.Duration, now time.Time) {
+	if !o.started || step <= 0 {
+		return
+	}
+	o.baseMinMS += float64(step) / float64(time.Millisecond)
+	o.shortEMA = 0
+	o.longEMA = 0
+	o.currentMS = 0
+	o.lastSample = now
 }
 
 func (o *owrdTracker) value() time.Duration {
@@ -334,13 +377,15 @@ func (p *physicalLossTracker) recentMaxBurst() int {
 
 // DualLayerRCTL implements the dual-layer rate and FEC controller separating
 // physical link metrics from clean logical stream metrics exposed to Apple RCTL.
+// Physical outer sequence numbers are tracked independently per LegID (Video1,
+// Video2, Audio) so independent sequence spaces never collide.
 type DualLayerRCTL struct {
 	mu  sync.Mutex
 	cfg RCTLConfig
 
-	physTracker physicalLossTracker
-	cleanOWRD   owrdTracker
-	physOWRD    owrdTracker
+	physTrackers [numRelayLegs]physicalLossTracker
+	cleanOWRD    owrdTracker
+	physOWRD     owrdTracker
 
 	// Direct telemetry overrides when acting as sender-side controller driven by receiver TelemetryReport.
 	useRemoteMetrics bool
@@ -360,7 +405,15 @@ type DualLayerRCTL struct {
 	logicalDelivered         uint64
 	recoveredSamplesExcluded uint64
 
-	rtt time.Duration
+	rtt     time.Duration
+	lastRTT time.Duration
+	minRTT  time.Duration
+
+	// Symmetric RTT/OWD route-step detection state (Wi-Fi <-> Tailscale/DERP roaming).
+	routeStepSince  time.Time
+	routeStepMinQ   time.Duration
+	routeStepMinRTT time.Duration
+	routeStepResets uint64
 
 	// Congestion state machine.
 	congState       CongestionState
@@ -405,13 +458,36 @@ func (c *DualLayerRCTL) OnRTXSent() {
 	c.mu.Unlock()
 }
 
-// OnOriginalPacket records a clean, non-recovered original TypeData packet arrival.
+// OnOriginalPacket records a clean, non-recovered original TypeData packet arrival
+// on the default video leg (LegVideo1).
 func (c *DualLayerRCTL) OnOriginalPacket(seq uint32, now time.Time) {
+	c.OnOriginalPacketForLeg(LegVideo1, seq, now)
+}
+
+// OnOriginalPacketForLeg records a clean, non-recovered original TypeData packet
+// arrival on the specified leg, keeping per-leg outer sequence spaces isolated.
+func (c *DualLayerRCTL) OnOriginalPacketForLeg(legID LegID, seq uint32, now time.Time) {
+	idx := int(legID)
+	if idx < 0 || idx >= numRelayLegs {
+		idx = int(LegVideo1)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.physTracker.onOriginalSeq(seq)
+	c.physTrackers[idx].onOriginalSeq(seq)
 	c.logicalDelivered++
 	c.recomputeLocked(now)
+}
+
+// LegLossStats returns per-leg physical loss metrics for legID.
+func (c *DualLayerRCTL) LegLossStats(legID LegID) (rawLoss float64, maxBurst int, expected, lost uint64) {
+	idx := int(legID)
+	if idx < 0 || idx >= numRelayLegs {
+		return 0, 0, 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &c.physTrackers[idx]
+	return t.rawLossRate(), t.recentMaxBurst(), t.totalExpected, t.totalLost
 }
 
 // OnPhysicalTimingProbe feeds a clean forward-path timing sample (ControlPing or
@@ -419,9 +495,12 @@ func (c *DualLayerRCTL) OnOriginalPacket(seq uint32, now time.Time) {
 func (c *DualLayerRCTL) OnPhysicalTimingProbe(sendTimeNS, recvTimeNS int64, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.physOWRD.observe(sendTimeNS, recvTimeNS, now)
-	c.cleanOWRD.observe(sendTimeNS, recvTimeNS, now)
-	c.updateCongestionLocked(c.cleanOWRD.value(), now)
+	_, physRawQ := c.physOWRD.observeWithRawQueue(sendTimeNS, recvTimeNS, now)
+	cleanOWRD, _ := c.cleanOWRD.observeWithRawQueue(sendTimeNS, recvTimeNS, now)
+	inStepCandidate, didReset := c.evaluateRouteStepLocked(physRawQ, now)
+	if !inStepCandidate && !didReset {
+		c.updateCongestionLocked(cleanOWRD, now)
+	}
 	c.recomputeLocked(now)
 }
 
@@ -453,13 +532,18 @@ func (c *DualLayerRCTL) OnUnrecoveredLoss(count int, now time.Time) {
 	c.recomputeLocked(now)
 }
 
-// OnRTT updates smoothed RTT using RFC 6298 alpha=1/8 EWMA.
+// OnRTT updates smoothed RTT using RFC 6298 alpha=1/8 EWMA and maintains
+// the rolling baseline minRTT for symmetric route-step detection.
 func (c *DualLayerRCTL) OnRTT(sample time.Duration) {
 	if sample <= 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastRTT = sample
+	if c.minRTT == 0 || sample < c.minRTT {
+		c.minRTT = sample
+	}
 	if c.rtt == 0 {
 		c.rtt = sample
 	} else {
@@ -487,8 +571,17 @@ func (c *DualLayerRCTL) ApplyRemoteTelemetry(rep TelemetryReport, now time.Time)
 	c.remoteBurstAvg = float64(rep.BurstAvgTenths) / 10.0
 	c.remoteCleanOWRD = time.Duration(rep.CleanOWRDUS) * time.Microsecond
 	c.remotePhysOWRD = time.Duration(rep.PhysicalOWRDUS) * time.Microsecond
-	if rep.RTTUS > 0 && c.rtt == 0 {
-		c.rtt = time.Duration(rep.RTTUS) * time.Microsecond
+	if rep.RTTUS > 0 {
+		sample := time.Duration(rep.RTTUS) * time.Microsecond
+		if c.rtt == 0 {
+			c.rtt = sample
+		}
+		if c.lastRTT == 0 {
+			c.lastRTT = sample
+		}
+		if c.minRTT == 0 || sample < c.minRTT {
+			c.minRTT = sample
+		}
 	}
 	c.fecRecovered = uint64(rep.FECRecovered)
 	c.rtxRecovered = uint64(rep.RTXRecovered)
@@ -580,9 +673,15 @@ func (c *DualLayerRCTL) Snapshot() RCTLSnapshot {
 	physOWRD := c.currentPhysOWRDLocked()
 	burstMax := c.currentMaxBurstLocked()
 
+	var totalExpected, totalLost uint64
+	for i := 0; i < numRelayLegs; i++ {
+		totalExpected += c.physTrackers[i].totalExpected
+		totalLost += c.physTrackers[i].totalLost
+	}
+
 	var fecRate float64
-	if c.physTracker.totalLost > 0 {
-		fecRate = float64(c.fecRecovered) / float64(c.physTracker.totalLost)
+	if totalLost > 0 {
+		fecRate = float64(c.fecRecovered) / float64(totalLost)
 		if fecRate > 1 {
 			fecRate = 1
 		}
@@ -609,8 +708,8 @@ func (c *DualLayerRCTL) Snapshot() RCTLSnapshot {
 			RTXRate:         rtxRate,
 			PhysicalOWRD:    physOWRD,
 			RTT:             c.rtt,
-			RawExpected:     c.physTracker.totalExpected,
-			RawLost:         c.physTracker.totalLost,
+			RawExpected:     totalExpected,
+			RawLost:         totalLost,
 		},
 		Logical: LogicalMetrics{
 			UnrecoveredLossRate:      unrecLoss,
@@ -624,6 +723,7 @@ func (c *DualLayerRCTL) Snapshot() RCTLSnapshot {
 		PeakM:            c.peakM,
 		CongestionEvents: c.congestionEvts,
 		FECBackoffCount:  c.fecBackoffCount,
+		RouteStepResets:  c.routeStepResets,
 		Action:           c.action,
 	}
 }
@@ -632,7 +732,15 @@ func (c *DualLayerRCTL) currentRawLossLocked() float64 {
 	if c.useRemoteMetrics {
 		return c.remoteRawLoss
 	}
-	return c.physTracker.rawLossRate()
+	var totalOutcomes, totalLost int
+	for i := 0; i < numRelayLegs; i++ {
+		totalOutcomes += c.physTrackers[i].outcomeCount
+		totalLost += c.physTrackers[i].windowLost
+	}
+	if totalOutcomes == 0 {
+		return 0
+	}
+	return float64(totalLost) / float64(totalOutcomes)
 }
 
 func (c *DualLayerRCTL) currentUnrecLossLocked() float64 {
@@ -650,14 +758,32 @@ func (c *DualLayerRCTL) currentMaxBurstLocked() int {
 	if c.useRemoteMetrics {
 		return c.remoteMaxBurst
 	}
-	return c.physTracker.recentMaxBurst()
+	maxB := 0
+	for i := 0; i < numRelayLegs; i++ {
+		if b := c.physTrackers[i].recentMaxBurst(); b > maxB {
+			maxB = b
+		}
+	}
+	return maxB
 }
 
 func (c *DualLayerRCTL) currentBurstAvgLocked() float64 {
 	if c.useRemoteMetrics {
 		return c.remoteBurstAvg
 	}
-	return c.physTracker.burstAvg
+	var weightedSum float64
+	var totalEvents uint64
+	for i := 0; i < numRelayLegs; i++ {
+		cnt := c.physTrackers[i].burstEventCnt
+		if cnt > 0 {
+			weightedSum += c.physTrackers[i].burstAvg * float64(cnt)
+			totalEvents += cnt
+		}
+	}
+	if totalEvents == 0 {
+		return 0
+	}
+	return weightedSum / float64(totalEvents)
 }
 
 func (c *DualLayerRCTL) currentCleanOWRDLocked() time.Duration {
@@ -674,8 +800,105 @@ func (c *DualLayerRCTL) currentPhysOWRDLocked() time.Duration {
 	return c.physOWRD.value()
 }
 
+// evaluateRouteStepLocked detects a symmetric path/route latency step (such as
+// roaming between Wi-Fi and a Tailscale/DERP hop) where both forward OWD and
+// round-trip RTT jump cleanly together under low packet loss.
+//
+// While a symmetric plateau is accumulating toward RouteStepSustain (350ms),
+// congestion escalation is held off; once sustained, both OWD and minRTT
+// baselines reset cleanly without triggering congestion backoff or FEC shedding.
+func (c *DualLayerRCTL) evaluateRouteStepLocked(rawQueue time.Duration, now time.Time) (inCandidate bool, didReset bool) {
+	curRTT := c.lastRTT
+	if curRTT == 0 {
+		curRTT = c.rtt
+	}
+	if c.minRTT <= 0 || curRTT <= c.minRTT || rawQueue < routeStepMinOWD || c.currentRawLossLocked() >= routeStepMaxLoss {
+		c.routeStepSince = time.Time{}
+		c.routeStepMinQ = 0
+		c.routeStepMinRTT = 0
+		return false, false
+	}
+
+	candMinQ := rawQueue
+	candMinRTT := curRTT
+	if !c.routeStepSince.IsZero() {
+		if c.routeStepMinQ < candMinQ {
+			candMinQ = c.routeStepMinQ
+		}
+		if c.routeStepMinRTT < candMinRTT {
+			candMinRTT = c.routeStepMinRTT
+		}
+	}
+
+	rttDelta := candMinRTT - c.minRTT
+	// Trigger on either large one-way step (minQ > 42ms) or symmetric RTT step
+	// (> 42ms with minQ >= 20ms, e.g. +50ms RTT / +25ms OWD), requiring RTT delta
+	// to scale symmetrically with minQ in [1.4, 2.55].
+	largeEnough := candMinQ > routeStepMinDelta || (candMinQ >= routeStepMinOWD && rttDelta > routeStepMinDelta)
+	minQF := float64(candMinQ)
+	rttDeltaF := float64(rttDelta)
+	symmetric := rttDelta > 0 && rttDeltaF >= routeStepMinRatio*minQF && rttDeltaF <= routeStepMaxRatio*minQF
+
+	if !largeEnough || !symmetric {
+		c.routeStepSince = time.Time{}
+		c.routeStepMinQ = 0
+		c.routeStepMinRTT = 0
+		return false, false
+	}
+
+	if c.routeStepSince.IsZero() {
+		c.routeStepSince = now
+		c.routeStepMinQ = candMinQ
+		c.routeStepMinRTT = candMinRTT
+		return true, false
+	}
+
+	c.routeStepMinQ = candMinQ
+	c.routeStepMinRTT = candMinRTT
+
+	if now.Sub(c.routeStepSince) >= c.cfg.RouteStepSustain {
+		c.physOWRD.shiftBaseline(c.routeStepMinQ, now)
+		c.cleanOWRD.shiftBaseline(c.routeStepMinQ, now)
+		c.minRTT = c.routeStepMinRTT
+		c.rtt = c.routeStepMinRTT
+		c.routeStepSince = time.Time{}
+		c.routeStepMinQ = 0
+		c.routeStepMinRTT = 0
+		c.elevatedSince = time.Time{}
+		c.activeSince = time.Time{}
+		c.clearSince = time.Time{}
+		c.routeStepResets++
+		return false, true
+	}
+	return true, false
+}
+
 func (c *DualLayerRCTL) updateCongestionLocked(owrd time.Duration, now time.Time) {
-	if owrd >= c.cfg.ActiveQueueThreshold {
+	rawLoss := c.currentRawLossLocked()
+
+	// Empty-queue wireless random loss discrimination:
+	// When physical queuing delay is low (<= ClearQueueThreshold, default 10ms),
+	// loss is random wireless corruption rather than bottleneck bufferbloat.
+	// Keep CongestionState = None (or clear once sustained) so FEC protects the
+	// stream without signaling Apple RCTL to slash encoder bitrate.
+	if owrd <= c.cfg.ClearQueueThreshold {
+		c.activeSince = time.Time{}
+		c.elevatedSince = time.Time{}
+		if c.clearSince.IsZero() {
+			c.clearSince = now
+		}
+		if now.Sub(c.clearSince) >= c.cfg.ClearSustain && c.congState != CongestionNone {
+			c.congState = CongestionNone
+		}
+		return
+	}
+
+	// Active congestion requires BOTH elevated queuing delay (>= 30ms) AND
+	// elevated loss (> 6%), OR severe sustained queuing delay (>= 50ms).
+	activeCondition := owrd >= c.cfg.SevereQueueThreshold ||
+		(owrd >= c.cfg.ActiveQueueThreshold && rawLoss > c.cfg.ActiveLossThreshold)
+
+	if activeCondition {
 		c.clearSince = time.Time{}
 		if c.elevatedSince.IsZero() {
 			c.elevatedSince = now
@@ -708,19 +931,10 @@ func (c *DualLayerRCTL) updateCongestionLocked(owrd time.Duration, now time.Time
 		return
 	}
 
-	// Below elevated threshold.
+	// Hysteresis band between ClearQueueThreshold (10ms) and ElevatedQueueThreshold (16ms).
 	c.activeSince = time.Time{}
 	c.elevatedSince = time.Time{}
-	if owrd <= c.cfg.ClearQueueThreshold {
-		if c.clearSince.IsZero() {
-			c.clearSince = now
-		}
-		if now.Sub(c.clearSince) >= c.cfg.ClearSustain && c.congState != CongestionNone {
-			c.congState = CongestionNone
-		}
-	} else {
-		c.clearSince = time.Time{}
-	}
+	c.clearSince = time.Time{}
 }
 
 func (c *DualLayerRCTL) recomputeLocked(now time.Time) {

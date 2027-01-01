@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +16,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // RelayMode selects the transport recovery strategy.
 type RelayMode uint8
+
+// TunnelMode is an alias for RelayMode used by media.RelayConfig.
+type TunnelMode = RelayMode
 
 const (
 	// ModeRaw forwards raw UDP payloads with no outer header, FEC, or RTX (baseline).
@@ -49,76 +52,101 @@ const (
 	controlMaxFrameSize = 64 * 1024
 	controlNonceSize    = 32
 	controlIOTimeout    = 5 * time.Second
+
+	// MinMediaPort and MaxMediaPort enforce safe unprivileged UDP port bounds
+	// (1024 <= port <= 65535) for announced Apple screensharingd media legs.
+	MinMediaPort = 1024
+	MaxMediaPort = 65535
 )
 
 var (
-	ErrControlAuthFailed  = errors.New("relay/control: PSK authentication failed")
-	ErrControlBadFrame    = errors.New("relay/control: malformed control frame")
-	ErrControlInvalidPort = errors.New("relay/control: no enabled media port announced")
-	ErrControlRejected    = errors.New("relay/control: session rejected by relay server")
+	ErrControlAuthFailed      = errors.New("relay/control: PSK authentication failed")
+	ErrControlBadFrame        = errors.New("relay/control: malformed control frame")
+	ErrControlInvalidPort     = errors.New("relay/control: invalid or missing media port (must be 1024..65535)")
+	ErrControlInvalidSession  = errors.New("relay/control: invalid session token or zero session_id")
+	ErrControlStaleGeneration = errors.New("relay/control: stale session generation")
+	ErrControlRejected        = errors.New("relay/control: session rejected by relay server")
 )
 
-// PortLeg mirrors internal/rfb/media.Leg for JSON control announcements.
-type PortLeg struct {
+// RelayPortSpec describes a single announced Apple screensharingd UDP media leg.
+// Kept purely self-contained in package relay (zero import of internal/rfb/media)
+// so internal/rfb/media can import internal/rfb/media/relay with no import cycle.
+type RelayPortSpec struct {
 	Port    uint16 `json:"port"`
 	Enabled bool   `json:"enabled"`
 	HDR     bool   `json:"hdr,omitempty"`
+}
+
+// PortLeg is an alias for RelayPortSpec preserved for backwards compatibility.
+type PortLeg = RelayPortSpec
+
+// ValidPort reports whether port is within safe unprivileged bounds [1024, 65535].
+func ValidPort(port uint16) bool {
+	return int(port) >= MinMediaPort && int(port) <= MaxMediaPort
 }
 
 // RelayPorts holds the decoded Apple screensharingd UDP ports announced by the client.
 // The relay ONLY receives port numbers and opaque session tokens — never RFB
 // credentials, never SRTP master keys, and never AVConference negotiation secrets.
 type RelayPorts struct {
-	Audio  PortLeg `json:"audio"`
-	Video  PortLeg `json:"video"`
-	Video2 PortLeg `json:"video2"`
+	Audio  RelayPortSpec `json:"audio"`
+	Video  RelayPortSpec `json:"video"`
+	Video2 RelayPortSpec `json:"video2"`
 }
 
-// RelayPortsFromMedia converts decoded internal/rfb/media.Ports into RelayPorts.
-func RelayPortsFromMedia(p *media.Ports) RelayPorts {
-	if p == nil {
-		return RelayPorts{}
+// Validate checks that at least one leg is enabled and every enabled leg has
+// a port strictly within [1024, 65535].
+func (p RelayPorts) Validate() error {
+	enabledCount := 0
+	for _, leg := range []RelayPortSpec{p.Video, p.Video2, p.Audio} {
+		if !leg.Enabled {
+			continue
+		}
+		if !ValidPort(leg.Port) {
+			return fmt.Errorf("%w: port=%d", ErrControlInvalidPort, leg.Port)
+		}
+		enabledCount++
 	}
-	return RelayPorts{
-		Audio:  PortLeg{Port: p.Audio.Port, Enabled: p.Audio.Enabled, HDR: p.Audio.HDR},
-		Video:  PortLeg{Port: p.Video.Port, Enabled: p.Video.Enabled, HDR: p.Video.HDR},
-		Video2: PortLeg{Port: p.Video2.Port, Enabled: p.Video2.Enabled, HDR: p.Video2.HDR},
+	if enabledCount == 0 {
+		return ErrControlInvalidPort
 	}
+	return nil
 }
 
-// ToMediaPorts converts RelayPorts back into *media.Ports.
-func (p RelayPorts) ToMediaPorts() *media.Ports {
-	return &media.Ports{
-		Audio:  media.Leg{Port: p.Audio.Port, Enabled: p.Audio.Enabled, HDR: p.Audio.HDR},
-		Video:  media.Leg{Port: p.Video.Port, Enabled: p.Video.Enabled, HDR: p.Video.HDR},
-		Video2: media.Leg{Port: p.Video2.Port, Enabled: p.Video2.Enabled, HDR: p.Video2.HDR},
-	}
-}
-
-// Valid reports whether at least one enabled leg carries a non-zero UDP port.
+// Valid reports whether RelayPorts satisfies Validate().
 func (p RelayPorts) Valid() bool {
-	return (p.Video.Enabled && p.Video.Port > 0) ||
-		(p.Video2.Enabled && p.Video2.Port > 0) ||
-		(p.Audio.Enabled && p.Audio.Port > 0)
+	return p.Validate() == nil
 }
 
 // AnnounceRequest is sent encrypted from the client to the Mac relay over the
 // authenticated control channel after Apple RFB media port negotiation completes.
 type AnnounceRequest struct {
-	SessionToken  string     `json:"session_token"`
-	SessionID     uint32     `json:"session_id"`
-	Mode          RelayMode  `json:"mode"`
-	Ports         RelayPorts `json:"ports"`
-	ClientUDPAddr string     `json:"client_udp_addr,omitempty"`
+	SessionToken       string     `json:"session_token"`
+	SessionID          uint32     `json:"session_id"`
+	Generation         uint64     `json:"generation,omitempty"`
+	Mode               RelayMode  `json:"mode"`
+	Ports              RelayPorts `json:"ports"`
+	ClientUDPAddr      string     `json:"client_udp_addr,omitempty"`
+	ClientAudioUDPAddr string     `json:"client_audio_udp_addr,omitempty"`
+	KeepAlive          bool       `json:"keep_alive,omitempty"`
 }
 
 // AnnounceResponse is returned encrypted by the Mac relay after verifying the client.
 type AnnounceResponse struct {
-	Accepted     bool      `json:"accepted"`
-	Reason       string    `json:"reason,omitempty"`
-	SessionID    uint32    `json:"session_id"`
-	RelayUDPPort uint16    `json:"relay_udp_port"`
-	Mode         RelayMode `json:"mode"`
+	Accepted          bool      `json:"accepted"`
+	Reason            string    `json:"reason,omitempty"`
+	SessionID         uint32    `json:"session_id"`
+	Generation        uint64    `json:"generation,omitempty"`
+	RelayUDPPort      uint16    `json:"relay_udp_port"`
+	RelayAudioUDPPort uint16    `json:"relay_audio_udp_port,omitempty"`
+	MaxPayloadSize    int       `json:"max_payload_size,omitempty"`
+	Mode              RelayMode `json:"mode"`
+
+	// BindingCloser is a server-side-only handle (never serialized on the wire)
+	// that ControlServer closes automatically when this session is replaced by a
+	// newer generation, when a KeepAlive control connection disconnects, or when
+	// ControlServer.Close() is called.
+	BindingCloser io.Closer `json:"-"`
 }
 
 type controlChallenge struct {
@@ -137,19 +165,39 @@ type controlRespEnvelope struct {
 	MAC        []byte `json:"mac"`
 }
 
-// AnnounceHandler is invoked by ControlServer after PSK authentication and AEAD
-// decryption succeed. It binds/provisions the UDP relay session and returns the response.
+// AnnounceHandler is invoked by ControlServer after PSK authentication, AEAD
+// decryption, port-bounds validation, and monotonic Generation fencing succeed.
+// Any previous active session's BindingCloser has already been closed before
+// AnnounceHandler runs so local UDP ports can be rebound cleanly.
 type AnnounceHandler func(req AnnounceRequest, remoteAddr net.Addr) (AnnounceResponse, error)
 
+type activeControlSession struct {
+	sessionID  uint32
+	generation uint64
+	token      string
+	closer     io.Closer
+	keepConn   net.Conn
+}
+
 // ControlServer serves the PSK-authenticated ChaCha20-Poly1305 control channel on TCP.
+// It enforces monotonic Generation fencing, strict port bounds [1024..65535],
+// lock-safe startup/shutdown, and clean session teardown on re-bind or disconnect.
 type ControlServer struct {
 	psk      []byte
 	handler  AnnounceHandler
 	listener net.Listener
 
-	mu      sync.Mutex
-	closed  bool
-	wg      sync.WaitGroup
+	// mu guards closed, conns, and wg.Add(1) so Serve() and Close() never race.
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+	wg     sync.WaitGroup
+
+	// bindMu serializes generation checks, active session replacement, and teardown.
+	// Never acquired while holding mu.
+	bindMu        sync.Mutex
+	maxGeneration uint64
+	active        *activeControlSession
 }
 
 // NewControlServer binds a TCP listener on listenAddr and prepares the control server.
@@ -164,18 +212,27 @@ func NewControlServer(listenAddr string, psk []byte, handler AnnounceHandler) (*
 	if err != nil {
 		return nil, err
 	}
-	keyCopy := make([]byte, len(psk))
-	copy(keyCopy, psk)
 	return &ControlServer{
-		psk:      keyCopy,
+		psk:      normalizeControlPSK(psk),
 		handler:  handler,
 		listener: ln,
+		conns:    make(map[net.Conn]struct{}),
 	}, nil
 }
 
 // Addr returns the bound TCP listener address.
 func (s *ControlServer) Addr() net.Addr {
 	return s.listener.Addr()
+}
+
+// ActiveSession returns the currently active session's ID and generation, if any.
+func (s *ControlServer) ActiveSession() (sessionID uint32, generation uint64, ok bool) {
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if s.active == nil {
+		return 0, 0, false
+	}
+	return s.active.sessionID, s.active.generation, true
 }
 
 // Serve accepts incoming control handshakes until Close is called.
@@ -191,16 +248,34 @@ func (s *ControlServer) Serve() error {
 			}
 			return err
 		}
+
+		// Guard closed check + socket registration + wg.Add(1) under the same mutex
+		// so Close() can never race with Accept() or leak sockets.
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
+
 		go func(c net.Conn) {
 			defer s.wg.Done()
-			defer c.Close()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+				_ = c.Close()
+			}()
 			_ = s.handleConn(c)
 		}(conn)
 	}
 }
 
-// Close shuts down the listener and waits for active handshakes to finish.
+// Close shuts down the listener, closes active control connections, waits for
+// all handlers to finish, and tears down any remaining active session binding.
 func (s *ControlServer) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -208,9 +283,25 @@ func (s *ControlServer) Close() error {
 		return nil
 	}
 	s.closed = true
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
+
 	err := s.listener.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	s.wg.Wait()
+
+	s.bindMu.Lock()
+	active := s.active
+	s.active = nil
+	s.bindMu.Unlock()
+	if active != nil && active.closer != nil {
+		_ = active.closer.Close()
+	}
 	return err
 }
 
@@ -254,24 +345,120 @@ func (s *ControlServer) handleConn(conn net.Conn) error {
 	if err := json.Unmarshal(plain, &req); err != nil {
 		return ErrControlBadFrame
 	}
-	if req.SessionToken == "" || !req.Ports.Valid() {
+	if req.SessionToken == "" || req.SessionID == 0 {
 		resp := AnnounceResponse{
 			Accepted:  false,
-			Reason:    ErrControlInvalidPort.Error(),
+			Reason:    ErrControlInvalidSession.Error(),
+			SessionID: req.SessionID,
+		}
+		return s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp)
+	}
+	if err := req.Ports.Validate(); err != nil {
+		resp := AnnounceResponse{
+			Accepted:  false,
+			Reason:    err.Error(),
 			SessionID: req.SessionID,
 		}
 		return s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp)
 	}
 
-	resp, err := s.handler(req, conn.RemoteAddr())
-	if err != nil {
-		resp = AnnounceResponse{
-			Accepted:  false,
-			Reason:    err.Error(),
-			SessionID: req.SessionID,
+	s.bindMu.Lock()
+	assignedGen := req.Generation
+	if assignedGen == 0 {
+		assignedGen = s.maxGeneration + 1
+	} else if assignedGen <= s.maxGeneration {
+		curGen := s.maxGeneration
+		s.bindMu.Unlock()
+		resp := AnnounceResponse{
+			Accepted:   false,
+			Reason:     fmt.Sprintf("%s: got %d <= active %d", ErrControlStaleGeneration.Error(), req.Generation, curGen),
+			SessionID:  req.SessionID,
+			Generation: curGen,
+		}
+		return s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp)
+	}
+
+	// Tear down any previous active session cleanly BEFORE binding new ports.
+	prev := s.active
+	s.active = nil
+	if prev != nil {
+		if prev.keepConn != nil {
+			_ = prev.keepConn.Close()
+		}
+		if prev.closer != nil {
+			_ = prev.closer.Close()
 		}
 	}
-	return s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp)
+
+	req.Generation = assignedGen
+	resp, herr := s.handler(req, conn.RemoteAddr())
+	if herr != nil || !resp.Accepted {
+		s.bindMu.Unlock()
+		if herr != nil {
+			resp = AnnounceResponse{
+				Accepted:   false,
+				Reason:     herr.Error(),
+				SessionID:  req.SessionID,
+				Generation: assignedGen,
+			}
+		} else {
+			resp.Generation = assignedGen
+		}
+		return s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp)
+	}
+
+	s.maxGeneration = assignedGen
+	resp.Generation = assignedGen
+	var keepConn net.Conn
+	if req.KeepAlive {
+		keepConn = conn
+	}
+	s.active = &activeControlSession{
+		sessionID:  req.SessionID,
+		generation: assignedGen,
+		token:      req.SessionToken,
+		closer:     resp.BindingCloser,
+		keepConn:   keepConn,
+	}
+	s.bindMu.Unlock()
+
+	if err := s.sendEncryptedResp(conn, aead, s2cNonce, serverNonce, env.ClientNonce, resp); err != nil {
+		s.teardownGeneration(assignedGen)
+		return err
+	}
+
+	if !req.KeepAlive {
+		return nil
+	}
+
+	// Hold the authenticated control TCP connection open; client disconnect or
+	// session replacement tears down this generation's binding cleanly.
+	_ = conn.SetDeadline(time.Time{})
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(5 * time.Second)
+	}
+	var drainBuf [64]byte
+	for {
+		if _, err := conn.Read(drainBuf[:]); err != nil {
+			break
+		}
+	}
+	s.teardownGeneration(assignedGen)
+	return nil
+}
+
+func (s *ControlServer) teardownGeneration(gen uint64) {
+	s.bindMu.Lock()
+	var closer io.Closer
+	if s.active != nil && s.active.generation == gen {
+		closer = s.active.closer
+		s.active = nil
+	}
+	s.bindMu.Unlock()
+	if closer != nil {
+		_ = closer.Close()
+	}
 }
 
 func (s *ControlServer) sendEncryptedResp(
@@ -294,6 +481,26 @@ func (s *ControlServer) sendEncryptedResp(
 	})
 }
 
+// ControlSession represents an active KeepAlive control connection returned by
+// ControlClient.OpenSession. Closing it immediately signals ControlServer to
+// tear down the associated relay session bindings.
+type ControlSession struct {
+	conn net.Conn
+	once sync.Once
+}
+
+// Close closes the persistent control connection, triggering immediate teardown
+// of the session binding on ControlServer.
+func (cs *ControlSession) Close() error {
+	var err error
+	cs.once.Do(func() {
+		if cs.conn != nil {
+			err = cs.conn.Close()
+		}
+	})
+	return err
+}
+
 // ControlClient performs the mutually authenticated PSK handshake with ControlServer.
 type ControlClient struct {
 	psk []byte
@@ -304,24 +511,61 @@ func NewControlClient(psk []byte) (*ControlClient, error) {
 	if len(psk) == 0 {
 		return nil, fmt.Errorf("%w: empty PSK", ErrControlAuthFailed)
 	}
+	return &ControlClient{psk: normalizeControlPSK(psk)}, nil
+}
+
+// normalizeControlPSK canonicalizes a 64-character ASCII hex PSK into its raw
+// 32-byte key so callers passing raw hex bytes (such as oss-relayd's LoadPSK)
+// and callers passing hex-decoded 32-byte keys derive identical HMAC/AEAD keys.
+func normalizeControlPSK(psk []byte) []byte {
+	if len(psk) == 64 {
+		if decoded, err := hex.DecodeString(string(psk)); err == nil && len(decoded) == 32 {
+			return decoded
+		}
+	}
 	keyCopy := make([]byte, len(psk))
 	copy(keyCopy, psk)
-	return &ControlClient{psk: keyCopy}, nil
+	return keyCopy
 }
 
 // Announce connects to the Mac relay control server, completes challenge-response
 // mutual authentication, announces the decoded Apple media Ports and session token,
-// and returns the relay's accepted session details.
+// closes the control TCP socket, and returns the relay's accepted session details.
 func (c *ControlClient) Announce(ctx context.Context, serverAddr string, req AnnounceRequest) (AnnounceResponse, error) {
-	if !req.Ports.Valid() {
-		return AnnounceResponse{}, ErrControlInvalidPort
+	req.KeepAlive = false
+	sess, resp, err := c.doAnnounce(ctx, serverAddr, req)
+	if sess != nil {
+		_ = sess.Close()
+	}
+	return resp, err
+}
+
+// OpenSession performs the same mutually authenticated Announce handshake as Announce,
+// but keeps the TCP control connection open so closing the returned *ControlSession
+// (or unexpected disconnect) immediately tears down the server-side relay bindings.
+func (c *ControlClient) OpenSession(ctx context.Context, serverAddr string, req AnnounceRequest) (*ControlSession, AnnounceResponse, error) {
+	req.KeepAlive = true
+	return c.doAnnounce(ctx, serverAddr, req)
+}
+
+func (c *ControlClient) doAnnounce(ctx context.Context, serverAddr string, req AnnounceRequest) (*ControlSession, AnnounceResponse, error) {
+	if err := req.Ports.Validate(); err != nil {
+		return nil, AnnounceResponse{}, err
+	}
+	if req.SessionToken == "" || req.SessionID == 0 {
+		return nil, AnnounceResponse{}, ErrControlInvalidSession
 	}
 	dialer := &net.Dialer{Timeout: controlIOTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", serverAddr)
 	if err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
-	defer conn.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = conn.Close()
+		}
+	}()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -331,25 +575,25 @@ func (c *ControlClient) Announce(ctx context.Context, serverAddr string, req Ann
 
 	var ch controlChallenge
 	if err := readControlJSON(conn, &ch); err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 	if ch.Version != controlProtoVersion || len(ch.ServerNonce) != controlNonceSize {
-		return AnnounceResponse{}, ErrControlBadFrame
+		return nil, AnnounceResponse{}, ErrControlBadFrame
 	}
 
 	clientNonce := make([]byte, controlNonceSize)
 	if _, err := io.ReadFull(rand.Reader, clientNonce); err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 
 	aead, c2sNonce, s2cNonce, err := deriveControlAEAD(c.psk, ch.ServerNonce, clientNonce)
 	if err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 
 	plainReq, err := json.Marshal(req)
 	if err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 	ct := aead.Seal(nil, c2sNonce, plainReq, nil)
 	mac := computeControlMAC(c.psk, "oss-relay-auth-c2s-v1", ch.ServerNonce, clientNonce, ct)
@@ -359,34 +603,43 @@ func (c *ControlClient) Announce(ctx context.Context, serverAddr string, req Ann
 		Ciphertext:  ct,
 		MAC:         mac,
 	}); err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 
 	var respEnv controlRespEnvelope
 	if err := readControlJSON(conn, &respEnv); err != nil {
-		return AnnounceResponse{}, err
+		return nil, AnnounceResponse{}, err
 	}
 	if len(respEnv.MAC) != sha256.Size || len(respEnv.Ciphertext) == 0 {
-		return AnnounceResponse{}, ErrControlBadFrame
+		return nil, AnnounceResponse{}, ErrControlBadFrame
 	}
 
 	expectedServerMAC := computeControlMAC(c.psk, "oss-relay-auth-s2c-v1", ch.ServerNonce, clientNonce, respEnv.Ciphertext)
 	if subtle.ConstantTimeCompare(respEnv.MAC, expectedServerMAC) != 1 {
-		return AnnounceResponse{}, ErrControlAuthFailed
+		return nil, AnnounceResponse{}, ErrControlAuthFailed
 	}
 
 	plainResp, err := aead.Open(nil, s2cNonce, respEnv.Ciphertext, nil)
 	if err != nil {
-		return AnnounceResponse{}, ErrControlAuthFailed
+		return nil, AnnounceResponse{}, ErrControlAuthFailed
 	}
 	var resp AnnounceResponse
 	if err := json.Unmarshal(plainResp, &resp); err != nil {
-		return AnnounceResponse{}, ErrControlBadFrame
+		return nil, AnnounceResponse{}, ErrControlBadFrame
 	}
 	if !resp.Accepted {
-		return resp, fmt.Errorf("%w: %s", ErrControlRejected, resp.Reason)
+		return nil, resp, fmt.Errorf("%w: %s", ErrControlRejected, resp.Reason)
 	}
-	return resp, nil
+	if req.KeepAlive {
+		_ = conn.SetDeadline(time.Time{})
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(5 * time.Second)
+		}
+		keepOpen = true
+		return &ControlSession{conn: conn}, resp, nil
+	}
+	return nil, resp, nil
 }
 
 func computeControlMAC(psk []byte, domain string, serverNonce, clientNonce, payload []byte) []byte {

@@ -32,6 +32,13 @@ struct ComputerEditor: View {
     @State private var reversesScrolling: Bool
     @State private var groupName: String
     @State private var wakeMAC: String
+    @State private var relayEnabled: Bool
+    @State private var relayPSK: String
+    @State private var relayRFBPortText: String
+    @State private var relayControlPortText: String
+    @State private var relayVideoPortText: String
+    @State private var relayAudioPortText: String
+    @State private var showRelayPorts = false
     @State private var isWaking = false
     @State private var wakeFeedback: String?
     @State private var wakeTask: Task<Void, Never>?
@@ -45,6 +52,7 @@ struct ComputerEditor: View {
         case password
         case group
         case wakeMAC
+        case relayPSK
     }
 
     enum Problem {
@@ -66,6 +74,44 @@ struct ComputerEditor: View {
         _reversesScrolling = State(initialValue: computer.reversesScrolling)
         _groupName = State(initialValue: AppSettings.shared.group(for: computer.id) ?? "")
         _wakeMAC = State(initialValue: AppSettings.shared.wakeMAC(for: computer.id) ?? "")
+        let relay = RelayPreferences.configuration(for: computer.id)
+        _relayEnabled = State(initialValue: relay.enabled)
+        _relayPSK = State(initialValue: relay.pskHex)
+        _relayRFBPortText = State(initialValue: String(relay.effectiveRFBPort))
+        _relayControlPortText = State(initialValue: String(relay.effectiveControlPort))
+        _relayVideoPortText = State(initialValue: String(relay.effectiveVideoPort))
+        _relayAudioPortText = State(initialValue: String(relay.effectiveAudioPort))
+    }
+
+    private var trimmedRelayPSK: String {
+        relayPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isRelayPSKValid: Bool {
+        RelayPreferences.isValidPSK(trimmedRelayPSK)
+    }
+
+    private func parsedRelayPort(_ text: String, fallback: Int) -> Int {
+        guard let value = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+            (1...65535).contains(value)
+        else { return fallback }
+        return value
+    }
+
+    private var currentRelayConfiguration: RelayConfiguration {
+        RelayConfiguration(
+            enabled: relayEnabled,
+            pskHex: trimmedRelayPSK.lowercased(),
+            rfbPort: parsedRelayPort(relayRFBPortText, fallback: RelayConfiguration.defaultRFBPort),
+            controlPort: parsedRelayPort(relayControlPortText, fallback: RelayConfiguration.defaultControlPort),
+            videoPort: parsedRelayPort(relayVideoPortText, fallback: RelayConfiguration.defaultVideoPort),
+            audioPort: parsedRelayPort(relayAudioPortText, fallback: RelayConfiguration.defaultAudioPort)
+        )
+    }
+
+    private var relayPortsSummary: String {
+        let cfg = currentRelayConfiguration
+        return "\(cfg.effectiveRFBPort) / \(cfg.effectiveControlPort) / \(cfg.effectiveVideoPort) / \(cfg.effectiveAudioPort)"
     }
 
     private var trimmedWakeMAC: String {
@@ -293,6 +339,57 @@ struct ComputerEditor: View {
                     }
                 }
             }
+            if setup == nil && choice != .rdp {
+                Section {
+                    Toggle("Enable Anti-Loss Relay", isOn: $relayEnabled)
+                    if relayEnabled {
+                        LabeledContentCompat("PSK (64-char hex)") {
+                            TextField(
+                                "PSK",
+                                text: $relayPSK.masked { focusedField == .relayPSK },
+                                prompt: Text(verbatim: "oss-relayd --gen-key")
+                            )
+                            .font(.body.monospaced())
+                            .textContentType(.oneTimeCode)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .relayPSK)
+                            .multilineTextAlignment(.trailing)
+                            .submitLabel(.done)
+                        }
+                        HStack(spacing: 6) {
+                            Image(systemName: isRelayPSKValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(isRelayPSKValid ? .green : .orange)
+                                .font(.footnote)
+                            Text(
+                                isRelayPSKValid
+                                    ? String(localized: "Valid 256-bit pre-shared key (64 hex chars).")
+                                    : String(localized: "Enter a 64-character hex key from oss-relayd --gen-key (\(trimmedRelayPSK.count)/64).")
+                            )
+                            .font(.footnote)
+                            .foregroundStyle(isRelayPSKValid ? Color.secondary : Color.orange)
+                        }
+                        DisclosureGroup(isExpanded: $showRelayPorts) {
+                            relayPortRow("RFB Proxy Port", text: $relayRFBPortText, defaultPort: RelayConfiguration.defaultRFBPort)
+                            relayPortRow("Control Port", text: $relayControlPortText, defaultPort: RelayConfiguration.defaultControlPort)
+                            relayPortRow("Video Port", text: $relayVideoPortText, defaultPort: RelayConfiguration.defaultVideoPort)
+                            relayPortRow("Audio Port", text: $relayAudioPortText, defaultPort: RelayConfiguration.defaultAudioPort)
+                        } label: {
+                            LabeledContentCompat("Ports") {
+                                Text(verbatim: relayPortsSummary)
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Anti-Loss Relay (Beta)")
+                } footer: {
+                    Text("Requires oss-relayd running on the Mac. Automatically falls back to a direct connection if the relay is offline.")
+                }
+            }
             if choice != .appleVNC {
                 Section {
                     Toggle("Reverse Scroll Direction", isOn: $reversesScrolling)
@@ -368,6 +465,19 @@ struct ComputerEditor: View {
         }
         .onChangeCompat(of: computer.endpoints) { _ in
             setupStreamBandMode = nil
+        }
+    }
+
+    @ViewBuilder
+    private func relayPortRow(_ label: LocalizedStringKey, text: Binding<String>, defaultPort: Int) -> some View {
+        LabeledContentCompat(label) {
+            TextField(label, text: text, prompt: Text(verbatim: String(defaultPort)))
+                .font(.body.monospacedDigit())
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+                .autocorrectionDisabled()
+                .multilineTextAlignment(.trailing)
         }
     }
 
@@ -477,6 +587,9 @@ struct ComputerEditor: View {
                 trimmedWakeMAC.isEmpty ? nil : WakeOnLAN.normalizedMAC(trimmedWakeMAC),
                 for: saved.id
             )
+            if choice != .rdp {
+                RelayPreferences.setConfiguration(currentRelayConfiguration, for: saved.id)
+            }
         }
         if let setup {
             var route = SessionRoute(computer: saved)

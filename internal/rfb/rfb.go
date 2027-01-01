@@ -76,9 +76,10 @@ func (m Mode) String() string {
 }
 
 type Options struct {
-	Address  string
-	Username string
-	Password string
+	Address     string
+	DialTimeout time.Duration
+	Username    string
+	Password    string
 
 	Methods              []Method
 	ClientName           string

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.oss.relay</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/oss-relayd</string>
+        <string>--rfb-listen</string>
+        <string>:5901</string>
+        <string>--rfb-upstream</string>
+        <string>127.0.0.1:5900</string>
+        <string>--control-listen</string>
+        <string>:5902</string>
+        <string>--video-listen</string>
+        <string>:5903</string>
+        <string>--audio-listen</string>
+        <string>:5904</string>
+        <string>--psk-file</string>
+        <string>/Library/Application Support/OSSRelay/psk.key</string>
+        <string>--mode</string>
+        <string>phase2</string>
+        <string>--max-payload</string>
+        <string>1360</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>ExitTimeOut</key>
+    <integer>5</integer>
+
+    <!-- Prevent App Nap / E-core throttling for low-jitter real-time UDP forwarding -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>Nice</key>
+    <integer>-10</integer>
+
+    <key>WorkingDirectory</key>
+    <string>/Library/Application Support/OSSRelay</string>
+
+    <!-- 0077 octal (63 decimal) ensures any daemon-created files are owner-only -->
+    <key>Umask</key>
+    <integer>63</integer>
+
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>8192</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/oss-relay/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/oss-relay/stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GOMAXPROCS</key>
+        <string>2</string>
+    </dict>
+</dict>
+</plist>

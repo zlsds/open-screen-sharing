@@ -53,22 +53,25 @@ type upload struct {
 	info        totals
 	remote      chan remoteResult
 	buffer      []byte
+	cancelPace  context.CancelFunc
 }
 
 func (m *Manager) Upload(ctx context.Context, source Source, destination string, onProgress func(Progress)) (*Transfer, error) {
 	if destination == "" || !(strings.HasPrefix(destination, "/") || strings.HasPrefix(destination, "~")) {
 		return nil, E.New("filecopy: destination ", strconv.Quote(destination), " is not an absolute path")
 	}
-	job := &upload{source: source, destination: destination, remote: make(chan remoteResult, 1)}
+	paceCtx, cancelPace := context.WithCancel(ctx)
+	job := &upload{source: source, destination: destination, remote: make(chan remoteResult, 1), cancelPace: cancelPace}
 	transfer := newTransfer(m, ToMac, onProgress)
 	transfer.handler = job
 	job.transfer = transfer
 	err := m.register(transfer)
 	if err != nil {
+		cancelPace()
 		return nil, err
 	}
 	go transfer.notifyProgress()
-	go job.run(ctx)
+	go job.run(paceCtx)
 	return transfer, nil
 }
 
@@ -196,6 +199,7 @@ func carbonName(name string) string {
 }
 
 func (u *upload) run(ctx context.Context) {
+	defer u.cancelPace()
 	stop := context.AfterFunc(ctx, func() {
 		u.transfer.Cancel()
 	})
@@ -205,13 +209,13 @@ func (u *upload) run(ctx context.Context) {
 		u.transfer.update(func(progress *Progress) {
 			progress.Total = int64(u.info.logical)
 		})
-		result, err = u.send()
+		result, err = u.send(ctx)
 	}
 	stop()
 	u.transfer.finish(result, err)
 }
 
-func (u *upload) send() (Result, error) {
+func (u *upload) send(ctx context.Context) (Result, error) {
 	conn := u.transfer.manager.conn
 	session := u.transfer.session
 	err := u.transfer.start(startMessage(commandStartReceive, session, 0, u.destination))
@@ -244,7 +248,7 @@ func (u *upload) send() (Result, error) {
 			return Result{}, err
 		}
 		if item.wire.itemType == itemTypeFile && item.wire.dataSize > 0 {
-			err = u.sendContents(item)
+			err = u.sendContents(ctx, item)
 			if err != nil {
 				return Result{}, err
 			}
@@ -264,7 +268,7 @@ func (u *upload) send() (Result, error) {
 	}
 }
 
-func (u *upload) sendContents(item *plannedItem) error {
+func (u *upload) sendContents(ctx context.Context, item *plannedItem) error {
 	reader, err := u.source.fsys.Open(item.sourcePath)
 	if err != nil {
 		return u.fail(err)
@@ -273,6 +277,7 @@ func (u *upload) sendContents(item *plannedItem) error {
 	if u.buffer == nil {
 		u.buffer = make([]byte, dataHeaderSize+chunkSize)
 	}
+	pacer := u.transfer.manager.pacer
 	remaining := int64(item.wire.dataSize)
 	for remaining > 0 {
 		err := u.checkpoint()
@@ -288,6 +293,15 @@ func (u *upload) sendContents(item *plannedItem) error {
 		}
 		if err != nil {
 			return u.fail(err)
+		}
+		if pacer != nil {
+			if paceErr := pacer.Wait(ctx, n); paceErr != nil {
+				u.transfer.stopRemote()
+				if u.transfer.stopped() {
+					return u.transfer.stopError
+				}
+				return paceErr
+			}
 		}
 		writeDataHeader(u.buffer, u.transfer.session, n)
 		err = u.transfer.manager.conn.SendMessage(u.buffer[:dataHeaderSize+n])
@@ -334,7 +348,11 @@ func (u *upload) fail(err error) error {
 	return err
 }
 
-func (u *upload) onHalt() {}
+func (u *upload) onHalt() {
+	if u.cancelPace != nil {
+		u.cancelPace()
+	}
+}
 
 func (r remoteResult) result() (Result, error) {
 	if r.status != 0 {

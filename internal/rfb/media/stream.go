@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 	"github.com/nekohasekai/open-screen-sharing/internal/udpbatch"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -99,6 +100,7 @@ type StreamConfig struct {
 	Logger    *slog.Logger
 	Restart   func() bool
 	RoundTrip func() (time.Duration, bool)
+	Relay     RelayConfig
 }
 
 type StreamStats struct {
@@ -118,6 +120,10 @@ type StreamStats struct {
 	KeyframeRequests         uint64
 	SenderReports            uint64
 	OneWayDelay              time.Duration
+	RelayActive              bool
+	RelayFECRecovered        uint64
+	RelayRTXRecovered        uint64
+	RelayDupBlocked          uint64
 	Ports                    Ports
 	Answer                   Answer
 }
@@ -134,6 +140,7 @@ type Stream struct {
 	latestAnswer atomic.Pointer[Answer]
 	video        *leg
 	audio        *leg
+	relay        *relayTransport
 	stopOnce     sync.Once
 	done         chan struct{}
 	wg           sync.WaitGroup
@@ -193,6 +200,9 @@ type legSourceSlot struct {
 type leg struct {
 	conn               *net.UDPConn
 	reader             udpbatch.Reader
+	relay              *relay.ReceiverRelay
+	relayLeg           relay.LegID
+	relayInbox         *relayLegInbox
 	localSSRC          uint32
 	srtp               *srtpReceiver
 	reports            *srtcpReceiver
@@ -282,9 +292,7 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 			case s.reportWake <- struct{}{}:
 			default:
 			}
-			if video != nil && video.conn != nil {
-				_ = video.conn.SetReadDeadline(time.Now())
-			}
+			video.wakeRead()
 		case *ServerError:
 			err = message
 		}
@@ -298,25 +306,74 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 func (s *Stream) handlePorts(ports *Ports) error {
 	s.config.Offer.hdr.Store(ports.Video.HDR)
 	s.access.Lock()
-	defer s.access.Unlock()
 	s.stats.Ports = *ports
 	if s.isDone() {
+		s.access.Unlock()
 		return os.ErrClosed
 	}
 	if !ports.Video.Enabled || ports.Video.Port == 0 {
+		s.access.Unlock()
 		return E.New("media: server did not enable the video leg (enabled ", ports.Video.Enabled, ", port ", ports.Video.Port, ")")
 	}
 	if s.ports != nil && s.ports.Video.Port == ports.Video.Port && s.ports.Audio.Port == ports.Audio.Port {
+		// Idempotent same-port display resize (keeps direct sockets OR active Plan A relay open without teardown).
 		s.ports = ports
 		s.restartExpected = false
 		s.awaitPacketsLocked()
+		s.access.Unlock()
 		return nil
 	}
 	if s.ports != nil {
-		return E.New("media: server moved the media ports from video ", s.ports.Video.Port, " and audio ", s.ports.Audio.Port,
+		prevVideoPort := s.ports.Video.Port
+		prevAudioPort := s.ports.Audio.Port
+		s.access.Unlock()
+		return E.New("media: server moved the media ports from video ", prevVideoPort, " and audio ", prevAudioPort,
 			" to video ", ports.Video.Port, " and audio ", ports.Audio.Port)
 	}
+	relayCfg := s.config.Relay
 	offer := s.config.Offer
+	s.access.Unlock()
+
+	if relayCfg.active() {
+		transport, video, audio, relayErr := s.openRelayTransport(relayCfg, ports)
+		if relayErr == nil {
+			s.access.Lock()
+			if s.isDone() {
+				s.access.Unlock()
+				_ = transport.Close()
+				return os.ErrClosed
+			}
+			if s.ports != nil {
+				s.access.Unlock()
+				_ = transport.Close()
+				return E.New("media: media ports were already initialized")
+			}
+			s.relay = transport
+			s.ports = ports
+			s.video = video
+			s.audio = audio
+			s.wg.Add(2)
+			go s.receiveVideo(video)
+			go s.feedback()
+			if audio != nil {
+				s.wg.Add(1)
+				go s.receiveAudio(audio)
+			}
+			s.access.Unlock()
+			s.logger.Info("media: plan-a relay active",
+				"sessionID", transport.sessionID,
+				"videoPort", ports.Video.Port,
+				"audioPort", ports.Audio.Port,
+				"audioEnabled", audio != nil,
+			)
+			return nil
+		}
+		if s.isDone() {
+			return os.ErrClosed
+		}
+		s.logger.Warn("media: plan-a relay unavailable, falling back to direct UDP", "error", relayErr)
+	}
+
 	video, err := s.openLeg(ports.Video.Port, offer.videoSend[:], offer.videoReceive[:], offer.videoSSRC, videoReceiveBuffer, readBatchSize, false)
 	if err != nil {
 		return err
@@ -328,6 +385,22 @@ func (s *Stream) handlePorts(ports *Ports) error {
 			_ = video.conn.Close()
 			return err
 		}
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.isDone() {
+		_ = video.conn.Close()
+		if audio != nil {
+			_ = audio.conn.Close()
+		}
+		return os.ErrClosed
+	}
+	if s.ports != nil {
+		_ = video.conn.Close()
+		if audio != nil {
+			_ = audio.conn.Close()
+		}
+		return E.New("media: media ports were already initialized")
 	}
 	s.ports = ports
 	s.video = video
@@ -420,12 +493,36 @@ func (l *leg) source(ssrc uint32) *receptionStats {
 	return source
 }
 
+func (l *leg) wakeRead() {
+	if l == nil {
+		return
+	}
+	if l.relayInbox != nil {
+		l.relayInbox.wakeRead()
+		return
+	}
+	if l.conn != nil {
+		_ = l.conn.SetReadDeadline(time.Now())
+	}
+}
+
 func (s *Stream) send(target *leg, packet []byte) {
+	s.sendRTCP(target, packet, false)
+}
+
+func (s *Stream) sendRTCP(target *leg, packet []byte, isFIR bool) {
 	target.sendAccess.Lock()
 	target.sendBuffer = target.sender.appendProtected(target.sendBuffer[:0], packet)
-	_, err := target.conn.Write(target.sendBuffer)
+	var err error
+	if target.relay != nil {
+		err = target.relay.SendUplink(target.relayLeg, target.sendBuffer, true, isFIR)
+	} else if target.conn != nil {
+		_, err = target.conn.Write(target.sendBuffer)
+	}
 	target.sendAccess.Unlock()
-	s.refused(target, err)
+	if target.relay == nil {
+		s.refused(target, err)
+	}
 }
 
 func isTransientUDPError(err error) bool {
@@ -503,9 +600,7 @@ func (s *Stream) SetDisplaysAsleep(asleep bool) bool {
 		wakeVideo = s.video
 	}
 	s.access.Unlock()
-	if wakeVideo != nil && wakeVideo.conn != nil {
-		_ = wakeVideo.conn.SetReadDeadline(time.Now())
-	}
+	wakeVideo.wakeRead()
 	select {
 	case s.rateWake <- struct{}{}:
 	default:
@@ -525,9 +620,7 @@ func (s *Stream) wakeVideoRead() {
 	s.access.Lock()
 	video := s.video
 	s.access.Unlock()
-	if video != nil && video.conn != nil {
-		_ = video.conn.SetReadDeadline(time.Now())
-	}
+	video.wakeRead()
 }
 
 func (s *Stream) checkOversizedDrops(target *leg, legName string, now time.Time) {
@@ -644,6 +737,7 @@ func (s *Stream) owrdRisingLocked(owrd time.Duration, now time.Time) bool {
 func (s *Stream) Stats() StreamStats {
 	s.access.Lock()
 	stats := s.stats
+	relaySession := s.relay
 	s.access.Unlock()
 	stats.VideoPackets = s.videoPackets.Load()
 	stats.VideoPacketsExpected = s.videoPacketsExpected.Load()
@@ -658,6 +752,10 @@ func (s *Stream) Stats() StreamStats {
 	stats.AuthFailures += s.audioAuthFailures.Load()
 	stats.AudioLosses = s.audioLosses.Load()
 	stats.AudioLatePackets = s.audioLatePackets.Load()
+	if relaySession != nil {
+		stats.RelayActive = true
+		stats.RelayFECRecovered, stats.RelayRTXRecovered, stats.RelayDupBlocked = relaySession.stats()
+	}
 	return stats
 }
 
@@ -702,8 +800,11 @@ func (s *Stream) stop(cause error) {
 	s.stopOnce.Do(func() {
 		s.access.Lock()
 		close(s.done)
-		video, audio := s.video, s.audio
+		video, audio, relaySession := s.video, s.audio, s.relay
 		s.access.Unlock()
+		if relaySession != nil {
+			_ = relaySession.Close()
+		}
 		if video != nil && video.conn != nil {
 			_ = video.conn.Close()
 		}
@@ -784,7 +885,14 @@ func (s *Stream) deliverVideo(items <-chan videoDeliveryItem, done chan<- struct
 
 func (s *Stream) receiveVideo(video *leg) {
 	defer s.wg.Done()
-	defer video.reader.Release()
+	defer func() {
+		if video.reader != nil {
+			video.reader.Release()
+		}
+		if video.relayInbox != nil {
+			video.relayInbox.release()
+		}
+	}()
 	deliveryCh := make(chan videoDeliveryItem, videoDeliveryQueueSize)
 	deliveryDone := make(chan struct{})
 	go s.deliverVideo(deliveryCh, deliveryDone)
@@ -803,6 +911,7 @@ func (s *Stream) receiveVideo(video *leg) {
 	var hasWakeup bool
 	var transientSince time.Time
 	var batch [readBatchSize]receivedRTP
+	var relayBatch [readBatchSize]relayPacket
 	var pendingFormat *VideoFormat
 	flushPendingFormat := func() bool {
 		if pendingFormat == nil {
@@ -851,16 +960,36 @@ func (s *Stream) receiveVideo(video *leg) {
 	}
 	now := time.Now()
 	for {
-		if len(s.keyframe) > 0 || s.latestAnswer.Load() != appliedAnswer {
-			updateReadDeadline(video.conn, &deadline, now, now, true)
-		} else {
-			idleTick := idleReceiveTick
-			if video.heard.Load() && !s.refusedPending.Load() {
-				idleTick = calmIdleReceiveTick
+		var datagrams [][]byte
+		var relayDatagrams []relayPacket
+		var err error
+		if video.relayInbox != nil {
+			var want time.Time
+			if len(s.keyframe) > 0 || s.latestAnswer.Load() != appliedAnswer {
+				want = now
+			} else {
+				idleTick := idleReceiveTick
+				if video.heard.Load() && !s.refusedPending.Load() {
+					idleTick = calmIdleReceiveTick
+				}
+				want = now.Add(idleTick)
+				if hasWakeup && nextWakeup.Before(want) {
+					want = nextWakeup
+				}
 			}
-			updateReadDeadlineWithIdle(video.conn, &deadline, now, nextWakeup, hasWakeup, idleTick)
+			relayDatagrams, err = video.relayInbox.readBatch(want, readBatchSize, relayBatch[:0])
+		} else {
+			if len(s.keyframe) > 0 || s.latestAnswer.Load() != appliedAnswer {
+				updateReadDeadline(video.conn, &deadline, now, now, true)
+			} else {
+				idleTick := idleReceiveTick
+				if video.heard.Load() && !s.refusedPending.Load() {
+					idleTick = calmIdleReceiveTick
+				}
+				updateReadDeadlineWithIdle(video.conn, &deadline, now, nextWakeup, hasWakeup, idleTick)
+			}
+			datagrams, err = video.reader.Read()
 		}
-		datagrams, err := video.reader.Read()
 		now = time.Now()
 		s.checkOversizedDrops(video, "video", now)
 		if err != nil {
@@ -908,7 +1037,13 @@ func (s *Stream) receiveVideo(video *leg) {
 		if appliedAnswer != prevAnswer {
 			videoArrivedReported = false
 		}
-		gotRTPPackets, err := s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver)
+		var gotRTPPackets bool
+		if video.relayInbox != nil {
+			gotRTPPackets, err = s.receiveVideoRelayBatch(video, &assembler, appliedAnswer, relayDatagrams, batch[:0], now, onDeliver)
+			clear(relayDatagrams)
+		} else {
+			gotRTPPackets, err = s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver)
+		}
 		if err != nil {
 			s.stop(err)
 			return
@@ -937,7 +1072,9 @@ func (s *Stream) receiveVideo(video *leg) {
 				videoArrivedReported = true
 			}
 		}
-		video.reader.Release()
+		if video.reader != nil {
+			video.reader.Release()
+		}
 		if stopped {
 			return
 		}
@@ -964,8 +1101,9 @@ func (s *Stream) receiveVideo(video *leg) {
 }
 
 type receivedRTP struct {
-	packet rtpPacket
-	bytes  int
+	packet    rtpPacket
+	bytes     int
+	recovered bool
 }
 
 // Stop at an RTCP packet so sender reports and media are processed in wire order.
@@ -986,6 +1124,33 @@ func (l *leg) unprotectRTPRun(datagrams [][]byte, packets []receivedRTP) (int, [
 		}
 	}
 	return len(datagrams), packets, authFailures
+}
+
+func (l *leg) unprotectRelayRTPRun(datagrams []relayPacket, packets []receivedRTP) (int, []receivedRTP, uint64) {
+	var authFailures uint64
+	for index, item := range datagrams {
+		if len(item.data) == 0 {
+			continue
+		}
+		if item.isRTCP || isRTCP(item.data) {
+			return index, packets, authFailures
+		}
+		packet, err := l.srtp.unprotect(item.data)
+		if err == nil {
+			packets = append(packets, receivedRTP{packet: packet, bytes: len(item.data), recovered: item.recovered})
+		} else if errors.Is(err, errAuthentication) {
+			authFailures++
+		}
+	}
+	return len(datagrams), packets, authFailures
+}
+
+func (s *Stream) syncRelayCongestionFloorLocked() {
+	if s.relay == nil {
+		s.rate.setCongestionOWRDFloor(0)
+		return
+	}
+	s.rate.setCongestionOWRDFloor(s.relay.physicalCongestionFloor())
 }
 
 func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool) {
@@ -1016,7 +1181,7 @@ func (s *Stream) recordAudioRTPBatch(audio *leg, packets []receivedRTP, authFail
 	for _, received := range packets {
 		packet := received.packet
 		totalBytes += uint64(received.bytes)
-		audio.source(packet.ssrc).record(packet.sequence, packet.timestamp, audioSampleRate, now)
+		audio.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, audioSampleRate, now, received.recovered)
 	}
 	audio.sourceAccess.Unlock()
 	s.audioBytes.Add(totalBytes)
@@ -1050,12 +1215,13 @@ func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFa
 		for _, received := range packets {
 			packet := received.packet
 			batchBytes += uint64(received.bytes)
-			batchExpected += uint64(target.source(packet.ssrc).record(packet.sequence, packet.timestamp, videoClockRate, now))
-			s.rate.record(packet.ssrc, packet.sequence, packet.timestamp, now)
+			batchExpected += uint64(target.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, videoClockRate, now, received.recovered))
+			s.rate.recordWithRecovery(packet.ssrc, packet.sequence, packet.timestamp, now, received.recovered)
 		}
 		s.videoBytes.Add(batchBytes)
 		s.videoPacketsExpected.Add(batchExpected)
-		owrd := max(time.Duration(s.rate.delay.value*float64(time.Second)), 0)
+		s.syncRelayCongestionFloorLocked()
+		owrd := max(time.Duration(s.rate.effectiveOWRDSeconds()*float64(time.Second)), 0)
 		s.stats.OneWayDelay = owrd
 		s.owrd.Store(int64(owrd))
 		s.owrdUpdatedAt.Store(s.monoNano(now))
@@ -1072,9 +1238,53 @@ func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFa
 		for _, received := range packets {
 			packet := received.packet
 			s.stats.AudioBytes += uint64(received.bytes)
-			target.source(packet.ssrc).record(packet.sequence, packet.timestamp, audioSampleRate, now)
+			target.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, audioSampleRate, now, received.recovered)
 		}
 	}
+}
+
+func (s *Stream) receiveVideoRelayBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams []relayPacket, scratch []receivedRTP, now time.Time, onDeliver func(videoOutput)) (bool, error) {
+	gotRTP := false
+	for len(datagrams) > 0 {
+		if item := datagrams[0]; item.isRTCP || isRTCP(item.data) {
+			if s.handleReports(video, item.data, now) && *assembler != nil && (*assembler).awaitingSync {
+				s.requestKeyframe(video)
+			}
+			datagrams = datagrams[1:]
+			continue
+		}
+		count, packets, authFailures := video.unprotectRelayRTPRun(datagrams, scratch)
+		if len(packets) > 0 {
+			gotRTP = true
+		}
+		s.recordRTPBatch(video, packets, authFailures, now, true)
+		for _, received := range packets {
+			if *assembler == nil {
+				var err error
+				*assembler, err = s.startVideoAssembler(video, received.packet, answer)
+				if err != nil {
+					clear(packets)
+					return gotRTP, err
+				}
+				if *assembler == nil {
+					continue
+				}
+				if onDeliver != nil {
+					(*assembler).deferFlush = true
+					(*assembler).deliverOut = onDeliver
+				}
+			}
+			(*assembler).push(received.packet, s.monoNano(now))
+			if (*assembler).err != nil {
+				clear(packets)
+				return gotRTP, (*assembler).err
+			}
+			s.queueVideoAcknowledgment(video, *assembler)
+		}
+		clear(packets)
+		datagrams = datagrams[count:]
+	}
+	return gotRTP, nil
 }
 
 func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answer *Answer, datagrams [][]byte, scratch []receivedRTP, now time.Time, onDeliver func(videoOutput)) (bool, error) {
@@ -1372,7 +1582,7 @@ func (s *Stream) requestKeyframeAt(video *leg, now time.Time) bool {
 	var rtcpBuf [256]byte
 	packet := appendKeyframeRequest(rtcpBuf[:0], video.localSSRC, video.sources, now)
 	s.access.Unlock()
-	s.send(video, packet)
+	s.sendRTCP(video, packet, true)
 	return true
 }
 
@@ -1406,7 +1616,14 @@ func (s *Stream) handleReports(target *leg, datagram []byte, now time.Time) bool
 
 func (s *Stream) receiveAudio(audio *leg) {
 	defer s.wg.Done()
-	defer audio.reader.Release()
+	defer func() {
+		if audio.reader != nil {
+			audio.reader.Release()
+		}
+		if audio.relayInbox != nil {
+			audio.relayInbox.release()
+		}
+	}()
 	receiver := &audioReceiver{
 		sink:      s.config.Sink,
 		owrdDelay: s.audioOWRD,
@@ -1415,11 +1632,19 @@ func (s *Stream) receiveAudio(audio *leg) {
 	var deadline time.Time
 	var transientSince time.Time
 	var batch [audioBatchSize]receivedRTP
+	var relayBatch [audioBatchSize]relayPacket
 	var lastLosses uint64
 	var lastLate uint64
 	for {
-		updateAudioReadDeadline(audio.conn, &deadline, receiver.nextDeadline())
-		datagrams, err := audio.reader.Read()
+		var datagrams [][]byte
+		var relayDatagrams []relayPacket
+		var err error
+		if audio.relayInbox != nil {
+			relayDatagrams, err = audio.relayInbox.readBatch(receiver.nextDeadline(), audioBatchSize, relayBatch[:0])
+		} else {
+			updateAudioReadDeadline(audio.conn, &deadline, receiver.nextDeadline())
+			datagrams, err = audio.reader.Read()
+		}
 		now := time.Now()
 		s.checkOversizedDrops(audio, "audio", now)
 		if err != nil {
@@ -1451,21 +1676,39 @@ func (s *Stream) receiveAudio(audio *leg) {
 		} else {
 			transientSince = time.Time{}
 		}
-		for remaining := datagrams; len(remaining) > 0; {
-			if datagram := remaining[0]; isRTCP(datagram) {
-				s.handleReports(audio, datagram, now)
-				remaining = remaining[1:]
-				continue
+		if audio.relayInbox != nil {
+			for remaining := relayDatagrams; len(remaining) > 0; {
+				if item := remaining[0]; item.isRTCP || isRTCP(item.data) {
+					s.handleReports(audio, item.data, now)
+					remaining = remaining[1:]
+					continue
+				}
+				count, packets, authFailures := audio.unprotectRelayRTPRun(remaining, batch[:0])
+				s.recordAudioRTPBatch(audio, packets, authFailures, now)
+				for _, received := range packets {
+					receiver.push(received.packet, now)
+				}
+				clear(packets)
+				remaining = remaining[count:]
 			}
-			count, packets, authFailures := audio.unprotectRTPRun(remaining, batch[:0])
-			s.recordAudioRTPBatch(audio, packets, authFailures, now)
-			for _, received := range packets {
-				receiver.push(received.packet, now)
+			clear(relayDatagrams)
+		} else {
+			for remaining := datagrams; len(remaining) > 0; {
+				if datagram := remaining[0]; isRTCP(datagram) {
+					s.handleReports(audio, datagram, now)
+					remaining = remaining[1:]
+					continue
+				}
+				count, packets, authFailures := audio.unprotectRTPRun(remaining, batch[:0])
+				s.recordAudioRTPBatch(audio, packets, authFailures, now)
+				for _, received := range packets {
+					receiver.push(received.packet, now)
+				}
+				clear(packets)
+				remaining = remaining[count:]
 			}
-			clear(packets)
-			remaining = remaining[count:]
+			audio.reader.Release()
 		}
-		audio.reader.Release()
 		receiver.tick(now)
 		if receiver.losses != lastLosses {
 			s.audioLosses.Store(receiver.losses)
@@ -1593,6 +1836,7 @@ func (s *Stream) feedback() {
 		s.access.Lock()
 		heard = s.video.heard.Load()
 		if !s.displaysAsleep {
+			s.syncRelayCongestionFloorLocked()
 			s.feedbackRTCP, report = s.rate.appendReport(s.feedbackRTCP[:0], s.video.localSSRC, now)
 			if !report && heard && s.rate.haveSample && s.rate.videoArrived &&
 				now.Sub(s.rate.sampleArrival) > rateFeedbackStaleWindow &&

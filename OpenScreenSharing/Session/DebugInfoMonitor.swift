@@ -27,6 +27,9 @@ final class DebugInfoMonitor {
         var longFreezeEvents: [DiagnosticLongFreezeEvent] = []
         var isPictureStatic: Bool = false
         var hasRecentFrameUpdates: Bool = false
+        var relayActive: Bool = false
+        var relayFECRecovered: Int64 = 0
+        var relayRTXRecovered: Int64 = 0
     }
 
     nonisolated struct SampleContext: Equatable, Sendable {
@@ -803,7 +806,10 @@ final class DebugInfoMonitor {
             totalPresentedFrames: counters.totalShown,
             longFreezeEvents: counters.longFreezeEvents,
             isPictureStatic: isPictureStatic,
-            hasRecentFrameUpdates: hasRecentFrameUpdates
+            hasRecentFrameUpdates: hasRecentFrameUpdates,
+            relayActive: statistics.video?.relayActive ?? false,
+            relayFECRecovered: statistics.video?.relayFECRecovered ?? 0,
+            relayRTXRecovered: statistics.video?.relayRTXRecovered ?? 0
         )
         latestFigures = nextFigures
         if publishesUIState && figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {

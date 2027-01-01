@@ -98,8 +98,9 @@ type Session struct {
 	resizeWidth  int
 	resizeHeight int
 
-	pictureEncoding atomic.Int64
-	supportsTouch   atomic.Bool
+	pictureEncoding         atomic.Int64
+	supportsTouch           atomic.Bool
+	relayDisabledForSession atomic.Bool
 }
 
 func NewSession(options *SessionOptions, handler SessionHandler) (*Session, error) {
@@ -288,8 +289,8 @@ func (s *Session) Connect() error {
 			return err
 		}
 		dial = func(ctx context.Context) (remote, error) {
+			dialHost := resolveDialHost(ctx, s.options.Host)
 			dialOptions := options
-			dialOptions.Address = net.JoinHostPort(resolveDialHost(ctx, s.options.Host), strconv.Itoa(int(s.options.Port)))
 			dialOptions.Prepare = func(client *rfb.Client) error {
 				connected := rfbRemote{Client: client, session: s}
 				if connected.serverInfo().SupportsVirtualDisplay {
@@ -301,6 +302,22 @@ func (s *Session) Connect() error {
 				connected.apply(s.takeSetup())
 				return nil
 			}
+			if s.options.RelayEnabled && s.options.RelayRFBPort > 0 && s.options.RelayRFBPort != s.options.Port {
+				relayDialOptions := dialOptions
+				relayDialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.RelayRFBPort)))
+				relayDialOptions.DialTimeout = relayRFBDialTimeout
+				client, err := rfb.Dial(ctx, relayDialOptions, &sessionEvents{session: s})
+				if err == nil {
+					return rfbRemote{Client: client, session: s}, nil
+				}
+				if ctx.Err() != nil || !isRelayFallbackDialError(err) {
+					return nil, err
+				}
+				options.Logger.Warn("libsharing: plan-a relay RFB proxy unavailable, falling back to direct RFB",
+					"relayPort", s.options.RelayRFBPort, "directPort", s.options.Port, "error", err)
+				s.relayDisabledForSession.Store(true)
+			}
+			dialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.Port)))
 			client, err := rfb.Dial(ctx, dialOptions, &sessionEvents{session: s})
 			if err != nil {
 				return nil, err
@@ -314,6 +331,30 @@ func (s *Session) Connect() error {
 	s.access.Unlock()
 	go s.run(ctx, dial)
 	return nil
+}
+
+const relayRFBDialTimeout = 600 * time.Millisecond
+
+func isRelayFallbackDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if E.IsMulti(err,
+		context.Canceled,
+		rfb.ErrSessionCancelled,
+		rfb.ErrAuthenticationFailed,
+		rfb.ErrPermissionDenied,
+		rfb.ErrUnverifiedServer,
+		rfb.ErrServerKeyChanged,
+		rfb.ErrUnsupportedServer,
+	) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || E.IsMulti(err, io.EOF, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func verifyFingerprint(trusted string, seen func(fingerprint string), changed error) func(fingerprint string, authenticated bool) error {

@@ -50,6 +50,10 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.disableUDP = configuration.disablesUDP
         options.cacheName = configuration.cacheName
         options.cacheDirectory = AppDirectory.caches.path
+        if configuration.remoteProtocol == .vnc, configuration.relayConfiguration.isActiveConfiguration {
+            options.relayEnabled = true
+            options.relayRFBPort = Int32(configuration.relayConfiguration.effectiveRFBPort)
+        }
 
         let handler = LibsharingHandler(delegate: delegate, remoteProtocol: configuration.remoteProtocol, platform: configuration.platform)
         handler.forwardsClipboard = configuration.sharesClipboard
@@ -304,6 +308,14 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.autoSingleBandOnProxyTunnel = network.usesAutoProxyTunnelSingleBand(for: configuration.address)
         options.singleBandMaximumBitrate = network.singleBandMaximumBitrate
         options.singleBandSupportedCodecs = allSupportedCodecs
+        if configuration.remoteProtocol == .vnc, configuration.relayConfiguration.isActiveConfiguration {
+            let relay = configuration.relayConfiguration
+            options.relayEnabled = true
+            options.relayPSK = relay.normalizedPSKHex
+            options.relayControlPort = Int32(relay.effectiveControlPort)
+            options.relayVideoPort = Int32(relay.effectiveVideoPort)
+            options.relayAudioPort = Int32(relay.effectiveAudioPort)
+        }
         return options
     }
 
@@ -388,7 +400,10 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
                     keyframeRequests: statistics.keyframeRequests,
                     videoLatePackets: statistics.videoLatePackets,
                     oneWayDelayMilliseconds: statistics.oneWayDelayMilliseconds != 0 && statistics.oneWayDelayMilliseconds.isFinite
-                        ? statistics.oneWayDelayMilliseconds : nil
+                        ? statistics.oneWayDelayMilliseconds : nil,
+                    relayActive: statistics.relayActive,
+                    relayFECRecovered: statistics.relayFECRecovered,
+                    relayRTXRecovered: statistics.relayRTXRecovered
                 ) : nil
         )
     }

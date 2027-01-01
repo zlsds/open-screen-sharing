@@ -23,12 +23,17 @@ const (
 	DefaultMaxGapAge = 220 * time.Millisecond
 	// DefaultMaxNACKRetries bounds NACK attempts per missing sequence.
 	DefaultMaxNACKRetries = 2
+	// MinNACKCooldown / MaxNACKCooldown clamp RTT-paced NACK retries: clamp(0.65*rtt, 10ms, 60ms).
+	MinNACKCooldown     = 10 * time.Millisecond
+	MaxNACKCooldown     = 60 * time.Millisecond
+	defaultNACKCooldown = 18 * time.Millisecond
 	// maxGapInsert caps per-packet gap creation against malformed sequence jumps.
 	maxGapInsert = 256
 )
 
 type rtxSlot struct {
 	occupied  bool
+	epoch     uint64
 	header    Header
 	payload   []byte
 	sentAt    time.Time
@@ -37,18 +42,23 @@ type rtxSlot struct {
 }
 
 // RTXBuffer is a sender-side ring buffer bounded by both packet count (power of 2)
-// and wall-clock age (default 250ms), with bounded retries and RTT pacing.
+// and wall-clock age (default 250ms), with bounded retries, RTT pacing, and O(1)
+// epoch-based cancellation on uplink FIR keyframe requests.
 type RTXBuffer struct {
-	mu         sync.Mutex
-	slots      []rtxSlot
-	mask       uint32
-	maxAge     time.Duration
-	maxRetries uint8
+	mu            sync.Mutex
+	slots         []rtxSlot
+	mask          uint32
+	maxAge        time.Duration
+	maxRetries    uint8
+	epoch         uint64
+	activeInEpoch uint64
+	newestSentAt  time.Time
 
 	stored      uint64
 	hits        uint64
 	misses      uint64
 	rateLimited uint64
+	cancelled   uint64
 }
 
 // RTXBufferConfig configures RTXBuffer.
@@ -89,13 +99,74 @@ func (b *RTXBuffer) Store(h Header, payload []byte, now time.Time) {
 	defer b.mu.Unlock()
 
 	slot := &b.slots[h.OuterSeq&b.mask]
+	if !slot.occupied || slot.epoch != b.epoch {
+		b.activeInEpoch++
+	}
 	slot.occupied = true
+	slot.epoch = b.epoch
 	slot.header = h
 	slot.payload = append(slot.payload[:0], payload...)
 	slot.sentAt = now
 	slot.rtxCount = 0
 	slot.lastRTXAt = time.Time{}
+	if b.newestSentAt.IsZero() || now.After(b.newestSentAt) {
+		b.newestSentAt = now
+	}
 	b.stored++
+}
+
+// CancelAll invalidates all currently buffered pre-FIR packets in O(1) time
+// so stale P-frames are never retransmitted after an uplink FIR keyframe request.
+// Returns the number of buffered entries invalidated.
+func (b *RTXBuffer) CancelAll() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := b.activeInEpoch
+	b.epoch++
+	b.activeInEpoch = 0
+	b.newestSentAt = time.Time{}
+	b.cancelled += n
+	return n
+}
+
+// DropOlderThan invalidates all buffered packets whose age (now - sentAt) is
+// at least maxAge, returning the number of dropped entries. Uses an O(1) epoch
+// advance when all active entries are stale.
+func (b *RTXBuffer) DropOlderThan(now time.Time, maxAge time.Duration) uint64 {
+	if maxAge <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.activeInEpoch == 0 {
+		return 0
+	}
+	if !b.newestSentAt.IsZero() && now.Sub(b.newestSentAt) >= maxAge {
+		n := b.activeInEpoch
+		b.epoch++
+		b.activeInEpoch = 0
+		b.newestSentAt = time.Time{}
+		b.cancelled += n
+		return n
+	}
+	var dropped uint64
+	for i := range b.slots {
+		slot := &b.slots[i]
+		if slot.occupied && slot.epoch == b.epoch && now.Sub(slot.sentAt) >= maxAge {
+			slot.occupied = false
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		if dropped >= b.activeInEpoch {
+			b.activeInEpoch = 0
+			b.newestSentAt = time.Time{}
+		} else {
+			b.activeInEpoch -= dropped
+		}
+		b.cancelled += dropped
+	}
+	return dropped
 }
 
 // LookupForRTX retrieves a stored packet for retransmission if it is still within
@@ -105,7 +176,7 @@ func (b *RTXBuffer) LookupForRTX(seq uint32, now time.Time, rtt time.Duration) (
 	defer b.mu.Unlock()
 
 	slot := &b.slots[seq&b.mask]
-	if !slot.occupied || slot.header.OuterSeq != seq {
+	if !slot.occupied || slot.epoch != b.epoch || slot.header.OuterSeq != seq {
 		b.misses++
 		return Header{}, nil, false
 	}
@@ -118,12 +189,16 @@ func (b *RTXBuffer) LookupForRTX(seq uint32, now time.Time, rtt time.Duration) (
 		return Header{}, nil, false
 	}
 	if slot.rtxCount > 0 {
-		pacing := rtt * 8 / 10
+		// Align sender RTX pacing below the receiver's clamp(0.65*rtt, 10ms, 60ms)
+		// NACK cooldown so legitimate 2nd NACK retries are never rate-limited.
+		pacing := time.Duration(float64(rtt) * 0.55)
 		if rtt <= 0 {
 			pacing = 10 * time.Millisecond
 		}
-		if pacing < 5*time.Millisecond {
-			pacing = 5 * time.Millisecond
+		if pacing < 8*time.Millisecond {
+			pacing = 8 * time.Millisecond
+		} else if pacing > 50*time.Millisecond {
+			pacing = 50 * time.Millisecond
 		}
 		if now.Sub(slot.lastRTXAt) < pacing {
 			b.rateLimited++
@@ -147,6 +222,13 @@ func (b *RTXBuffer) Stats() (stored, hits, misses, rateLimited uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.stored, b.hits, b.misses, b.rateLimited
+}
+
+// Cancelled returns the cumulative number of entries cancelled via CancelAll.
+func (b *RTXBuffer) Cancelled() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cancelled
 }
 
 type missingEntry struct {
@@ -279,6 +361,21 @@ func (g *GapDetector) PendingCount() int {
 	return len(g.missing)
 }
 
+// nackCooldown computes the RTT-paced NACK retry interval: clamp(0.65 * rtt, 10ms, 60ms).
+func nackCooldown(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return defaultNACKCooldown
+	}
+	d := time.Duration(float64(rtt) * 0.65)
+	if d < MinNACKCooldown {
+		return MinNACKCooldown
+	}
+	if d > MaxNACKCooldown {
+		return MaxNACKCooldown
+	}
+	return d
+}
+
 // PollNACKs inspects pending gaps, expires stale/exhausted gaps, and packs all
 // NACK-ready sequences into compact NACKBlocks.
 func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACKBlock, newlyExpired int) {
@@ -289,18 +386,19 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 		return nil, 0
 	}
 
-	retryInterval := rtt * 11 / 10
-	if rtt <= 0 {
-		retryInterval = 18 * time.Millisecond
-	}
-	if retryInterval < 8*time.Millisecond {
-		retryInterval = 8 * time.Millisecond
+	retryInterval := nackCooldown(rtt)
+	expireWait := retryInterval
+	if rtt > expireWait {
+		expireWait = rtt
 	}
 
+	// First pass: expire stale/exhausted gaps and collect NACK-ready candidates
+	// WITHOUT mutating nackCount or lastNackAt yet, so any candidate truncated by
+	// the 64-block wire cap retains its retry budget for the next poll.
 	ready := make([]uint32, 0, len(g.missing))
 	for seq, entry := range g.missing {
 		if now.Sub(entry.detectedAt) > g.maxGapAge ||
-			(entry.nackCount >= g.maxRetries && now.Sub(entry.lastNackAt) >= retryInterval) {
+			(entry.nackCount >= g.maxRetries && now.Sub(entry.lastNackAt) >= expireWait) {
 			delete(g.missing, seq)
 			newlyExpired++
 			g.totalExpired++
@@ -315,14 +413,10 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 		if entry.nackCount == 0 {
 			if now.Sub(entry.detectedAt) >= grace {
 				ready = append(ready, seq)
-				entry.nackCount = 1
-				entry.lastNackAt = now
 			}
 		} else if entry.nackCount < g.maxRetries {
 			if now.Sub(entry.lastNackAt) >= retryInterval {
 				ready = append(ready, seq)
-				entry.nackCount++
-				entry.lastNackAt = now
 			}
 		}
 	}
@@ -345,8 +439,30 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 		return 0
 	})
 
+	// Enforce the MaxNACKBlocks (64) wire cap FIRST.
 	blocks = PackNACKBlocks(ready)
-	g.nacksEmitted += uint64(len(ready))
+
+	// ONLY increment nackCount and update lastNackAt for sequences ACTUALLY
+	// included in the emitted wire NACK blocks.
+	var emitted uint64
+	markEmitted := func(seq uint32) {
+		if entry, ok := g.missing[seq]; ok {
+			entry.nackCount++
+			entry.lastNackAt = now
+			emitted++
+		}
+	}
+	for _, b := range blocks {
+		markEmitted(b.BaseSeq)
+		mask := b.Bitmask
+		for i := uint32(0); mask != 0 && i < 64; i++ {
+			if mask&1 != 0 {
+				markEmitted(b.BaseSeq + 1 + i)
+			}
+			mask >>= 1
+		}
+	}
+	g.nacksEmitted += emitted
 	return blocks, newlyExpired
 }
 

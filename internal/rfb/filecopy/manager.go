@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -42,10 +43,34 @@ type Manager struct {
 
 	pacingAccess sync.Mutex
 	pacing       bool
+	pacer        *TransferPacer
 }
 
 func NewManager(conn Conn, capabilities Capabilities) *Manager {
-	return &Manager{conn: conn, capabilities: capabilities, transfers: make(map[uint32]*Transfer), senders: make(map[uint32]*Transfer)}
+	return &Manager{
+		conn:         conn,
+		capabilities: capabilities,
+		transfers:    make(map[uint32]*Transfer),
+		senders:      make(map[uint32]*Transfer),
+		pacer:        NewTransferPacer(),
+	}
+}
+
+// NoteMediaCongestion notifies the file-transfer pacer that the real-time media
+// stream experienced congestion so active uploads smoothly yield bandwidth.
+func (m *Manager) NoteMediaCongestion() {
+	if m == nil || m.pacer == nil {
+		return
+	}
+	m.pacer.NoteCongestion(time.Now())
+}
+
+// Pacer returns the manager's congestion-yielding upload pacer.
+func (m *Manager) Pacer() *TransferPacer {
+	if m == nil {
+		return nil
+	}
+	return m.pacer
 }
 
 const (

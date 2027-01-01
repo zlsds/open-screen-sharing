@@ -179,6 +179,7 @@ func (c *Client) startMediaSessionLocked(offer *media.Offer, sink media.Sink, pr
 		Offer: offer, Remote: remote, Local: local,
 		Sink:   &mediaSink{Sink: sink, client: c, session: session},
 		Logger: c.logger,
+		Relay:  offer.RelayConfig(),
 		Restart: func() bool {
 			c.access.Lock()
 			if c.media != session || c.closed.Load() || c.mediaStopping || c.preparing {

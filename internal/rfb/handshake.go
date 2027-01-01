@@ -426,7 +426,15 @@ func connect(ctx context.Context, options *Options, logger *slog.Logger, attempt
 	}
 	var fallback securityFallback
 	for {
-		conn, err := dialTCPAvoidingP2P(ctx, &dialer, options.Address)
+		dialCtx := ctx
+		var dialCancel context.CancelFunc
+		if options.DialTimeout > 0 {
+			dialCtx, dialCancel = context.WithTimeout(ctx, options.DialTimeout)
+		}
+		conn, err := dialTCPAvoidingP2P(dialCtx, &dialer, options.Address)
+		if dialCancel != nil {
+			dialCancel()
+		}
 		if err != nil {
 			return err
 		}

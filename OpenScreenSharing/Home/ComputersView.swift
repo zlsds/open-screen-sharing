@@ -382,7 +382,7 @@ private struct ConnectionFilterBar: View {
                     if pinnedCount > 0 || filter == .pinned {
                         filterPill(.pinned, title: String(localized: "Pinned"), count: pinnedCount)
                     }
-                    if nearbyCount > 0 || !nearby.hasSearched || filter == .nearby {
+                    if nearbyCount > 0 || filter == .nearby {
                         filterPill(.nearby, title: String(localized: "Nearby"), count: nearbyCount)
                     }
                 }
@@ -1386,6 +1386,7 @@ private enum ComputerDeviceResolver {
         trimmedSearch: String
     ) -> [NearbyComputer] {
         nearby.computers.filter { found in
+            guard found.address != nil else { return false }
             let isSaved = savedComputers.contains { saved in
                 saved.remoteProtocol == found.remoteProtocol
                     && saved.endpoints.contains { endpoint in

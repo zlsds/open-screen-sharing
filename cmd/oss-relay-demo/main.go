@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 )
 
@@ -416,7 +415,7 @@ func runSingleBench(profile channelProfile, mode relay.RelayMode, frames int, pa
 	rx, err := relay.NewReceiverRelay(relay.ReceiverConfig{
 		SessionID: 0x05510527,
 		Mode:      mode,
-		OnDeliver: func(legID relay.LegID, seq uint32, payload []byte, meta relay.DeliveryMeta) {
+		OnDeliver: func(leg relay.LegID, payload []byte, recovered bool, isRTCP bool) {
 			if len(payload) < 24 {
 				byteMismatches.Add(1)
 				return
@@ -461,7 +460,7 @@ func runSingleBench(profile channelProfile, mode relay.RelayMode, frames int, pa
 		SessionID:  0x05510527,
 		Mode:       mode,
 		SenderAddr: rx2Addr,
-		OnDeliver: func(legID relay.LegID, seq uint32, payload []byte, meta relay.DeliveryMeta) {
+		OnDeliver: func(leg relay.LegID, payload []byte, recovered bool, isRTCP bool) {
 			if len(payload) < 24 {
 				byteMismatches.Add(1)
 				return
@@ -891,9 +890,9 @@ func runClient(controlAddr, udpAddr, downstreamUDP string, psk []byte, mode rela
 		return err
 	}
 
-	decodedPorts := &media.Ports{
-		Video: media.Leg{Port: videoPort, Enabled: true, HDR: true},
-		Audio: media.Leg{Port: audioPort, Enabled: audioPort > 0},
+	ports := relay.RelayPorts{
+		Video: relay.RelayPortSpec{Port: videoPort, Enabled: true, HDR: true},
+		Audio: relay.RelayPortSpec{Port: audioPort, Enabled: audioPort >= relay.MinMediaPort},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -903,7 +902,7 @@ func runClient(controlAddr, udpAddr, downstreamUDP string, psk []byte, mode rela
 		SessionToken:  fmt.Sprintf("oss-session-%d", time.Now().Unix()),
 		SessionID:     sessionID,
 		Mode:          mode,
-		Ports:         relay.RelayPortsFromMedia(decodedPorts),
+		Ports:         ports,
 		ClientUDPAddr: rx.LocalAddr().String(),
 	})
 	if err != nil {

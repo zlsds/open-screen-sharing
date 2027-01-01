@@ -631,3 +631,202 @@ func TestFailedUploadDoesNotHangQuiesce(t *testing.T) {
 		t.Fatalf("Quiesce hung after failed upload: %v", err)
 	}
 }
+
+func TestTransferPacerUnlimitedFastPathAndCongestionCycle(t *testing.T) {
+	now := time.Unix(1000, 0)
+	pacer := newTransferPacer(func() time.Time { return now })
+
+	// 1. Idle / uncongested: cap == 0 (unlimited), Wait takes zero-sleep fast path.
+	if got := pacer.RateLimit(now); got != 0 {
+		t.Fatalf("initial RateLimit = %d, want 0 (unlimited)", got)
+	}
+	fastStart := time.Now()
+	for range 1000 {
+		if err := pacer.Wait(context.Background(), chunkSize); err != nil {
+			t.Fatalf("unlimited fast-path Wait returned error: %v", err)
+		}
+	}
+	if elapsed := time.Since(fastStart); elapsed > 20*time.Millisecond {
+		t.Fatalf("1000 unlimited Wait calls took %v, expected zero-sleep fast path", elapsed)
+	}
+
+	// 2. First congestion event immediately engages 2 MiB/s cap.
+	pacer.NoteCongestion(now)
+	if got := pacer.RateLimit(now); got != 2<<20 {
+		t.Fatalf("cap after 1st congestion = %d, want %d (2 MiB/s)", got, 2<<20)
+	}
+
+	// 3. Recurrence within 500ms cooldown does NOT halve cap, but refreshes calm timer.
+	now = now.Add(200 * time.Millisecond)
+	pacer.NoteCongestion(now)
+	if got := pacer.RateLimit(now); got != 2<<20 {
+		t.Fatalf("cap within 500ms cooldown = %d, want %d (2 MiB/s)", got, 2<<20)
+	}
+
+	// 4. Recurrence at >= 500ms after initial engagement halves 2 MiB/s -> 1 MiB/s.
+	now = now.Add(300 * time.Millisecond) // t0 + 500ms
+	pacer.NoteCongestion(now)
+	if got := pacer.RateLimit(now); got != 1<<20 {
+		t.Fatalf("cap after 1st halving = %d, want %d (1 MiB/s)", got, 1<<20)
+	}
+
+	// 5. Another recurrence after 500ms halves 1 MiB/s -> 512 KiB/s floor.
+	now = now.Add(500 * time.Millisecond) // t0 + 1000ms
+	pacer.NoteCongestion(now)
+	if got := pacer.RateLimit(now); got != 512<<10 {
+		t.Fatalf("cap after 2nd halving = %d, want %d (512 KiB/s)", got, 512<<10)
+	}
+
+	// 6. Further recurrence after 500ms stays clamped at 512 KiB/s floor.
+	now = now.Add(500 * time.Millisecond) // t0 + 1500ms
+	pacer.NoteCongestion(now)
+	if got := pacer.RateLimit(now); got != 512<<10 {
+		t.Fatalf("cap at floor = %d, want %d (512 KiB/s)", got, 512<<10)
+	}
+
+	// 7. 2s calm hold: cap must NOT increase at 1.9s or 2.0s after last congestion.
+	if got := pacer.RateLimit(now.Add(1900 * time.Millisecond)); got != 512<<10 {
+		t.Fatalf("cap at 1.9s calm = %d, want 512 KiB/s", got)
+	}
+	if got := pacer.RateLimit(now.Add(2 * time.Second)); got != 512<<10 {
+		t.Fatalf("cap at exact 2.0s calm boundary = %d, want 512 KiB/s", got)
+	}
+
+	// 8. 1.5x/s recovery after the 2s calm hold.
+	now = now.Add(3 * time.Second) // 1s of recovery after 2s calm hold -> 512 KiB/s * 1.5 = 768 KiB/s
+	if got := pacer.RateLimit(now); got != 768<<10 {
+		t.Fatalf("cap after 1s recovery = %d, want %d (768 KiB/s)", got, 768<<10)
+	}
+	now = now.Add(1 * time.Second) // 2s of recovery -> 768 KiB/s * 1.5 = 1152 KiB/s
+	if got := pacer.RateLimit(now); got != 1152<<10 {
+		t.Fatalf("cap after 2s recovery = %d, want %d (1152 KiB/s)", got, 1152<<10)
+	}
+
+	// 9. Once ramp reaches >= 32 MiB/s (512 KiB/s * 1.5^11 > 32 MiB/s), resets to 0 (unlimited).
+	now = now.Add(9 * time.Second) // 11s total recovery
+	if got := pacer.RateLimit(now); got != 0 {
+		t.Fatalf("cap after reaching >= 32 MiB/s = %d, want 0 (unlimited)", got)
+	}
+	if pacer.fastCap.Load() != 0 {
+		t.Fatalf("fastCap atomic = %d, want 0", pacer.fastCap.Load())
+	}
+}
+
+func TestTransferPacerWaitPacingAndContextCancel(t *testing.T) {
+	pacer := NewTransferPacer()
+	t0 := time.Now()
+	// Drive cap down to 512 KiB/s floor (2 MiB/s -> 1 MiB/s -> 512 KiB/s).
+	pacer.NoteCongestion(t0)
+	pacer.NoteCongestion(t0.Add(500 * time.Millisecond))
+	pacer.NoteCongestion(t0.Add(1000 * time.Millisecond))
+	// Reset lastCongestion/lastRefill to real time.Now() at 512 KiB/s floor.
+	now := time.Now()
+	pacer.NoteCongestion(now)
+	if got := pacer.CurrentRateLimit(); got != 512<<10 {
+		t.Fatalf("expected 512 KiB/s cap, got %d", got)
+	}
+
+	// 1. Pacing 64 KiB at 512 KiB/s should wait ~125ms (check >= 80ms to avoid timer flake).
+	start := time.Now()
+	if err := pacer.Wait(context.Background(), 64<<10); err != nil {
+		t.Fatalf("Wait(64KiB) failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 80*time.Millisecond {
+		t.Fatalf("Wait(64KiB) at 512 KiB/s returned too quickly: %v", elapsed)
+	}
+
+	// 2. Context cancellation interrupts a long Wait immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	cancelStart := time.Now()
+	err := pacer.Wait(ctx, 512<<10) // would take ~1s without cancellation
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("Wait cancellation took too long: %v", elapsed)
+	}
+}
+
+func TestUploadYieldsToMediaCongestionAndCancelsCleanly(t *testing.T) {
+	// 512 KiB upload under 2 MiB/s congestion cap: takes ~250ms and cancels cleanly mid-pace.
+	payload := bytes.Repeat([]byte("A"), 512<<10)
+	fsys := fstest.MapFS{
+		"video-share.bin": {Data: payload, Mode: 0o644},
+	}
+
+	var (
+		manager *Manager
+		chunks  int
+		mu      sync.Mutex
+	)
+	conn := &recordingConn{
+		onSend: func(msg []byte) {
+			if len(msg) < headerSize {
+				return
+			}
+			cmd := binary.BigEndian.Uint16(msg[8:10])
+			session := binary.BigEndian.Uint32(msg[10:14])
+			switch cmd {
+			case commandData:
+				mu.Lock()
+				chunks++
+				mu.Unlock()
+			case commandEnd:
+				wire := receiverDoneWire(session, 0, "video-share.bin")
+				go func() {
+					_ = manager.ReadMessage(bytes.NewReader(wire[1:]))
+				}()
+			}
+		},
+	}
+	manager = NewManager(conn, Capabilities{FileCopy: true})
+
+	// Signal media congestion before upload starts -> engages 2 MiB/s cap.
+	manager.NoteMediaCongestion()
+	if got := manager.Pacer().CurrentRateLimit(); got != 2<<20 {
+		t.Fatalf("expected manager pacer cap = 2 MiB/s, got %d", got)
+	}
+
+	start := time.Now()
+	transfer, err := manager.Upload(context.Background(), Source{fsys: fsys, name: "video-share.bin"}, "~/Desktop", nil)
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := transfer.Wait(ctx); err != nil {
+		t.Fatalf("Upload Wait failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	// 512 KiB at 2 MiB/s = 250ms (allow generous lower bound 150ms for timer jitter).
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("congested 512 KiB upload completed in %v; expected pacing at <= 2 MiB/s", elapsed)
+	}
+	mu.Lock()
+	if chunks != 8 {
+		t.Fatalf("expected 8 64KiB chunks, got %d", chunks)
+	}
+	mu.Unlock()
+
+	// Now verify canceling a congested upload interrupts pacer.Wait promptly.
+	bigPayload := bytes.Repeat([]byte("B"), 2<<20)
+	bigFS := fstest.MapFS{"big.bin": {Data: bigPayload, Mode: 0o644}}
+	cancelTransfer, err := manager.Upload(context.Background(), Source{fsys: bigFS, name: "big.bin"}, "~/Desktop", nil)
+	if err != nil {
+		t.Fatalf("Upload(big) failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	cancelStart := time.Now()
+	if err := cancelTransfer.Cancel(); err != nil {
+		t.Fatalf("Cancel failed: %v", err)
+	}
+	waitCtx, wCancel := context.WithTimeout(context.Background(), time.Second)
+	defer wCancel()
+	if _, err := cancelTransfer.Wait(waitCtx); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("expected ErrCanceled, got %v", err)
+	}
+	if since := time.Since(cancelStart); since > 300*time.Millisecond {
+		t.Fatalf("canceling paced upload took %v", since)
+	}
+}

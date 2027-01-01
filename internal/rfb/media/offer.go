@@ -189,6 +189,7 @@ type OfferOptions struct {
 	VideoMode           VideoMode
 	Audio               bool
 	ImmediatePlayout    bool
+	Relay               RelayConfig
 }
 
 type Offer struct {
@@ -232,6 +233,10 @@ func NewOffer(options OfferOptions) (*Offer, error) {
 	if options.MaximumBitrate < minimumVideoBitrate || options.MaximumBitrate > maximumVideoBitrate {
 		return nil, E.New("media: maximum bitrate ", options.MaximumBitrate, " bit/s is outside ", minimumVideoBitrate, " to ", maximumVideoBitrate, " bit/s")
 	}
+	options.Codecs = slices.Clone(options.Codecs)
+	if len(options.Relay.PSK) > 0 {
+		options.Relay.PSK = slices.Clone(options.Relay.PSK)
+	}
 	offer := &Offer{options: options, videoMode: negotiatorModeRemoteDesktopScreenSharing}
 	switch options.VideoMode {
 	case VideoModeAutomatic:
@@ -270,6 +275,14 @@ func NewOffer(options OfferOptions) (*Offer, error) {
 	offer.audioSSRC = randomSSRC()
 	offer.videoSSRC = randomSSRC()
 	return offer, nil
+}
+
+func (o *Offer) RelayConfig() RelayConfig {
+	cfg := o.options.Relay
+	if len(cfg.PSK) > 0 {
+		cfg.PSK = slices.Clone(cfg.PSK)
+	}
+	return cfg
 }
 
 func (o *Offer) CloneFresh() (*Offer, error) {

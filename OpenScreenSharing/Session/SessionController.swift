@@ -1001,6 +1001,10 @@ final class SessionController: Identifiable {
             lowLatency: effectiveNetwork.isLocalGaming
         )
         let awaitsInitialVirtualDisplay = wantsVirtualDisplay && virtualDisplaySizingSource == .automatic
+        let relayConfiguration: RelayConfiguration =
+            route.remoteProtocol == .vnc
+            ? RelayPreferences.configuration(forComputerID: computerID, endpointID: endpoint.id)
+            : RelayConfiguration()
         let configuration = SessionConfiguration(
             address: activeAddress,
             remoteProtocol: route.remoteProtocol,
@@ -1019,6 +1023,7 @@ final class SessionController: Identifiable {
             fileTransferOnly: local.isHeadlessFileTransfer,
             awaitsVirtualDisplay: awaitsInitialVirtualDisplay,
             networkConfiguration: offerNetworkConfiguration(for: effectiveNetwork),
+            relayConfiguration: relayConfiguration,
             keepsAlive: local.isHeadlessFileTransfer ? false : keepsAlive,
             disablesUDP: disablesUDP,
             cacheName: computerID?.uuidString ?? ""

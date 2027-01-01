@@ -24,6 +24,11 @@ type Statistics struct {
 	KeyframeRequests        int64
 	VideoLatePackets        int64
 	OneWayDelayMilliseconds float64
+
+	// Plan A Anti-Loss Relay diagnostics
+	RelayActive       bool
+	RelayFECRecovered int64
+	RelayRTXRecovered int64
 }
 
 func (s *Session) Statistics() Statistics {
@@ -63,4 +68,7 @@ func (r rfbRemote) statistics(statistics *Statistics) {
 	statistics.KeyframeRequests = int64(streamStatistics.KeyframeRequests)
 	statistics.VideoLatePackets = int64(streamStatistics.VideoLatePackets)
 	statistics.OneWayDelayMilliseconds = float64(streamStatistics.OneWayDelay.Microseconds()) / 1000
+	statistics.RelayActive = streamStatistics.RelayActive
+	statistics.RelayFECRecovered = int64(streamStatistics.RelayFECRecovered)
+	statistics.RelayRTXRecovered = int64(streamStatistics.RelayRTXRecovered)
 }

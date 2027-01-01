@@ -305,6 +305,7 @@ nonisolated struct SessionConfiguration: Sendable {
     var fileTransferOnly = false
     var awaitsVirtualDisplay: Bool
     var networkConfiguration = NetworkConfiguration()
+    var relayConfiguration = RelayConfiguration()
     var keepsAlive = false
     var disablesUDP = false
     var cacheName = ""
@@ -478,6 +479,9 @@ nonisolated struct VideoStreamStatistics: Sendable {
     var keyframeRequests: Int64 = 0
     var videoLatePackets: Int64 = 0
     var oneWayDelayMilliseconds: Double? = nil
+    var relayActive: Bool = false
+    var relayFECRecovered: Int64 = 0
+    var relayRTXRecovered: Int64 = 0
 }
 
 nonisolated extension FileTransferError: LocalizedError {

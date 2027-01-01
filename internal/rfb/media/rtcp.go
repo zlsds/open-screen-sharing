@@ -34,12 +34,17 @@ type receptionStats struct {
 	receivedPrior    uint32
 	jitter           float64
 	lastTransit      float64
+	hasTransit       bool
 	lastSenderReport uint32
 	senderReportAt   time.Time
 	lastPacketAt     time.Time
 }
 
 func (r *receptionStats) record(sequence uint16, timestamp uint32, clockRate float64, arrival time.Time) uint32 {
+	return r.recordWithRecovery(sequence, timestamp, clockRate, arrival, false)
+}
+
+func (r *receptionStats) recordWithRecovery(sequence uint16, timestamp uint32, clockRate float64, arrival time.Time, recovered bool) uint32 {
 	r.lastPacketAt = arrival
 	if !r.started {
 		r.started = true
@@ -47,7 +52,10 @@ func (r *receptionStats) record(sequence uint16, timestamp uint32, clockRate flo
 		r.baseSequence = uint32(sequence)
 		r.highestSequence = uint32(sequence)
 		r.received = 1
-		r.lastTransit = -float64(timestamp)
+		if !recovered {
+			r.lastTransit = -float64(timestamp)
+			r.hasTransit = true
+		}
 		return 1
 	}
 	previousHighest := r.highestSequence
@@ -60,11 +68,16 @@ func (r *receptionStats) record(sequence uint16, timestamp uint32, clockRate flo
 		r.highestSequence = cycles | uint32(sequence)
 	}
 	r.received++
-	transit := arrival.Sub(r.epoch).Seconds()*clockRate - float64(timestamp)
-	difference := math.Abs(transit - r.lastTransit)
-	r.lastTransit = transit
-	if difference < clockRate*10 {
-		r.jitter += (difference - r.jitter) / 16
+	if !recovered {
+		transit := arrival.Sub(r.epoch).Seconds()*clockRate - float64(timestamp)
+		if r.hasTransit {
+			difference := math.Abs(transit - r.lastTransit)
+			if difference < clockRate*10 {
+				r.jitter += (difference - r.jitter) / 16
+			}
+		}
+		r.lastTransit = transit
+		r.hasTransit = true
 	}
 	return r.highestSequence - previousHighest
 }
@@ -203,17 +216,18 @@ type rateWindowSlot struct {
 }
 
 type rateFeedback struct {
-	epoch           time.Time
-	haveSample      bool
-	sampleTimestamp uint32
-	sampleArrival   time.Time
-	sampleReceived  uint32
-	received        uint32
-	delay           owrdEstimator
-	sequences       map[uint32]*rateLossWindow
-	seqCache        [4]rateWindowSlot
-	videoArrived    bool
-	lossStreak      int
+	epoch               time.Time
+	haveSample          bool
+	sampleTimestamp     uint32
+	sampleArrival       time.Time
+	sampleReceived      uint32
+	received            uint32
+	delay               owrdEstimator
+	congestionOWRDFloor float64
+	sequences           map[uint32]*rateLossWindow
+	seqCache            [4]rateWindowSlot
+	videoArrived        bool
+	lossStreak          int
 }
 
 type rateLossGap struct {
@@ -347,6 +361,10 @@ func newRateFeedback(now time.Time) rateFeedback {
 }
 
 func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, arrival time.Time) {
+	f.recordWithRecovery(ssrc, sequence, timestamp, arrival, false)
+}
+
+func (f *rateFeedback) recordWithRecovery(ssrc uint32, sequence uint16, timestamp uint32, arrival time.Time, recovered bool) {
 	elapsed := arrival.Sub(f.epoch)
 	slot := &f.seqCache[ssrc&3]
 	window := slot.window
@@ -367,6 +385,12 @@ func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, ar
 		slot.window = window
 	}
 	f.received++
+	if recovered {
+		// FEC/RTX-recovered packets clear rateLossWindow gaps and update
+		// received counts, but MUST NOT feed the OWRD estimator or overwrite
+		// clean arrival timestamps so late recovery never poisons Apple RCTL.
+		return
+	}
 	if !f.haveSample || f.sampleTimestamp-timestamp > 0x7ffffffe {
 		f.haveSample = true
 		f.sampleTimestamp = timestamp
@@ -374,6 +398,18 @@ func (f *rateFeedback) record(ssrc uint32, sequence uint16, timestamp uint32, ar
 		f.sampleReceived = f.received
 		f.delay.sample(timestamp, videoClockRate, elapsed.Seconds()*1000.0)
 	}
+}
+
+func (f *rateFeedback) setCongestionOWRDFloor(floor time.Duration) {
+	if floor <= 0 {
+		f.congestionOWRDFloor = 0
+		return
+	}
+	f.congestionOWRDFloor = floor.Seconds()
+}
+
+func (f *rateFeedback) effectiveOWRDSeconds() float64 {
+	return max(f.delay.value, f.congestionOWRDFloor)
 }
 
 func (f *rateFeedback) restart() {
@@ -417,11 +453,12 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 	binary.BigEndian.PutUint16(report[22:], uint16(sinceArrival))
 	clock := int64(now.Sub(f.epoch).Seconds() * 1024)
 	binary.BigEndian.PutUint16(report[24:], uint16(clock))
-	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(f.delay.value*8192), math.MaxUint16)))
+	effectiveDelay := f.effectiveOWRDSeconds()
+	binary.BigEndian.PutUint16(report[26:], uint16(min(saturatingUint32(effectiveDelay*8192), math.MaxUint16)))
 	grace := rateLossReorderGrace
-	if f.delay.value > 0 {
+	if effectiveDelay > 0 {
 		maxExtra := (maxRateLossReorderGrace - rateLossReorderGrace).Seconds()
-		extra := time.Duration(min(f.delay.value, maxExtra) * float64(time.Second))
+		extra := time.Duration(min(effectiveDelay, maxExtra) * float64(time.Second))
 		grace = min(rateLossReorderGrace+extra, maxRateLossReorderGrace)
 	}
 	var burstLoss uint32

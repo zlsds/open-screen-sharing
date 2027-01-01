@@ -27,6 +27,9 @@ func cloneOffer(offer *media.OfferOptions) *media.OfferOptions {
 	}
 	cloned := *offer
 	cloned.Codecs = slices.Clone(offer.Codecs)
+	if len(offer.Relay.PSK) > 0 {
+		cloned.Relay.PSK = slices.Clone(offer.Relay.PSK)
+	}
 	return &cloned
 }
 
@@ -93,6 +96,12 @@ func (s *Session) startMediaStreamWithFallback(client *rfb.Client, offer media.O
 
 func (s *Session) startMediaStreamWithGeneration(client *rfb.Client, offer media.OfferOptions, fallback *media.OfferOptions, expectedGen *uint64) error {
 	offer.Codecs = slices.Clone(offer.Codecs)
+	if len(offer.Relay.PSK) > 0 {
+		offer.Relay.PSK = slices.Clone(offer.Relay.PSK)
+	}
+	if s.relayDisabledForSession.Load() {
+		offer.Relay.Enabled = false
+	}
 	events := &mediaEvents{
 		session:       s,
 		client:        client,

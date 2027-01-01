@@ -1697,6 +1697,8 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = max(1, Int(ceil(timeoutSeconds)))
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        // Bypass system HTTP/SOCKS proxies (e.g., Surge) for direct LAN/Tailscale companion probes.
+        params.preferNoProxies = true
         let connection = NWConnection(host: NWEndpoint.Host(normalizedHost), port: nwPort, using: params)
         state.attach(connection: connection)
 

@@ -172,6 +172,10 @@ type SessionOptions struct {
 	// Zero values preserve the default (font smoothing + desktop composition).
 	RDPPerformanceFlags int32
 	ReduceVisualEffects bool
+
+	// Plan A Anti-Loss Relay (opt-in; 0 disables relay TCP proxy).
+	RelayEnabled bool
+	RelayRFBPort int32
 }
 
 func NewSessionOptions() *SessionOptions {

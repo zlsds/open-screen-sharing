@@ -1,15 +1,18 @@
 package libsharing
 
 import (
+	"encoding/hex"
 	"errors"
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
+	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -92,6 +95,13 @@ type HighPerformanceOptions struct {
 	AutoSingleBandOnProxyTunnel bool
 	SingleBandMaximumBitrate    int64
 	SingleBandSupportedCodecs   int32
+
+	// Plan A Anti-Loss Relay (opt-in)
+	RelayEnabled     bool
+	RelayPSK         string
+	RelayControlPort int32
+	RelayVideoPort   int32
+	RelayAudioPort   int32
 }
 
 func NewHighPerformanceOptions() *HighPerformanceOptions {
@@ -352,6 +362,30 @@ func offerOptions(options *HighPerformanceOptions) (media.OfferOptions, error) {
 	}
 	if len(offer.Codecs) == 1 && offer.Codecs[0] == media.CodecH264 {
 		offer.PixelFormats &= media.PixelFormatsSDR420
+	}
+	if options.RelayEnabled {
+		if psk, err := hex.DecodeString(strings.TrimSpace(options.RelayPSK)); err == nil && len(psk) == 32 {
+			controlPort := int(options.RelayControlPort)
+			if controlPort <= 0 {
+				controlPort = 5902
+			}
+			videoPort := int(options.RelayVideoPort)
+			if videoPort <= 0 {
+				videoPort = 5903
+			}
+			audioPort := int(options.RelayAudioPort)
+			if audioPort <= 0 {
+				audioPort = 5904
+			}
+			offer.Relay = media.RelayConfig{
+				Enabled:     true,
+				ControlPort: controlPort,
+				VideoPort:   videoPort,
+				AudioPort:   audioPort,
+				PSK:         psk,
+				Mode:        relay.ModePhase2FECRTX,
+			}
+		}
 	}
 	return offer, nil
 }

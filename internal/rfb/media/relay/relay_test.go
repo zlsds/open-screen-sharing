@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/rand"
 	"net"
@@ -10,8 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
 )
 
 func TestProtocolHeaderRoundtripAndMTU(t *testing.T) {
@@ -506,11 +505,11 @@ func TestControlChannelAuthAndPorts(t *testing.T) {
 	defer srv.Close()
 	go func() { _ = srv.Serve() }()
 
-	// Convert decoded Apple media.Ports into RelayPorts (never sending SRTP keys or RFB creds).
-	applePorts := &media.Ports{
-		Audio:  media.Leg{Port: 50000, Enabled: true},
-		Video:  media.Leg{Port: 50002, Enabled: true, HDR: true},
-		Video2: media.Leg{Port: 50004, Enabled: false},
+	// Convert RelayPorts purely inside package relay (zero internal/rfb/media import cycle).
+	applePorts := RelayPorts{
+		Audio:  RelayPortSpec{Port: 50000, Enabled: true},
+		Video:  RelayPortSpec{Port: 50002, Enabled: true, HDR: true},
+		Video2: RelayPortSpec{Port: 50004, Enabled: false},
 	}
 	cli, err := NewControlClient(psk)
 	if err != nil {
@@ -520,18 +519,17 @@ func TestControlChannelAuthAndPorts(t *testing.T) {
 		SessionToken:  "opaque-ephemeral-session-token-abc123",
 		SessionID:     0x11223344,
 		Mode:          ModePhase2FECRTX,
-		Ports:         RelayPortsFromMedia(applePorts),
+		Ports:         applePorts,
 		ClientUDPAddr: "127.0.0.1:55555",
 	})
 	if err != nil {
 		t.Fatalf("Announce failed: %v", err)
 	}
-	if !resp.Accepted || resp.RelayUDPPort != 45123 || resp.SessionID != 0x11223344 {
+	if !resp.Accepted || resp.RelayUDPPort != 45123 || resp.SessionID != 0x11223344 || resp.Generation != 1 {
 		t.Fatalf("unexpected AnnounceResponse: %+v", resp)
 	}
-	roundtripped := receivedReq.Ports.ToMediaPorts()
-	if *roundtripped != *applePorts {
-		t.Fatalf("ports roundtrip mismatch: got %+v, want %+v", roundtripped, applePorts)
+	if receivedReq.Ports != applePorts {
+		t.Fatalf("ports roundtrip mismatch: got %+v, want %+v", receivedReq.Ports, applePorts)
 	}
 
 	// Wrong PSK must fail authentication.
@@ -539,7 +537,7 @@ func TestControlChannelAuthAndPorts(t *testing.T) {
 	if _, err := badCli.Announce(context.Background(), srv.Addr().String(), AnnounceRequest{
 		SessionToken: "tok",
 		SessionID:    1,
-		Ports:        RelayPortsFromMedia(applePorts),
+		Ports:        applePorts,
 	}); err == nil {
 		t.Fatal("expected authentication failure with wrong PSK")
 	}
@@ -572,13 +570,8 @@ func TestEndToEndUDPTunnelLossAndJitter(t *testing.T) {
 			rx, err := NewReceiverRelay(ReceiverConfig{
 				SessionID: 0x99887766,
 				Mode:      mode,
-				OnDeliver: func(legID LegID, seq uint32, payload []byte, meta DeliveryMeta) {
-					if meta.Method == DeliveredOriginal && !meta.CleanForRCTL {
-						badCleanFlag.Add(1)
-					}
-					if meta.Method != DeliveredOriginal && meta.CleanForRCTL {
-						badCleanFlag.Add(1)
-					}
+				OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+					seq := binary.BigEndian.Uint32(payload[0:4])
 					delivMu.Lock()
 					if _, exists := delivered[seq]; exists {
 						dupLeaks.Add(1)
@@ -588,6 +581,14 @@ func TestEndToEndUDPTunnelLossAndJitter(t *testing.T) {
 						delivered[seq] = cp
 					}
 					delivMu.Unlock()
+				},
+				OnDeliverMeta: func(legID LegID, seq uint32, payload []byte, meta DeliveryMeta) {
+					if meta.Method == DeliveredOriginal && (!meta.CleanForRCTL || meta.Recovered) {
+						badCleanFlag.Add(1)
+					}
+					if meta.Method != DeliveredOriginal && (meta.CleanForRCTL || !meta.Recovered) {
+						badCleanFlag.Add(1)
+					}
 				},
 			})
 			if err != nil {
@@ -620,7 +621,7 @@ func TestEndToEndUDPTunnelLossAndJitter(t *testing.T) {
 			defer tx.Close()
 
 			// Point ReceiverRelay's reverse traffic to revConn, which forwards to tx.
-			rx.senderAddr.Store(revConn.LocalAddr().(*net.UDPAddr))
+			rx.SetSenderAddr(revConn.LocalAddr().(*net.UDPAddr))
 
 			stopProxy := make(chan struct{})
 			var proxyWg sync.WaitGroup
@@ -734,4 +735,1100 @@ func TestEndToEndUDPTunnelLossAndJitter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBidirectionalUplinkFIRAndRTCPBypass(t *testing.T) {
+	// Mock local ScreensharingAgent UDP socket receiving uplink SRTCP/FIR from SenderRelay.
+	agentConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("agentConn: %v", err)
+	}
+	defer agentConn.Close()
+
+	relayLocalLeg, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("relayLocalLeg: %v", err)
+	}
+
+	type uplinkEvent struct {
+		leg     LegID
+		payload []byte
+		isRTCP  bool
+		isFIR   bool
+	}
+	uplinkCh := make(chan uplinkEvent, 16)
+
+	type downlinkEvent struct {
+		leg       LegID
+		payload   []byte
+		recovered bool
+		isRTCP    bool
+	}
+	downlinkCh := make(chan downlinkEvent, 32)
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID: 0xAABBCCDD,
+		Mode:      ModePhase2FECRTX,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			downlinkCh <- downlinkEvent{leg: leg, payload: cp, recovered: recovered, isRTCP: isRTCP}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReceiverRelay: %v", err)
+	}
+	defer rx.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      0xAABBCCDD,
+		Mode:           ModePhase2FECRTX,
+		RemoteAddr:     rx.LocalAddr(),
+		AudioDupAlways: true,
+		OnUplink: func(leg LegID, payload []byte, isRTCP bool, isFIR bool) {
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			uplinkCh <- uplinkEvent{leg: leg, payload: cp, isRTCP: isRTCP, isFIR: isFIR}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSenderRelay: %v", err)
+	}
+	defer tx.Close()
+	rx.SetSenderAddr(tx.LocalAddr())
+
+	if err := tx.AttachLocalLegUDP(LegVideo1, relayLocalLeg, agentConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("AttachLocalLegUDP: %v", err)
+	}
+
+	// 1. Store pre-FIR packets in SenderRelay's Video1 RTX buffer.
+	for i := 0; i < 4; i++ {
+		if err := tx.SendPacket(LegVideo1, []byte{0x80, 100, 0, byte(i), 1, 2, 3, 4, 5, 6, 7, 8}, false, false); err != nil {
+			t.Fatalf("tx.SendPacket(video): %v", err)
+		}
+	}
+	// Verify seq 1 is currently in RTXBuffer before FIR.
+	if _, _, ok := tx.legs[LegVideo1].rtxBuf.LookupForRTX(1, time.Now(), 10*time.Millisecond); !ok {
+		t.Fatal("expected seq 1 to exist in RTX buffer before FIR")
+	}
+
+	// 2. Send uplink SRTCP RR (non-FIR).
+	rrPkt := []byte{0x80, 201, 0, 1, 0x11, 0x22, 0x33, 0x44}
+	if err := rx.SendUplink(LegVideo1, rrPkt, true, false); err != nil {
+		t.Fatalf("SendUplink(RR): %v", err)
+	}
+	select {
+	case ev := <-uplinkCh:
+		if ev.leg != LegVideo1 || !ev.isRTCP || ev.isFIR || !bytes.Equal(ev.payload, rrPkt) {
+			t.Fatalf("unexpected RR uplink event: %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for RR uplink")
+	}
+	// Verify agentConn received the exact RR packet over local UDP.
+	_ = agentConn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	var localBuf [256]byte
+	n, _, err := agentConn.ReadFromUDP(localBuf[:])
+	if err != nil || !bytes.Equal(localBuf[:n], rrPkt) {
+		t.Fatalf("agentConn RR read mismatch: n=%d err=%v", n, err)
+	}
+
+	// 3. Send uplink FIR (duplicated 2x on wire, deduplicated to 1 on SenderRelay, cancels pre-FIR RTX!).
+	firPkt := []byte{0x81, 206, 0, 4, 0xAA, 0xBB, 0xCC, 0xDD}
+	if err := rx.SendUplink(LegVideo1, firPkt, true, true); err != nil {
+		t.Fatalf("SendUplink(FIR): %v", err)
+	}
+	select {
+	case ev := <-uplinkCh:
+		if ev.leg != LegVideo1 || !ev.isRTCP || !ev.isFIR || !bytes.Equal(ev.payload, firPkt) {
+			t.Fatalf("unexpected FIR uplink event: %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for FIR uplink")
+	}
+	// Wait briefly and confirm the 2nd duplicate FIR copy is NOT delivered again.
+	select {
+	case dup := <-uplinkCh:
+		t.Fatalf("duplicate FIR copy leaked to OnUplink: %+v", dup)
+	case <-time.After(50 * time.Millisecond):
+	}
+	n, _, err = agentConn.ReadFromUDP(localBuf[:])
+	if err != nil || !bytes.Equal(localBuf[:n], firPkt) {
+		t.Fatalf("agentConn FIR read mismatch: n=%d err=%v", n, err)
+	}
+	// Pre-FIR seq 2 MUST now be cancelled in RTXBuffer!
+	if _, _, ok := tx.legs[LegVideo1].rtxBuf.LookupForRTX(2, time.Now(), 10*time.Millisecond); ok {
+		t.Fatal("expected pre-FIR seq 2 to be cancelled in RTX buffer after uplink FIR")
+	}
+	if tx.Metrics().FIRCancellations == 0 || tx.Metrics().UplinkDupBlocked == 0 {
+		t.Fatalf("expected FIR cancellation & dup block counters > 0, got %+v", tx.Metrics())
+	}
+
+	// 4. Downlink SRTCP bypasses FEC and arrives with isRTCP=true, while LegAudio 1+1 dup works even under CongestionActive!
+	tx.rctl.ApplyRemoteTelemetry(TelemetryReport{
+		RawLossPermille: 100,
+		CongestionState: uint8(CongestionActive),
+	}, time.Now())
+	if tx.rctl.CurrentM() != 0 {
+		t.Fatalf("video FEC should back off to m=0 under CongestionActive, got %d", tx.rctl.CurrentM())
+	}
+
+	srPkt := []byte{0x80, 200, 0, 6, 0xDE, 0xAD, 0xBE, 0xEF}
+	if err := tx.SendPacket(LegVideo1, srPkt, true, false); err != nil {
+		t.Fatalf("tx.SendPacket(SRTCP): %v", err)
+	}
+	audioPkt := []byte{0x80, 101, 0, 9, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x99}
+	if err := tx.SendPacket(LegAudio, audioPkt, false, false); err != nil {
+		t.Fatalf("tx.SendPacket(Audio): %v", err)
+	}
+
+	var gotSR, gotAudio bool
+	deadline := time.After(1 * time.Second)
+	for !(gotSR && gotAudio) {
+		select {
+		case ev := <-downlinkCh:
+			if ev.leg == LegVideo1 && ev.isRTCP && bytes.Equal(ev.payload, srPkt) {
+				gotSR = true
+			}
+			if ev.leg == LegAudio && !ev.isRTCP && bytes.Equal(ev.payload, audioPkt) {
+				gotAudio = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SRTCP(%v) and Audio(%v)", gotSR, gotAudio)
+		}
+	}
+	if tx.Metrics().AudioDupSent == 0 {
+		t.Fatal("expected LegAudio 1+1 duplication to bypass video CongestionActive throttling")
+	}
+	if tx.Metrics().ParitySent != 0 {
+		t.Fatalf("expected 0 video parity packets for RTCP/audio/CongestionActive, got %d", tx.Metrics().ParitySent)
+	}
+}
+
+func TestStrictSessionAndPeerValidation(t *testing.T) {
+	// Zero SessionID in non-Raw mode must fail fast.
+	if _, err := NewSenderRelay(SenderConfig{Mode: ModePhase1RTX, SessionID: 0}); !errors.Is(err, ErrInvalidSessionID) {
+		t.Fatalf("expected ErrInvalidSessionID for SenderRelay, got %v", err)
+	}
+	if _, err := NewReceiverRelay(ReceiverConfig{Mode: ModePhase1RTX, SessionID: 0}); !errors.Is(err, ErrInvalidSessionID) {
+		t.Fatalf("expected ErrInvalidSessionID for ReceiverRelay, got %v", err)
+	}
+
+	var deliveredCount atomic.Int32
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID: 0x12345678,
+		Mode:      ModePhase2FECRTX,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			deliveredCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReceiverRelay: %v", err)
+	}
+	defer rx.Close()
+
+	// Rogue attacker socket sends garbage + wrong SessionID BEFORE valid peer learns.
+	attacker, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("attacker sock: %v", err)
+	}
+	defer attacker.Close()
+
+	// 1. Bad magic -> must NOT learn attacker as peer!
+	_, _ = attacker.WriteToUDP([]byte("not-a-valid-relay-packet-at-all"), rx.LocalAddr())
+	// 2. Valid magic/version, wrong SessionID -> must NOT learn attacker or touch dedup/FEC!
+	badWire, _ := AppendPacket(nil, Header{
+		Type:      TypeData,
+		SessionID: 0xDEADBEEF,
+		LegID:     LegVideo1,
+		OuterSeq:  1,
+	}, []byte("spoofed-wrong-session"))
+	_, _ = attacker.WriteToUDP(badWire, rx.LocalAddr())
+	time.Sleep(30 * time.Millisecond)
+
+	if rx.peer.addr() != nil {
+		t.Fatalf("attacker hijacked peer learning before valid SessionID: %v", rx.peer.addr())
+	}
+	if deliveredCount.Load() != 0 {
+		t.Fatalf("spoofed packets were delivered: %d", deliveredCount.Load())
+	}
+
+	// 3. Legitimate sender sends valid SessionID -> one-shot peer learning locks onto tx!
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:  0x12345678,
+		Mode:       ModePhase2FECRTX,
+		RemoteAddr: rx.LocalAddr(),
+	})
+	if err != nil {
+		t.Fatalf("NewSenderRelay: %v", err)
+	}
+	defer tx.Close()
+
+	if err := tx.Send(LegVideo1, []byte("legit-packet-1"), true); err != nil {
+		t.Fatalf("tx.Send: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	rx.Drain()
+	if deliveredCount.Load() != 1 {
+		t.Fatalf("expected 1 legit delivery, got %d", deliveredCount.Load())
+	}
+
+	// 4. Now attacker guesses exact SessionID 0x12345678 and sends from a DIFFERENT UDP port!
+	// Must be REJECTED because peer is already locked to tx.LocalAddr()!
+	spoofWire, _ := AppendPacket(nil, Header{
+		Type:      TypeData,
+		SessionID: 0x12345678,
+		LegID:     LegVideo1,
+		OuterSeq:  2,
+	}, []byte("spoofed-same-session-wrong-peer"))
+	_, _ = attacker.WriteToUDP(spoofWire, rx.LocalAddr())
+	time.Sleep(40 * time.Millisecond)
+	rx.Drain()
+
+	if deliveredCount.Load() != 1 {
+		t.Fatalf("spoofed packet from wrong peer was delivered! count=%d", deliveredCount.Load())
+	}
+	if rx.Metrics().RejectedPackets < 3 {
+		t.Fatalf("expected >= 3 rejected packets, got %d", rx.Metrics().RejectedPackets)
+	}
+
+	// 5. After authenticated control-channel RebindPeer to attacker's addr, it is accepted.
+	rx.RebindPeer(attacker.LocalAddr().(*net.UDPAddr))
+	_, _ = attacker.WriteToUDP(spoofWire, rx.LocalAddr())
+	time.Sleep(40 * time.Millisecond)
+	rx.Drain()
+	if deliveredCount.Load() != 2 {
+		t.Fatalf("expected delivery after authenticated RebindPeer, got %d", deliveredCount.Load())
+	}
+}
+
+type mockBindingCloser struct {
+	closed atomic.Int32
+}
+
+func (m *mockBindingCloser) Close() error {
+	m.closed.Add(1)
+	return nil
+}
+
+func TestControlServerGenerationPortBoundsAndLifecycle(t *testing.T) {
+	psk := []byte("control-lifecycle-test-psk-32b!!")
+	var (
+		mu       sync.Mutex
+		bindings []*mockBindingCloser
+	)
+
+	srv, err := NewControlServer("127.0.0.1:0", psk, func(req AnnounceRequest, remote net.Addr) (AnnounceResponse, error) {
+		mu.Lock()
+		// Verify any prior binding was ALREADY closed before handler runs on re-bind!
+		for i, prev := range bindings {
+			if prev.closed.Load() == 0 {
+				mu.Unlock()
+				return AnnounceResponse{}, errors.New("previous binding was not closed before new handler ran: idx=" + string(rune('0'+i)))
+			}
+		}
+		b := &mockBindingCloser{}
+		bindings = append(bindings, b)
+		mu.Unlock()
+		return AnnounceResponse{
+			Accepted:      true,
+			SessionID:     req.SessionID,
+			RelayUDPPort:  5903,
+			Mode:          req.Mode,
+			BindingCloser: b,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Serve() }()
+
+	cli, err := NewControlClient(psk)
+	if err != nil {
+		t.Fatalf("NewControlClient: %v", err)
+	}
+
+	// 1. Privileged port (< 1024) must be rejected.
+	if err := (RelayPorts{Video: RelayPortSpec{Port: 80, Enabled: true}}).Validate(); !errors.Is(err, ErrControlInvalidPort) {
+		t.Fatalf("expected ErrControlInvalidPort for port 80, got %v", err)
+	}
+	if _, err := cli.Announce(context.Background(), srv.Addr().String(), AnnounceRequest{
+		SessionToken: "tok",
+		SessionID:    1,
+		Ports:        RelayPorts{Video: RelayPortSpec{Port: 500, Enabled: true}},
+	}); !errors.Is(err, ErrControlInvalidPort) {
+		t.Fatalf("expected ErrControlInvalidPort for port 500, got %v", err)
+	}
+
+	validPorts := RelayPorts{
+		Video: RelayPortSpec{Port: 50002, Enabled: true},
+		Audio: RelayPortSpec{Port: 50000, Enabled: true},
+	}
+
+	// 2. Open KeepAlive session gen=5.
+	sess1, resp1, err := cli.OpenSession(context.Background(), srv.Addr().String(), AnnounceRequest{
+		SessionToken: "tok-1",
+		SessionID:    0x101,
+		Generation:   5,
+		Mode:         ModePhase2FECRTX,
+		Ports:        validPorts,
+	})
+	if err != nil || resp1.Generation != 5 {
+		t.Fatalf("OpenSession gen=5 failed: resp=%+v err=%v", resp1, err)
+	}
+
+	// 3. Stale generation (<= 5) MUST be rejected WITHOUT closing active gen=5 binding!
+	if _, err := cli.Announce(context.Background(), srv.Addr().String(), AnnounceRequest{
+		SessionToken: "tok-stale",
+		SessionID:    0x102,
+		Generation:   5,
+		Mode:         ModePhase2FECRTX,
+		Ports:        validPorts,
+	}); !errors.Is(err, ErrControlRejected) {
+		t.Fatalf("expected ErrControlRejected for duplicate gen=5, got %v", err)
+	}
+	if _, err := cli.Announce(context.Background(), srv.Addr().String(), AnnounceRequest{
+		SessionToken: "tok-older",
+		SessionID:    0x103,
+		Generation:   3,
+		Mode:         ModePhase2FECRTX,
+		Ports:        validPorts,
+	}); !errors.Is(err, ErrControlRejected) {
+		t.Fatalf("expected ErrControlRejected for older gen=3, got %v", err)
+	}
+
+	mu.Lock()
+	if len(bindings) != 1 || bindings[0].closed.Load() != 0 {
+		t.Fatalf("stale generation disrupted active binding! count=%d closed=%d", len(bindings), bindings[0].closed.Load())
+	}
+	mu.Unlock()
+
+	// 4. Higher generation (gen=6) replaces gen=5 and closes binding[0] cleanly BEFORE binding[1].
+	sess2, resp2, err := cli.OpenSession(context.Background(), srv.Addr().String(), AnnounceRequest{
+		SessionToken: "tok-2",
+		SessionID:    0x202,
+		Generation:   6,
+		Mode:         ModePhase2FECRTX,
+		Ports:        validPorts,
+	})
+	if err != nil || resp2.Generation != 6 {
+		t.Fatalf("OpenSession gen=6 failed: resp=%+v err=%v", resp2, err)
+	}
+	_ = sess1.Close() // Closing stale sess1 must NOT close gen=6 binding!
+	time.Sleep(30 * time.Millisecond)
+
+	mu.Lock()
+	if bindings[0].closed.Load() != 1 || bindings[1].closed.Load() != 0 {
+		t.Fatalf("unexpected close counts after replacement: b0=%d b1=%d", bindings[0].closed.Load(), bindings[1].closed.Load())
+	}
+	mu.Unlock()
+
+	// 5. Closing active KeepAlive session sess2 immediately tears down binding[1]!
+	_ = sess2.Close()
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := bindings[1].closed.Load()
+		mu.Unlock()
+		if c == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if bindings[1].closed.Load() != 1 {
+		t.Fatalf("expected binding[1] closed on KeepAlive disconnect, got %d", bindings[1].closed.Load())
+	}
+	mu.Unlock()
+}
+
+func TestPerLegPhysicalLossIsolation(t *testing.T) {
+	now := time.Now()
+	ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+
+	// Stream interleaved Video1 (seq 1..400), Video2 (seq 1..200), and Audio (seq 1..50)
+	// with ZERO packet drops: sequences must NEVER collide across legs!
+	for i := uint32(1); i <= 400; i++ {
+		now = now.Add(1 * time.Millisecond)
+		ctrl.OnOriginalPacketForLeg(LegVideo1, i, now)
+		if i%2 == 0 {
+			ctrl.OnOriginalPacketForLeg(LegVideo2, i/2, now)
+		}
+		if i%8 == 0 {
+			ctrl.OnOriginalPacketForLeg(LegAudio, i/8, now)
+		}
+	}
+
+	snap := ctrl.Snapshot()
+	if snap.Physical.RawLossRate != 0 || snap.Physical.RawLost != 0 {
+		t.Fatalf("interleaved clean legs must report 0%% loss, got loss=%.4f lost=%d/%d",
+			snap.Physical.RawLossRate, snap.Physical.RawLost, snap.Physical.RawExpected)
+	}
+
+	// Now drop 10% ONLY on LegVideo1 while LegAudio remains 0% loss.
+	for i := uint32(401); i <= 800; i++ {
+		now = now.Add(1 * time.Millisecond)
+		if i%10 != 0 {
+			ctrl.OnOriginalPacketForLeg(LegVideo1, i, now)
+		}
+		if i%8 == 0 {
+			ctrl.OnOriginalPacketForLeg(LegAudio, i/8, now)
+		}
+	}
+
+	vLoss, _, _, vLost := ctrl.LegLossStats(LegVideo1)
+	aLoss, _, _, aLost := ctrl.LegLossStats(LegAudio)
+	if vLoss < 0.08 || vLost == 0 {
+		t.Fatalf("expected ~10%% loss on LegVideo1, got loss=%.3f lost=%d", vLoss, vLost)
+	}
+	if aLoss != 0 || aLost != 0 {
+		t.Fatalf("expected 0%% loss on LegAudio, got loss=%.3f lost=%d", aLoss, aLost)
+	}
+}
+
+func TestGapDetector64BlockCapRetryAccounting(t *testing.T) {
+	t0 := time.Now()
+	gd := NewGapDetector(GapDetectorConfig{
+		ReorderGrace: 4 * time.Millisecond,
+		FECWaitGrace: 5 * time.Millisecond,
+		MaxGapAge:    500 * time.Millisecond,
+		MaxRetries:   2,
+	})
+
+	// Create 80 disjoint missing sequences spaced > 65 apart so each requires its own NACKBlock!
+	// Total missing = 80 > MaxNACKBlocks (64).
+	seq := uint32(1)
+	gd.OnOriginalSeq(seq, t0, false, nil)
+	for i := 0; i < 80; i++ {
+		// Skip seq+1 (missing), arrive at seq+2, then jump by 70 via normal arrivals.
+		miss := seq + 1
+		arr := seq + 2
+		gd.OnOriginalSeq(arr, t0, false, nil)
+		_ = miss
+		for s := arr + 1; s <= arr+68; s++ {
+			gd.OnOriginalSeq(s, t0, false, nil)
+		}
+		seq = arr + 68
+	}
+	if gd.PendingCount() != 80 {
+		t.Fatalf("expected 80 pending gaps, got %d", gd.PendingCount())
+	}
+
+	// Poll 1: MUST cap at 64 blocks and ONLY consume retries on those 64 emitted seqs!
+	t1 := t0.Add(10 * time.Millisecond)
+	blocks1, expired1 := gd.PollNACKs(t1, 20*time.Millisecond)
+	if expired1 != 0 {
+		t.Fatalf("unexpected expired=%d", expired1)
+	}
+	if len(blocks1) != MaxNACKBlocks {
+		t.Fatalf("expected %d blocks on first poll, got %d", MaxNACKBlocks, len(blocks1))
+	}
+	emitted1 := ExpandNACKBlocks(blocks1)
+	if len(emitted1) != MaxNACKBlocks {
+		t.Fatalf("expected %d emitted seqs on first poll, got %d", MaxNACKBlocks, len(emitted1))
+	}
+
+	// Poll 2 IMMEDIATELY (1ms later, well before retryInterval=22ms!):
+	// The 16 seqs that were truncated on Poll 1 MUST STILL have nackCount==0 and
+	// be emitted immediately on Poll 2!
+	t2 := t1.Add(1 * time.Millisecond)
+	blocks2, expired2 := gd.PollNACKs(t2, 20*time.Millisecond)
+	if expired2 != 0 {
+		t.Fatalf("unexpected expired=%d on poll 2", expired2)
+	}
+	emitted2 := ExpandNACKBlocks(blocks2)
+	if len(emitted2) != 16 {
+		t.Fatalf("expected remaining 16 truncated seqs immediately on poll 2, got %d", len(emitted2))
+	}
+
+	// Verify the union of emitted1 and emitted2 covers all 80 distinct missing seqs with zero overlap.
+	seen := make(map[uint32]bool, 80)
+	for _, s := range emitted1 {
+		seen[s] = true
+	}
+	for _, s := range emitted2 {
+		if seen[s] {
+			t.Fatalf("seq %d re-emitted prematurely before retryInterval!", s)
+		}
+		seen[s] = true
+	}
+	if len(seen) != 80 {
+		t.Fatalf("expected 80 distinct seqs across poll1+poll2, got %d", len(seen))
+	}
+}
+
+func TestHardFECGroupCapacityAndMTUBudget(t *testing.T) {
+	// 1. Path-MTU configurable MaxPayloadSize enforcement.
+	if _, err := NewSenderRelay(SenderConfig{
+		SessionID:      1,
+		Mode:           ModePhase2FECRTX,
+		MaxPayloadSize: MaxPayloadSize + 1, // > 1440B hard ceiling
+	}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for config > 1440B, got %v", err)
+	}
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID:          0x55556666,
+		Mode:               ModePhase2FECRTX,
+		MaxActiveFECGroups: 32,
+	})
+	if err != nil {
+		t.Fatalf("NewReceiverRelay: %v", err)
+	}
+	defer rx.Close()
+	if rx.MaxPayloadSize() != DefaultTunnelMaxPayloadSize {
+		t.Fatalf("expected default MaxPayloadSize=%d, got %d", DefaultTunnelMaxPayloadSize, rx.MaxPayloadSize())
+	}
+
+	txDefault, err := NewSenderRelay(SenderConfig{
+		SessionID:  0x55556666,
+		Mode:       ModePhase2FECRTX,
+		RemoteAddr: rx.LocalAddr(),
+	})
+	if err != nil {
+		t.Fatalf("NewSenderRelay: %v", err)
+	}
+	defer txDefault.Close()
+	if txDefault.MaxPayloadSize() != DefaultTunnelMaxPayloadSize {
+		t.Fatalf("expected default MaxPayloadSize=%d, got %d", DefaultTunnelMaxPayloadSize, txDefault.MaxPayloadSize())
+	}
+	// Default 1360B rejects 1361B, accepts 1360B.
+	if err := txDefault.Send(LegVideo1, make([]byte, DefaultTunnelMaxPayloadSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for 1361B on 1360B tunnel, got %v", err)
+	}
+	if err := txDefault.Send(LegVideo1, make([]byte, DefaultTunnelMaxPayloadSize), false); err != nil {
+		t.Fatalf("expected 1360B payload to succeed on default tunnel, got %v", err)
+	}
+	// IPv6 Tailscale 1340B tunnel rejects 1341B.
+	txV6, err := NewSenderRelay(SenderConfig{
+		SessionID:      0x55556666,
+		Mode:           ModePhase2FECRTX,
+		RemoteAddr:     rx.LocalAddr(),
+		MaxPayloadSize: DefaultIPv6TailscaleMaxPayloadSize,
+	})
+	if err != nil {
+		t.Fatalf("NewSenderRelay(1340): %v", err)
+	}
+	defer txV6.Close()
+	if err := txV6.Send(LegVideo1, make([]byte, DefaultIPv6TailscaleMaxPayloadSize+1), false); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for 1341B on 1340B tunnel, got %v", err)
+	}
+
+	// 2. Hard FEC group capacity limit (MaxActiveFECGroups=32) under a 400-group burst!
+	now := time.Now()
+	leg := rx.legs[LegVideo1]
+	for gid := uint16(1); gid <= 400; gid++ {
+		hdr := Header{
+			Type:       TypeData,
+			SessionID:  0x55556666,
+			LegID:      LegVideo1,
+			OuterSeq:   uint32(gid) * 8,
+			FECGroupID: gid,
+			FECIdx:     0,
+			FECK:       8,
+			FECM:       2,
+		}
+		rx.handleDataPacket(leg, hdr, []byte("burst-fec-pkt"), now, false)
+		if active := rx.ActiveFECGroups(LegVideo1); active > 32 {
+			t.Fatalf("FEC group table exceeded hard cap 32: got %d at gid=%d", active, gid)
+		}
+	}
+	if evicted := rx.Metrics().FECGroupsEvicted; evicted < 368 {
+		t.Fatalf("expected >= 368 evicted FEC groups, got %d", evicted)
+	}
+}
+
+func TestLockSafeShutdownAndNonBlockingOnDeliver(t *testing.T) {
+	// 1. Race test: StartIngressUDP concurrently with SenderRelay.Close().
+	for iter := 0; iter < 20; iter++ {
+		tx, err := NewSenderRelay(SenderConfig{
+			SessionID: 0x77770001 + uint32(iter),
+			Mode:      ModePhase1RTX,
+		})
+		if err != nil {
+			t.Fatalf("NewSenderRelay: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = tx.StartIngressUDP(LegVideo1, "127.0.0.1:0")
+		}()
+		go func() {
+			defer wg.Done()
+			_ = tx.Close()
+		}()
+		wg.Wait()
+		_ = tx.Close()
+	}
+
+	// 2. Race test: ControlServer.Serve concurrently with ControlServer.Close().
+	psk := []byte("race-shutdown-psk-32-bytes!!!!!!")
+	for iter := 0; iter < 20; iter++ {
+		srv, err := NewControlServer("127.0.0.1:0", psk, func(req AnnounceRequest, remote net.Addr) (AnnounceResponse, error) {
+			return AnnounceResponse{Accepted: true, SessionID: req.SessionID, RelayUDPPort: 5903}, nil
+		})
+		if err != nil {
+			t.Fatalf("NewControlServer: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = srv.Serve()
+		}()
+		go func() {
+			defer wg.Done()
+			cli, _ := NewControlClient(psk)
+			_, _ = cli.Announce(context.Background(), srv.Addr().String(), AnnounceRequest{
+				SessionToken: "race",
+				SessionID:    1,
+				Ports:        RelayPorts{Video: RelayPortSpec{Port: 50002, Enabled: true}},
+			})
+		}()
+		time.Sleep(1 * time.Millisecond)
+		_ = srv.Close()
+		wg.Wait()
+	}
+
+	// 3. Non-blocking OnDeliver triggering async Close() MUST NOT deadlock!
+	var rxPtr atomic.Pointer[ReceiverRelay]
+	readyCh := make(chan struct{})
+	var closeOnce sync.Once
+	closeDone := make(chan struct{})
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID:         0x88889999,
+		Mode:              ModePhase1RTX,
+		DeliveryQueueSize: 8,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			closeOnce.Do(func() {
+				go func() {
+					<-readyCh
+					_ = rxPtr.Load().Close()
+					close(closeDone)
+				}()
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReceiverRelay: %v", err)
+	}
+	rxPtr.Store(rx)
+	close(readyCh)
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:  0x88889999,
+		Mode:       ModePhase1RTX,
+		RemoteAddr: rx.LocalAddr(),
+	})
+	if err != nil {
+		t.Fatalf("NewSenderRelay: %v", err)
+	}
+	defer tx.Close()
+
+	for i := 0; i < 32; i++ {
+		_ = tx.Send(LegVideo1, []byte("trigger-async-teardown"), false)
+	}
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReceiverRelay.Close() deadlocked when triggered asynchronously from OnDeliver!")
+	}
+}
+
+func TestEmptyQueueRandomLossVsQueueBuildupCongestion(t *testing.T) {
+	t.Run("empty queue wireless random loss ramps FEC without congestion", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(12 * time.Millisecond)
+
+		// Baseline clean probes (5ms OWD).
+		for seq := uint32(1); seq <= 40; seq++ {
+			now = now.Add(2 * time.Millisecond)
+			ctrl.OnOriginalPacket(seq, now)
+			if seq%5 == 0 {
+				ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+			}
+		}
+
+		// 10% random wireless loss with low queuing delay (+4ms < 10ms).
+		for seq := uint32(41); seq <= 500; seq++ {
+			now = now.Add(2 * time.Millisecond)
+			if seq%10 == 0 {
+				ctrl.OnRecoveredPacket(DeliveredFEC, 4*time.Millisecond, now)
+				continue
+			}
+			ctrl.OnOriginalPacket(seq, now)
+			if seq%10 == 1 {
+				ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(9*time.Millisecond).UnixNano(), now)
+			}
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.Physical.PhysicalOWRD >= 10*time.Millisecond {
+			t.Fatalf("expected low PhysicalOWRD < 10ms, got %v", snap.Physical.PhysicalOWRD)
+		}
+		if snap.CurrentM < 3 {
+			t.Fatalf("expected FEC ramp m>=3 under 10%% empty-queue random loss, got m=%d (rawLoss=%.3f)", snap.CurrentM, snap.Physical.RawLossRate)
+		}
+		if snap.Logical.CongestionSignal != CongestionNone {
+			t.Fatalf("empty-queue random loss must keep CongestionNone, got %v", snap.Logical.CongestionSignal)
+		}
+		if snap.Logical.RecommendedBitrateScale != 1.0 {
+			t.Fatalf("empty-queue random loss must NOT slash bitrate, got scale=%.2f", snap.Logical.RecommendedBitrateScale)
+		}
+		if snap.CongestionEvents != 0 {
+			t.Fatalf("expected 0 congestion events, got %d", snap.CongestionEvents)
+		}
+	})
+
+	t.Run("35ms queue with low loss does not enter active congestion", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		// Baseline 5ms OWD, 10ms RTT.
+		ctrl.OnRTT(10 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+		for seq := uint32(1); seq <= 200; seq++ {
+			now = now.Add(1 * time.Millisecond)
+			ctrl.OnOriginalPacket(seq, now)
+		}
+
+		// Asymmetric +35ms OWD / +35ms RTT with ~2% loss (<= 6%) -> stays below Active!
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(45 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(40*time.Millisecond).UnixNano(), now)
+			for p := 0; p < 50; p++ {
+				seq := uint32(201 + step*50 + p)
+				if p == 0 {
+					continue // 2% loss
+				}
+				ctrl.OnOriginalPacket(seq, now)
+			}
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.Logical.CongestionSignal == CongestionActive {
+			t.Fatalf("expected 35ms queue with 2%% loss to stay below CongestionActive, got %v (owrd=%v loss=%.3f)",
+				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD, snap.Physical.RawLossRate)
+		}
+		if snap.CongestionEvents != 0 {
+			t.Fatalf("expected 0 active congestion events, got %d", snap.CongestionEvents)
+		}
+	})
+
+	t.Run("35ms queue with >6% loss enters active congestion", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(10 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+
+		// Establish FEC m>=2 first on low queue + 8% loss.
+		for seq := uint32(1); seq <= 250; seq++ {
+			now = now.Add(1 * time.Millisecond)
+			if seq%12 == 0 {
+				continue // ~8.3% loss
+			}
+			ctrl.OnOriginalPacket(seq, now)
+		}
+		if ctrl.CurrentM() == 0 {
+			t.Fatal("expected FEC m > 0 before queue buildup")
+		}
+
+		// Now add +36ms asymmetric forward queue with ~8.3% loss -> must trigger CongestionActive!
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(46 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(41*time.Millisecond).UnixNano(), now)
+			for p := 0; p < 12; p++ {
+				seq := uint32(251 + step*12 + p)
+				if p == 0 {
+					continue // ~8.3% loss
+				}
+				ctrl.OnOriginalPacket(seq, now)
+			}
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.Logical.CongestionSignal != CongestionActive {
+			t.Fatalf("expected CongestionActive for 36ms queue + 8%% loss, got %v (owrd=%v loss=%.3f)",
+				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD, snap.Physical.RawLossRate)
+		}
+		if snap.CurrentM != 0 {
+			t.Fatalf("expected FEC backoff m=0, got %d", snap.CurrentM)
+		}
+	})
+
+	t.Run("severe >=50ms sustained queue triggers active congestion even at 0% loss", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(10 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			// Asymmetric +55ms forward queue (rttDelta=55ms, ratio=1.0) with 0% loss.
+			ctrl.OnRTT(65 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(60*time.Millisecond).UnixNano(), now)
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.Logical.CongestionSignal != CongestionActive {
+			t.Fatalf("expected CongestionActive for severe 55ms queue at 0%% loss, got %v (owrd=%v)",
+				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD)
+		}
+		if snap.CongestionEvents == 0 {
+			t.Fatal("expected CongestionEvents > 0")
+		}
+	})
+}
+
+func TestSymmetricRouteStepDetectionVsAsymmetricCongestion(t *testing.T) {
+	t.Run("symmetric +50ms RTT / +25ms OWD resets baseline without congestion", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+
+		// Establish clean baseline: 5ms OWD, 10ms RTT, light 1% random loss so FEC m=1 is active.
+		var seq uint32 = 1
+		for i := 0; i < 200; i++ {
+			now = now.Add(2 * time.Millisecond)
+			if i%100 == 50 {
+				seq++
+				continue // 1% loss (< 2.5%)
+			}
+			ctrl.OnOriginalPacket(seq, now)
+			seq++
+			if i%10 == 0 {
+				ctrl.OnRTT(10 * time.Millisecond)
+				ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+			}
+		}
+		mBefore := ctrl.CurrentM()
+		if mBefore < 1 {
+			t.Fatalf("expected active FEC m>=1 before route step, got %d", mBefore)
+		}
+
+		// Simulate roaming/DERP route hop: +25ms OWD (5ms -> 30ms) and +50ms RTT (10ms -> 60ms)
+		// sustained for 400ms (> 350ms) with low loss (< 2.5%).
+		for step := 0; step < 22; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(60 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(30*time.Millisecond).UnixNano(), now)
+			for p := 0; p < 10; p++ {
+				ctrl.OnOriginalPacket(seq, now)
+				seq++
+			}
+			if ctrl.CongestionSignal() != CongestionNone {
+				t.Fatalf("step %d: symmetric route step triggered false congestion %v", step, ctrl.CongestionSignal())
+			}
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.RouteStepResets != 1 {
+			t.Fatalf("expected RouteStepResets=1 after +50ms RTT / +25ms OWD step, got %d", snap.RouteStepResets)
+		}
+		if snap.Logical.CongestionSignal != CongestionNone {
+			t.Fatalf("expected CongestionNone after route step reset, got %v", snap.Logical.CongestionSignal)
+		}
+		if snap.CongestionEvents != 0 || snap.FECBackoffCount != 0 {
+			t.Fatalf("expected 0 congestion events and 0 FEC backoffs, got events=%d backoffs=%d",
+				snap.CongestionEvents, snap.FECBackoffCount)
+		}
+		if snap.Logical.CleanOWRD >= 5*time.Millisecond {
+			t.Fatalf("expected CleanOWRD reset near 0ms after baseline shift, got %v", snap.Logical.CleanOWRD)
+		}
+		if snap.Logical.RecommendedBitrateScale != 1.0 {
+			t.Fatalf("expected bitrate scale 1.0, got %.2f", snap.Logical.RecommendedBitrateScale)
+		}
+	})
+
+	t.Run("symmetric +90ms RTT / +45ms OWD resets baseline cleanly", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(12 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(6*time.Millisecond).UnixNano(), now)
+
+		for step := 0; step < 22; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(102 * time.Millisecond)                                                  // +90ms RTT
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(51*time.Millisecond).UnixNano(), now) // +45ms OWD
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.RouteStepResets != 1 {
+			t.Fatalf("expected RouteStepResets=1 for +90ms RTT / +45ms OWD step, got %d", snap.RouteStepResets)
+		}
+		if snap.Logical.CongestionSignal != CongestionNone || snap.CongestionEvents != 0 {
+			t.Fatalf("expected no congestion on large symmetric route step, got state=%v events=%d",
+				snap.Logical.CongestionSignal, snap.CongestionEvents)
+		}
+	})
+
+	t.Run("asymmetric +60ms OWD + 8% loss still triggers congestion backoff", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(15 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(7*time.Millisecond).UnixNano(), now)
+
+		var seq uint32 = 1
+		// Pre-spike 5% loss to ramp FEC > 0.
+		for i := 0; i < 200; i++ {
+			now = now.Add(2 * time.Millisecond)
+			if i%20 == 0 {
+				seq++
+				continue
+			}
+			ctrl.OnOriginalPacket(seq, now)
+			seq++
+		}
+		if ctrl.CurrentM() == 0 {
+			t.Fatal("expected FEC m > 0 before congestion spike")
+		}
+
+		// Asymmetric forward queue (+60ms OWD, +60ms RTT -> ratio=1.0) + 8% loss.
+		for step := 0; step < 25; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(75 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(67*time.Millisecond).UnixNano(), now)
+			for p := 0; p < 12; p++ {
+				if p == 0 {
+					seq++
+					continue // ~8.3% loss
+				}
+				ctrl.OnOriginalPacket(seq, now)
+				seq++
+			}
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.RouteStepResets != 0 {
+			t.Fatalf("asymmetric congestion must NOT trigger route step reset, got %d", snap.RouteStepResets)
+		}
+		if snap.Logical.CongestionSignal != CongestionActive {
+			t.Fatalf("expected CongestionActive on asymmetric +60ms OWD + 8%% loss, got %v", snap.Logical.CongestionSignal)
+		}
+		if snap.CurrentM != 0 || snap.FECBackoffCount == 0 {
+			t.Fatalf("expected FEC backoff m->0, got m=%d backoffCount=%d", snap.CurrentM, snap.FECBackoffCount)
+		}
+	})
+}
+
+func TestNACKCooldownRTTClampingAndStalenessFlush(t *testing.T) {
+	t.Run("GapDetector NACK cooldown clamps 0.65*RTT to [10ms, 60ms]", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			rtt      time.Duration
+			wantWait time.Duration
+		}{
+			{name: "low RTT clamps to 10ms floor", rtt: 10 * time.Millisecond, wantWait: 10 * time.Millisecond},
+			{name: "mid RTT uses 0.65x", rtt: 40 * time.Millisecond, wantWait: 26 * time.Millisecond},
+			{name: "high RTT clamps to 60ms ceiling", rtt: 120 * time.Millisecond, wantWait: 60 * time.Millisecond},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t0 := time.Now()
+				gd := NewGapDetector(GapDetectorConfig{
+					ReorderGrace: 4 * time.Millisecond,
+					FECWaitGrace: 4 * time.Millisecond,
+					MaxGapAge:    500 * time.Millisecond,
+					MaxRetries:   2,
+				})
+				gd.OnOriginalSeq(1, t0, false, nil)
+				gd.OnOriginalSeq(3, t0, false, nil) // seq 2 missing
+
+				// 1st NACK emitted right after 4ms reorder grace.
+				t1 := t0.Add(5 * time.Millisecond)
+				b1, _ := gd.PollNACKs(t1, tc.rtt)
+				if got := ExpandNACKBlocks(b1); len(got) != 1 || got[0] != 2 {
+					t.Fatalf("expected initial NACK [2], got %v", got)
+				}
+
+				// 1ms before cooldown expires: must NOT re-NACK!
+				if bEarly, _ := gd.PollNACKs(t1.Add(tc.wantWait-time.Millisecond), tc.rtt); len(bEarly) != 0 {
+					t.Fatalf("re-NACKed early at %v before cooldown %v: %v", tc.wantWait-time.Millisecond, tc.wantWait, bEarly)
+				}
+
+				// Exactly at cooldown: 2nd NACK MUST fire!
+				b2, _ := gd.PollNACKs(t1.Add(tc.wantWait), tc.rtt)
+				if got := ExpandNACKBlocks(b2); len(got) != 1 || got[0] != 2 {
+					t.Fatalf("expected 2nd NACK [2] at cooldown %v, got %v", tc.wantWait, got)
+				}
+			})
+		}
+	})
+
+	t.Run("SenderRelay frame-boundary staleness flush normal and congested", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		tx, err := NewSenderRelay(SenderConfig{
+			SessionID:         0x42424242,
+			Mode:              ModePhase2FECRTX,
+			RemoteAddr:        sink.LocalAddr().(*net.UDPAddr),
+			PartialFlushDelay: time.Hour, // keep partial FEC group open under test control
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+
+		// Enable FEC m=2 via remote telemetry (uncongested, 5% random loss).
+		t0 := time.Now()
+		tx.rctl.ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 50,
+			CongestionState: uint8(CongestionNone),
+		}, t0)
+		if tx.rctl.CurrentM() < 2 {
+			t.Fatalf("expected m>=2, got %d", tx.rctl.CurrentM())
+		}
+
+		// 1. Mid-frame stall past normal 250ms threshold reaching FlagFrameEnd:
+		// Must drop stale partial FEC group (0 parity emitted) and drop stale RTX entries!
+		if err := tx.sendPacketAt(LegVideo1, []byte("stale-pframe-1"), false, false, t0); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.sendPacketAt(LegVideo1, []byte("stale-pframe-2"), false, false, t0.Add(2*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		// Stall 260ms (> 250ms normal threshold) before frame boundary arrives.
+		tStall := t0.Add(260 * time.Millisecond)
+		if err := tx.sendPacketAt(LegVideo1, []byte("stale-pframe-end"), false, true, tStall); err != nil {
+			t.Fatal(err)
+		}
+		m1 := tx.Metrics()
+		if m1.StalenessFlushes != 1 {
+			t.Fatalf("expected StalenessFlushes=1 after 260ms mid-frame stall, got %d", m1.StalenessFlushes)
+		}
+		if m1.ParitySent != 0 {
+			t.Fatalf("expected 0 parity packets flushed for stalled 260ms partial FEC group, got %d", m1.ParitySent)
+		}
+		if _, _, ok := tx.legs[LegVideo1].rtxBuf.LookupForRTX(1, tStall, 15*time.Millisecond); ok {
+			t.Fatal("stale pre-boundary seq 1 should have been dropped from RTXBuffer")
+		}
+
+		// 2. Under CongestionActive (180ms threshold): stall of 190ms at frame boundary
+		// drops pre-boundary RTX entries from tStall while preserving fresh post-stall seq!
+		tx.rctl.ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 80,
+			CongestionState: uint8(CongestionActive),
+		}, tStall)
+		tCong := tStall.Add(190 * time.Millisecond) // > 180ms congested threshold, < 250ms normal
+		if err := tx.sendPacketAt(LegVideo1, []byte("fresh-frame-start"), false, false, tCong); err != nil {
+			t.Fatal(err)
+		}
+		m2 := tx.Metrics()
+		if m2.StalenessFlushes != 2 {
+			t.Fatalf("expected StalenessFlushes=2 after 190ms congested boundary stall, got %d", m2.StalenessFlushes)
+		}
+		if _, _, ok := tx.legs[LegVideo1].rtxBuf.LookupForRTX(3, tCong, 15*time.Millisecond); ok {
+			t.Fatal("stale pre-boundary seq 3 (190ms old under congestion) must be dropped from RTXBuffer")
+		}
+		if _, _, ok := tx.legs[LegVideo1].rtxBuf.LookupForRTX(4, tCong.Add(5*time.Millisecond), 15*time.Millisecond); !ok {
+			t.Fatal("fresh post-stall seq 4 must remain available in RTXBuffer")
+		}
+	})
 }

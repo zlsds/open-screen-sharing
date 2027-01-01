@@ -388,6 +388,22 @@ struct DebugInfoView: View {
                 )
             )
         }
+        if let figures, figures.relayActive || figures.relayFECRecovered > 0 || figures.relayRTXRecovered > 0 {
+            let relayValue: String
+            if figures.relayFECRecovered > 0 || figures.relayRTXRecovered > 0 {
+                relayValue = "FEC \(figures.relayFECRecovered) · RTX \(figures.relayRTXRecovered)"
+            } else {
+                relayValue = String(localized: "Active")
+            }
+            pipelineRows.append(
+                MetricRow(
+                    id: "relay",
+                    label: String(localized: "Anti-Loss Relay"),
+                    value: relayValue,
+                    color: figures.relayActive ? .green : .secondary
+                )
+            )
+        }
         pipelineRows.append(
             MetricRow(
                 id: "cadence",

@@ -38,12 +38,34 @@ const (
 	// ParityHeaderSize is the total header size on TypeFECParity packets (22 bytes).
 	ParityHeaderSize = HeaderSize + ParityOrigLenSize
 
-	// MaxPayloadSize enforces MTU safety for opaque SRTP/SRTCP payloads.
-	// IPv4 (20B) + UDP (8B) + HeaderSize (20B) + MaxPayloadSize (1440B) = 1488B <= 1500B.
-	// For FEC parity: 28B + 20B + 2B (OrigLen) + 2B (RS len prefix) + 1440B = 1492B <= 1500B.
-	// Typical Apple screensharingd SRTP packets are 900-1350B, leaving ample headroom
-	// even over IPv6 (48B) or WireGuard/Tailscale tunnels.
+	// Path-MTU overhead math for outer relay datagrams:
+	//
+	//   Outer wire framing:
+	//     - TypeData / TypeRTX / TypeUplink: HeaderSize = 20B
+	//     - TypeFECParity: ParityHeaderSize (22B = 20B Header + 2B OrigLen)
+	//                      + 2B RS coded length prefix inside shard = 24B
+	//
+	//   Total outer overhead (including worst-case FEC parity):
+	//     - IPv4 (20B) + UDP (8B) + ParityHeader (22B) + 2B RS len = 52B
+	//       * 1500B LAN IPv4 MTU:       1500 - 52 = 1448B -> 1440B ceiling fits cleanly
+	//       * 1420B Tailscale IPv4 MTU: 1420 - 52 = 1368B -> 1360B fits cleanly (8B margin)
+	//     - IPv6 (40B) + UDP (8B) + ParityHeader (22B) + 2B RS len = 72B
+	//       * 1500B LAN IPv6 MTU:       1500 - 72 = 1428B -> 1360B..1400B fits cleanly
+	//       * 1420B Tailscale IPv6 MTU: 1420 - 72 = 1348B -> 1340B fits cleanly (8B margin)
+	//
+	// MaxPayloadSize is the hard protocol upper ceiling (1440B).
 	MaxPayloadSize = 1440
+
+	// DefaultTunnelMaxPayloadSize (1360B) is the default per-tunnel payload budget:
+	// fits 1420B Tailscale/WireGuard IPv4 and 1500B LAN IPv4/IPv6 with zero fragmentation.
+	DefaultTunnelMaxPayloadSize = 1360
+
+	// DefaultIPv6TailscaleMaxPayloadSize (1340B) fits 1420B IPv6 tunnels cleanly
+	// (40B IPv6 + 8B UDP + 22B ParityHeader + 2B RS len = 72B -> 1412B <= 1420B).
+	DefaultIPv6TailscaleMaxPayloadSize = 1340
+
+	// MinTunnelMaxPayloadSize is the minimum configurable tunnel payload ceiling.
+	MinTunnelMaxPayloadSize = 512
 
 	// MaxNACKBlocks caps NACK entries per packet to stay well under MaxPayloadSize.
 	MaxNACKBlocks = 64
@@ -65,6 +87,7 @@ const (
 	TypeControlPing PacketType = 5
 	TypeControlPong PacketType = 6
 	TypeTelemetry   PacketType = 7
+	TypeUplink      PacketType = 8
 )
 
 func (t PacketType) String() string {
@@ -83,6 +106,8 @@ func (t PacketType) String() string {
 		return "ControlPong"
 	case TypeTelemetry:
 		return "Telemetry"
+	case TypeUplink:
+		return "Uplink"
 	default:
 		return fmt.Sprintf("Unknown(%d)", uint8(t))
 	}
@@ -116,7 +141,17 @@ const (
 	FlagFECEnabled    uint8 = 1 << 1 // Packet belongs to an active FEC group (m > 0)
 	FlagPartialFlush  uint8 = 1 << 2 // FEC group flushed early (actual FECK < nominal k)
 	FlagCongestionECN uint8 = 1 << 3 // Congestion advisory flag
+	FlagUplink        uint8 = 1 << 4 // Uplink packet from client ReceiverRelay -> Mac SenderRelay
+	FlagRTCP          uint8 = 1 << 5 // Opaque SRTCP payload (bypasses video FEC batching)
+	FlagFIR           uint8 = 1 << 6 // Uplink keyframe request (cancels stale pre-FIR RTX entries)
+	FlagDuplicate     uint8 = 1 << 7 // 1+1 redundant duplicate (audio or FIR); deduped by OuterSeq
 )
+
+// IsRTCPPayload reports whether an opaque RTP/RTCP datagram has an RFC 5761 RTCP
+// payload type (192..223) without decrypting or modifying any byte.
+func IsRTCPPayload(payload []byte) bool {
+	return len(payload) >= 2 && payload[1] >= 192 && payload[1] <= 223
+}
 
 var (
 	ErrPacketTooShort    = errors.New("relay: packet shorter than outer header")
@@ -125,6 +160,8 @@ var (
 	ErrPayloadTooLarge   = errors.New("relay: payload exceeds MTU-safe MaxPayloadSize")
 	ErrInvalidPacketType = errors.New("relay: invalid packet type")
 	ErrMalformedPayload  = errors.New("relay: malformed control or parity payload")
+	ErrInvalidSessionID  = errors.New("relay: non-zero SessionID required in relay mode")
+	ErrInvalidConfig     = errors.New("relay: invalid relay configuration")
 )
 
 // Header represents the 20-byte binary outer header plus OrigLen alignment
@@ -192,7 +229,7 @@ func UnmarshalHeader(src []byte) (Header, error) {
 		return Header{}, fmt.Errorf("%w: %d", ErrUnsupportedVer, ver)
 	}
 	pt := PacketType(src[3])
-	if pt < TypeData || pt > TypeTelemetry {
+	if pt < TypeData || pt > TypeUplink {
 		return Header{}, fmt.Errorf("%w: %d", ErrInvalidPacketType, pt)
 	}
 	return Header{
@@ -215,7 +252,7 @@ func UnmarshalHeader(src []byte) (Header, error) {
 // into dst and returns the extended slice. Enforces MTU payload bounds.
 func AppendPacket(dst []byte, h Header, payload []byte) ([]byte, error) {
 	switch h.Type {
-	case TypeData, TypeRTX:
+	case TypeData, TypeRTX, TypeUplink:
 		if len(payload) > MaxPayloadSize {
 			return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), MaxPayloadSize)
 		}
@@ -265,7 +302,7 @@ func ParsePacket(src []byte) (Header, []byte, error) {
 		return Header{}, nil, err
 	}
 	switch h.Type {
-	case TypeData, TypeRTX:
+	case TypeData, TypeRTX, TypeUplink:
 		payload := src[HeaderSize:]
 		if len(payload) > MaxPayloadSize {
 			return Header{}, nil, fmt.Errorf("%w: %d", ErrPayloadTooLarge, len(payload))

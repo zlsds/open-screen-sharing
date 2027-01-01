@@ -111,6 +111,17 @@ final class NearbyBrowser {
         guard !isFixed else { return }
         activeClients += 1
         guard browser == nil else { return }
+        let hadCachedResults = !computers.isEmpty
+        if hadCachedResults {
+            pendingRefreshProtocols = [.vnc, .rdp]
+            refreshReconcileTask?.cancel()
+            refreshReconcileTask = Task {
+                try? await Task.sleep(seconds: Self.searchPresentationDelay)
+                guard !Task.isCancelled, activeClients > 0 else { return }
+                refreshReconcileTask = nil
+                reconcilePendingRefresh()
+            }
+        }
         browse()
         if !hasSearched {
             search = Task {
@@ -272,7 +283,7 @@ final class NearbyBrowser {
         windowsRestart = nil
         search?.cancel()
         search = nil
-        cancelBrowsing()
+        cancelBrowsing(clearComputers: false)
         state = .idle
     }
 

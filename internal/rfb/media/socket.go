@@ -225,6 +225,71 @@ func dialLeg(local netip.Addr, remote netip.AddrPort, receiveBuffer int, audio b
 	return udpConn, nil
 }
 
+// listenRelayUDP opens an unconnected UDP socket on an ephemeral local port
+// for Plan A ReceiverRelay transport, applying direct interface binding (when
+// local is a FakeIP) and Darwin WMM QoS (AC_VI for video, AC_VO for audio).
+func listenRelayUDP(local netip.Addr, remote netip.Addr, receiveBuffer int, audio bool) (*net.UDPConn, error) {
+	local = local.Unmap()
+	remote = remote.Unmap()
+
+	network := "udp4"
+	if remote.Is6() {
+		network = "udp6"
+	}
+
+	var bindAddr netip.Addr
+	boundIfIndex := 0
+	if local.IsValid() {
+		bindAddr = local
+		if isFakeIPv4(local) && remote.IsValid() && !isFakeIPv4(remote) {
+			if directIP, ifIndex, ok := findDirectInterface(local, remote); ok {
+				bindAddr = directIP
+				boundIfIndex = ifIndex
+			}
+		}
+		if remote.IsValid() && bindAddr.Is4() != remote.Is4() {
+			bindAddr = netip.Addr{}
+			boundIfIndex = 0
+		}
+	}
+	if !bindAddr.IsValid() {
+		if remote.IsValid() && remote.IsLoopback() {
+			if remote.Is6() {
+				bindAddr = netip.IPv6Loopback()
+			} else {
+				bindAddr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+			}
+		} else if remote.Is6() {
+			bindAddr = netip.IPv6Unspecified()
+		} else {
+			bindAddr = netip.IPv4Unspecified()
+		}
+	}
+
+	lc := net.ListenConfig{
+		Control: func(network string, address string, raw syscall.RawConn) error {
+			var optionErr error
+			err := raw.Control(func(fd uintptr) {
+				if boundIfIndex > 0 {
+					optionErr = bindMediaSocketInterface(fd, boundIfIndex, bindAddr.Is6())
+				}
+				if optionErr == nil {
+					configureMediaSocket(fd, audio)
+				}
+			})
+			return E.Errors(err, optionErr)
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), network, netip.AddrPortFrom(bindAddr, 0).String())
+	if err != nil {
+		return nil, err
+	}
+	udpConn := pc.(*net.UDPConn)
+	setReadBufferBestEffort(udpConn, receiveBuffer)
+	_ = udpConn.SetWriteBuffer(2 << 20)
+	return udpConn, nil
+}
+
 // setReadBufferBestEffort requests target SO_RCVBUF and halves down if the OS
 // cap (e.g. kern.ipc.maxsockbuf / net.core.rmem_max) rejects the full size,
 // instead of silently falling back to the small default socket buffer.

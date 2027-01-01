@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,43 +12,215 @@ import (
 )
 
 const (
-	numRelayLegs              = 3
-	defaultPartialFlushAge    = 4 * time.Millisecond
-	defaultPingInterval       = 20 * time.Millisecond
+	numRelayLegs                   = 3
+	defaultPartialFlushAge         = 4 * time.Millisecond
+	DefaultNormalStalenessFlush    = 250 * time.Millisecond
+	DefaultCongestedStalenessFlush = 180 * time.Millisecond
+	defaultPingInterval            = 20 * time.Millisecond
 	defaultTelemetryInterval  = 40 * time.Millisecond
 	defaultTickInterval       = 1 * time.Millisecond
 	defaultFECDecodeGrace     = 3 * time.Millisecond
-	defaultMaxRxFECGroups     = 128
+	DefaultMaxActiveFECGroups = 128
 	defaultRxFECGroupTTL      = 250 * time.Millisecond
+	DefaultDeliveryQueueSize  = 2048
 	udpSocketBufferBytes      = 2 << 20 // 2 MiB
 	maxRecoveryLatencySamples = 100000
 )
 
-// DeliveryMeta describes how a payload was delivered to the upper SRTP layer.
+// DeliveryMeta describes how a payload was delivered to the upper SRTP/SRTCP layer.
 type DeliveryMeta struct {
 	Method          DeliveryMethod
 	RecoveryLatency time.Duration
 	FrameEnd        bool
+	IsRTCP          bool
+	Recovered       bool
 	// CleanForRCTL is true ONLY for non-recovered original packets so Apple's
 	// OWRD estimator is never poisoned by FEC or RTX recovery delays.
 	CleanForRCTL bool
 }
 
-// DeliverFunc receives opaque SRTP/SRTCP payloads reconstructed bit-for-bit identically.
+// DeliverFunc receives opaque SRTP/SRTCP payloads along with full sequence and recovery metadata.
 type DeliverFunc func(legID LegID, seq uint32, payload []byte, meta DeliveryMeta)
+
+// SimpleDeliverFunc is the non-blocking receiver delivery callback providing
+// leg identity, raw opaque payload, recovery status, and RTCP classification.
+type SimpleDeliverFunc func(leg LegID, payload []byte, recovered bool, isRTCP bool)
+
+// UplinkFunc receives authenticated, deduplicated uplink payloads (SRTCP RR/FIR/RCTL/LTR
+// or uplink mic audio) arriving at SenderRelay from ReceiverRelay.
+type UplinkFunc func(leg LegID, payload []byte, isRTCP bool, isFIR bool)
+
+// peerBinding enforces strict UDP peer validation and one-shot peer learning.
+type peerBinding struct {
+	addr      *net.UDPAddr
+	allowedIP netip.Addr
+	learned   bool
+}
+
+type peerGuard struct {
+	mu  sync.Mutex
+	cur atomic.Pointer[peerBinding]
+}
+
+func newPeerGuard(initialAddr *net.UDPAddr, allowedIP net.IP) *peerGuard {
+	g := &peerGuard{}
+	g.rebind(initialAddr, allowedIP)
+	return g
+}
+
+func (g *peerGuard) rebind(addr *net.UDPAddr, allowedIP net.IP) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var b peerBinding
+	if addr != nil {
+		ip, ok := unmapIP(addr.IP)
+		if ok {
+			b.allowedIP = ip
+		}
+		if addr.Port != 0 {
+			b.addr = cloneUDPAddr(addr)
+			b.learned = true
+		}
+	}
+	if !b.allowedIP.IsValid() && len(allowedIP) > 0 {
+		if ip, ok := unmapIP(allowedIP); ok {
+			b.allowedIP = ip
+		}
+	}
+	if b.addr != nil || b.allowedIP.IsValid() {
+		g.cur.Store(&b)
+	} else {
+		g.cur.Store(nil)
+	}
+}
+
+func (g *peerGuard) addr() *net.UDPAddr {
+	b := g.cur.Load()
+	if b == nil {
+		return nil
+	}
+	return b.addr
+}
+
+// validateAndLearn verifies from against the configured/learned peer IP (and port
+// once bound/learned). If no peer address has been locked yet, it learns from
+// ONCE (strictly after caller has already validated Magic, Version, and SessionID).
+func (g *peerGuard) validateAndLearn(from *net.UDPAddr) (*net.UDPAddr, bool) {
+	if from == nil {
+		return nil, false
+	}
+	fromIP, ok := unmapIP(from.IP)
+	if !ok {
+		return nil, false
+	}
+
+	// Fast lock-free path once peer is configured or already learned.
+	if b := g.cur.Load(); b != nil && b.learned && b.addr != nil {
+		if b.allowedIP.IsValid() && fromIP != b.allowedIP {
+			return nil, false
+		}
+		if b.addr.Port != 0 && from.Port != b.addr.Port {
+			return nil, false
+		}
+		return b.addr, true
+	}
+
+	// Slow path: one-shot peer learning guarded by mutex.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	b := g.cur.Load()
+	if b != nil && b.learned && b.addr != nil {
+		if b.allowedIP.IsValid() && fromIP != b.allowedIP {
+			return nil, false
+		}
+		if b.addr.Port != 0 && from.Port != b.addr.Port {
+			return nil, false
+		}
+		return b.addr, true
+	}
+	if b != nil && b.allowedIP.IsValid() && fromIP != b.allowedIP {
+		return nil, false
+	}
+	learned := &peerBinding{
+		addr:      cloneUDPAddr(from),
+		allowedIP: fromIP,
+		learned:   true,
+	}
+	g.cur.Store(learned)
+	return learned.addr, true
+}
+
+// validateRaw enforces AllowedPeerIP / configured RemoteAddr in ModeRaw.
+func (g *peerGuard) validateRaw(from *net.UDPAddr) bool {
+	b := g.cur.Load()
+	if b == nil || !b.allowedIP.IsValid() {
+		return true
+	}
+	if from == nil {
+		return false
+	}
+	fromIP, ok := unmapIP(from.IP)
+	if !ok || fromIP != b.allowedIP {
+		return false
+	}
+	if b.addr != nil && b.addr.Port != 0 && from.Port != b.addr.Port {
+		return false
+	}
+	return true
+}
+
+func unmapIP(ip net.IP) (netip.Addr, bool) {
+	if len(ip) == 0 {
+		return netip.Addr{}, false
+	}
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return a.Unmap(), true
+}
+
+func resolveMaxPayloadSize(configured int) (int, error) {
+	if configured == 0 {
+		return DefaultTunnelMaxPayloadSize, nil
+	}
+	if configured < MinTunnelMaxPayloadSize {
+		return 0, fmt.Errorf("%w: MaxPayloadSize %d < minimum %d", ErrInvalidConfig, configured, MinTunnelMaxPayloadSize)
+	}
+	if configured > MaxPayloadSize {
+		return 0, fmt.Errorf("%w: configured MaxPayloadSize %d exceeds hard ceiling %d", ErrPayloadTooLarge, configured, MaxPayloadSize)
+	}
+	return configured, nil
+}
 
 // SenderConfig configures SenderRelay.
 type SenderConfig struct {
 	SessionID         uint32
 	Mode              RelayMode
 	ListenAddr        string // Local UDP bind address (default "127.0.0.1:0")
+	Conn              *net.UDPConn
+	KeepConnOpen      bool // If true with Conn != nil, Close() leaves Conn open for reuse
 	RemoteAddr        *net.UDPAddr
-	NominalK          int           // Default 8
-	MaxM              int           // Default 4
-	PartialFlushDelay time.Duration // Default 4ms
-	PingInterval      time.Duration // Default 20ms
-	RTXConfig         RTXBufferConfig
-	RCTLConfig        RCTLConfig
+	AllowedPeerIP     net.IP // Optional peer IP fence before one-shot UDP port learning
+	MaxPayloadSize    int    // Default 1360B (fits 1420B Tailscale IPv4 & 1500B IPv6); hard ceiling 1440B
+	NominalK          int    // Default 8
+	MaxM              int    // Default 4
+	PartialFlushDelay time.Duration
+	// StalenessFlushThreshold overrides the frame-boundary staleness guard
+	// (default 180ms when congested, 250ms normal).
+	StalenessFlushThreshold time.Duration
+	PingInterval            time.Duration
+	// AudioDupOnLoss enables low-latency 1+1 duplication for LegAudio under physical loss
+	// (default true in ModePhase2FECRTX; bypasses video FEC batching & congestion throttling).
+	AudioDupOnLoss *bool
+	// AudioDupAlways unconditionally sends 1+1 duplicates on LegAudio in ModePhase2FECRTX.
+	AudioDupAlways bool
+	// OnUplink is invoked when an authenticated, deduplicated uplink packet arrives from ReceiverRelay.
+	OnUplink   func(leg LegID, payload []byte, isRTCP bool, isFIR bool)
+	RTXConfig  RTXBufferConfig
+	RCTLConfig RCTLConfig
 }
 
 // SenderMetrics summarizes SenderRelay counters and dual-layer RCTL status.
@@ -55,8 +228,14 @@ type SenderMetrics struct {
 	Sent              uint64
 	ParitySent        uint64
 	RTXSent           uint64
+	AudioDupSent      uint64
 	NACKsReceived     uint64
 	TelemetryReceived uint64
+	UplinkReceived    uint64
+	UplinkDupBlocked  uint64
+	FIRCancellations  uint64
+	StalenessFlushes  uint64
+	RejectedPackets   uint64
 	PayloadBytesSent  uint64
 	WireBytesSent     uint64
 	OverheadPct       float64
@@ -72,32 +251,97 @@ type senderLeg struct {
 	nextSeq       uint32
 	groupID       uint16
 	groupBaseSeq  uint32
-	groupOpenedAt time.Time
-	groupBuf      [][]byte
-	rtxBuf        *RTXBuffer
+	groupOpenedAt   time.Time
+	groupBuf        [][]byte
+	frameStartedAt  time.Time
+	lastFrameEndAt  time.Time
+	atFrameBoundary bool
+	rtxBuf          *RTXBuffer
+	uplinkDedup   *DedupWindow
+
+	localMu     sync.RWMutex
+	localConn   *net.UDPConn
+	localTarget *net.UDPAddr
 }
 
-// SenderRelay implements the Mac-side transparent UDP FEC/RTX relay sender.
-// It forwards arbitrary opaque UDP payloads (SRTP/SRTCP) without inspecting or
-// modifying a single payload byte.
+func (l *senderLeg) setLocalSocket(conn *net.UDPConn, target *net.UDPAddr) {
+	l.localMu.Lock()
+	l.localConn = conn
+	l.localTarget = cloneUDPAddr(target)
+	l.localMu.Unlock()
+}
+
+func (l *senderLeg) learnLocalTargetIfUnset(from *net.UDPAddr) {
+	if from == nil {
+		return
+	}
+	l.localMu.RLock()
+	has := l.localTarget != nil
+	l.localMu.RUnlock()
+	if has {
+		return
+	}
+	l.localMu.Lock()
+	if l.localTarget == nil {
+		l.localTarget = cloneUDPAddr(from)
+	}
+	l.localMu.Unlock()
+}
+
+func (l *senderLeg) writeLocalUplink(payload []byte) {
+	l.localMu.RLock()
+	conn := l.localConn
+	target := l.localTarget
+	l.localMu.RUnlock()
+	if conn == nil {
+		return
+	}
+	if conn.RemoteAddr() != nil {
+		_, _ = conn.Write(payload)
+		return
+	}
+	if target != nil {
+		_, _ = conn.WriteToUDP(payload, target)
+	}
+}
+
+func (l *senderLeg) clearLocalSocket() {
+	l.localMu.Lock()
+	l.localConn = nil
+	l.localTarget = nil
+	l.localMu.Unlock()
+}
+
+// SenderRelay implements the Mac-side transparent UDP FEC/RTX relay sender
+// with bidirectional uplink forwarding back into ScreensharingAgent's local UDP legs.
 type SenderRelay struct {
-	cfg        SenderConfig
-	conn       *net.UDPConn
-	remoteAddr atomic.Pointer[net.UDPAddr]
-	codec      *RSCodec
-	rctl       *DualLayerRCTL
-	legs       [numRelayLegs]*senderLeg
+	cfg            SenderConfig
+	maxPayloadSize int
+	audioDupOnLoss bool
+	conn           *net.UDPConn
+	peer           *peerGuard
+	codec          *RSCodec
+	rctl           *DualLayerRCTL
+	legs           [numRelayLegs]*senderLeg
 
 	sent              atomic.Uint64
 	paritySent        atomic.Uint64
 	rtxSent           atomic.Uint64
+	audioDupSent      atomic.Uint64
 	nacksReceived     atomic.Uint64
 	telemetryReceived atomic.Uint64
+	uplinkReceived    atomic.Uint64
+	uplinkDupBlocked  atomic.Uint64
+	firCancellations  atomic.Uint64
+	stalenessFlushes  atomic.Uint64
+	rejectedPackets   atomic.Uint64
 	payloadBytesSent  atomic.Uint64
 	wireBytesSent     atomic.Uint64
 	pingSeq           atomic.Uint32
 
-	ingressMu    sync.Mutex
+	// lifecycleMu guards closed + ingressConns registration + wg.Add(1) so
+	// StartIngressUDP / AttachLocalLegUDP never race with Close().
+	lifecycleMu  sync.Mutex
 	ingressConns []*net.UDPConn
 
 	stopCh chan struct{}
@@ -105,9 +349,16 @@ type SenderRelay struct {
 	wg     sync.WaitGroup
 }
 
-// NewSenderRelay binds a real UDP socket and starts the background reverse-channel
-// (NACK/Pong/Telemetry) and partial-group flush loops.
+// NewSenderRelay binds (or adopts) a UDP socket and starts the background
+// reverse-channel (NACK/Pong/Telemetry/Uplink) and partial-group flush loops.
 func NewSenderRelay(cfg SenderConfig) (*SenderRelay, error) {
+	if cfg.Mode != ModeRaw && cfg.SessionID == 0 {
+		return nil, ErrInvalidSessionID
+	}
+	maxPayload, err := resolveMaxPayloadSize(cfg.MaxPayloadSize)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:0"
 	}
@@ -123,37 +374,48 @@ func NewSenderRelay(cfg SenderConfig) (*SenderRelay, error) {
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = defaultPingInterval
 	}
+	audioDupOnLoss := true
+	if cfg.AudioDupOnLoss != nil {
+		audioDupOnLoss = *cfg.AudioDupOnLoss
+	}
+
 	cfg.RCTLConfig.NominalK = cfg.NominalK
 	cfg.RCTLConfig.MaxM = cfg.MaxM
 	cfg.RCTLConfig.DisableFEC = cfg.Mode != ModePhase2FECRTX
 
-	laddr, err := net.ResolveUDPAddr("udp", cfg.ListenAddr)
-	if err != nil {
-		return nil, err
+	conn := cfg.Conn
+	if conn == nil {
+		laddr, err := net.ResolveUDPAddr("udp", cfg.ListenAddr)
+		if err != nil {
+			return nil, err
+		}
+		conn, err = net.ListenUDP("udp", laddr)
+		if err != nil {
+			return nil, err
+		}
+		_ = conn.SetReadBuffer(udpSocketBufferBytes)
+		_ = conn.SetWriteBuffer(udpSocketBufferBytes)
+	} else {
+		_ = conn.SetReadDeadline(time.Time{})
 	}
-	conn, err := net.ListenUDP("udp", laddr)
-	if err != nil {
-		return nil, err
-	}
-	_ = conn.SetReadBuffer(udpSocketBufferBytes)
-	_ = conn.SetWriteBuffer(udpSocketBufferBytes)
 
 	s := &SenderRelay{
-		cfg:    cfg,
-		conn:   conn,
-		codec:  NewRSCodec(),
-		rctl:   NewDualLayerRCTL(cfg.RCTLConfig),
-		stopCh: make(chan struct{}),
-	}
-	if cfg.RemoteAddr != nil {
-		s.remoteAddr.Store(cloneUDPAddr(cfg.RemoteAddr))
+		cfg:            cfg,
+		maxPayloadSize: maxPayload,
+		audioDupOnLoss: audioDupOnLoss,
+		conn:           conn,
+		peer:           newPeerGuard(cfg.RemoteAddr, cfg.AllowedPeerIP),
+		codec:          NewRSCodec(),
+		rctl:           NewDualLayerRCTL(cfg.RCTLConfig),
+		stopCh:         make(chan struct{}),
 	}
 	for i := 0; i < numRelayLegs; i++ {
 		s.legs[i] = &senderLeg{
-			legID:    LegID(i),
-			nextSeq:  1,
-			groupBuf: make([][]byte, 0, cfg.NominalK),
-			rtxBuf:   NewRTXBuffer(cfg.RTXConfig),
+			legID:       LegID(i),
+			nextSeq:     1,
+			groupBuf:    make([][]byte, 0, cfg.NominalK),
+			rtxBuf:      NewRTXBuffer(cfg.RTXConfig),
+			uplinkDedup: NewDedupWindow(),
 		}
 	}
 
@@ -168,11 +430,22 @@ func (s *SenderRelay) LocalAddr() *net.UDPAddr {
 	return s.conn.LocalAddr().(*net.UDPAddr)
 }
 
+// MaxPayloadSize returns the active per-tunnel path-MTU payload ceiling.
+func (s *SenderRelay) MaxPayloadSize() int {
+	return s.maxPayloadSize
+}
+
+// RebindPeer updates the authenticated destination UDP peer address (e.g. after
+// an authenticated control-channel rebind).
+func (s *SenderRelay) RebindPeer(addr *net.UDPAddr) {
+	if addr != nil {
+		s.peer.rebind(addr, addr.IP)
+	}
+}
+
 // SetRemoteAddr updates the destination UDP address of the outer tunnel.
 func (s *SenderRelay) SetRemoteAddr(addr *net.UDPAddr) {
-	if addr != nil {
-		s.remoteAddr.Store(cloneUDPAddr(addr))
-	}
+	s.RebindPeer(addr)
 }
 
 // RCTL returns the sender's DualLayerRCTL instance for inspection or testing.
@@ -180,11 +453,68 @@ func (s *SenderRelay) RCTL() *DualLayerRCTL {
 	return s.rctl
 }
 
+// AttachLocalLegUDP attaches an already-bound local UDP socket (such as
+// <en0_ip>:P paired with ScreensharingAgent's 127.0.0.1:P) to legID for
+// bidirectional forwarding:
+//   - Incoming datagrams on conn -> SendPacket(legID, payload, isRTCP, frameEnd)
+//   - Uplink packets from ReceiverRelay for legID -> written directly to conn/targetAddr.
+//
+// SenderRelay takes ownership of conn and closes it cleanly on Close().
+func (s *SenderRelay) AttachLocalLegUDP(legID LegID, conn *net.UDPConn, targetAddr *net.UDPAddr) error {
+	if int(legID) >= numRelayLegs {
+		return fmt.Errorf("relay: invalid legID %d", legID)
+	}
+	if conn == nil {
+		return errors.New("relay: nil local leg UDP connection")
+	}
+
+	// Guard closed check + socket registration + wg.Add(1) under the SAME mutex
+	// so Close() can never race with startup or leak sockets.
+	s.lifecycleMu.Lock()
+	if s.closed.Load() {
+		s.lifecycleMu.Unlock()
+		return net.ErrClosed
+	}
+	s.ingressConns = append(s.ingressConns, conn)
+	leg := s.legs[legID]
+	leg.setLocalSocket(conn, targetAddr)
+	s.wg.Add(1)
+	s.lifecycleMu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				if s.closed.Load() || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+			if n == 0 {
+				continue
+			}
+			leg.learnLocalTargetIfUnset(from)
+			pkt := buf[:n]
+			isRTCP := IsRTCPPayload(pkt)
+			// Detect RTP Marker bit (byte 1, bit 7) as an advisory frame boundary
+			// on non-RTCP packets without mutating any payload byte.
+			frameEnd := !isRTCP && n >= 12 && (pkt[0]>>6) == 2 && (pkt[1]&0x80) != 0
+			_ = s.SendPacket(legID, pkt, isRTCP, frameEnd)
+		}
+	}()
+	return nil
+}
+
 // StartIngressUDP binds a local UDP socket that transparently forwards any received
-// opaque UDP datagrams into the relay under legID (used in live daemon mode).
+// opaque UDP datagrams into the relay under legID and routes uplink packets back.
 func (s *SenderRelay) StartIngressUDP(legID LegID, listenAddr string) (*net.UDPAddr, error) {
 	if int(legID) >= numRelayLegs {
 		return nil, fmt.Errorf("relay: invalid legID %d", legID)
+	}
+	if s.closed.Load() {
+		return nil, net.ErrClosed
 	}
 	laddr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
@@ -195,42 +525,48 @@ func (s *SenderRelay) StartIngressUDP(legID LegID, listenAddr string) (*net.UDPA
 		return nil, err
 	}
 	_ = uconn.SetReadBuffer(udpSocketBufferBytes)
+	_ = uconn.SetWriteBuffer(udpSocketBufferBytes)
 
-	s.ingressMu.Lock()
-	s.ingressConns = append(s.ingressConns, uconn)
-	s.ingressMu.Unlock()
-
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		buf := make([]byte, 2048)
-		for {
-			n, _, err := uconn.ReadFromUDP(buf)
-			if err != nil {
-				if s.closed.Load() || errors.Is(err, net.ErrClosed) {
-					return
-				}
-				continue
-			}
-			// Detect RTP Marker bit (byte 1, bit 7) as an advisory frame boundary when
-			// forwarding live SRTP packets, without mutating any payload byte.
-			frameEnd := n >= 12 && (buf[0]>>6) == 2 && (buf[1]&0x80) != 0
-			_ = s.Send(legID, buf[:n], frameEnd)
-		}
-	}()
+	if err := s.AttachLocalLegUDP(legID, uconn, nil); err != nil {
+		_ = uconn.Close()
+		return nil, err
+	}
 	return uconn.LocalAddr().(*net.UDPAddr), nil
 }
 
-// Send transmits an opaque UDP payload over the relay tunnel with zero buffering delay.
-// Set frameEnd=true on the final packet of a video frame to flush partial FEC groups immediately.
+// Send transmits an opaque media (SRTP) UDP payload over the relay tunnel.
+// For explicit RTCP bypass control, use SendPacket.
 func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
+	return s.SendPacket(legID, payload, false, frameEnd)
+}
+
+// SendPacket transmits an opaque UDP payload over the relay tunnel with zero buffering delay.
+//   - When isRTCP == true: bypasses video FEC blocks and forwards immediately with FlagRTCP.
+//   - For LegAudio: bypasses video FEC batching and video congestion FEC throttling,
+//     and uses low-latency 1+1 duplication when loss is active (or AudioDupAlways is set).
+//   - For LegVideo1 / LegVideo2 non-RTCP packets: uses dynamic RS-FEC + RTX.
+func (s *SenderRelay) SendPacket(legID LegID, payload []byte, isRTCP bool, frameEnd bool) error {
+	return s.sendPacketAt(legID, payload, isRTCP, frameEnd, time.Now())
+}
+
+func (s *SenderRelay) stalenessThreshold() time.Duration {
+	if s.cfg.StalenessFlushThreshold > 0 {
+		return s.cfg.StalenessFlushThreshold
+	}
+	if s.rctl.CongestionSignal() != CongestionNone {
+		return DefaultCongestedStalenessFlush
+	}
+	return DefaultNormalStalenessFlush
+}
+
+func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, frameEnd bool, now time.Time) error {
 	if int(legID) >= numRelayLegs {
 		return fmt.Errorf("relay: invalid legID %d", legID)
 	}
-	if len(payload) > MaxPayloadSize {
-		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), MaxPayloadSize)
+	if len(payload) > s.maxPayloadSize {
+		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), s.maxPayloadSize)
 	}
-	remote := s.remoteAddr.Load()
+	remote := s.peer.addr()
 	if remote == nil {
 		return errors.New("relay: sender remote UDP address not configured")
 	}
@@ -246,19 +582,63 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 		return nil
 	}
 
-	now := time.Now()
 	leg := s.legs[legID]
 	leg.mu.Lock()
 	defer leg.mu.Unlock()
 
+	isAudio := legID == LegAudio
+	isVideo := !isRTCP && !isAudio
+	useVideoFEC := s.cfg.Mode == ModePhase2FECRTX && isVideo
+
 	k := s.cfg.NominalK
 	m := 0
-	if s.cfg.Mode == ModePhase2FECRTX {
+	if useVideoFEC {
 		m = s.rctl.CurrentM()
 	}
 
-	// If FEC transitioned to m == 0 while a partial group was still buffered, drop the open group cleanly.
-	if m == 0 && len(leg.groupBuf) > 0 {
+	// Frame-boundary staleness guard for video legs:
+	// If an outbound burst/queue stalls past StalenessFlushThreshold (180ms congested /
+	// 250ms normal) while positioned at or arriving at a FlagFrameEnd boundary, drop
+	// stale queued pre-boundary entries in RTXBuffer and any pending partial FEC group
+	// instead of flushing 300ms-old P-frames.
+	stalledAtBoundary := false
+	if isVideo {
+		threshold := s.stalenessThreshold()
+		if leg.atFrameBoundary && !leg.lastFrameEndAt.IsZero() && now.Sub(leg.lastFrameEndAt) >= threshold {
+			droppedRTX := leg.rtxBuf.DropOlderThan(now, threshold)
+			droppedGroup := false
+			if len(leg.groupBuf) > 0 && now.Sub(leg.groupOpenedAt) >= threshold {
+				leg.groupBuf = leg.groupBuf[:0]
+				leg.groupID++
+				droppedGroup = true
+			}
+			if droppedRTX > 0 || droppedGroup {
+				s.stalenessFlushes.Add(1)
+			}
+			leg.atFrameBoundary = false
+		}
+		if frameEnd {
+			frameStalled := !leg.frameStartedAt.IsZero() && now.Sub(leg.frameStartedAt) >= threshold
+			groupStalled := len(leg.groupBuf) > 0 && now.Sub(leg.groupOpenedAt) >= threshold
+			if frameStalled || groupStalled {
+				droppedRTX := leg.rtxBuf.DropOlderThan(now, threshold)
+				droppedGroup := false
+				if len(leg.groupBuf) > 0 {
+					leg.groupBuf = leg.groupBuf[:0]
+					leg.groupID++
+					droppedGroup = true
+				}
+				if droppedRTX > 0 || droppedGroup {
+					s.stalenessFlushes.Add(1)
+				}
+				stalledAtBoundary = true
+				m = 0
+			}
+		}
+	}
+
+	// If video FEC transitioned to m == 0 while a partial group was buffered, drop cleanly.
+	if isVideo && m == 0 && len(leg.groupBuf) > 0 {
 		leg.groupBuf = leg.groupBuf[:0]
 		leg.groupID++
 	}
@@ -267,8 +647,11 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 	leg.nextSeq++
 
 	var flags uint8
-	if frameEnd {
+	if frameEnd && !isRTCP {
 		flags |= FlagFrameEnd
+	}
+	if isRTCP {
+		flags |= FlagRTCP
 	}
 	if m > 0 {
 		flags |= FlagFECEnabled
@@ -277,9 +660,13 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 		flags |= FlagCongestionECN
 	}
 
-	fecIdx := uint8(0)
+	var fecGroupID uint16
+	var fecIdx, fecK, fecM uint8
 	if m > 0 {
+		fecGroupID = leg.groupID
 		fecIdx = uint8(len(leg.groupBuf))
+		fecK = uint8(k)
+		fecM = uint8(m)
 	}
 
 	hdr := Header{
@@ -290,10 +677,10 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 		LegID:      legID,
 		Flags:      flags,
 		OuterSeq:   seq,
-		FECGroupID: leg.groupID,
+		FECGroupID: fecGroupID,
 		FECIdx:     fecIdx,
-		FECK:       uint8(k),
-		FECM:       uint8(m),
+		FECK:       fecK,
+		FECM:       fecM,
 	}
 
 	var wireBuf [HeaderSize + MaxPayloadSize]byte
@@ -313,7 +700,20 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 
 	leg.rtxBuf.Store(hdr, payload, now)
 
-	if m > 0 {
+	// LegAudio low-latency 1+1 duplication (bypasses video FEC batching and video
+	// congestion throttling so audio stays protected even during video backoff).
+	if isAudio && s.shouldDuplicateAudio() {
+		dupHdr := hdr
+		dupHdr.Flags |= FlagDuplicate
+		if dupWire, derr := AppendPacket(wireBuf[:0], dupHdr, payload); derr == nil {
+			if dn, werr := s.conn.WriteToUDP(dupWire, remote); werr == nil {
+				s.audioDupSent.Add(1)
+				s.wireBytesSent.Add(uint64(dn))
+			}
+		}
+	}
+
+	if m > 0 && !stalledAtBoundary {
 		pktCopy := make([]byte, len(payload))
 		copy(pktCopy, payload)
 		if len(leg.groupBuf) == 0 {
@@ -325,19 +725,49 @@ func (s *SenderRelay) Send(legID LegID, payload []byte, frameEnd bool) error {
 			s.flushGroupLocked(leg, m, remote)
 		}
 	}
+
+	if isVideo {
+		if frameEnd {
+			leg.atFrameBoundary = true
+			leg.lastFrameEndAt = now
+			leg.frameStartedAt = time.Time{}
+		} else {
+			leg.atFrameBoundary = false
+			if leg.frameStartedAt.IsZero() {
+				leg.frameStartedAt = now
+			}
+		}
+	}
 	return nil
 }
 
-// FlushAll immediately flushes any open partial FEC groups across all legs.
+func (s *SenderRelay) shouldDuplicateAudio() bool {
+	if s.cfg.Mode != ModePhase2FECRTX {
+		return false
+	}
+	if s.cfg.AudioDupAlways {
+		return true
+	}
+	if !s.audioDupOnLoss {
+		return false
+	}
+	snap := s.rctl.Snapshot()
+	return snap.Physical.RawLossRate >= 0.003 || snap.Physical.BurstLengthMax > 0
+}
+
+// FlushAll immediately flushes any open partial FEC groups across video legs.
 func (s *SenderRelay) FlushAll() {
 	if s.cfg.Mode != ModePhase2FECRTX {
 		return
 	}
-	remote := s.remoteAddr.Load()
+	remote := s.peer.addr()
 	if remote == nil {
 		return
 	}
 	for _, leg := range s.legs {
+		if leg.legID == LegAudio {
+			continue
+		}
 		leg.mu.Lock()
 		if len(leg.groupBuf) > 0 {
 			m := s.rctl.CurrentM()
@@ -359,8 +789,6 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote *net
 		return
 	}
 	actualM := nominalM
-	// Scale parity proportionally for partial frame-tail groups (actualK < NominalK)
-	// so short 1-4 packet tails stay protected without 200-400% parity waste.
 	if actualK < s.cfg.NominalK {
 		actualM = (nominalM*actualK + s.cfg.NominalK - 1) / s.cfg.NominalK
 		if actualM < 1 {
@@ -386,7 +814,7 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote *net
 				SessionID:  s.cfg.SessionID,
 				LegID:      leg.legID,
 				Flags:      flags,
-				OuterSeq:   leg.groupBaseSeq, // Authoritative group base data seq
+				OuterSeq:   leg.groupBaseSeq,
 				FECGroupID: leg.groupID,
 				FECIdx:     uint8(pIdx),
 				FECK:       uint8(actualK),
@@ -422,16 +850,36 @@ func (s *SenderRelay) recvLoop() {
 			continue
 		}
 		if s.cfg.Mode == ModeRaw {
+			if !s.peer.validateRaw(addr) {
+				s.rejectedPackets.Add(1)
+				continue
+			}
+			pkt := make([]byte, n)
+			copy(pkt, buf[:n])
+			isRTCP := IsRTCPPayload(pkt)
+			s.uplinkReceived.Add(1)
+			s.legs[LegVideo1].writeLocalUplink(pkt)
+			if s.cfg.OnUplink != nil {
+				s.cfg.OnUplink(LegVideo1, pkt, isRTCP, false)
+			}
 			continue
 		}
-		if s.remoteAddr.Load() == nil && addr != nil {
-			s.remoteAddr.Store(cloneUDPAddr(addr))
-		}
+
+		// 1. Validate Magic, Version, PacketType, and framing BEFORE touching any state.
 		hdr, payload, err := ParsePacket(buf[:n])
 		if err != nil {
+			s.rejectedPackets.Add(1)
 			continue
 		}
-		if s.cfg.SessionID != 0 && hdr.SessionID != s.cfg.SessionID {
+		// 2. Strictly validate SessionID BEFORE peer learning or state updates.
+		if hdr.SessionID != s.cfg.SessionID {
+			s.rejectedPackets.Add(1)
+			continue
+		}
+		// 3. Validate peer IP (and port once bound/learned), learning at most once.
+		remote, ok := s.peer.validateAndLearn(addr)
+		if !ok {
+			s.rejectedPackets.Add(1)
 			continue
 		}
 		now := time.Now()
@@ -449,10 +897,6 @@ func (s *SenderRelay) recvLoop() {
 			seqs := ExpandNACKBlocks(blocks)
 			leg := s.legs[hdr.LegID]
 			rtt := s.rctl.RTT()
-			remote := s.remoteAddr.Load()
-			if remote == nil {
-				remote = addr
-			}
 			for _, seq := range seqs {
 				rtxHdr, rtxPayload, ok := leg.rtxBuf.LookupForRTX(seq, now, rtt)
 				if !ok {
@@ -486,6 +930,38 @@ func (s *SenderRelay) recvLoop() {
 			}
 			s.telemetryReceived.Add(1)
 			s.rctl.ApplyRemoteTelemetry(rep, now)
+
+		case TypeUplink:
+			if int(hdr.LegID) >= numRelayLegs || len(payload) > s.maxPayloadSize {
+				s.rejectedPackets.Add(1)
+				continue
+			}
+			leg := s.legs[hdr.LegID]
+			if !leg.uplinkDedup.TryAccept(hdr.OuterSeq) {
+				s.uplinkDupBlocked.Add(1)
+				continue
+			}
+			isRTCP := hdr.Flags&FlagRTCP != 0 || IsRTCPPayload(payload)
+			isFIR := hdr.Flags&FlagFIR != 0
+			if isFIR {
+				// Cancel all stale pre-FIR RTX entries and abandon any open pre-FIR
+				// partial FEC group so recovery bandwidth goes straight to the new IDR.
+				leg.rtxBuf.CancelAll()
+				leg.mu.Lock()
+				if len(leg.groupBuf) > 0 {
+					leg.groupBuf = leg.groupBuf[:0]
+					leg.groupID++
+				}
+				leg.mu.Unlock()
+				s.firCancellations.Add(1)
+			}
+			pkt := make([]byte, len(payload))
+			copy(pkt, payload)
+			s.uplinkReceived.Add(1)
+			leg.writeLocalUplink(pkt)
+			if s.cfg.OnUplink != nil {
+				s.cfg.OnUplink(hdr.LegID, pkt, isRTCP, isFIR)
+			}
 		}
 	}
 }
@@ -507,22 +983,34 @@ func (s *SenderRelay) tickLoop() {
 			if s.cfg.Mode == ModeRaw {
 				continue
 			}
-			remote := s.remoteAddr.Load()
+			remote := s.peer.addr()
 			if remote == nil {
 				continue
 			}
 
-			// 1. Flush stale partial FEC groups so sparse frames/audio never stall.
+			// 1. Flush partial FEC groups on video legs (or drop if stalled past staleness guard).
 			if s.cfg.Mode == ModePhase2FECRTX {
 				m := s.rctl.CurrentM()
+				threshold := s.stalenessThreshold()
 				for _, leg := range s.legs {
+					if leg.legID == LegAudio {
+						continue
+					}
 					leg.mu.Lock()
-					if len(leg.groupBuf) > 0 && now.Sub(leg.groupOpenedAt) >= s.cfg.PartialFlushDelay {
-						if m > 0 {
-							s.flushGroupLocked(leg, m, remote)
-						} else {
+					if len(leg.groupBuf) > 0 {
+						age := now.Sub(leg.groupOpenedAt)
+						if age >= threshold {
 							leg.groupBuf = leg.groupBuf[:0]
 							leg.groupID++
+							leg.rtxBuf.DropOlderThan(now, threshold)
+							s.stalenessFlushes.Add(1)
+						} else if age >= s.cfg.PartialFlushDelay {
+							if m > 0 {
+								s.flushGroupLocked(leg, m, remote)
+							} else {
+								leg.groupBuf = leg.groupBuf[:0]
+								leg.groupID++
+							}
 						}
 					}
 					leg.mu.Unlock()
@@ -569,8 +1057,14 @@ func (s *SenderRelay) Metrics() SenderMetrics {
 		Sent:              s.sent.Load(),
 		ParitySent:        s.paritySent.Load(),
 		RTXSent:           s.rtxSent.Load(),
+		AudioDupSent:      s.audioDupSent.Load(),
 		NACKsReceived:     s.nacksReceived.Load(),
 		TelemetryReceived: s.telemetryReceived.Load(),
+		UplinkReceived:    s.uplinkReceived.Load(),
+		UplinkDupBlocked:  s.uplinkDupBlocked.Load(),
+		FIRCancellations:  s.firCancellations.Load(),
+		StalenessFlushes:  s.stalenessFlushes.Load(),
+		RejectedPackets:   s.rejectedPackets.Load(),
 		PayloadBytesSent:  payBytes,
 		WireBytesSent:     wireBytes,
 		OverheadPct:       overhead,
@@ -582,34 +1076,58 @@ func (s *SenderRelay) Metrics() SenderMetrics {
 }
 
 // Close stops background loops and closes all UDP sockets owned by SenderRelay.
+// Lock-safe against concurrent StartIngressUDP / AttachLocalLegUDP calls.
 func (s *SenderRelay) Close() error {
+	s.lifecycleMu.Lock()
 	if s.closed.Swap(true) {
+		s.lifecycleMu.Unlock()
 		return nil
 	}
 	close(s.stopCh)
-	err := s.conn.Close()
+	ingress := s.ingressConns
+	s.ingressConns = nil
+	for _, leg := range s.legs {
+		leg.clearLocalSocket()
+	}
+	s.lifecycleMu.Unlock()
 
-	s.ingressMu.Lock()
-	for _, c := range s.ingressConns {
+	var err error
+	if s.cfg.KeepConnOpen && s.cfg.Conn != nil {
+		// Unblock recvLoop without closing the caller-owned persistent outer socket.
+		_ = s.conn.SetReadDeadline(time.Unix(1, 0))
+	} else {
+		err = s.conn.Close()
+	}
+	for _, c := range ingress {
 		_ = c.Close()
 	}
-	s.ingressConns = nil
-	s.ingressMu.Unlock()
-
 	s.wg.Wait()
+
+	if s.cfg.KeepConnOpen && s.cfg.Conn != nil {
+		_ = s.conn.SetReadDeadline(time.Time{})
+	}
 	return err
 }
 
 // ReceiverConfig configures ReceiverRelay.
 type ReceiverConfig struct {
-	SessionID         uint32
-	Mode              RelayMode
-	ListenAddr        string // Local UDP bind address (default "127.0.0.1:0")
-	SenderAddr        *net.UDPAddr
-	TelemetryInterval time.Duration // Default 40ms
-	GapConfig         GapDetectorConfig
-	RCTLConfig        RCTLConfig
-	OnDeliver         DeliverFunc
+	SessionID          uint32
+	Mode               RelayMode
+	ListenAddr         string // Local UDP bind address (default "127.0.0.1:0")
+	Conn               *net.UDPConn
+	KeepConnOpen       bool
+	SenderAddr         *net.UDPAddr
+	AllowedPeerIP      net.IP // Optional peer IP fence before one-shot UDP port learning
+	MaxPayloadSize     int    // Default 1360B; hard ceiling 1440B
+	MaxActiveFECGroups int    // Hard capacity cap per leg before insert (default 128)
+	DeliveryQueueSize  int    // Bounded async delivery queue capacity (default 2048)
+	TelemetryInterval  time.Duration
+	GapConfig          GapDetectorConfig
+	RCTLConfig         RCTLConfig
+	// OnDeliver receives recovered/original opaque payloads on a dedicated delivery goroutine.
+	OnDeliver func(leg LegID, payload []byte, recovered bool, isRTCP bool)
+	// OnDeliverMeta is an optional detailed callback also invoked on the dedicated delivery goroutine.
+	OnDeliverMeta DeliverFunc
 	// Optional downstream UDP forwarding target (for live --client daemon mode).
 	ForwardToAddr *net.UDPAddr
 }
@@ -624,15 +1142,21 @@ type ReceiverMetrics struct {
 	Unrecovered            uint64
 	NACKsSent              uint64
 	TelemetrySent          uint64
+	UplinkSent             uint64
+	FECGroupsEvicted       uint64
+	DeliveryDrops          uint64
+	RejectedPackets        uint64
 	RecoveryLatencySamples []time.Duration
 	P50RecoveryLatency     time.Duration
 	P99RecoveryLatency     time.Duration
 	CongestionEvents       uint64
+	RouteStepResets        uint64
 	RCTL                   RCTLSnapshot
 }
 
 type rxFECGroup struct {
 	groupID        uint16
+	insertOrder    uint64
 	baseSeq        uint32
 	hasBaseSeq     bool
 	k              uint8
@@ -644,29 +1168,41 @@ type rxFECGroup struct {
 	dataCount      int
 	parityCount    int
 	createdAt      time.Time
-	readyAt        time.Time // First moment dataCount+parityCount >= k (allows brief jitter grace before RS decode)
+	readyAt        time.Time
 	decoded        bool
 }
 
 type receiverLeg struct {
-	mu        sync.Mutex
-	legID     LegID
-	dedup     *DedupWindow
-	gap       *GapDetector
-	fecGroups map[uint16]*rxFECGroup
+	mu             sync.Mutex
+	legID          LegID
+	dedup          *DedupWindow
+	gap            *GapDetector
+	fecGroups      map[uint16]*rxFECGroup
+	nextGroupOrder uint64
+	nextUplinkSeq  atomic.Uint32
 }
 
-// ReceiverRelay implements the client-side transparent UDP FEC/RTX receiver.
-// It guarantees at-most-once delivery via a 4096-packet DedupWindow and keeps
-// FEC/RTX recovery delays completely isolated from Apple RCTL's CleanOWRD.
+type queuedDelivery struct {
+	legID     LegID
+	seq       uint32
+	payload   []byte
+	meta      DeliveryMeta
+	flushDone chan struct{}
+}
+
+// ReceiverRelay implements the client-side transparent UDP FEC/RTX receiver
+// with bidirectional uplink sending, strict peer/session validation, hard FEC
+// memory bounds, and non-blocking queued delivery.
 type ReceiverRelay struct {
-	cfg         ReceiverConfig
-	conn        *net.UDPConn
-	forwardConn *net.UDPConn
-	senderAddr  atomic.Pointer[net.UDPAddr]
-	codec       *RSCodec
-	rctl        *DualLayerRCTL
-	legs        [numRelayLegs]*receiverLeg
+	cfg                ReceiverConfig
+	maxPayloadSize     int
+	maxActiveFECGroups int
+	conn               *net.UDPConn
+	forwardConn        *net.UDPConn
+	peer               *peerGuard
+	codec              *RSCodec
+	rctl               *DualLayerRCTL
+	legs               [numRelayLegs]*receiverLeg
 
 	delivered         atomic.Uint64
 	deliveredOriginal atomic.Uint64
@@ -676,69 +1212,101 @@ type ReceiverRelay struct {
 	unrecovered       atomic.Uint64
 	nacksSent         atomic.Uint64
 	telemetrySent     atomic.Uint64
+	uplinkSent        atomic.Uint64
+	fecGroupsEvicted  atomic.Uint64
+	deliveryDrops     atomic.Uint64
+	rejectedPackets   atomic.Uint64
 
-	sampleMu         sync.Mutex
-	recoverySamples  []time.Duration
-	lastCongState    atomic.Uint32
+	sampleMu        sync.Mutex
+	recoverySamples []time.Duration
+	lastCongState   atomic.Uint32
 
-	stopCh chan struct{}
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	deliverCh chan queuedDelivery
+	stopCh    chan struct{}
+	closed    atomic.Bool
+	prodWg    sync.WaitGroup
+	deliverWg sync.WaitGroup
 }
 
-// NewReceiverRelay binds a real UDP socket and starts the packet receiver and
-// NACK/Telemetry control loops.
+// NewReceiverRelay binds (or adopts) a UDP socket and starts the packet receiver,
+// NACK/Telemetry control loop, and dedicated non-blocking delivery goroutine.
 func NewReceiverRelay(cfg ReceiverConfig) (*ReceiverRelay, error) {
+	if cfg.Mode != ModeRaw && cfg.SessionID == 0 {
+		return nil, ErrInvalidSessionID
+	}
+	maxPayload, err := resolveMaxPayloadSize(cfg.MaxPayloadSize)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:0"
 	}
 	if cfg.TelemetryInterval <= 0 {
 		cfg.TelemetryInterval = defaultTelemetryInterval
 	}
+	maxGroups := cfg.MaxActiveFECGroups
+	if maxGroups <= 0 {
+		maxGroups = DefaultMaxActiveFECGroups
+	}
+	queueSize := cfg.DeliveryQueueSize
+	if queueSize <= 0 {
+		queueSize = DefaultDeliveryQueueSize
+	}
 	cfg.RCTLConfig.DisableFEC = cfg.Mode != ModePhase2FECRTX
 
-	laddr, err := net.ResolveUDPAddr("udp", cfg.ListenAddr)
-	if err != nil {
-		return nil, err
+	conn := cfg.Conn
+	if conn == nil {
+		laddr, err := net.ResolveUDPAddr("udp", cfg.ListenAddr)
+		if err != nil {
+			return nil, err
+		}
+		conn, err = net.ListenUDP("udp", laddr)
+		if err != nil {
+			return nil, err
+		}
+		_ = conn.SetReadBuffer(udpSocketBufferBytes)
+		_ = conn.SetWriteBuffer(udpSocketBufferBytes)
+	} else {
+		_ = conn.SetReadDeadline(time.Time{})
 	}
-	conn, err := net.ListenUDP("udp", laddr)
-	if err != nil {
-		return nil, err
-	}
-	_ = conn.SetReadBuffer(udpSocketBufferBytes)
-	_ = conn.SetWriteBuffer(udpSocketBufferBytes)
 
 	var fwdConn *net.UDPConn
 	if cfg.ForwardToAddr != nil {
 		fwdConn, err = net.DialUDP("udp", nil, cfg.ForwardToAddr)
 		if err != nil {
-			_ = conn.Close()
+			if cfg.Conn == nil {
+				_ = conn.Close()
+			}
 			return nil, err
 		}
 		_ = fwdConn.SetWriteBuffer(udpSocketBufferBytes)
 	}
 
 	r := &ReceiverRelay{
-		cfg:         cfg,
-		conn:        conn,
-		forwardConn: fwdConn,
-		codec:       NewRSCodec(),
-		rctl:        NewDualLayerRCTL(cfg.RCTLConfig),
-		stopCh:      make(chan struct{}),
-	}
-	if cfg.SenderAddr != nil {
-		r.senderAddr.Store(cloneUDPAddr(cfg.SenderAddr))
+		cfg:                cfg,
+		maxPayloadSize:     maxPayload,
+		maxActiveFECGroups: maxGroups,
+		conn:               conn,
+		forwardConn:        fwdConn,
+		peer:               newPeerGuard(cfg.SenderAddr, cfg.AllowedPeerIP),
+		codec:              NewRSCodec(),
+		rctl:               NewDualLayerRCTL(cfg.RCTLConfig),
+		deliverCh:          make(chan queuedDelivery, queueSize),
+		stopCh:             make(chan struct{}),
 	}
 	for i := 0; i < numRelayLegs; i++ {
 		r.legs[i] = &receiverLeg{
 			legID:     LegID(i),
 			dedup:     NewDedupWindow(),
 			gap:       NewGapDetector(cfg.GapConfig),
-			fecGroups: make(map[uint16]*rxFECGroup),
+			fecGroups: make(map[uint16]*rxFECGroup, min(maxGroups, 128)),
 		}
 	}
 
-	r.wg.Add(2)
+	r.deliverWg.Add(1)
+	go r.deliverLoop()
+
+	r.prodWg.Add(2)
 	go r.recvLoop()
 	go r.tickLoop()
 	return r, nil
@@ -749,13 +1317,100 @@ func (r *ReceiverRelay) LocalAddr() *net.UDPAddr {
 	return r.conn.LocalAddr().(*net.UDPAddr)
 }
 
+// MaxPayloadSize returns the active per-tunnel path-MTU payload ceiling.
+func (r *ReceiverRelay) MaxPayloadSize() int {
+	return r.maxPayloadSize
+}
+
+// RebindPeer updates the authenticated sender UDP peer address (e.g. after an
+// authenticated control-channel rebind).
+func (r *ReceiverRelay) RebindPeer(addr *net.UDPAddr) {
+	if addr != nil {
+		r.peer.rebind(addr, addr.IP)
+	}
+}
+
+// SetSenderAddr updates the sender UDP address of the outer tunnel.
+func (r *ReceiverRelay) SetSenderAddr(addr *net.UDPAddr) {
+	r.RebindPeer(addr)
+}
+
 // RCTL returns the receiver's DualLayerRCTL controller for inspection.
 func (r *ReceiverRelay) RCTL() *DualLayerRCTL {
 	return r.rctl
 }
 
-// Drain expires any remaining pending gaps (typically called after stream end
-// and network drain delay) so unrecovered counts are finalized.
+// SendUplink transmits an opaque uplink payload (such as client SRTCP RR, FIR,
+// RCTL, LTR ACK, or uplink audio/mic) from ReceiverRelay -> SenderRelay immediately,
+// bypassing video FEC batching.
+//
+// When isFIR is true, the packet carries FlagFIR (signaling SenderRelay to cancel
+// stale pre-FIR RTX entries for that leg) and is sent duplicated 2x with identical
+// OuterSeq (deduplicated at SenderRelay) for immediate keyframe delivery under loss.
+func (r *ReceiverRelay) SendUplink(leg LegID, payload []byte, isRTCP bool, isFIR bool) error {
+	if int(leg) >= numRelayLegs {
+		return fmt.Errorf("relay: invalid legID %d", leg)
+	}
+	if len(payload) > r.maxPayloadSize {
+		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), r.maxPayloadSize)
+	}
+	if r.closed.Load() {
+		return net.ErrClosed
+	}
+	sender := r.peer.addr()
+	if sender == nil {
+		return errors.New("relay: receiver sender UDP address not configured")
+	}
+
+	if r.cfg.Mode == ModeRaw {
+		if _, err := r.conn.WriteToUDP(payload, sender); err != nil {
+			return err
+		}
+		r.uplinkSent.Add(1)
+		return nil
+	}
+
+	seq := r.legs[leg].nextUplinkSeq.Add(1)
+	var flags uint8 = FlagUplink
+	if isRTCP {
+		flags |= FlagRTCP
+	}
+	if isFIR {
+		flags |= FlagFIR
+	}
+
+	hdr := Header{
+		Magic:     ProtocolMagic,
+		Version:   ProtocolVersion,
+		Type:      TypeUplink,
+		SessionID: r.cfg.SessionID,
+		LegID:     leg,
+		Flags:     flags,
+		OuterSeq:  seq,
+	}
+
+	var wireBuf [HeaderSize + MaxPayloadSize]byte
+	wire, err := AppendPacket(wireBuf[:0], hdr, payload)
+	if err != nil {
+		return err
+	}
+	if _, err := r.conn.WriteToUDP(wire, sender); err != nil {
+		return err
+	}
+	r.uplinkSent.Add(1)
+
+	if isFIR {
+		dupHdr := hdr
+		dupHdr.Flags |= FlagDuplicate
+		if dupWire, derr := AppendPacket(wireBuf[:0], dupHdr, payload); derr == nil {
+			_, _ = r.conn.WriteToUDP(dupWire, sender)
+		}
+	}
+	return nil
+}
+
+// Drain expires any remaining pending gaps and waits for all already-enqueued
+// deliveries on the async delivery goroutine to complete.
 func (r *ReceiverRelay) Drain() {
 	now := time.Now()
 	for _, leg := range r.legs {
@@ -764,10 +1419,41 @@ func (r *ReceiverRelay) Drain() {
 			r.rctl.OnUnrecoveredLoss(expired, now)
 		}
 	}
+	if r.closed.Load() {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case r.deliverCh <- queuedDelivery{flushDone: done}:
+		select {
+		case <-done:
+		case <-r.stopCh:
+		}
+	case <-r.stopCh:
+	}
+}
+
+func (r *ReceiverRelay) deliverLoop() {
+	defer r.deliverWg.Done()
+	for item := range r.deliverCh {
+		if item.flushDone != nil {
+			close(item.flushDone)
+			continue
+		}
+		if r.forwardConn != nil {
+			_, _ = r.forwardConn.Write(item.payload)
+		}
+		if r.cfg.OnDeliver != nil {
+			r.cfg.OnDeliver(item.legID, item.payload, item.meta.Recovered, item.meta.IsRTCP)
+		}
+		if r.cfg.OnDeliverMeta != nil {
+			r.cfg.OnDeliverMeta(item.legID, item.seq, item.payload, item.meta)
+		}
+	}
 }
 
 func (r *ReceiverRelay) recvLoop() {
-	defer r.wg.Done()
+	defer r.prodWg.Done()
 	buf := make([]byte, 2048)
 	var pongWire [HeaderSize + pongPayloadSize]byte
 	var pongBody [pongPayloadSize]byte
@@ -783,26 +1469,38 @@ func (r *ReceiverRelay) recvLoop() {
 		now := time.Now()
 
 		if r.cfg.Mode == ModeRaw {
+			if !r.peer.validateRaw(addr) {
+				r.rejectedPackets.Add(1)
+				continue
+			}
 			pkt := make([]byte, n)
 			copy(pkt, buf[:n])
 			r.delivered.Add(1)
 			r.deliveredOriginal.Add(1)
 			r.emitDelivery(LegVideo1, 0, pkt, DeliveryMeta{
 				Method:       DeliveredOriginal,
+				IsRTCP:       IsRTCPPayload(pkt),
+				Recovered:    false,
 				CleanForRCTL: true,
 			})
 			continue
 		}
 
-		if r.senderAddr.Load() == nil && addr != nil {
-			r.senderAddr.Store(cloneUDPAddr(addr))
-		}
-
+		// 1. Validate Magic, Version, PacketType, and framing BEFORE touching any state.
 		hdr, payload, err := ParsePacket(buf[:n])
 		if err != nil {
+			r.rejectedPackets.Add(1)
 			continue
 		}
-		if r.cfg.SessionID != 0 && hdr.SessionID != r.cfg.SessionID {
+		// 2. Strictly validate SessionID BEFORE peer learning, dedup, FEC, RTT, or RCTL.
+		if hdr.SessionID != r.cfg.SessionID {
+			r.rejectedPackets.Add(1)
+			continue
+		}
+		// 3. Validate peer IP (and port once bound/learned), learning at most once.
+		replyAddr, ok := r.peer.validateAndLearn(addr)
+		if !ok {
+			r.rejectedPackets.Add(1)
 			continue
 		}
 
@@ -815,11 +1513,6 @@ func (r *ReceiverRelay) recvLoop() {
 			r.rctl.OnPhysicalTimingProbe(ping.SendTimeNS, now.UnixNano(), now)
 			if ping.RTTUS > 0 {
 				r.rctl.OnRTT(time.Duration(ping.RTTUS) * time.Microsecond)
-			}
-			// Immediately echo ControlPong back to sender for RTT estimation.
-			replyAddr := r.senderAddr.Load()
-			if replyAddr == nil {
-				replyAddr = addr
 			}
 			if replyAddr != nil {
 				body := AppendPongPayload(pongBody[:0], ControlPong{
@@ -841,19 +1534,22 @@ func (r *ReceiverRelay) recvLoop() {
 			}
 
 		case TypeData:
-			if int(hdr.LegID) >= numRelayLegs {
+			if int(hdr.LegID) >= numRelayLegs || len(payload) > r.maxPayloadSize {
+				r.rejectedPackets.Add(1)
 				continue
 			}
 			r.handleDataPacket(r.legs[hdr.LegID], hdr, payload, now, false)
 
 		case TypeRTX:
-			if int(hdr.LegID) >= numRelayLegs {
+			if int(hdr.LegID) >= numRelayLegs || len(payload) > r.maxPayloadSize {
+				r.rejectedPackets.Add(1)
 				continue
 			}
 			r.handleDataPacket(r.legs[hdr.LegID], hdr, payload, now, true)
 
 		case TypeFECParity:
-			if int(hdr.LegID) >= numRelayLegs {
+			if int(hdr.LegID) >= numRelayLegs || int(hdr.OrigLen) > r.maxPayloadSize {
+				r.rejectedPackets.Add(1)
 				continue
 			}
 			r.handleParityPacket(r.legs[hdr.LegID], hdr, payload, now)
@@ -871,11 +1567,15 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 	pktCopy := make([]byte, len(rawPayload))
 	copy(pktCopy, rawPayload)
 
+	isRTCP := hdr.Flags&FlagRTCP != 0 || IsRTCPPayload(pktCopy)
+	isDup := !isRTX && hdr.Flags&FlagDuplicate != 0
+
 	var toDeliver []pendingDelivery
 
-	if !isRTX {
-		// Original physical transmission: update physical loss tracker and gap detector.
-		r.rctl.OnOriginalPacket(hdr.OuterSeq, now)
+	switch {
+	case !isRTX && !isDup:
+		// Clean original physical transmission: update per-leg physical loss tracker & gap detector.
+		r.rctl.OnOriginalPacketForLeg(hdr.LegID, hdr.OuterSeq, now)
 		leg.gap.OnOriginalSeq(hdr.OuterSeq, now, hdr.FECM > 0, leg.dedup.HasSeen)
 
 		if leg.dedup.TryAccept(hdr.OuterSeq) {
@@ -887,13 +1587,40 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 				meta: DeliveryMeta{
 					Method:       DeliveredOriginal,
 					FrameEnd:     hdr.Flags&FlagFrameEnd != 0,
+					IsRTCP:       isRTCP,
+					Recovered:    false,
 					CleanForRCTL: true,
 				},
 			})
 		} else {
 			r.duplicatesBlocked.Add(1)
 		}
-	} else {
+
+	case isDup:
+		// 1+1 redundant duplicate (e.g. LegAudio protection): do not mask physical loss
+		// in physTrackers; cancel pending gaps and deliver at-most-once if primary was dropped.
+		_, _ = leg.gap.MarkReceived(hdr.OuterSeq)
+		if leg.dedup.TryAccept(hdr.OuterSeq) {
+			r.delivered.Add(1)
+			r.fecRecovered.Add(1)
+			r.recordRecoveryLatency(0)
+			r.rctl.OnRecoveredPacket(DeliveredFEC, 0, now)
+			toDeliver = append(toDeliver, pendingDelivery{
+				seq:     hdr.OuterSeq,
+				payload: pktCopy,
+				meta: DeliveryMeta{
+					Method:       DeliveredFEC,
+					FrameEnd:     hdr.Flags&FlagFrameEnd != 0,
+					IsRTCP:       isRTCP,
+					Recovered:    true,
+					CleanForRCTL: false,
+				},
+			})
+		} else {
+			r.duplicatesBlocked.Add(1)
+		}
+
+	default:
 		// RTX retransmission: never counted as clean physical arrival and never fed to CleanOWRD.
 		detectedAt, wasMissing := leg.gap.MarkReceived(hdr.OuterSeq)
 		var recLat time.Duration
@@ -912,6 +1639,8 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 					Method:          DeliveredRTX,
 					RecoveryLatency: recLat,
 					FrameEnd:        hdr.Flags&FlagFrameEnd != 0,
+					IsRTCP:          isRTCP,
+					Recovered:       true,
 					CleanForRCTL:    false,
 				},
 			})
@@ -920,11 +1649,14 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 		}
 	}
 
-	// Feed both original and RTX-recovered packets into the FEC group table so a single
-	// RTX arrival can unlock RS recovery of other missing packets in the same group.
+	// Feed both original and RTX-recovered video packets into the FEC group table
+	// (RTCP and 1+1 audio packets have FECM == 0 and bypass FEC cleanly).
 	if hdr.FECM > 0 && hdr.FECK > 0 && hdr.FECK <= MaxDataShards && hdr.FECIdx < MaxDataShards {
 		leg.mu.Lock()
-		grp := leg.getOrCreateGroupLocked(hdr.FECGroupID, now)
+		grp, evicted := leg.getOrCreateGroupLocked(hdr.FECGroupID, now, r.maxActiveFECGroups)
+		if evicted > 0 {
+			r.fecGroupsEvicted.Add(uint64(evicted))
+		}
 		if !grp.hasBaseSeq {
 			grp.baseSeq = hdr.OuterSeq - uint32(hdr.FECIdx)
 			grp.hasBaseSeq = true
@@ -958,8 +1690,10 @@ func (r *ReceiverRelay) handleParityPacket(leg *receiverLeg, hdr Header, rawPari
 	copy(shardCopy, rawParity)
 
 	leg.mu.Lock()
-	grp := leg.getOrCreateGroupLocked(hdr.FECGroupID, now)
-	// Parity packet carries authoritative actualK, actualM, groupBaseSeq, and maxOrigLen.
+	grp, evicted := leg.getOrCreateGroupLocked(hdr.FECGroupID, now, r.maxActiveFECGroups)
+	if evicted > 0 {
+		r.fecGroupsEvicted.Add(uint64(evicted))
+	}
 	grp.baseSeq = hdr.OuterSeq
 	grp.hasBaseSeq = true
 	grp.k = hdr.FECK
@@ -978,16 +1712,58 @@ func (r *ReceiverRelay) handleParityPacket(leg *receiverLeg, hdr Header, rawPari
 	}
 }
 
-func (leg *receiverLeg) getOrCreateGroupLocked(groupID uint16, now time.Time) *rxFECGroup {
-	grp, ok := leg.fecGroups[groupID]
-	if !ok {
-		grp = &rxFECGroup{
-			groupID:   groupID,
-			createdAt: now,
-		}
-		leg.fecGroups[groupID] = grp
+// getOrCreateGroupLocked enforces the hard maxActiveFECGroups capacity cap BEFORE
+// inserting a new group, evicting the oldest group by createdAt/insertOrder so
+// bursts can never grow FEC table memory unboundedly.
+func (leg *receiverLeg) getOrCreateGroupLocked(groupID uint16, now time.Time, maxGroups int) (grp *rxFECGroup, evicted int) {
+	if existing, ok := leg.fecGroups[groupID]; ok {
+		return existing, 0
 	}
-	return grp
+	if maxGroups < 1 {
+		maxGroups = DefaultMaxActiveFECGroups
+	}
+	for len(leg.fecGroups) >= maxGroups {
+		var (
+			victimID   uint16
+			victim     *rxFECGroup
+			hasDecoded bool
+		)
+		for id, g := range leg.fecGroups {
+			if victim == nil {
+				victimID, victim = id, g
+				hasDecoded = g.decoded
+				continue
+			}
+			// Prefer evicting already-decoded groups first; within the same class,
+			// evict oldest createdAt (tie-break by monotonic insertOrder).
+			if g.decoded && !hasDecoded {
+				victimID, victim = id, g
+				hasDecoded = true
+				continue
+			}
+			if !g.decoded && hasDecoded {
+				continue
+			}
+			if g.createdAt.Before(victim.createdAt) ||
+				(g.createdAt.Equal(victim.createdAt) && g.insertOrder < victim.insertOrder) {
+				victimID, victim = id, g
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(leg.fecGroups, victimID)
+		evicted++
+	}
+
+	leg.nextGroupOrder++
+	grp = &rxFECGroup{
+		groupID:     groupID,
+		insertOrder: leg.nextGroupOrder,
+		createdAt:   now,
+	}
+	leg.fecGroups[groupID] = grp
+	return grp, evicted
 }
 
 func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup, now time.Time, force bool) []pendingDelivery {
@@ -1014,9 +1790,6 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 		return nil
 	}
 
-	// Brief reorder grace (3ms) prevents jitter-reordered original packets from triggering
-	// unnecessary RS decodes before the delayed original arrives, keeping CleanForRCTL intact
-	// while still finishing well ahead of GapDetector's 6ms FECWaitGrace NACK timer.
 	if !force {
 		if grp.readyAt.IsZero() {
 			grp.readyAt = now
@@ -1061,6 +1834,8 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 				meta: DeliveryMeta{
 					Method:          DeliveredFEC,
 					RecoveryLatency: recLat,
+					IsRTCP:          IsRTCPPayload(recPayload),
+					Recovered:       true,
 					CleanForRCTL:    false,
 				},
 			})
@@ -1072,11 +1847,21 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 }
 
 func (r *ReceiverRelay) emitDelivery(legID LegID, seq uint32, payload []byte, meta DeliveryMeta) {
-	if r.forwardConn != nil {
-		_, _ = r.forwardConn.Write(payload)
+	select {
+	case <-r.stopCh:
+		return
+	default:
 	}
-	if r.cfg.OnDeliver != nil {
-		r.cfg.OnDeliver(legID, seq, payload, meta)
+	select {
+	case r.deliverCh <- queuedDelivery{
+		legID:   legID,
+		seq:     seq,
+		payload: payload,
+		meta:    meta,
+	}:
+	case <-r.stopCh:
+	default:
+		r.deliveryDrops.Add(1)
 	}
 }
 
@@ -1092,7 +1877,7 @@ func (r *ReceiverRelay) recordRecoveryLatency(d time.Duration) {
 }
 
 func (r *ReceiverRelay) tickLoop() {
-	defer r.wg.Done()
+	defer r.prodWg.Done()
 	ticker := time.NewTicker(defaultTickInterval)
 	defer ticker.Stop()
 
@@ -1110,11 +1895,9 @@ func (r *ReceiverRelay) tickLoop() {
 			if r.cfg.Mode == ModeRaw {
 				continue
 			}
-			sender := r.senderAddr.Load()
+			sender := r.peer.addr()
 			rtt := r.rctl.RTT()
 
-			// 1. Run ready FEC group decodes (past 3ms reorder grace) BEFORE polling NACKs
-			// so FEC recoveries cancel pending gaps before any NACK is emitted.
 			for _, leg := range r.legs {
 				var fecDeliveries []pendingDelivery
 				leg.mu.Lock()
@@ -1124,11 +1907,9 @@ func (r *ReceiverRelay) tickLoop() {
 							fecDeliveries = append(fecDeliveries, rec...)
 						}
 					}
-					if len(leg.fecGroups) > defaultMaxRxFECGroups {
-						age := now.Sub(g.createdAt)
-						if (g.decoded && age > 50*time.Millisecond) || age > defaultRxFECGroupTTL {
-							delete(leg.fecGroups, id)
-						}
+					age := now.Sub(g.createdAt)
+					if (g.decoded && age > 50*time.Millisecond) || age > defaultRxFECGroupTTL {
+						delete(leg.fecGroups, id)
 					}
 				}
 				leg.mu.Unlock()
@@ -1158,7 +1939,6 @@ func (r *ReceiverRelay) tickLoop() {
 				}
 			}
 
-			// 2. Send TelemetryReport periodically or immediately on congestion transitions.
 			congNow := uint32(r.rctl.CongestionSignal())
 			prevCong := r.lastCongState.Swap(congNow)
 			if sender != nil && (congNow != prevCong || lastTelemetry.IsZero() || now.Sub(lastTelemetry) >= r.cfg.TelemetryInterval) {
@@ -1180,6 +1960,18 @@ func (r *ReceiverRelay) tickLoop() {
 			}
 		}
 	}
+}
+
+// ActiveFECGroups returns the current number of active FEC groups stored for legID.
+func (r *ReceiverRelay) ActiveFECGroups(legID LegID) int {
+	if int(legID) >= numRelayLegs {
+		return 0
+	}
+	leg := r.legs[legID]
+	leg.mu.Lock()
+	n := len(leg.fecGroups)
+	leg.mu.Unlock()
+	return n
 }
 
 // Metrics returns a snapshot of ReceiverRelay counters, recovery percentiles, and RCTL state.
@@ -1207,25 +1999,46 @@ func (r *ReceiverRelay) Metrics() ReceiverMetrics {
 		Unrecovered:            r.unrecovered.Load(),
 		NACKsSent:              r.nacksSent.Load(),
 		TelemetrySent:          r.telemetrySent.Load(),
+		UplinkSent:             r.uplinkSent.Load(),
+		FECGroupsEvicted:       r.fecGroupsEvicted.Load(),
+		DeliveryDrops:          r.deliveryDrops.Load(),
+		RejectedPackets:        r.rejectedPackets.Load(),
 		RecoveryLatencySamples: samples,
 		P50RecoveryLatency:     p50,
 		P99RecoveryLatency:     p99,
 		CongestionEvents:       snap.CongestionEvents,
+		RouteStepResets:        snap.RouteStepResets,
 		RCTL:                   snap,
 	}
 }
 
-// Close stops background loops and closes ReceiverRelay UDP sockets.
+// Close stops producer loops, drains and stops the dedicated delivery goroutine
+// without deadlocking if OnDeliver triggers async teardown, and closes owned UDP sockets.
 func (r *ReceiverRelay) Close() error {
 	if r.closed.Swap(true) {
 		return nil
 	}
 	close(r.stopCh)
-	err := r.conn.Close()
+
+	var err error
+	if r.cfg.KeepConnOpen && r.cfg.Conn != nil {
+		_ = r.conn.SetReadDeadline(time.Unix(1, 0))
+	} else {
+		err = r.conn.Close()
+	}
+
+	// Wait for recvLoop and tickLoop to exit before closing deliverCh so no
+	// producer can ever send on a closed channel.
+	r.prodWg.Wait()
+	close(r.deliverCh)
+	r.deliverWg.Wait()
+
 	if r.forwardConn != nil {
 		_ = r.forwardConn.Close()
 	}
-	r.wg.Wait()
+	if r.cfg.KeepConnOpen && r.cfg.Conn != nil {
+		_ = r.conn.SetReadDeadline(time.Time{})
+	}
 	return err
 }
 

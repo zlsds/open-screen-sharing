@@ -152,6 +152,7 @@ final class ComputerStore {
         StreamBandPreferences.removeModes(for: [id])
         LocalBitrateCapPreferences.removeCaps(for: [id])
         RemoteChromaPreferences.removePreferences(for: [id])
+        RelayPreferences.removeConfigurations(for: [id])
         BiometricUnlock.deleteUnlockPassword(for: id)
     }
 

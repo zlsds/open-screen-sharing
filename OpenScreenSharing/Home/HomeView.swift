@@ -264,7 +264,7 @@ struct HomeView: View {
             || !tabs.sessions.isEmpty
             || fileTransferSession != nil
             || sessionActivity.hasActiveSessions
-        let isWindowActive = scenePhase == .active
+        let isWindowActive = scenePhase != .background
         #else
         let showsSession = activeSession != nil
             || fileTransferSession != nil
