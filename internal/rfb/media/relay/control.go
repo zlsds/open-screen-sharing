@@ -53,6 +53,17 @@ const (
 	controlNonceSize    = 32
 	controlIOTimeout    = 5 * time.Second
 
+	controlRPCAnnounce      = "announce"
+	controlRPCDeviceControl = "device_control"
+
+	// Device control RPC actions (shutdown is intentionally omitted).
+	DeviceControlActionStatus        = "status"
+	DeviceControlActionSetBrightness = "set_brightness"
+	DeviceControlActionSetVolume     = "set_volume"
+	DeviceControlActionSetDisplay    = "set_display"
+	DeviceControlActionSetCaffeinate = "set_caffeinate"
+	DeviceControlActionRestart       = "restart"
+
 	// MinMediaPort and MaxMediaPort enforce safe unprivileged UDP port bounds
 	// (1024 <= port <= 65535) for announced Apple screensharingd media legs.
 	MinMediaPort = 1024
@@ -60,12 +71,14 @@ const (
 )
 
 var (
-	ErrControlAuthFailed      = errors.New("relay/control: PSK authentication failed")
-	ErrControlBadFrame        = errors.New("relay/control: malformed control frame")
-	ErrControlInvalidPort     = errors.New("relay/control: invalid or missing media port (must be 1024..65535)")
-	ErrControlInvalidSession  = errors.New("relay/control: invalid session token or zero session_id")
-	ErrControlStaleGeneration = errors.New("relay/control: stale session generation")
-	ErrControlRejected        = errors.New("relay/control: session rejected by relay server")
+	ErrControlAuthFailed        = errors.New("relay/control: PSK authentication failed")
+	ErrControlBadFrame          = errors.New("relay/control: malformed control frame")
+	ErrControlInvalidPort       = errors.New("relay/control: invalid or missing media port (must be 1024..65535)")
+	ErrControlInvalidSession    = errors.New("relay/control: invalid session token or zero session_id")
+	ErrControlStaleGeneration   = errors.New("relay/control: stale session generation")
+	ErrControlRejected          = errors.New("relay/control: session rejected by relay server")
+	ErrControlInvalidAction     = errors.New("relay/control: invalid or unsupported device control action")
+	ErrControlInvalidParameters = errors.New("relay/control: invalid device control parameters")
 )
 
 // RelayPortSpec describes a single announced Apple screensharingd UDP media leg.
@@ -165,6 +178,77 @@ type controlRespEnvelope struct {
 	MAC        []byte `json:"mac"`
 }
 
+// DeviceControlRequest is sent encrypted over the authenticated PSK control
+// channel to query or adjust Mac hardware/system controls. Shutdown is
+// intentionally excluded.
+type DeviceControlRequest struct {
+	RPC     string `json:"rpc"`
+	Action  string `json:"action"`
+	Value   *int   `json:"value,omitempty"`
+	Muted   *bool  `json:"muted,omitempty"`
+	On      *bool  `json:"on,omitempty"`
+	Enabled *bool  `json:"enabled,omitempty"`
+}
+
+// DeviceControlStatus reports the live Mac hardware & power state.
+type DeviceControlStatus struct {
+	BrightnessPct    int    `json:"brightnessPct"`
+	VolumePct        int    `json:"volumePct"`
+	Muted            bool   `json:"muted"`
+	DisplayAsleep    bool   `json:"displayAsleep"`
+	CaffeinateState  string `json:"caffeinateState"`
+	CaffeinateDetail string `json:"caffeinateDetail,omitempty"`
+	Transport        string `json:"transport"`
+}
+
+// DeviceControlResponse is returned encrypted by ControlServer for a DeviceControlRequest.
+type DeviceControlResponse struct {
+	OK     bool                `json:"ok"`
+	Error  string              `json:"error,omitempty"`
+	Status DeviceControlStatus `json:"status"`
+}
+
+// ValidateDeviceControlRequest enforces the strict allow-list of device control
+// actions and parameter bounds.
+func ValidateDeviceControlRequest(req DeviceControlRequest) error {
+	switch req.Action {
+	case DeviceControlActionStatus, DeviceControlActionRestart:
+		return nil
+	case DeviceControlActionSetBrightness:
+		if req.Value == nil || *req.Value < 0 || *req.Value > 100 {
+			return fmt.Errorf("%w: set_brightness requires value in 0..100", ErrControlInvalidParameters)
+		}
+		return nil
+	case DeviceControlActionSetVolume:
+		if req.Value == nil && req.Muted == nil {
+			return fmt.Errorf("%w: set_volume requires value or muted", ErrControlInvalidParameters)
+		}
+		if req.Value != nil && (*req.Value < 0 || *req.Value > 100) {
+			return fmt.Errorf("%w: set_volume value must be in 0..100", ErrControlInvalidParameters)
+		}
+		return nil
+	case DeviceControlActionSetDisplay:
+		if req.On == nil {
+			return fmt.Errorf("%w: set_display requires on", ErrControlInvalidParameters)
+		}
+		return nil
+	case DeviceControlActionSetCaffeinate:
+		if req.Enabled == nil {
+			return fmt.Errorf("%w: set_caffeinate requires enabled", ErrControlInvalidParameters)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: %q", ErrControlInvalidAction, req.Action)
+	}
+}
+
+// DeviceControlHandler handles authenticated DeviceControlRequest RPCs on ControlServer.
+type DeviceControlHandler func(ctx context.Context, req DeviceControlRequest, remoteAddr net.Addr) (DeviceControlResponse, error)
+
+type controlDispatchHeader struct {
+	RPC string `json:"rpc,omitempty"`
+}
+
 // AnnounceHandler is invoked by ControlServer after PSK authentication, AEAD
 // decryption, port-bounds validation, and monotonic Generation fencing succeed.
 // Any previous active session's BindingCloser has already been closed before
@@ -187,6 +271,9 @@ type ControlServer struct {
 	handler  AnnounceHandler
 	listener net.Listener
 
+	deviceControlMu      sync.RWMutex
+	deviceControlHandler DeviceControlHandler
+
 	// mu guards closed, conns, and wg.Add(1) so Serve() and Close() never race.
 	mu     sync.Mutex
 	closed bool
@@ -198,6 +285,13 @@ type ControlServer struct {
 	bindMu        sync.Mutex
 	maxGeneration uint64
 	active        *activeControlSession
+}
+
+// SetDeviceControlHandler registers (or clears) the authenticated device control RPC handler.
+func (s *ControlServer) SetDeviceControlHandler(h DeviceControlHandler) {
+	s.deviceControlMu.Lock()
+	s.deviceControlHandler = h
+	s.deviceControlMu.Unlock()
 }
 
 // NewControlServer binds a TCP listener on listenAddr and prepares the control server.
@@ -341,6 +435,14 @@ func (s *ControlServer) handleConn(conn net.Conn) error {
 		return ErrControlAuthFailed
 	}
 
+	var dispatch controlDispatchHeader
+	if err := json.Unmarshal(plain, &dispatch); err != nil {
+		return ErrControlBadFrame
+	}
+	if dispatch.RPC == controlRPCDeviceControl {
+		return s.handleDeviceControl(conn, aead, s2cNonce, serverNonce, env.ClientNonce, plain)
+	}
+
 	var req AnnounceRequest
 	if err := json.Unmarshal(plain, &req); err != nil {
 		return ErrControlBadFrame
@@ -461,6 +563,49 @@ func (s *ControlServer) teardownGeneration(gen uint64) {
 	}
 }
 
+func (s *ControlServer) handleDeviceControl(
+	conn net.Conn,
+	aead interface {
+		Seal(dst, nonce, plaintext, additionalData []byte) []byte
+	},
+	s2cNonce, serverNonce, clientNonce, plain []byte,
+) error {
+	var req DeviceControlRequest
+	if err := json.Unmarshal(plain, &req); err != nil {
+		return ErrControlBadFrame
+	}
+	if err := ValidateDeviceControlRequest(req); err != nil {
+		return s.sendEncryptedJSON(conn, aead, s2cNonce, serverNonce, clientNonce, DeviceControlResponse{
+			OK:    false,
+			Error: err.Error(),
+		})
+	}
+
+	s.deviceControlMu.RLock()
+	h := s.deviceControlHandler
+	s.deviceControlMu.RUnlock()
+	if h == nil {
+		return s.sendEncryptedJSON(conn, aead, s2cNonce, serverNonce, clientNonce, DeviceControlResponse{
+			OK:    false,
+			Error: "device control is not enabled on this relay",
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), controlIOTimeout)
+	defer cancel()
+	resp, herr := h(ctx, req, conn.RemoteAddr())
+	if herr != nil {
+		resp.OK = false
+		if resp.Error == "" {
+			resp.Error = herr.Error()
+		}
+	}
+	if resp.Status.Transport == "" {
+		resp.Status.Transport = "relay"
+	}
+	return s.sendEncryptedJSON(conn, aead, s2cNonce, serverNonce, clientNonce, resp)
+}
+
 func (s *ControlServer) sendEncryptedResp(
 	conn net.Conn,
 	aead interface {
@@ -469,7 +614,18 @@ func (s *ControlServer) sendEncryptedResp(
 	s2cNonce, serverNonce, clientNonce []byte,
 	resp AnnounceResponse,
 ) error {
-	raw, err := json.Marshal(resp)
+	return s.sendEncryptedJSON(conn, aead, s2cNonce, serverNonce, clientNonce, resp)
+}
+
+func (s *ControlServer) sendEncryptedJSON(
+	conn net.Conn,
+	aead interface {
+		Seal(dst, nonce, plaintext, additionalData []byte) []byte
+	},
+	s2cNonce, serverNonce, clientNonce []byte,
+	payload any,
+) error {
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -538,6 +694,90 @@ func (c *ControlClient) Announce(ctx context.Context, serverAddr string, req Ann
 		_ = sess.Close()
 	}
 	return resp, err
+}
+
+// DeviceControl executes an authenticated DeviceControlRequest RPC over the
+// existing PSK + ChaCha20-Poly1305 control channel (no extra ports).
+func (c *ControlClient) DeviceControl(ctx context.Context, serverAddr string, req DeviceControlRequest) (DeviceControlResponse, error) {
+	req.RPC = controlRPCDeviceControl
+	if err := ValidateDeviceControlRequest(req); err != nil {
+		return DeviceControlResponse{}, err
+	}
+
+	dialer := &net.Dialer{Timeout: controlIOTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", serverAddr)
+	if err != nil {
+		return DeviceControlResponse{}, err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(controlIOTimeout))
+	}
+
+	var ch controlChallenge
+	if err := readControlJSON(conn, &ch); err != nil {
+		return DeviceControlResponse{}, err
+	}
+	if ch.Version != controlProtoVersion || len(ch.ServerNonce) != controlNonceSize {
+		return DeviceControlResponse{}, ErrControlBadFrame
+	}
+
+	clientNonce := make([]byte, controlNonceSize)
+	if _, err := io.ReadFull(rand.Reader, clientNonce); err != nil {
+		return DeviceControlResponse{}, err
+	}
+
+	aead, c2sNonce, s2cNonce, err := deriveControlAEAD(c.psk, ch.ServerNonce, clientNonce)
+	if err != nil {
+		return DeviceControlResponse{}, err
+	}
+
+	plainReq, err := json.Marshal(req)
+	if err != nil {
+		return DeviceControlResponse{}, err
+	}
+	ct := aead.Seal(nil, c2sNonce, plainReq, nil)
+	mac := computeControlMAC(c.psk, "oss-relay-auth-c2s-v1", ch.ServerNonce, clientNonce, ct)
+
+	if err := writeControlJSON(conn, controlAuthEnvelope{
+		ClientNonce: clientNonce,
+		Ciphertext:  ct,
+		MAC:         mac,
+	}); err != nil {
+		return DeviceControlResponse{}, err
+	}
+
+	var respEnv controlRespEnvelope
+	if err := readControlJSON(conn, &respEnv); err != nil {
+		return DeviceControlResponse{}, err
+	}
+	if len(respEnv.MAC) != sha256.Size || len(respEnv.Ciphertext) == 0 {
+		return DeviceControlResponse{}, ErrControlBadFrame
+	}
+
+	expectedServerMAC := computeControlMAC(c.psk, "oss-relay-auth-s2c-v1", ch.ServerNonce, clientNonce, respEnv.Ciphertext)
+	if subtle.ConstantTimeCompare(respEnv.MAC, expectedServerMAC) != 1 {
+		return DeviceControlResponse{}, ErrControlAuthFailed
+	}
+
+	plainResp, err := aead.Open(nil, s2cNonce, respEnv.Ciphertext, nil)
+	if err != nil {
+		return DeviceControlResponse{}, ErrControlAuthFailed
+	}
+	var resp DeviceControlResponse
+	if err := json.Unmarshal(plainResp, &resp); err != nil {
+		return DeviceControlResponse{}, ErrControlBadFrame
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return resp, fmt.Errorf("%w: %s", ErrControlRejected, resp.Error)
+		}
+		return resp, ErrControlRejected
+	}
+	return resp, nil
 }
 
 // OpenSession performs the same mutually authenticated Announce handshake as Announce,

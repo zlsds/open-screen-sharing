@@ -51,10 +51,14 @@ EOF
 
 build_binary() {
     local out_path="$1"
-    echo "==> Building oss-relayd for darwin/$(uname -m)..."
+    local cgo_flag="1"
+    if [ "$(uname -s)" != "Darwin" ]; then
+        cgo_flag="0"
+    fi
+    echo "==> Building oss-relayd for $(uname -s | tr '[:upper:]' '[:lower:]')/$(uname -m) (CGO_ENABLED=${cgo_flag})..."
     (
         cd "${REPO_ROOT}"
-        CGO_ENABLED=0 go build -trimpath -o "${out_path}" ./cmd/oss-relayd
+        CGO_ENABLED="${cgo_flag}" go build -trimpath -o "${out_path}" ./cmd/oss-relayd
     )
 }
 
@@ -68,19 +72,33 @@ cmd_install() {
     echo "==> Running pre-install self-check (--check)..."
     "${tmp_bin}" --check || echo "Warning: --check did not pass (ensure macOS Screen Sharing is enabled in System Settings)."
 
+    echo "==> Stopping any user LaunchAgent before system LaunchDaemon install..."
+    local uid
+    uid="$(id -u)"
+    launchctl bootout "gui/${uid}/${LABEL}" 2>/dev/null || true
+    launchctl disable "gui/${uid}/${LABEL}" 2>/dev/null || true
+    rm -f "${USER_AGENT_DEST}"
+
     echo "==> Installing binary and directories (sudo required)..."
     sudo install -d -o root -g wheel -m 0755 /usr/local/libexec
     sudo install -o root -g wheel -m 0755 "${tmp_bin}" "${BIN_DEST}"
-    sudo install -d -o root -g wheel -m 0700 "${SUPPORT_DIR}"
+    sudo install -d -o root -g admin -m 0750 "${SUPPORT_DIR}"
     sudo install -d -o root -g wheel -m 0750 "${LOG_DIR}"
 
     if ! sudo test -f "${PSK_FILE}"; then
-        echo "==> Generating 256-bit PSK at ${PSK_FILE} (mode 0600)..."
-        sudo "${BIN_DEST}" --gen-key --psk-file "${PSK_FILE}"
-        sudo chown root:wheel "${PSK_FILE}"
-        sudo chmod 0600 "${PSK_FILE}"
+        if [ -f "${USER_PSK_FILE}" ]; then
+            echo "==> Migrating existing user PSK into ${PSK_FILE} (mode 0640 root:admin)..."
+            sudo install -o root -g admin -m 0640 "${USER_PSK_FILE}" "${PSK_FILE}"
+        else
+            echo "==> Generating 256-bit PSK at ${PSK_FILE} (mode 0640 root:admin)..."
+            sudo "${BIN_DEST}" --gen-key --psk-file "${PSK_FILE}"
+            sudo chown root:admin "${PSK_FILE}"
+            sudo chmod 0640 "${PSK_FILE}"
+        fi
     else
-        echo "==> Preserving existing PSK at ${PSK_FILE}"
+        echo "==> Preserving existing PSK at ${PSK_FILE} (ensuring mode 0640 root:admin for SSH auto-pairing)"
+        sudo chown root:admin "${PSK_FILE}"
+        sudo chmod 0640 "${PSK_FILE}"
     fi
 
     echo "==> Installing and linting ${DAEMON_PLIST_DEST}..."

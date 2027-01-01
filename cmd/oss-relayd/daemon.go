@@ -203,6 +203,7 @@ type Daemon struct {
 
 	rfbListener    net.Listener
 	controlServer  *relay.ControlServer
+	deviceControl  *DeviceController
 	videoOuterConn *net.UDPConn
 	audioOuterConn *net.UDPConn
 
@@ -299,6 +300,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		localSrcIface:  srcIface,
 		localDstIP:     localDst,
 		rfbListener:    rfbLn,
+		deviceControl:  NewDeviceController(logger),
 		videoOuterConn: videoConn,
 		audioOuterConn: audioConn,
 		rfbConns:       make(map[net.Conn]struct{}),
@@ -311,6 +313,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		_ = rfbLn.Close()
 		return nil, fmt.Errorf("listen control %s: %w", cfg.ControlListen, err)
 	}
+	ctrlSrv.SetDeviceControlHandler(d.deviceControl.Handle)
 	d.controlServer = ctrlSrv
 	return d, nil
 }
@@ -350,6 +353,9 @@ func (d *Daemon) Close() error {
 		_ = c.Close()
 	}
 	_ = d.controlServer.Close()
+	if d.deviceControl != nil {
+		_ = d.deviceControl.Close()
+	}
 
 	d.wg.Wait()
 

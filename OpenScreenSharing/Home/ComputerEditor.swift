@@ -1,3 +1,4 @@
+import Libsharing
 import Perception
 import SwiftUI
 
@@ -39,12 +40,21 @@ struct ComputerEditor: View {
     @State private var relayVideoPortText: String
     @State private var relayAudioPortText: String
     @State private var showRelayPorts = false
+    @State private var showManualRelayPSK = false
+    @State private var isPairingRelay = false
+    @State private var relayPairFeedback: RelayPairFeedback?
+    @State private var relayPairTask: Task<Void, Never>?
     @State private var isWaking = false
     @State private var wakeFeedback: String?
     @State private var wakeTask: Task<Void, Never>?
     @State private var problem: Problem?
     @State private var alert: AlertState?
     @FocusState private var focusedField: Field?
+
+    enum RelayPairFeedback: Equatable {
+        case paired(reachable: Bool)
+        case failed(String)
+    }
 
     enum Field {
         case name
@@ -89,6 +99,10 @@ struct ComputerEditor: View {
 
     private var isRelayPSKValid: Bool {
         RelayPreferences.isValidPSK(trimmedRelayPSK)
+    }
+
+    private var canAutoPairRelay: Bool {
+        authenticates && !trimmedUsername.isEmpty && !password.isEmpty && !effectiveEndpoints.isEmpty
     }
 
     private func parsedRelayPort(_ text: String, fallback: Int) -> Int {
@@ -342,35 +356,101 @@ struct ComputerEditor: View {
             if setup == nil && choice != .rdp {
                 Section {
                     Toggle("Enable Anti-Loss Relay", isOn: $relayEnabled)
-                    if relayEnabled {
-                        LabeledContentCompat("PSK (64-char hex)") {
-                            TextField(
-                                "PSK",
-                                text: $relayPSK.masked { focusedField == .relayPSK },
-                                prompt: Text(verbatim: "oss-relayd --gen-key")
-                            )
-                            .font(.body.monospaced())
-                            .textContentType(.oneTimeCode)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                            .focused($focusedField, equals: .relayPSK)
-                            .multilineTextAlignment(.trailing)
-                            .submitLabel(.done)
+                        .onChangeCompat(of: relayEnabled) { enabled in
+                            if enabled && trimmedRelayPSK.isEmpty && canAutoPairRelay && !isPairingRelay {
+                                pairRelayAutomatically()
+                            }
                         }
-                        HStack(spacing: 6) {
-                            Image(systemName: isRelayPSKValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(isRelayPSKValid ? .green : .orange)
+
+                    Button {
+                        pairRelayAutomatically()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Pair Automatically", systemImage: "wand.and.stars")
+                                .font(.body.weight(.medium))
+                            Spacer()
+                            if isPairingRelay {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if case .paired(let reachable) = relayPairFeedback {
+                                HStack(spacing: 4) {
+                                    Image(systemName: reachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                    Text(reachable ? "Paired ✓" : "Key Imported")
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(reachable ? .green : .orange)
+                            } else if isRelayPSKValid {
+                                Text("Paired ✓")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
+                    .disabled(isPairingRelay || !canAutoPairRelay)
+
+                    if case .failed(let message) = relayPairFeedback {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
                                 .font(.footnote)
-                            Text(
-                                isRelayPSKValid
-                                    ? String(localized: "Valid 256-bit pre-shared key (64 hex chars).")
-                                    : String(localized: "Enter a 64-character hex key from oss-relayd --gen-key (\(trimmedRelayPSK.count)/64).")
-                            )
-                            .font(.footnote)
-                            .foregroundStyle(isRelayPSKValid ? Color.secondary : Color.orange)
+                            Text(verbatim: message)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
                         }
+                    } else if case .paired(let reachable) = relayPairFeedback, !reachable {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.footnote)
+                            Text("Key imported over SSH, but oss-relayd is not yet listening on ports 5901/5902.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if relayEnabled {
+                        DisclosureGroup(isExpanded: $showManualRelayPSK) {
+                            LabeledContentCompat("PSK (64-char hex)") {
+                                TextField(
+                                    "PSK",
+                                    text: $relayPSK.masked { focusedField == .relayPSK },
+                                    prompt: Text(verbatim: "oss-relayd --gen-key")
+                                )
+                                .font(.body.monospaced())
+                                .textContentType(.oneTimeCode)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                                .focused($focusedField, equals: .relayPSK)
+                                .multilineTextAlignment(.trailing)
+                                .submitLabel(.done)
+                                .onChangeCompat(of: relayPSK) { _ in
+                                    if case .failed = relayPairFeedback {
+                                        relayPairFeedback = nil
+                                    }
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                Image(systemName: isRelayPSKValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(isRelayPSKValid ? .green : .orange)
+                                    .font(.footnote)
+                                Text(
+                                    isRelayPSKValid
+                                        ? String(localized: "Valid 256-bit pre-shared key (64 hex chars).")
+                                        : String(localized: "Enter a 64-character hex key from oss-relayd --gen-key (\(trimmedRelayPSK.count)/64).")
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(isRelayPSKValid ? Color.secondary : Color.orange)
+                            }
+                        } label: {
+                            LabeledContentCompat("Manual PSK") {
+                                Text(isRelayPSKValid ? String(localized: "Configured") : String(localized: "Not Set"))
+                                    .font(.callout)
+                                    .foregroundStyle(isRelayPSKValid ? Color.secondary : Color.orange)
+                            }
+                        }
+
                         DisclosureGroup(isExpanded: $showRelayPorts) {
                             relayPortRow("RFB Proxy Port", text: $relayRFBPortText, defaultPort: RelayConfiguration.defaultRFBPort)
                             relayPortRow("Control Port", text: $relayControlPortText, defaultPort: RelayConfiguration.defaultControlPort)
@@ -387,7 +467,11 @@ struct ComputerEditor: View {
                 } header: {
                     Text("Anti-Loss Relay (Beta)")
                 } footer: {
-                    Text("Requires oss-relayd running on the Mac. Automatically falls back to a direct connection if the relay is offline.")
+                    if !canAutoPairRelay {
+                        Text("Enter your Mac login credentials above to pair automatically over SSH, or expand Manual PSK to paste a key. Falls back to direct connection if relay is offline.")
+                    } else {
+                        Text("Pairs automatically with oss-relayd over SSH using your saved Mac credentials. Automatically falls back to a direct connection if the relay is offline.")
+                    }
                 }
             }
             if choice != .appleVNC {
@@ -462,6 +546,8 @@ struct ComputerEditor: View {
         .onDisappear {
             wakeTask?.cancel()
             wakeTask = nil
+            relayPairTask?.cancel()
+            relayPairTask = nil
         }
         .onChangeCompat(of: computer.endpoints) { _ in
             setupStreamBandMode = nil
@@ -599,6 +685,68 @@ struct ComputerEditor: View {
             setup.close()
         } else {
             dismiss()
+        }
+    }
+
+    private func pairRelayAutomatically() {
+        let user = trimmedUsername
+        let pass = password
+        let hosts = effectiveEndpoints.map(\.address.host).reduce(into: [String]()) { acc, h in
+            let trimmed = h.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !acc.contains(trimmed) {
+                acc.append(trimmed)
+            }
+        }
+        guard authenticates, !user.isEmpty, !pass.isEmpty, !hosts.isEmpty else {
+            relayPairFeedback = .failed(String(localized: "Enter your Mac User Name and Password first."))
+            return
+        }
+
+        isPairingRelay = true
+        relayPairFeedback = nil
+        relayPairTask?.cancel()
+
+        let prefKey = "sshRemoteAppsHostKey.\(computer.id.uuidString)"
+        let trustedHostKey = PreferenceStore.shared.value(String.self, for: prefKey) ?? ""
+
+        relayPairTask = Task { @MainActor in
+            defer {
+                isPairingRelay = false
+                relayPairTask = nil
+            }
+            var lastError: Error?
+            for host in hosts {
+                do {
+                    let result = try await Libsharing.pairRelayOverSSH(
+                        host,
+                        22,
+                        user,
+                        pass,
+                        "",
+                        trustedHostKey
+                    )
+                    guard !Task.isCancelled else { return }
+                    let observedFP = result.hostKeyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trustedHostKey.isEmpty, !observedFP.isEmpty {
+                        PreferenceStore.shared.set(observedFP, for: prefKey)
+                    }
+                    relayPSK = result.pskHex
+                    relayRFBPortText = String(result.rfbPort)
+                    relayControlPortText = String(result.controlPort)
+                    relayVideoPortText = String(result.videoPort)
+                    relayAudioPortText = String(result.audioPort)
+                    relayEnabled = true
+                    relayPairFeedback = .paired(reachable: result.relayReachable)
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    lastError = error
+                }
+            }
+            guard !Task.isCancelled else { return }
+            relayPairFeedback = .failed(lastError?.localizedDescription ?? String(localized: "Auto-pairing failed."))
+            showManualRelayPSK = true
         }
     }
 
