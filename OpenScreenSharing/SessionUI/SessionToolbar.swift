@@ -197,14 +197,10 @@ struct FloatingToolbar: View {
                 }
                 return
             }
-            guard !controller.isToolbarStashed,
-                  let stashDelay = settings.floatingToolbarAutoHideMode.stashDelaySeconds
-            else { return }
-            do {
-                try await Task.sleep(seconds: stashDelay)
-            } catch { return }
-            withAnimation(.smoothCompat(duration: 0.25)) {
-                controller.isToolbarStashed = true
+            if controller.isToolbarStashed {
+                withAnimation(.smoothCompat(duration: 0.25)) {
+                    controller.isToolbarStashed = false
+                }
             }
         }
         .confirmationDialog(
@@ -706,12 +702,23 @@ struct SessionCommandBar: View {
             backdrop(
                 AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
                     ForEach(plan.inBar) { command in
+                        #if os(iOS)
+                        if command == .remoteApps {
+                            AppScrubberControl(
+                                controller: controller,
+                                size: style == .accessory ? ToolbarLayout.itemSize : itemSize,
+                                glassTint: nil,
+                                accessibilityID: "FloatingToolbar.AppScrubber",
+                                onTap: { controller.local.isShowingIPadAppsPopover.toggle() }
+                            )
+                        } else {
+                            SessionCommandView(command: command, controller: controller, style: .barItem)
+                                .accessibilityShowsLargeContentViewer()
+                        }
+                        #else
                         SessionCommandView(command: command, controller: controller, style: .barItem)
-                            #if os(iOS)
-                            .accessibilityShowsLargeContentViewer()
-                            #else
                             .help(String(localized: command.title))
-                            #endif
+                        #endif
                     }
                 }
                 .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),

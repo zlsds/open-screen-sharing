@@ -475,6 +475,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let networkMs: Double?
         let remoteMs: Double?
         let deviceMs: Double?
+        let jitterHoldMs: Double?
+        let scheduledQueueDepth: Int?
         let loss: Double?
         let missingMetrics: [String]
         let noDataSentinel: String
@@ -1241,6 +1243,8 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             networkMs: session.networkMs,
             remoteMs: session.remoteMs,
             deviceMs: session.deviceMs,
+            jitterHoldMs: session.jitterHoldMs,
+            scheduledQueueDepth: session.scheduledQueueDepth,
             loss: session.loss,
             missingMetrics: missing,
             noDataSentinel: Self.noDataValue

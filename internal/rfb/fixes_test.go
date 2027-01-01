@@ -226,7 +226,7 @@ func TestAppleSessionCloseCooldownAndConnectWait(t *testing.T) {
 		}
 	}()
 
-	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
+	listenerB, err := net.Listen("tcp", "[::1]:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,21 +241,42 @@ func TestAppleSessionCloseCooldownAndConnectWait(t *testing.T) {
 		}
 	}()
 
+	listenerSameHostOtherPort, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listenerSameHostOtherPort.Close()
+	go func() {
+		for {
+			conn, err := listenerSameHostOtherPort.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
 	clearAppleCooldowns()
 	appleSessionRemoval = 100 * time.Millisecond
 	addrA := listenerA.Addr().String()
 	addrB := listenerB.Addr().String()
+	addrASameHostOtherPort := listenerSameHostOtherPort.Addr().String()
 
 	// Record 1st session close on addrA.
 	recordAppleSessionClose(addrA, time.Now())
 
-	// Different target addrB MUST connect immediately with zero cooldown wait.
+	// Different host addrB MUST connect immediately with zero cooldown wait.
 	startB := time.Now()
 	if err := connect(context.Background(), &Options{Address: addrB}, nil, func(*handshake) error { return nil }); err != nil {
 		t.Fatalf("connect(addrB) failed: %v", err)
 	}
 	if elapsedB := time.Since(startB); elapsedB >= 50*time.Millisecond {
 		t.Fatalf("connect(addrB) was delayed by addrA cooldown: elapsed=%v, want <50ms", elapsedB)
+	}
+
+	// Same host on a different port (e.g. relay :5901 vs direct :5900) MUST share the cooldown bucket.
+	if normalizeCooldownTarget(addrA) != normalizeCooldownTarget(addrASameHostOtherPort) {
+		t.Fatalf("expected same-host ports %q and %q to share cooldown key", addrA, addrASameHostOtherPort)
 	}
 
 	// Start reconnect to addrA; while it is sleeping for the 1st cooldown, a 2nd session to addrA closes at ~45ms.

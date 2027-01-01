@@ -879,14 +879,10 @@ struct AnchoredFloatingRailView: View {
                 }
                 return
             }
-            guard !controller.isToolbarStashed,
-                  let stashDelay = settings.floatingToolbarAutoHideMode.stashDelaySeconds
-            else { return }
-            do {
-                try await Task.sleep(seconds: stashDelay)
-            } catch { return }
-            withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.24)) {
-                controller.isToolbarStashed = true
+            if controller.isToolbarStashed {
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22)) {
+                    controller.isToolbarStashed = false
+                }
             }
         }
         .confirmationDialog(
@@ -1227,9 +1223,9 @@ struct AnchoredFloatingRailView: View {
             if reverseOrder {
                 if showsDisconnect { disconnectSegment }
                 if resolved.showsMore { moreSegment(plan: plan) }
-                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis) }
+                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis, itemSize: resolved.itemSize) }
             } else {
-                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis) }
+                if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis, itemSize: resolved.itemSize) }
                 if resolved.showsMore { moreSegment(plan: plan) }
                 if showsDisconnect { disconnectSegment }
             }
@@ -1264,11 +1260,21 @@ struct AnchoredFloatingRailView: View {
         }
     }
 
-    private func pinnedCapsuleSegment(plan: ToolbarPlan, axis: Axis) -> some View {
+    private func pinnedCapsuleSegment(plan: ToolbarPlan, axis: Axis, itemSize: CGFloat) -> some View {
         AxisStack(axis, spacing: 0) {
             ForEach(plan.inBar) { command in
-                SessionCommandView(command: command, controller: controller, style: .barItem)
-                    .accessibilityShowsLargeContentViewer()
+                if command == .remoteApps {
+                    AppScrubberControl(
+                        controller: controller,
+                        size: itemSize,
+                        glassTint: nil,
+                        accessibilityID: "FloatingToolbar.AppScrubber",
+                        onTap: { controller.local.isShowingIPadAppsPopover.toggle() }
+                    )
+                } else {
+                    SessionCommandView(command: command, controller: controller, style: .barItem)
+                        .accessibilityShowsLargeContentViewer()
+                }
             }
         }
         .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)

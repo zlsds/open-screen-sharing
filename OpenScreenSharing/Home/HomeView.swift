@@ -18,6 +18,7 @@ final class HomeRequest {
 
 enum HomeTab: Hashable {
     case connections
+    case control
     case settings
 }
 
@@ -190,6 +191,11 @@ struct HomeView: View {
                     computersView
                 }
             }
+            Tab("Control", systemImage: "slider.horizontal.3", value: HomeTab.control) {
+                NavigationStack {
+                    controlView
+                }
+            }
             Tab("Settings", systemImage: "gearshape", value: HomeTab.settings) {
                 NavigationStack {
                     SettingsView()
@@ -203,21 +209,34 @@ struct HomeView: View {
             List(selection: Binding(get: { selection }, set: { if let page = $0 { selection = page } })) {
                 Label("Connections", systemImage: "desktopcomputer")
                     .tag(HomeTab.connections)
+                Label("Control", systemImage: "slider.horizontal.3")
+                    .tag(HomeTab.control)
                 Label("Settings", systemImage: "gearshape")
                     .tag(HomeTab.settings)
             }
             .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 240)
         } detail: {
             NavigationStack {
-                if selection == .settings {
-                    SettingsView()
-                } else {
+                switch selection {
+                case .connections:
                     computersView
+                case .control:
+                    controlView
+                case .settings:
+                    SettingsView()
                 }
             }
             .id(selection)
         }
         #endif
+    }
+
+    private var controlView: some View {
+        DeviceControlTabView(
+            connect: { route in connect(route) },
+            edit: { computer in editing = computer },
+            newConnection: newConnection
+        )
     }
 
     private var computersView: ComputersView {
@@ -271,7 +290,7 @@ struct HomeView: View {
             || sessionActivity.hasActiveSessions
         let isWindowActive = controlActiveState == .key || editing != nil || setup != nil || alert != nil
         #endif
-        setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && selection == .connections)
+        setWatchingConnections(scenePhase != .background && isWindowActive && !showsSession && (selection == .connections || selection == .control))
     }
 
     private func setWatchingConnections(_ watching: Bool) {

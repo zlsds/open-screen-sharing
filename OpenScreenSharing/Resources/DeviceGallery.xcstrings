@@ -49,6 +49,22 @@
         }
       }
     },
+    "Add a Mac to control brightness, volume, display, and sleep state.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a Mac to control brightness, volume, display, and sleep state."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加一个 Mac 即可控制亮度、音量、屏幕和防休眠状态。"
+          }
+        }
+      }
+    },
     "Asleep": {
       "localizations": {
         "en": {
@@ -449,6 +465,22 @@
         }
       }
     },
+    "No Macs Yet": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Macs Yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无 Mac"
+          }
+        }
+      }
+    },
     "Off": {
       "localizations": {
         "en": {
@@ -477,6 +509,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "离线"
+          }
+        }
+      }
+    },
+    "Online": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Online"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在线"
           }
         }
       }

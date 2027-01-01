@@ -259,6 +259,7 @@ final class SessionController: Identifiable {
     @PerceptionIgnored var autoKeyboardSecureInputConfirmTask: Task<Void, Never>?
     #endif
     @PerceptionIgnored var remotePointerVisible = true
+    @PerceptionIgnored private var suppressCursorForNativeTouch = true
     @PerceptionIgnored private var reportedClipboardNotRestored = false
     @PerceptionIgnored var readingClipboard = false
     @PerceptionIgnored private var decidedClipboardSharing = false
@@ -1231,6 +1232,7 @@ final class SessionController: Identifiable {
         pointerButtons = []
         pointerModifiers = []
         nativeTouchIDs = []
+        suppressCursorForNativeTouch = true
         remotePointerVisible = true
         syncPipelineCursorVisibility(true)
         dragID = nil
@@ -1689,7 +1691,12 @@ final class SessionController: Identifiable {
         imageSize = size
         if pointerPosition == .zero || pointerPosition.x >= size.width || pointerPosition.y >= size.height {
             pointerPosition = CGPoint(x: size.width / 2, y: size.height / 2)
-            syncPipelineCursorVisibility(remotePointerVisible)
+            if touchesNatively && suppressCursorForNativeTouch {
+                remotePointerVisible = false
+                syncPipelineCursorVisibility(false)
+            } else {
+                syncPipelineCursorVisibility(remotePointerVisible)
+            }
         }
         screen?.imageSizeDidChange()
     }
@@ -1746,6 +1753,13 @@ final class SessionController: Identifiable {
             releaseRemoteAppSwitcherChordIfNeeded()
             releaseUIHeldModifiers()
             releaseAllKeys()
+        } else if mode == .control, touchesNatively {
+            suppressCursorForNativeTouch = true
+            #if os(iOS)
+            if !isSystemPointerOverPicture, !isPointerLocked { hidePointerForTouch() }
+            #else
+            hidePointerForTouch()
+            #endif
         }
         handleBiometricModeChanged()
         updateAssistCursor()
@@ -1756,6 +1770,14 @@ final class SessionController: Identifiable {
         self.capabilities = capabilities
         if mode == .observe, !capabilities.contains(.observe) {
             mode = .control
+        }
+        if gained.contains(.touch), touchesNatively {
+            suppressCursorForNativeTouch = true
+            #if os(iOS)
+            if !isSystemPointerOverPicture, !isPointerLocked { hidePointerForTouch() }
+            #else
+            hidePointerForTouch()
+            #endif
         }
         if gained.contains(.virtualDisplay), phase == .connected {
             requestVirtualDisplay(immediate: true)
@@ -1807,7 +1829,7 @@ final class SessionController: Identifiable {
     fileprivate func handle(cursorMovedTo point: CGPoint) {
         if isControlling, CACurrentMediaTime() - lastPointerMoveTime < 0.3 { return }
         pointerPosition = point
-        if touchesNatively, CACurrentMediaTime() < local.suppressRemotePointerUntil {
+        if touchesNatively, (suppressCursorForNativeTouch || CACurrentMediaTime() < local.suppressRemotePointerUntil) {
             remotePointerVisible = false
             syncPipelineCursorVisibility(false, redraw: false)
             return
@@ -1856,7 +1878,7 @@ final class SessionController: Identifiable {
             NSSound.beep()
             #endif
         case .pointerVisible(let visible):
-            if visible, touchesNatively, CACurrentMediaTime() < local.suppressRemotePointerUntil {
+            if visible, touchesNatively, (suppressCursorForNativeTouch || CACurrentMediaTime() < local.suppressRemotePointerUntil) {
                 remotePointerVisible = false
                 syncPipelineCursorVisibility(false)
                 return
@@ -2820,8 +2842,10 @@ final class SessionController: Identifiable {
     #if os(iOS)
     func updatePointerForTouchMode() {
         if touchesNatively {
+            suppressCursorForNativeTouch = true
             if !isSystemPointerOverPicture, !isPointerLocked { hidePointerForTouch() }
         } else if isControlling {
+            suppressCursorForNativeTouch = false
             updateLocalPointer(to: screen?.lastNativeTap ?? pointerPosition)
         }
     }
@@ -2888,6 +2912,7 @@ final class SessionController: Identifiable {
         cancelAutoKeyboardPending()
         cancelStealthProbeReturn()
         #endif
+        suppressCursorForNativeTouch = false
         updateLocalPointer(to: point)
         guard isControlling else {
             updateAssistCursor()
@@ -2915,6 +2940,7 @@ final class SessionController: Identifiable {
     }
 
     func hidePointerForTouch() {
+        suppressCursorForNativeTouch = true
         guard remotePointerVisible else { return }
         remotePointerVisible = false
         syncPipelineCursorVisibility(false)
@@ -2922,6 +2948,9 @@ final class SessionController: Identifiable {
 
     func sendTouches(_ touches: [RemoteTouch], isScrollPan: Bool = false, scrollGlideSpeed: Double? = nil) {
         guard !touches.isEmpty else { return }
+        if touchesNatively {
+            suppressCursorForNativeTouch = true
+        }
         let isGamingMode = (local.sessionNetworkConfiguration ?? networkConfiguration).isLocalGaming || isPointerLocked
         if !isGamingMode, let speed = scrollGlideSpeed, speed > 50 {
             let glideDuration = (log(max(speed, 10.0) / 10.0) / -log(0.994)) / 1000.0 + 0.15
@@ -2956,7 +2985,7 @@ final class SessionController: Identifiable {
         // UUID 868B12DB-A6D8-3667-80D7-45F925D58C5E, CursorNotificationHandler 0x10002a488..0x10002a49c;
         // screensharingd 768.2.15.1, UUID C204A2B3-CA54-3094-BF76-DD1A007EDF34,
         // daemon_SSDaemon_CursorStateChanged_rpc 0x100008b74..0x100008b8c).
-        if hasBegan {
+        if hasBegan || (touchesNatively && remotePointerVisible) {
             hidePointerForTouch()
         }
         let clampedTouches = touches.map { touch in
@@ -3005,6 +3034,7 @@ final class SessionController: Identifiable {
             return
         }
         if changed {
+            suppressCursorForNativeTouch = false
             pipeline.noteInteractiveInput()
         }
         sendPointer(at: pointerPosition, buttons: buttons)

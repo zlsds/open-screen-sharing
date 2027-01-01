@@ -1113,10 +1113,11 @@ func (s *SenderRelay) tickLoop() {
 
 			// 2. Send clean forward timing probe (ControlPing) for physical OWRD & RTT.
 			if lastPing.IsZero() || now.Sub(lastPing) >= s.cfg.PingInterval {
-				lastPing = now
+				pingNow := time.Now()
+				lastPing = pingNow
 				pSeq := s.pingSeq.Add(1)
 				body := AppendPingPayload(pingBody[:0], ControlPing{
-					SendTimeNS: now.UnixNano(),
+					SendTimeNS: pingNow.UnixNano(),
 					ProbeSeq:   pSeq,
 					RTTUS:      uint32(max(int64(0), s.rctl.RTT().Microseconds())),
 				})

@@ -498,6 +498,7 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 		if tc, ok := upstreamConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = upstreamConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	go func() {
 		defer copyWg.Done()
@@ -505,6 +506,7 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	copyWg.Wait()
 	d.logf("rfb proxy closed: client=%s", clientConn.RemoteAddr())

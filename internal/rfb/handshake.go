@@ -113,11 +113,11 @@ func normalizeCooldownTarget(address string) string {
 	if address == "" {
 		return ""
 	}
-	host, port, err := net.SplitHostPort(address)
+	host, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return strings.ToLower(address)
+		return strings.ToLower(strings.TrimSuffix(address, "."))
 	}
-	return net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), port)
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 func recordTargetTimestampLocked(targets map[string]time.Time, target string, now time.Time) {

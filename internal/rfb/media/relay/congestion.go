@@ -934,6 +934,16 @@ func (c *DualLayerRCTL) updateCongestionLocked(owrd time.Duration, now time.Time
 	// Hysteresis band between ClearQueueThreshold (10ms) and ElevatedQueueThreshold (16ms).
 	c.activeSince = time.Time{}
 	c.elevatedSince = time.Time{}
+	if c.congState == CongestionElevated && rawLoss == 0 {
+		if c.clearSince.IsZero() {
+			c.clearSince = now
+		}
+		if now.Sub(c.clearSince) >= 1500*time.Millisecond {
+			c.congState = CongestionNone
+			c.clearSince = time.Time{}
+		}
+		return
+	}
 	c.clearSince = time.Time{}
 }
 

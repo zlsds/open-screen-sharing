@@ -1592,6 +1592,44 @@ func TestEmptyQueueRandomLossVsQueueBuildupCongestion(t *testing.T) {
 			t.Fatal("expected CongestionEvents > 0")
 		}
 	})
+	t.Run("elevated queue decays to none after 1.5s at 0% loss with owrd in 10-16ms band", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(10 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+
+		// Enter CongestionElevated with +20ms OWRD (> 16ms ElevatedQueueThreshold).
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(30 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(25*time.Millisecond).UnixNano(), now)
+		}
+		if got := ctrl.Snapshot().Logical.CongestionSignal; got != CongestionElevated {
+			t.Fatalf("expected CongestionElevated before hysteresis decay, got %v", got)
+		}
+
+		// Hold OWRD at 13ms (inside 10-16ms hysteresis band) with 0% loss for 1.0s -> stays Elevated.
+		for step := 0; step < 50; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(23 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(18*time.Millisecond).UnixNano(), now)
+		}
+		if got := ctrl.Snapshot().Logical.CongestionSignal; got != CongestionElevated {
+			t.Fatalf("expected CongestionElevated at 1.0s (< 1.5s), got %v", got)
+		}
+
+		// Continue in 10-16ms band with 0% loss past 1.5s -> decays cleanly back to CongestionNone.
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(23 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(18*time.Millisecond).UnixNano(), now)
+		}
+		snap := ctrl.Snapshot()
+		if snap.Logical.CongestionSignal != CongestionNone {
+			t.Fatalf("expected CongestionNone after >=1.5s at 0%% loss in 10-16ms band, got %v (owrd=%v action=%s)",
+				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD, snap.Action)
+		}
+	})
 }
 
 func TestSymmetricRouteStepDetectionVsAsymmetricCongestion(t *testing.T) {

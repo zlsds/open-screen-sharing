@@ -384,7 +384,7 @@ final class AppSettings {
         hasCameraHousing = FullScreenCameraHousing.isAvailable
         #endif
         floatingToolbarAnchor = store.value(FloatingToolbarAnchor.self, for: Key.floatingToolbarAnchor) ?? FloatingToolbarAnchor()
-        floatingToolbarAutoHideMode = store.value(FloatingToolbarAutoHideMode.self, for: Key.floatingToolbarAutoHideMode) ?? .standard
+        floatingToolbarAutoHideMode = store.value(FloatingToolbarAutoHideMode.self, for: Key.floatingToolbarAutoHideMode) ?? .manual
         floatingToolbarSingleTapExpand = store.value(Bool.self, for: Key.floatingToolbarSingleTapExpand) ?? true
         floatingToolbarShowDisconnectOnRail = store.value(Bool.self, for: Key.floatingToolbarShowDisconnectOnRail) ?? true
         floatingToolbarConfirmDisconnect = store.value(Bool.self, for: Key.floatingToolbarConfirmDisconnect) ?? false
@@ -497,10 +497,6 @@ nonisolated enum FloatingToolbarAutoHideMode: String, Codable, CaseIterable, Ide
     }
 
     var stashDelaySeconds: Double? {
-        switch self {
-        case .quick: 3.0
-        case .standard: 4.0
-        case .manual: nil
-        }
+        nil
     }
 }
