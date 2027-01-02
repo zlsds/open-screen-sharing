@@ -146,7 +146,7 @@ struct SessionView: View {
         (controller.isToolbarVisible && !controller.isToolbarDocked) || controller.isZoomModeOn || !controller.isControlling
             || controller.isKeyboardVisible
             || controller.picture == .none
-            || controller.isShowingResolution
+            || controller.isShowingResolution || controller.local.isShowingIPadAppsPopover
             || controller.isCustomizingToolbar || controller.isEditingQuickInputs || controller.isShowingFileTransfers
             || controller.isPromptingUnlockPassword
             || controller.credentialPrompt != nil || controller.alert != nil
@@ -856,42 +856,19 @@ struct SessionView: View {
                         controller.releaseUIHeldModifiers()
                     }
                 }
+                .onChangeCompat(of: controller.local.requestedEditPortraitDeck) { requested in
+                    guard requested else { return }
+                    controller.local.requestedEditPortraitDeck = false
+                    editingDeckSlot = nil
+                    isEditingPortraitDeck = true
+                }
                 .onDisappear {
                     controller.setDebugOverlayVisible(false)
                     controller.debugOverlaySize = .zero
+                    controller.local.isShowingIPadAppsPopover = false
                     controller.invalidatePendingAppSearch()
                     controller.cancelRemoteSwitcherChordIfActive()
                     controller.releaseUIHeldModifiers()
-                }
-                .popover(
-                    isPresented: Binding(
-                        get: { !usesPortraitDock && controller.local.isShowingIPadAppsPopover },
-                        set: { presented in
-                            controller.local.isShowingIPadAppsPopover = presented
-                            if !presented {
-                                controller.invalidatePendingAppSearch()
-                                controller.cancelRemoteSwitcherChordIfActive()
-                            }
-                        }
-                    )
-                ) {
-                    RemoteAppsView(
-                        controller: controller,
-                        onEditDeck: {
-                            controller.invalidatePendingAppSearch()
-                            controller.cancelRemoteSwitcherChordIfActive()
-                            controller.local.isShowingIPadAppsPopover = false
-                            editingDeckSlot = nil
-                            isEditingPortraitDeck = true
-                        },
-                        bodyHeight: nil,
-                        showsBackground: true
-                    )
-                    .popoverOnCompact()
-                    .onDisappear {
-                        controller.invalidatePendingAppSearch()
-                        controller.cancelRemoteSwitcherChordIfActive()
-                    }
                 }
                 .sheet(isPresented: $controller.isCustomizingToolbar) {
                     WithPerceptionTracking {

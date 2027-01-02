@@ -103,6 +103,82 @@ func TestStreamSilenceRecoveryAndStop(t *testing.T) {
 			t.Fatalf("StreamStopped error = %v, want %v", err, ErrStreamSilent)
 		}
 	})
+
+	t.Run("awaitingSync over 10s restarts despite continuous lastHeardAt refresh and reaches ErrStreamSilent", func(t *testing.T) {
+		sink := streamTestSink{stopped: make(chan error, 1)}
+		restarts := 0
+		stream := NewStream(StreamConfig{Sink: sink, Restart: func() bool {
+			restarts++
+			return true
+		}})
+		now := time.Unix(100, 0)
+		video := &leg{lastHeardAt: now}
+		video.heard.Store(true)
+		assembler := &videoAssembler{awaitingSync: true}
+		stream.firstKeyframeRequest = now
+
+		// Continuously refresh lastHeardAt (simulating P-frames / RTCP SR arriving without IDR)
+		// up to and including 10s: must NOT restart before exceeding senderReportSilenceLimit.
+		for sec := 1; sec <= 10; sec++ {
+			tCur := now.Add(time.Duration(sec) * time.Second)
+			video.lastHeardAt = tCur
+			if stream.checkVideoSilence(video, assembler, tCur) || restarts != 0 {
+				t.Fatalf("premature restart at %ds while awaitingSync (restarts=%d)", sec, restarts)
+			}
+		}
+
+		// Exceeding 10s while awaitingSync == true must trigger restart even with quiet == 0.
+		now = now.Add(senderReportSilenceLimit + time.Millisecond)
+		video.lastHeardAt = now
+		if stream.checkVideoSilence(video, assembler, now) || restarts != 1 {
+			t.Fatalf("expected restart #1 after 10s awaitingSync timeout, got restarts=%d", restarts)
+		}
+
+		// Subsequent restart attempts (re-armed FIR still unanswered for >10s while lastHeardAt
+		// keeps refreshing) must exhaust the restart budget and stop with ErrStreamSilent.
+		for attempt := 2; attempt <= restartAttempts; attempt++ {
+			stream.restartedAt = time.Time{}
+			stream.firstKeyframeRequest = now
+			video.heard.Store(true)
+			now = now.Add(senderReportSilenceLimit + time.Millisecond)
+			video.lastHeardAt = now
+			if stream.checkVideoSilence(video, assembler, now) || restarts != attempt {
+				t.Fatalf("expected restart #%d, got restarts=%d", attempt, restarts)
+			}
+		}
+
+		// Final unanswered 10s sync timeout exhausts budget and emits ErrStreamSilent.
+		stream.restartedAt = time.Time{}
+		stream.firstKeyframeRequest = now
+		video.heard.Store(true)
+		now = now.Add(senderReportSilenceLimit + time.Millisecond)
+		video.lastHeardAt = now
+		if !stream.checkVideoSilence(video, assembler, now) {
+			t.Fatal("stream did not stop with ErrStreamSilent after exhausting awaitingSync restart budget")
+		}
+		if restarts != restartAttempts {
+			t.Fatalf("restarts = %d, want %d", restarts, restartAttempts)
+		}
+		if err := <-sink.stopped; !errors.Is(err, ErrStreamSilent) {
+			t.Fatalf("StreamStopped error = %v, want %v", err, ErrStreamSilent)
+		}
+	})
+
+	t.Run("stationary display with awaitingSync false does not trigger 10s sync timeout", func(t *testing.T) {
+		stream := NewStream(StreamConfig{Restart: func() bool {
+			t.Error("unexpected restart on stationary display with awaitingSync == false")
+			return true
+		}})
+		now := time.Unix(100, 0)
+		video := &leg{lastHeardAt: now}
+		video.heard.Store(true)
+		assembler := &videoAssembler{awaitingSync: false}
+		stream.firstKeyframeRequest = now
+
+		if stream.checkVideoSilence(video, assembler, now.Add(2*senderReportSilenceLimit)) || stream.restarts != 0 {
+			t.Fatalf("stationary display falsely triggered restart: restarts=%d", stream.restarts)
+		}
+	})
 }
 
 func TestVideoAssemblerReorderFloors(t *testing.T) {

@@ -55,6 +55,7 @@ final class LocalSessionState {
     @PerceptionIgnored weak var remoteSwitcherSession: AnyObject?
     @PerceptionIgnored var remoteSwitcherTimeoutTask: Task<Void, Never>?
     var isShowingIPadAppsPopover = false
+    var requestedEditPortraitDeck = false
     var sshRemoteApps: [RemoteSSHAppItem] = []
     var isLoadingSSHRemoteApps = false
     var sshRemoteAppsError: String?

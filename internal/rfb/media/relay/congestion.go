@@ -404,6 +404,7 @@ type DualLayerRCTL struct {
 	rtt            time.Duration
 	rttAtomic      atomic.Int64
 	lastRTT        time.Duration
+	lastRTTAtomic  atomic.Int64
 	minRTT         time.Duration
 	physOWRDAtomic atomic.Int64
 
@@ -538,6 +539,7 @@ func (c *DualLayerRCTL) OnRTT(sample time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastRTT = sample
+	c.lastRTTAtomic.Store(int64(sample))
 	if c.minRTT == 0 || sample < c.minRTT {
 		c.minRTT = sample
 	}
@@ -552,6 +554,15 @@ func (c *DualLayerRCTL) OnRTT(sample time.Duration) {
 // RTT returns the current smoothed round-trip time.
 func (c *DualLayerRCTL) RTT() time.Duration {
 	return time.Duration(c.rttAtomic.Load())
+}
+
+// LastRTT returns the latest raw round-trip time sample, falling back to
+// smoothed RTT() when no raw sample has been recorded yet.
+func (c *DualLayerRCTL) LastRTT() time.Duration {
+	if v := c.lastRTTAtomic.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return c.RTT()
 }
 
 // PhysicalOWRD returns the latest physical queuing delay lock-free.
@@ -585,6 +596,7 @@ func (c *DualLayerRCTL) ApplyRemoteTelemetry(rep TelemetryReport, now time.Time)
 		}
 		if c.lastRTT == 0 {
 			c.lastRTT = sample
+			c.lastRTTAtomic.Store(int64(sample))
 		}
 		if c.minRTT == 0 || sample < c.minRTT {
 			c.minRTT = sample
@@ -868,10 +880,12 @@ func (c *DualLayerRCTL) evaluateRouteStepLocked(rawQueue time.Duration, now time
 		c.routeStepSince = time.Time{}
 		c.routeStepMinQ = 0
 		c.routeStepMinRTT = 0
+		c.congState = CongestionNone
 		c.elevatedSince = time.Time{}
 		c.activeSince = time.Time{}
 		c.clearSince = time.Time{}
 		c.routeStepResets++
+		c.syncAtomicsLocked()
 		return false, true
 	}
 	return true, false

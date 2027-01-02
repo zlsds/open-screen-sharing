@@ -400,9 +400,19 @@ type SenderRelay struct {
 	lifecycleMu  sync.Mutex
 	ingressConns []*net.UDPConn
 
+	// writeToRemoteFn is an optional test hook overriding s.conn.WriteToUDPAddrPort.
+	writeToRemoteFn func([]byte, netip.AddrPort) (int, error)
+
 	stopCh chan struct{}
 	closed atomic.Bool
 	wg     sync.WaitGroup
+}
+
+func (s *SenderRelay) writeToRemote(wire []byte, remote netip.AddrPort) (int, error) {
+	if s.writeToRemoteFn != nil {
+		return s.writeToRemoteFn(wire, remote)
+	}
+	return s.conn.WriteToUDPAddrPort(wire, remote)
 }
 
 // NewSenderRelay binds (or adopts) a UDP socket and starts the background
@@ -719,6 +729,9 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 		off += chunk
 		shardFrameEnd := frameEnd && idx == fragCount-1
 		if err := s.sendSingleShardLocked(leg, legID, shard, isRTCP, shardFrameEnd, true, stalledAtBoundary, remote, now); err != nil {
+			if len(leg.groupBuf) > 0 {
+				leg.clearGroupLocked()
+			}
 			return err
 		}
 	}
@@ -760,7 +773,6 @@ func (s *SenderRelay) sendSingleShardLocked(
 	}
 
 	seq := leg.nextSeq
-	leg.nextSeq++
 
 	var flags uint8
 	if frameEnd && !isRTCP {
@@ -810,10 +822,11 @@ func (s *SenderRelay) sendSingleShardLocked(
 	if err != nil {
 		return err
 	}
-	n, err := s.conn.WriteToUDPAddrPort(wire, remote)
+	n, err := s.writeToRemote(wire, remote)
 	if err != nil {
 		return err
 	}
+	leg.nextSeq++
 
 	s.sent.Add(1)
 	s.payloadBytesSent.Add(uint64(len(payload)))
@@ -1173,7 +1186,7 @@ func (s *SenderRelay) tickLoop() {
 				body := AppendPingPayload(pingBody[:0], ControlPing{
 					SendTimeNS: pingNow.UnixNano(),
 					ProbeSeq:   pSeq,
-					RTTUS:      uint32(max(int64(0), s.rctl.RTT().Microseconds())),
+					RTTUS:      uint32(max(int64(0), s.rctl.LastRTT().Microseconds())),
 				})
 				hdr := Header{
 					Magic:     ProtocolMagic,
@@ -1427,11 +1440,12 @@ type ReceiverRelay struct {
 	recoverySamples []time.Duration
 	lastCongState   atomic.Uint32
 
-	deliverCh chan queuedDelivery
-	stopCh    chan struct{}
-	closed    atomic.Bool
-	prodWg    sync.WaitGroup
-	deliverWg sync.WaitGroup
+	lifecycleMu sync.Mutex
+	deliverCh   chan queuedDelivery
+	stopCh      chan struct{}
+	closed      atomic.Bool
+	prodWg      sync.WaitGroup
+	deliverWg   sync.WaitGroup
 }
 
 // NewReceiverRelay binds (or adopts) a UDP socket and starts the packet receiver,
@@ -1626,16 +1640,24 @@ func (r *ReceiverRelay) Drain() {
 			r.rctl.OnUnrecoveredLoss(expired, now)
 		}
 	}
+	done := make(chan struct{})
+	r.lifecycleMu.Lock()
 	if r.closed.Load() {
+		r.lifecycleMu.Unlock()
 		return
 	}
-	done := make(chan struct{})
+	var enqueued bool
 	select {
 	case r.deliverCh <- queuedDelivery{flushDone: done}:
-		select {
-		case <-done:
-		case <-r.stopCh:
-		}
+		enqueued = true
+	case <-r.stopCh:
+	}
+	r.lifecycleMu.Unlock()
+	if !enqueued {
+		return
+	}
+	select {
+	case <-done:
 	case <-r.stopCh:
 	}
 }
@@ -1724,10 +1746,10 @@ func (r *ReceiverRelay) recvLoop() {
 			if err != nil {
 				continue
 			}
-			r.rctl.OnPhysicalTimingProbe(ping.SendTimeNS, now.UnixNano(), now)
 			if ping.RTTUS > 0 {
 				r.rctl.OnRTT(time.Duration(ping.RTTUS) * time.Microsecond)
 			}
+			r.rctl.OnPhysicalTimingProbe(ping.SendTimeNS, now.UnixNano(), now)
 			if replyAddr.IsValid() {
 				body := AppendPongPayload(pongBody[:0], ControlPong{
 					SendTimeNS: ping.SendTimeNS,
@@ -2383,9 +2405,12 @@ func (r *ReceiverRelay) Close() error {
 	}
 
 	// Wait for recvLoop and tickLoop to exit before closing deliverCh so no
-	// producer can ever send on a closed channel.
+	// producer can ever send on a closed channel. Guard close(r.deliverCh) with
+	// lifecycleMu so concurrent Drain() calls cannot send on a closed channel.
 	r.prodWg.Wait()
+	r.lifecycleMu.Lock()
 	close(r.deliverCh)
+	r.lifecycleMu.Unlock()
 	r.deliverWg.Wait()
 
 	for _, leg := range r.legs {

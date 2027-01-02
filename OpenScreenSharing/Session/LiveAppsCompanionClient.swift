@@ -1730,18 +1730,8 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                @Sendable func finishError(_ error: Error) {
-                    if state.claimFinish() {
-                        state.cancelConnection()
-                        continuation.resume(throwing: error)
-                    }
-                }
-
-                @Sendable func finishSuccess(_ response: LiveAppsRawHTTPResponse) {
-                    if state.claimFinish() {
-                        state.cancelConnection()
-                        continuation.resume(returning: response)
-                    }
+                guard state.registerContinuation(continuation) else {
+                    return
                 }
 
                 @Sendable func receiveNext() {
@@ -1751,20 +1741,20 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                             do {
                                 try state.feed(data)
                             } catch {
-                                finishError(error)
+                                state.finishError(error)
                                 return
                             }
                         }
                         if let error {
-                            finishError(Self.mapNetworkError(error, state: state))
+                            state.finishError(Self.mapNetworkError(error, state: state))
                             return
                         }
                         if isComplete {
                             do {
                                 let response = try state.finalizeResponse()
-                                finishSuccess(response)
+                                state.finishSuccess(response)
                             } catch {
-                                finishError(error)
+                                state.finishError(error)
                             }
                         } else {
                             receiveNext()
@@ -1772,44 +1762,50 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                     }
                 }
 
-                connection.stateUpdateHandler = { connState in
+                connection.stateUpdateHandler = { [weak connection] connState in
+                    guard let connection else { return }
                     switch connState {
                     case .ready:
                         // Defense in depth: confirm TLS 1.3 and SPKI pin BEFORE sending any HTTP bytes.
                         guard let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
-                            finishError(LiveAppsClientError.tlsPinMismatch)
+                            state.finishError(LiveAppsClientError.tlsPinMismatch)
                             return
                         }
                         let negotiated = sec_protocol_metadata_get_negotiated_tls_protocol_version(meta.securityProtocolMetadata)
                         state.recordTLSVersion(negotiated)
                         guard negotiated == .TLSv13, state.isPinVerified else {
-                            finishError(LiveAppsClientError.tlsPinMismatch)
+                            state.finishError(LiveAppsClientError.tlsPinMismatch)
                             return
                         }
                         connection.send(content: payload, completion: .contentProcessed { sendErr in
                             if let sendErr {
-                                finishError(Self.mapNetworkError(sendErr, state: state))
+                                state.finishError(Self.mapNetworkError(sendErr, state: state))
                                 return
                             }
                             receiveNext()
                         })
                     case .waiting(let err):
-                        finishError(Self.mapNetworkError(err, state: state))
+                        state.finishError(Self.mapNetworkError(err, state: state))
                     case .failed(let err):
-                        finishError(Self.mapNetworkError(err, state: state))
+                        state.finishError(Self.mapNetworkError(err, state: state))
                     case .cancelled:
-                        finishError(state.cancellationError())
+                        state.finishError(state.cancellationError())
                     default:
                         break
                     }
                 }
 
                 let timeoutWork = DispatchWorkItem {
-                    finishError(LiveAppsClientError.timeout)
+                    state.finishError(LiveAppsClientError.timeout)
                 }
-                state.setTimeoutWorkItem(timeoutWork)
+                guard state.setTimeoutWorkItem(timeoutWork) else {
+                    connection.stateUpdateHandler = nil
+                    return
+                }
                 ioQueue.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWork)
-                connection.start(queue: ioQueue)
+                if !state.isFinished {
+                    connection.start(queue: ioQueue)
+                }
             }
         } onCancel: {
             state.cancelConnection()
@@ -1863,10 +1859,18 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
         private var parser = LiveAppsHTTPResponseParser()
         private var connection: NWConnection?
         private var timeoutWorkItem: DispatchWorkItem?
+        private var continuation: CheckedContinuation<LiveAppsRawHTTPResponse, Error>?
 
         var isFinished: Bool { lock.withLock { finished } }
         var isPinVerified: Bool { lock.withLock { pinVerified && !pinFailed } }
         var didPinFail: Bool { lock.withLock { pinFailed } }
+
+        private func lockedCancellationError() -> Error {
+            if pinFailed {
+                return LiveAppsClientError.tlsPinMismatch
+            }
+            return cancelled ? CancellationError() : LiveAppsClientError.networkUnavailable
+        }
 
         func attach(connection: NWConnection) {
             let shouldCancel = lock.withLock { () -> Bool in
@@ -1878,15 +1882,33 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             }
         }
 
-        func setTimeoutWorkItem(_ item: DispatchWorkItem) {
+        func registerContinuation(_ continuation: CheckedContinuation<LiveAppsRawHTTPResponse, Error>) -> Bool {
+            let immediateError: Error? = lock.withLock {
+                if finished || cancelled {
+                    finished = true
+                    return lockedCancellationError()
+                }
+                self.continuation = continuation
+                return nil
+            }
+            if let immediateError {
+                continuation.resume(throwing: immediateError)
+                return false
+            }
+            return true
+        }
+
+        func setTimeoutWorkItem(_ item: DispatchWorkItem) -> Bool {
             let shouldCancel = lock.withLock { () -> Bool in
-                if finished { return true }
+                if finished || cancelled { return true }
                 self.timeoutWorkItem = item
                 return false
             }
             if shouldCancel {
                 item.cancel()
+                return false
             }
+            return true
         }
 
         func recordPinVerification(matched: Bool) {
@@ -1916,35 +1938,69 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             }
         }
 
-        func claimFinish() -> Bool {
-            let (claimed, item) = lock.withLock { () -> (Bool, DispatchWorkItem?) in
-                guard !finished else { return (false, nil) }
+        func finishSuccess(_ response: LiveAppsRawHTTPResponse) {
+            let (conn, item, cont) = lock.withLock {
+                () -> (NWConnection?, DispatchWorkItem?, CheckedContinuation<LiveAppsRawHTTPResponse, Error>?) in
+                guard !finished else { return (nil, nil, nil) }
                 finished = true
+                let c = connection
+                connection = nil
                 let t = timeoutWorkItem
                 timeoutWorkItem = nil
-                return (true, t)
+                let k = continuation
+                continuation = nil
+                return (c, t, k)
             }
             item?.cancel()
-            return claimed
+            conn?.stateUpdateHandler = nil
+            conn?.cancel()
+            cont?.resume(returning: response)
+        }
+
+        func finishError(_ error: Error) {
+            let (conn, item, cont) = lock.withLock {
+                () -> (NWConnection?, DispatchWorkItem?, CheckedContinuation<LiveAppsRawHTTPResponse, Error>?) in
+                guard !finished else { return (nil, nil, nil) }
+                finished = true
+                let c = connection
+                connection = nil
+                let t = timeoutWorkItem
+                timeoutWorkItem = nil
+                let k = continuation
+                continuation = nil
+                return (c, t, k)
+            }
+            item?.cancel()
+            conn?.stateUpdateHandler = nil
+            conn?.cancel()
+            cont?.resume(throwing: error)
         }
 
         func cancelConnection() {
-            let (conn, item) = lock.withLock { () -> (NWConnection?, DispatchWorkItem?) in
+            let (conn, item, cont, error) = lock.withLock {
+                () -> (NWConnection?, DispatchWorkItem?, CheckedContinuation<LiveAppsRawHTTPResponse, Error>?, Error?) in
                 cancelled = true
                 let c = connection
                 connection = nil
                 let t = timeoutWorkItem
                 timeoutWorkItem = nil
-                return (c, t)
+                guard !finished else { return (c, t, nil, nil) }
+                finished = true
+                let k = continuation
+                continuation = nil
+                return (c, t, k, lockedCancellationError())
             }
             item?.cancel()
             conn?.stateUpdateHandler = nil
             conn?.cancel()
+            if let cont, let error {
+                cont.resume(throwing: error)
+            }
         }
 
-        func cancellationError() -> LiveAppsClientError {
+        func cancellationError() -> Error {
             lock.withLock {
-                pinFailed ? .tlsPinMismatch : .networkUnavailable
+                lockedCancellationError()
             }
         }
     }

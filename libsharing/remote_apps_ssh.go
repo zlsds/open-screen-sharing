@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -764,8 +765,12 @@ func runRemoteAppsSSHCommandWithTimeout(
 			entry = pool.putAndAcquire(dialAddr, trimmedUser, passwordHash, observedFP, client, client)
 		}
 
-		stdout, stderr, transportErr, cmdErr := execSSHCommand(ctx, entry.client, command, stdin, commandTimeout)
+		stdout, stderr, transportErr, cmdErr, clientClosed := execSSHCommandWithClientState(ctx, entry.client, command, stdin, commandTimeout)
 		if transportErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) && !clientClosed {
+				pool.release(entry, false)
+				return nil, "", transportErr
+			}
 			pool.release(entry, true)
 			if reused && attempt == 0 && ctx.Err() == nil {
 				continue
@@ -802,6 +807,8 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+var remoteAppsSSHClientAbortGrace = 200 * time.Millisecond
+
 func execSSHCommand(
 	ctx context.Context,
 	client *ssh.Client,
@@ -809,55 +816,142 @@ func execSSHCommand(
 	stdin []byte,
 	timeout time.Duration,
 ) (stdout []byte, stderr []byte, transportErr error, cmdErr error) {
+	stdout, stderr, transportErr, cmdErr, _ = execSSHCommandWithClientState(ctx, client, command, stdin, timeout)
+	return stdout, stderr, transportErr, cmdErr
+}
+
+func execSSHCommandWithClientState(
+	ctx context.Context,
+	client *ssh.Client,
+	command string,
+	stdin []byte,
+	timeout time.Duration,
+) (stdout []byte, stderr []byte, transportErr error, cmdErr error, clientClosed bool) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err, nil, false
+	}
 	if timeout <= 0 {
 		timeout = remoteAppsSSHCommandTimeout
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	session, err := client.NewSession()
-	if err != nil {
-		return nil, nil, err, nil
-	}
-	defer session.Close()
-
+	var (
+		sessionMu     sync.Mutex
+		session       *ssh.Session
+		exited        bool
+		graceTimer    *time.Timer
+		destroyedConn atomic.Bool
+	)
+	abortGrace := remoteAppsSSHClientAbortGrace
 	stop := context.AfterFunc(cmdCtx, func() {
-		_ = session.Close()
-		_ = client.Close()
+		sessionMu.Lock()
+		if exited {
+			sessionMu.Unlock()
+			return
+		}
+		sess := session
+		if sess == nil {
+			// Stuck in client.NewSession() on a half-open connection: tear down the
+			// underlying client immediately so NewSession() unblocks.
+			destroyedConn.Store(true)
+			sessionMu.Unlock()
+			_ = client.Close()
+			return
+		}
+		// Close only this session channel first so sibling concurrent requests
+		// sharing *ssh.Client are not disrupted. Escalate to client.Close() after
+		// a short grace window if the TCP link is truly half-open and hung.
+		graceTimer = time.AfterFunc(abortGrace, func() {
+			sessionMu.Lock()
+			if exited {
+				sessionMu.Unlock()
+				return
+			}
+			destroyedConn.Store(true)
+			sessionMu.Unlock()
+			_ = client.Close()
+		})
+		sessionMu.Unlock()
+		_ = sess.Close()
 	})
-	defer stop()
+	finishGuard := func() bool {
+		stopped := stop()
+		sessionMu.Lock()
+		exited = true
+		t := graceTimer
+		graceTimer = nil
+		sessionMu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		return stopped
+	}
+	defer func() {
+		finishGuard()
+	}()
+
+	newSession, err := client.NewSession()
+	if err != nil {
+		finishGuard()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err(), nil, destroyedConn.Load()
+		}
+		if cmdCtx.Err() != nil {
+			return nil, nil, cmdCtx.Err(), nil, destroyedConn.Load()
+		}
+		return nil, nil, err, nil, destroyedConn.Load()
+	}
+	defer newSession.Close()
+
+	sessionMu.Lock()
+	if cmdCtx.Err() != nil {
+		exited = true
+		t := graceTimer
+		graceTimer = nil
+		sessionMu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err(), nil, destroyedConn.Load()
+		}
+		return nil, nil, cmdCtx.Err(), nil, destroyedConn.Load()
+	}
+	session = newSession
+	sessionMu.Unlock()
 
 	outBuf := &limitedBuffer{max: remoteAppsSSHMaxOutputBytes}
 	errBuf := &limitedBuffer{max: 16 * 1024}
-	session.Stdout = outBuf
-	session.Stderr = errBuf
+	newSession.Stdout = outBuf
+	newSession.Stderr = errBuf
 	if len(stdin) > 0 {
-		session.Stdin = bytes.NewReader(stdin)
+		newSession.Stdin = bytes.NewReader(stdin)
 	}
 
-	err = session.Run(command)
-	stopped := stop()
+	err = newSession.Run(command)
+	stopped := finishGuard()
 	if !stopped {
 		if ctx.Err() != nil {
-			return nil, nil, ctx.Err(), nil
+			return nil, nil, ctx.Err(), nil, destroyedConn.Load()
 		}
-		return nil, nil, cmdCtx.Err(), nil
+		return nil, nil, cmdCtx.Err(), nil, destroyedConn.Load()
 	}
 	if err != nil {
 		var exitErr *ssh.ExitError
 		if errors.As(err, &exitErr) {
-			return outBuf.buf.Bytes(), errBuf.buf.Bytes(), nil, err
+			return outBuf.buf.Bytes(), errBuf.buf.Bytes(), nil, err, false
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-			return nil, nil, err, nil
+			return nil, nil, err, nil, destroyedConn.Load()
 		}
 		var exitMissing *ssh.ExitMissingError
 		if errors.As(err, &exitMissing) {
-			return nil, nil, err, nil
+			return nil, nil, err, nil, destroyedConn.Load()
 		}
-		return nil, nil, err, nil
+		return nil, nil, err, nil, destroyedConn.Load()
 	}
-	return outBuf.buf.Bytes(), errBuf.buf.Bytes(), nil, nil
+	return outBuf.buf.Bytes(), errBuf.buf.Bytes(), nil, nil, false
 }
 
 //ffi:async

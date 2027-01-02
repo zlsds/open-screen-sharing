@@ -783,6 +783,8 @@ struct AnchoredFloatingRailView: View {
         var hovered: Bool
         var stashed: Bool
         var showingResolution: Bool
+        var showingApps: Bool
+        var scrubbingApps: Bool
         var interaction: Int
         var anchor: FloatingToolbarAnchor
         var autoHideMode: FloatingToolbarAutoHideMode
@@ -800,6 +802,7 @@ struct AnchoredFloatingRailView: View {
     @State private var dragPoint: CGPoint?
     @State private var barInteractionRevision = 0
     @State private var isConfirmingDisconnect = false
+    @State private var isScrubbingApp = false
     private let settings = AppSettings.shared
 
     private var railGlassTint: Color? {
@@ -849,6 +852,8 @@ struct AnchoredFloatingRailView: View {
                 hovered: controller.isPointerNearToolbarHandle,
                 stashed: controller.isToolbarStashed,
                 showingResolution: controller.isShowingResolution,
+                showingApps: controller.local.isShowingIPadAppsPopover,
+                scrubbingApps: isScrubbingApp,
                 interaction: barInteractionRevision,
                 anchor: settings.floatingToolbarAnchor,
                 autoHideMode: settings.floatingToolbarAutoHideMode
@@ -869,6 +874,8 @@ struct AnchoredFloatingRailView: View {
                     }
                 }
                 guard !controller.isShowingResolution,
+                      !controller.local.isShowingIPadAppsPopover,
+                      !isScrubbingApp,
                       let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
                 else { return }
                 do {
@@ -1029,6 +1036,7 @@ struct AnchoredFloatingRailView: View {
                         axis: axis,
                         showsDisconnect: showsDisconnectOnRail
                     )
+                    .zIndex(isScrubbingApp ? 20 : 0)
                     .transition(barTransition)
                 }
 
@@ -1072,7 +1080,8 @@ struct AnchoredFloatingRailView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FloatingOrbPressStyle())
-                .opacity(handleOpacity)
+                .opacity(isScrubbingApp ? 0.32 : handleOpacity)
+                .zIndex(1)
                 .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
                 .accessibilityValue(Text(activeTouchModeAccessibilityValue))
                 .contextMenu {
@@ -1221,13 +1230,13 @@ struct AnchoredFloatingRailView: View {
         let reverseOrder = resolved.direction.expandsInReverseStackOrder
         let bar = AxisStack(axis, spacing: ToolbarLayout.capsuleGroupSpacing) {
             if reverseOrder {
-                if showsDisconnect { disconnectSegment }
-                if resolved.showsMore { moreSegment(plan: plan) }
+                if showsDisconnect { disconnectSegment.opacity(isScrubbingApp ? 0.35 : 1) }
+                if resolved.showsMore { moreSegment(plan: plan).opacity(isScrubbingApp ? 0.35 : 1) }
                 if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis, itemSize: resolved.itemSize) }
             } else {
                 if !plan.inBar.isEmpty { pinnedCapsuleSegment(plan: plan, axis: axis, itemSize: resolved.itemSize) }
-                if resolved.showsMore { moreSegment(plan: plan) }
-                if showsDisconnect { disconnectSegment }
+                if resolved.showsMore { moreSegment(plan: plan).opacity(isScrubbingApp ? 0.35 : 1) }
+                if showsDisconnect { disconnectSegment.opacity(isScrubbingApp ? 0.35 : 1) }
             }
         }
         .menuOrderFixedCompat()
@@ -1248,7 +1257,7 @@ struct AnchoredFloatingRailView: View {
         case .up: .bottom
         }
 
-        if resolved.fitsWithinExpandedFrame {
+        if resolved.fitsWithinExpandedFrame || isScrubbingApp {
             bar
                 .frame(width: resolved.expandedFrame.width, height: resolved.expandedFrame.height, alignment: barAlignment)
                 .offset(x: resolved.expandedFrame.minX, y: resolved.expandedFrame.minY)
@@ -1268,23 +1277,38 @@ struct AnchoredFloatingRailView: View {
                         controller: controller,
                         size: itemSize,
                         glassTint: nil,
+                        usesStandaloneGlass: false,
+                        hostAxis: axis,
                         accessibilityID: "FloatingToolbar.AppScrubber",
-                        onTap: { controller.local.isShowingIPadAppsPopover.toggle() }
+                        onTap: { controller.local.isShowingIPadAppsPopover.toggle() },
+                        onScrubbingChanged: { isScrubbingApp = $0 }
+                    )
+                    .zIndex(isScrubbingApp ? 20 : 1)
+                    .remoteAppsPopover(
+                        controller: controller,
+                        isPresented: Binding(
+                            get: { controller.local.isShowingIPadAppsPopover && plan.inBar.contains(.remoteApps) },
+                            set: { controller.local.isShowingIPadAppsPopover = $0 }
+                        )
                     )
                 } else {
                     SessionCommandView(command: command, controller: controller, style: .barItem)
+                        .opacity(isScrubbingApp ? 0.35 : 1)
                         .accessibilityShowsLargeContentViewer()
                 }
             }
         }
         .padding(axis == .vertical ? .vertical : .horizontal, ToolbarLayout.capsuleGroupPadding)
-        .floatingRailSurface(
-            in: Capsule(),
-            tint: railGlassTint,
-            interactive: true,
-            opaque: reduceTransparency
-        )
-        .glassEffectIDCompat("floatingRailCommands", in: railGlassNamespace)
+        .background {
+            Color.clear
+                .floatingRailSurface(
+                    in: Capsule(),
+                    tint: railGlassTint,
+                    interactive: true,
+                    opaque: reduceTransparency
+                )
+                .glassEffectIDCompat("floatingRailCommands", in: railGlassNamespace)
+        }
     }
 
     private func moreSegment(plan: ToolbarPlan) -> some View {
@@ -1303,6 +1327,13 @@ struct AnchoredFloatingRailView: View {
             isPresented: Binding(
                 get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
                 set: { controller.isShowingResolution = $0 }
+            )
+        )
+        .remoteAppsPopover(
+            controller: controller,
+            isPresented: Binding(
+                get: { controller.local.isShowingIPadAppsPopover && !plan.inBar.contains(.remoteApps) },
+                set: { controller.local.isShowingIPadAppsPopover = $0 }
             )
         )
         .accessibilityShowsLargeContentViewer()

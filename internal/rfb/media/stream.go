@@ -141,6 +141,7 @@ type Stream struct {
 	video        *leg
 	audio        *leg
 	relay        *relayTransport
+	relayAtomic  atomic.Pointer[relayTransport]
 	stopOnce     sync.Once
 	done         chan struct{}
 	wg           sync.WaitGroup
@@ -316,11 +317,87 @@ func (s *Stream) handlePorts(ports *Ports) error {
 		return E.New("media: server did not enable the video leg (enabled ", ports.Video.Enabled, ", port ", ports.Video.Port, ")")
 	}
 	if s.ports != nil && s.ports.Video.Port == ports.Video.Port && s.ports.Audio.Port == ports.Audio.Port {
-		// Idempotent same-port display resize (keeps direct sockets OR active Plan A relay open without teardown).
+		needRelayRebuild := s.relay != nil && s.config.Relay.active() &&
+			(s.relay.ControlClosed() || s.restarts > 0)
+		if !needRelayRebuild {
+			// Idempotent same-port display resize (keeps direct sockets OR active Plan A relay open without teardown).
+			s.ports = ports
+			s.restartExpected = false
+			s.awaitPacketsLocked()
+			s.access.Unlock()
+			return nil
+		}
+		oldRelay := s.relay
+		s.relay = nil
+		s.relayAtomic.Store(nil)
+		video := s.video
+		audio := s.audio
+		relayCfg := s.config.Relay
 		s.ports = ports
 		s.restartExpected = false
 		s.awaitPacketsLocked()
 		s.access.Unlock()
+
+		if video != nil {
+			video.sendAccess.Lock()
+			video.relay = nil
+			video.sendAccess.Unlock()
+		}
+		if audio != nil {
+			audio.sendAccess.Lock()
+			audio.relay = nil
+			audio.sendAccess.Unlock()
+		}
+		_ = oldRelay.Close()
+
+		var videoInbox, audioInbox *relayLegInbox
+		if video != nil {
+			videoInbox = video.relayInbox
+		}
+		if audio != nil {
+			audioInbox = audio.relayInbox
+		}
+		transport, relayErr := s.dialRelayTransport(relayCfg, ports, videoInbox, audioInbox)
+		if relayErr != nil {
+			if s.isDone() {
+				return os.ErrClosed
+			}
+			return E.Cause(relayErr, "media: rebuild plan-a relay")
+		}
+
+		s.access.Lock()
+		if s.isDone() {
+			s.access.Unlock()
+			_ = transport.Close()
+			return os.ErrClosed
+		}
+		s.relay = transport
+		s.relayAtomic.Store(transport)
+		s.startRelayControlWatcherLocked(transport, video)
+		s.access.Unlock()
+
+		if video != nil {
+			video.sendAccess.Lock()
+			video.relay = transport.video
+			video.sendAccess.Unlock()
+		}
+		if audio != nil {
+			audio.sendAccess.Lock()
+			audio.relay = transport.audio
+			audio.sendAccess.Unlock()
+		}
+		s.reportReset.Store(true)
+		select {
+		case s.reportWake <- struct{}{}:
+		default:
+		}
+		video.wakeRead()
+		s.logger.Info("media: plan-a relay rebuilt",
+			"sessionID", transport.sessionID,
+			"videoPort", ports.Video.Port,
+			"audioPort", ports.Audio.Port,
+			"audioEnabled", audio != nil,
+		)
 		return nil
 	}
 	if s.ports != nil {
@@ -349,6 +426,7 @@ func (s *Stream) handlePorts(ports *Ports) error {
 				return E.New("media: media ports were already initialized")
 			}
 			s.relay = transport
+			s.relayAtomic.Store(transport)
 			s.ports = ports
 			s.video = video
 			s.audio = audio
@@ -359,6 +437,7 @@ func (s *Stream) handlePorts(ports *Ports) error {
 				s.wg.Add(1)
 				go s.receiveAudio(audio)
 			}
+			s.startRelayControlWatcherLocked(transport, video)
 			s.access.Unlock()
 			s.logger.Info("media: plan-a relay active",
 				"sessionID", transport.sessionID,
@@ -514,13 +593,14 @@ func (s *Stream) sendRTCP(target *leg, packet []byte, isFIR bool) {
 	target.sendAccess.Lock()
 	target.sendBuffer = target.sender.appendProtected(target.sendBuffer[:0], packet)
 	var err error
-	if target.relay != nil {
+	usedRelay := target.relay != nil
+	if usedRelay {
 		err = target.relay.SendUplink(target.relayLeg, target.sendBuffer, true, isFIR)
 	} else if target.conn != nil {
 		_, err = target.conn.Write(target.sendBuffer)
 	}
 	target.sendAccess.Unlock()
-	if target.relay == nil {
+	if !usedRelay {
 		s.refused(target, err)
 	}
 }
@@ -614,6 +694,27 @@ func (s *Stream) RequestKeyframe() {
 	default:
 	}
 	s.wakeVideoRead()
+}
+
+func (s *Stream) relayControlClosed() bool {
+	t := s.relayAtomic.Load()
+	return t != nil && t.ControlClosed()
+}
+
+func (s *Stream) startRelayControlWatcherLocked(transport *relayTransport, video *leg) {
+	ctrlDone := transport.ControlDone()
+	if ctrlDone == nil || video == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-s.done:
+		case <-ctrlDone:
+			video.wakeRead()
+		}
+	}()
 }
 
 func (s *Stream) wakeVideoRead() {
@@ -1071,6 +1172,7 @@ func (s *Stream) receiveVideo(video *leg) {
 		if appliedAnswer != prevAnswer {
 			videoArrivedReported = false
 		}
+		wasAwaitingSync := assembler != nil && assembler.awaitingSync
 		var gotRTPPackets bool
 		if video.relayInbox != nil {
 			gotRTPPackets, err = s.receiveVideoRelayBatch(video, &assembler, appliedAnswer, relayDatagrams, batch[:0], now, onDeliver)
@@ -1100,11 +1202,11 @@ func (s *Stream) receiveVideo(video *leg) {
 			}
 		}
 		var stopped bool
-		if gotRTPPackets && videoArrivedReported && assembler != nil && !assembler.awaitingSync && s.latestAnswer.Load() == appliedAnswer {
+		if gotRTPPackets && videoArrivedReported && !wasAwaitingSync && assembler != nil && !assembler.awaitingSync && s.latestAnswer.Load() == appliedAnswer && !s.relayControlClosed() {
 			s.storeVideoStats(assembler)
 		} else {
 			var arrived bool
-			stopped, arrived = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, now)
+			stopped, arrived = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, gotRTPPackets, now)
 			if arrived {
 				videoArrivedReported = true
 			}
@@ -1190,7 +1292,7 @@ func (s *Stream) syncRelayCongestionFloorLocked() {
 	s.rate.setCongestionOWRDFloor(s.relay.physicalCongestionFloor())
 }
 
-func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool) {
+func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool, awaitingSync bool) {
 	if len(packets) == 0 && authFailures == 0 {
 		return
 	}
@@ -1199,7 +1301,7 @@ func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures
 		return
 	}
 	s.access.Lock()
-	s.recordVideoRTPBatchLocked(target, packets, authFailures, now)
+	s.recordVideoRTPBatchLocked(target, packets, authFailures, now, awaitingSync)
 	s.access.Unlock()
 }
 
@@ -1231,7 +1333,7 @@ func (s *Stream) recordAudioRTPBatch(audio *leg, packets []receivedRTP, authFail
 	}
 }
 
-func (s *Stream) recordVideoRTPBatchLocked(target *leg, packets []receivedRTP, authFailures uint64, now time.Time) {
+func (s *Stream) recordVideoRTPBatchLocked(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, awaitingSync bool) {
 	if len(packets) == 0 && authFailures == 0 {
 		return
 	}
@@ -1244,8 +1346,10 @@ func (s *Stream) recordVideoRTPBatchLocked(target *leg, packets []receivedRTP, a
 	s.refusedPending.Store(false)
 	target.lastHeardAt = now
 	s.lastVideoPacket = now
-	s.restartedAt = time.Time{}
-	s.restarts = 0
+	if !awaitingSync {
+		s.restartedAt = time.Time{}
+		s.restarts = 0
+	}
 	s.videoPackets.Add(uint64(len(packets)))
 	var batchBytes, batchExpected uint64
 	for _, received := range packets {
@@ -1286,7 +1390,7 @@ func (s *Stream) receiveVideoRelayBatch(video *leg, assembler **videoAssembler, 
 		if len(packets) > 0 {
 			gotRTP = true
 		}
-		s.recordRTPBatch(video, packets, authFailures, now, true)
+		s.recordRTPBatch(video, packets, authFailures, now, true, *assembler != nil && (*assembler).awaitingSync)
 		for _, received := range packets {
 			if *assembler == nil {
 				var err error
@@ -1330,7 +1434,7 @@ func (s *Stream) receiveVideoBatch(video *leg, assembler **videoAssembler, answe
 		if len(packets) > 0 {
 			gotRTP = true
 		}
-		s.recordRTPBatch(video, packets, authFailures, now, true)
+		s.recordRTPBatch(video, packets, authFailures, now, true, *assembler != nil && (*assembler).awaitingSync)
 		for _, received := range packets {
 			if *assembler == nil {
 				var err error
@@ -1383,11 +1487,11 @@ func (s *Stream) storeVideoStats(assembler *videoAssembler) {
 }
 
 func (s *Stream) finishVideoCycle(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool) {
-	stopped, _ = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, now)
+	stopped, _ = s.finishVideoCycleState(video, assembler, appliedAnswer, unitsAtAnswer, false, now)
 	return stopped
 }
 
-func (s *Stream) finishVideoCycleState(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, now time.Time) (stopped bool, videoArrived bool) {
+func (s *Stream) finishVideoCycleState(video *leg, assembler *videoAssembler, appliedAnswer *Answer, unitsAtAnswer uint64, gotRTPPackets bool, now time.Time) (stopped bool, videoArrived bool) {
 	s.storeVideoStats(assembler)
 	wakeRate := false
 	s.access.Lock()
@@ -1407,6 +1511,10 @@ func (s *Stream) finishVideoCycleState(video *leg, assembler *videoAssembler, ap
 			s.consecutiveFIRs = 0
 			s.nextKeyframeAt.Store(0)
 			s.nextKeyframeActiveAt.Store(0)
+			if gotRTPPackets {
+				s.restartedAt = time.Time{}
+				s.restarts = 0
+			}
 		}
 	}
 	refused, restart, exhausted := s.evaluateVideoSilenceLocked(video, assembler, now)
@@ -1451,12 +1559,15 @@ func (s *Stream) evaluateVideoSilenceLocked(video *leg, assembler *videoAssemble
 	quiet := now.Sub(video.lastHeardAt)
 	missedHeartbeat := video.heardSenderReport && quiet > senderReportSilenceLimit
 	missedRefresh := assembler != nil && assembler.awaitingSync && !s.firstKeyframeRequest.IsZero() &&
-		now.Sub(s.firstKeyframeRequest) > restartLimit && quiet > restartLimit
-	restart = unheard || videoHeard && (missedHeartbeat || missedRefresh)
+		((now.Sub(s.firstKeyframeRequest) > restartLimit && quiet > restartLimit) ||
+			now.Sub(s.firstKeyframeRequest) > senderReportSilenceLimit)
+	relayClosed := s.relay != nil && s.relay.ControlClosed() && s.restartedAt.IsZero()
+	restart = unheard || relayClosed || videoHeard && (missedHeartbeat || missedRefresh)
 	if restart && !refused {
 		s.restarts++
 		s.answeredAt = time.Time{}
 		s.restartedAt = now
+		s.firstKeyframeRequest = time.Time{}
 		video.heard.Store(false)
 		video.lastHeardAt = now
 	}

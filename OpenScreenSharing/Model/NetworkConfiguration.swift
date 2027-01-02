@@ -295,7 +295,7 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         CachedLocalSubnets.shared.refreshAsync(invalidate: invalidate)
     }
 
-    private static func isPrivateIPv4OffSubnet(_ address: ComputerAddress) -> Bool {
+    static func isPrivateIPv4OffSubnet(_ address: ComputerAddress) -> Bool {
         guard let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
             return false
         }

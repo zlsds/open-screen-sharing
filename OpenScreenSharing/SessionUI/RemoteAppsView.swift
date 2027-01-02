@@ -128,8 +128,8 @@ struct RemoteAppsView: View {
                     .background(showsBackground ? Color(white: 0.065) : Color.clear)
             } else {
                 content
-                    .frame(minWidth: 280, maxWidth: 360)
-                    .frame(maxHeight: 360)
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
+                    .frame(minHeight: 156, idealHeight: 240, maxHeight: 320)
                     .padding(12)
                     .background(showsBackground ? Color(white: 0.065) : Color.clear)
                     .environment(\.colorScheme, .dark)
@@ -716,5 +716,44 @@ private struct RemoteAppsPressStyle: ButtonStyle {
                 reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.16),
                 value: configuration.isPressed
             )
+    }
+}
+
+extension View {
+    func remoteAppsPopover(controller: SessionController, isPresented: Binding<Bool>) -> some View {
+        popover(
+            isPresented: Binding(
+                get: { isPresented.wrappedValue },
+                set: { presented in
+                    isPresented.wrappedValue = presented
+                    if !presented {
+                        controller.invalidatePendingAppSearch()
+                        controller.cancelRemoteSwitcherChordIfActive()
+                    }
+                }
+            )
+        ) {
+            RemoteAppsView(
+                controller: controller,
+                onEditDeck: {
+                    controller.invalidatePendingAppSearch()
+                    controller.cancelRemoteSwitcherChordIfActive()
+                    controller.local.isShowingIPadAppsPopover = false
+                    controller.local.requestedEditPortraitDeck = true
+                },
+                bodyHeight: nil,
+                showsBackground: true
+            )
+            .popoverOnCompact()
+            .onDisappear {
+                controller.invalidatePendingAppSearch()
+                controller.cancelRemoteSwitcherChordIfActive()
+            }
+        }
+        .onDisappear {
+            if isPresented.wrappedValue {
+                isPresented.wrappedValue = false
+            }
+        }
     }
 }

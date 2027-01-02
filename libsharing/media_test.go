@@ -491,8 +491,10 @@ func TestRunMediaRestartsCoalescesAndSerializes(t *testing.T) {
 		}
 		handler.mu.Lock()
 		defer handler.mu.Unlock()
-		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorNetwork {
-			t.Fatalf("mediaStopped = %+v, want 1 MediaErrorNetwork", handler.mediaStopped)
+		if len(handler.mediaStopped) != 2 ||
+			handler.mediaStopped[0].code != MediaErrorRestarting ||
+			handler.mediaStopped[1].code != MediaErrorNetwork {
+			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting, MediaErrorNetwork]", handler.mediaStopped)
 		}
 	})
 
@@ -598,8 +600,8 @@ func TestRunMediaRestartsCoalescesAndSerializes(t *testing.T) {
 		}
 		handler.mu.Lock()
 		defer handler.mu.Unlock()
-		if len(handler.mediaStopped) != 0 {
-			t.Fatalf("expected no fatal OnMediaStopped after successful rollback, got %+v", handler.mediaStopped)
+		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorRestarting {
+			t.Fatalf("expected only MediaErrorRestarting (no fatal OnMediaStopped) after successful rollback, got %+v", handler.mediaStopped)
 		}
 	})
 
@@ -639,8 +641,116 @@ func TestRunMediaRestartsCoalescesAndSerializes(t *testing.T) {
 		}
 		handler.mu.Lock()
 		defer handler.mu.Unlock()
-		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorNetwork {
-			t.Fatalf("mediaStopped = %+v, want [MediaErrorNetwork]", handler.mediaStopped)
+		if len(handler.mediaStopped) != 2 ||
+			handler.mediaStopped[0].code != MediaErrorRestarting ||
+			handler.mediaStopped[1].code != MediaErrorNetwork {
+			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting, MediaErrorNetwork]", handler.mediaStopped)
+		}
+	})
+
+	t.Run("coalesced restart during stop emits MediaErrorRestarting for newer offer before start", func(t *testing.T) {
+		s, handler := newTestSession()
+		done := make(chan struct{})
+
+		runningOffer := mustPending(1, false).offer
+		ev := &mediaEvents{session: s, offer: runningOffer}
+		ev.active.Store(true)
+		s.access.Lock()
+		s.highPerformance = ev
+		s.access.Unlock()
+		ev.VideoFormat(media.VideoFormat{Codec: media.CodecHEVC, Bands: 1, Height: 1080})
+
+		p1 := mustPending(2, false)
+		p2 := mustPending(4, false)
+		s.access.Lock()
+		s.pendingMediaRestart = &p1
+		s.restartingMedia = true
+		s.access.Unlock()
+
+		var startedOffers []media.OfferOptions
+		var restartingAtStart int
+		go func() {
+			defer close(done)
+			s.runMediaRestarts(
+				func() error {
+					// Old stream stops and emits MediaErrorRestarting for p1.
+					ev.StreamStopped(nil)
+					// Newer restart p2 arrives before stop() finishes and coalesces.
+					s.access.Lock()
+					s.pendingMediaRestart = &p2
+					s.access.Unlock()
+					return nil
+				},
+				func(offer media.OfferOptions, _ *media.OfferOptions) error {
+					handler.mu.Lock()
+					restartingAtStart = len(handler.mediaStopped)
+					handler.mu.Unlock()
+					startedOffers = append(startedOffers, offer)
+					return nil
+				},
+				func() bool { return false },
+			)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runMediaRestarts")
+		}
+
+		if len(startedOffers) != 1 || startedOffers[0].TilesPerFrame != 4 {
+			t.Fatalf("startedOffers = %+v, want single coalesced 4-band offer", startedOffers)
+		}
+		if restartingAtStart != 2 {
+			t.Fatalf("expected 2 MediaErrorRestarting notifications before start(offer2), got %d", restartingAtStart)
+		}
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		if len(handler.mediaStopped) != 2 ||
+			handler.mediaStopped[0].code != MediaErrorRestarting ||
+			handler.mediaStopped[1].code != MediaErrorRestarting {
+			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting, MediaErrorRestarting]", handler.mediaStopped)
+		}
+	})
+
+	t.Run("empty stream restart emits MediaErrorRestarting before start", func(t *testing.T) {
+		s, handler := newTestSession()
+		done := make(chan struct{})
+
+		p1 := mustPending(4, false)
+		s.access.Lock()
+		s.pendingMediaRestart = &p1
+		s.restartingMedia = true
+		s.access.Unlock()
+
+		var restartingAtStart int
+		go func() {
+			defer close(done)
+			s.runMediaRestarts(
+				func() error { return nil }, // empty stream: no StreamStopped callback
+				func(offer media.OfferOptions, _ *media.OfferOptions) error {
+					handler.mu.Lock()
+					restartingAtStart = len(handler.mediaStopped)
+					handler.mu.Unlock()
+					return nil
+				},
+				func() bool { return false },
+			)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runMediaRestarts")
+		}
+
+		if restartingAtStart != 1 {
+			t.Fatalf("expected MediaErrorRestarting emitted before start on empty stream, got %d", restartingAtStart)
+		}
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorRestarting {
+			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting]", handler.mediaStopped)
 		}
 	})
 }
@@ -850,8 +960,10 @@ func TestMediaEventsAsyncRollbackAndStaleDrop(t *testing.T) {
 		}
 		handler.mu.Lock()
 		defer handler.mu.Unlock()
-		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorRestarting {
-			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting]", handler.mediaStopped)
+		if len(handler.mediaStopped) != 2 ||
+			handler.mediaStopped[0].code != MediaErrorRestarting ||
+			handler.mediaStopped[1].code != MediaErrorRestarting {
+			t.Fatalf("mediaStopped = %+v, want [MediaErrorRestarting, MediaErrorRestarting]", handler.mediaStopped)
 		}
 	})
 
@@ -1033,10 +1145,9 @@ func TestStopHighPerformanceInvalidatesInFlightRestartWorker(t *testing.T) {
 			t.Fatalf("stopCalls = %d, want 2 (pre-start stop + post-invalidation stop)", got)
 		}
 		handler.mu.Lock()
-		stoppedLen := len(handler.mediaStopped)
-		handler.mu.Unlock()
-		if stoppedLen != 0 {
-			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
+		defer handler.mu.Unlock()
+		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorRestarting {
+			t.Fatalf("unexpected OnMediaStopped calls (want only pre-start MediaErrorRestarting): %+v", handler.mediaStopped)
 		}
 	})
 
@@ -1074,10 +1185,9 @@ func TestStopHighPerformanceInvalidatesInFlightRestartWorker(t *testing.T) {
 			t.Fatalf("startCalls = %d, want 1 (must not attempt rollback)", got)
 		}
 		handler.mu.Lock()
-		stoppedLen := len(handler.mediaStopped)
-		handler.mu.Unlock()
-		if stoppedLen != 0 {
-			t.Fatalf("unexpected OnMediaStopped calls: %+v", handler.mediaStopped)
+		defer handler.mu.Unlock()
+		if len(handler.mediaStopped) != 1 || handler.mediaStopped[0].code != MediaErrorRestarting {
+			t.Fatalf("unexpected OnMediaStopped calls (want only pre-start MediaErrorRestarting): %+v", handler.mediaStopped)
 		}
 	})
 }

@@ -325,7 +325,12 @@ extension SessionController {
 
     var isVerifiedLANTransport: Bool {
         let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
-        return !isProxyTunnel && activeAddress.kind == .privateNetwork
+        return !isProxyTunnel
+            && activeAddress.kind == .privateNetwork
+            && !AddressPathClassifier.isAmbiguousHost(activeAddress.host)
+            && !AddressPathClassifier.isPeerToPeerZone(activeAddress.host)
+            && !NetworkConfiguration.isPrivateIPv4OffSubnet(activeAddress)
+            && !isNetworkExpensiveOrConstrained
     }
 
     private var diagnosticConnectionMode: String {

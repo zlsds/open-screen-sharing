@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
@@ -210,8 +211,10 @@ func (b *relaySessionBinding) Close() error {
 type Daemon struct {
 	cfg           Config
 	logger        *log.Logger
+	localSrcMu    sync.RWMutex
 	localSrcIP    netip.Addr
 	localSrcIface string
+	discoverSrcFn func(override string) (netip.Addr, string, error)
 	localDstIP    netip.Addr
 
 	rfbListener    net.Listener
@@ -396,9 +399,53 @@ func (d *Daemon) RFBAddr() net.Addr       { return d.rfbListener.Addr() }
 func (d *Daemon) ControlAddr() net.Addr   { return d.controlServer.Addr() }
 func (d *Daemon) VideoAddr() *net.UDPAddr { return d.videoOuterConn.LocalAddr().(*net.UDPAddr) }
 func (d *Daemon) AudioAddr() *net.UDPAddr { return d.audioOuterConn.LocalAddr().(*net.UDPAddr) }
-func (d *Daemon) LocalSrcIP() netip.Addr  { return d.localSrcIP }
-func (d *Daemon) LocalSrcIface() string   { return d.localSrcIface }
-func (d *Daemon) LocalDstIP() netip.Addr  { return d.localDstIP }
+func (d *Daemon) LocalSrcIP() netip.Addr  { return d.currentLocalSrcIP() }
+func (d *Daemon) LocalSrcIface() string {
+	d.localSrcMu.RLock()
+	iface := d.localSrcIface
+	d.localSrcMu.RUnlock()
+	return iface
+}
+func (d *Daemon) LocalDstIP() netip.Addr { return d.localDstIP }
+
+func (d *Daemon) discoverLocalSrcIP() (netip.Addr, string, error) {
+	if d.discoverSrcFn != nil {
+		return d.discoverSrcFn("")
+	}
+	return DiscoverLocalSourceIP("")
+}
+
+func (d *Daemon) currentLocalSrcIP() netip.Addr {
+	d.localSrcMu.RLock()
+	ip := d.localSrcIP
+	d.localSrcMu.RUnlock()
+	return ip
+}
+
+func (d *Daemon) refreshLocalSrcIP(failedIP netip.Addr) (netip.Addr, bool) {
+	if strings.TrimSpace(d.cfg.LocalSrcIP) != "" {
+		return failedIP, false
+	}
+	if cur := d.currentLocalSrcIP(); cur.IsValid() && cur != failedIP {
+		return cur, true
+	}
+	newIP, newIface, err := d.discoverLocalSrcIP()
+	if err != nil || !newIP.IsValid() {
+		if err != nil {
+			d.logf("refresh local source IP failed: %v", err)
+		}
+		return failedIP, false
+	}
+	d.localSrcMu.Lock()
+	oldIP, oldIface := d.localSrcIP, d.localSrcIface
+	d.localSrcIP = newIP
+	d.localSrcIface = newIface
+	d.localSrcMu.Unlock()
+	if newIP != oldIP || newIface != oldIface {
+		d.logf("refreshed local source IP after EADDRNOTAVAIL: %s (%s) -> %s (%s)", oldIP, oldIface, newIP, newIface)
+	}
+	return newIP, newIP != failedIP
+}
 
 // ActiveSessionStats returns a consistent summary of the active relay session.
 func (d *Daemon) ActiveSessionStats() (active bool, sessionID uint32, generation uint64, videoM *relay.SenderMetrics, audioM *relay.SenderMetrics) {
@@ -518,13 +565,23 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		LocalAddr: &net.TCPAddr{IP: net.IP(d.localSrcIP.AsSlice()), Port: 0},
+	srcIP := d.currentLocalSrcIP()
+	dialFrom := func(ip netip.Addr) (net.Conn, error) {
+		dialer := &net.Dialer{
+			Timeout:   5 * time.Second,
+			LocalAddr: &net.TCPAddr{IP: net.IP(ip.AsSlice()), Port: 0},
+		}
+		return dialer.DialContext(d.closeCtx, "tcp4", d.cfg.RFBUpstream)
 	}
-	upstreamConn, err := dialer.DialContext(d.closeCtx, "tcp4", d.cfg.RFBUpstream)
+	upstreamConn, err := dialFrom(srcIP)
+	if err != nil && errors.Is(err, syscall.EADDRNOTAVAIL) {
+		if refreshedIP, ok := d.refreshLocalSrcIP(srcIP); ok {
+			srcIP = refreshedIP
+			upstreamConn, err = dialFrom(srcIP)
+		}
+	}
 	if err != nil {
-		d.logf("rfb dial upstream %s from %s failed: %v", d.cfg.RFBUpstream, d.localSrcIP, err)
+		d.logf("rfb dial upstream %s from %s failed: %v", d.cfg.RFBUpstream, srcIP, err)
 		return
 	}
 
@@ -674,7 +731,7 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 	d.activeMu.Unlock()
 
 	d.logf("session bound: id=0x%08x gen=%d peer=%s mode=%s localSrc=%s localDst=%s video=%d(en=%v) video2=%d(en=%v) audio=%d(en=%v) outerVI=%d outerVO=%d mtuPayload=%d",
-		req.SessionID, req.Generation, remoteAddr, mode, d.localSrcIP, d.localDstIP,
+		req.SessionID, req.Generation, remoteAddr, mode, d.currentLocalSrcIP(), d.localDstIP,
 		req.Ports.Video.Port, req.Ports.Video.Enabled,
 		req.Ports.Video2.Port, req.Ports.Video2.Enabled,
 		req.Ports.Audio.Port, req.Ports.Audio.Enabled,
@@ -715,8 +772,18 @@ func effectiveMaxPayloadForPeer(peerIP net.IP, configured int) int {
 }
 
 func (d *Daemon) bindAndAttachLocalLeg(sr *relay.SenderRelay, legID relay.LegID, port uint16, audio bool) error {
-	localBind := net.JoinHostPort(d.localSrcIP.String(), strconv.Itoa(int(port)))
-	legConn, err := listenLocalLegUDP(localBind, audio)
+	srcIP := d.currentLocalSrcIP()
+	listen := func(ip netip.Addr) (*net.UDPConn, error) {
+		localBind := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+		return listenLocalLegUDP(localBind, audio)
+	}
+	legConn, err := listen(srcIP)
+	if err != nil && errors.Is(err, syscall.EADDRNOTAVAIL) {
+		if refreshedIP, ok := d.refreshLocalSrcIP(srcIP); ok {
+			srcIP = refreshedIP
+			legConn, err = listen(srcIP)
+		}
+	}
 	if err != nil {
 		return err
 	}

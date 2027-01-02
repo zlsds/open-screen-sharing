@@ -234,6 +234,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private struct InputQueueState {
         var units: [QueuedUnit] = []
         var drainScheduled = false
+        var bandCount = 1
     }
 
     init(
@@ -273,7 +274,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
 
     func setFormat(_ format: VideoFormat) {
         let targetFormatGeneration = formatGeneration.wrappingIncrementThenLoad(ordering: .acquiringAndReleasing)
-        clearQueuedUnits(strictlyBefore: targetFormatGeneration)
+        inputQueue.withLock { state in
+            state.bandCount = max(1, format.bands)
+            state.units.removeAll { $0.formatGeneration < targetFormatGeneration }
+        }
         queue.async { [weak self] in
             guard let self else { return }
             self.applyFormat(format, formatGeneration: targetFormatGeneration)
@@ -380,15 +384,53 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     func decode(_ unit: VideoAccessUnit) {
         guard !suspendedFlag.load(ordering: .acquiring) else { return }
         let unitFormatGeneration = formatGeneration.load(ordering: .acquiring)
-        let shouldSchedule = inputQueue.withLock { state -> Bool in
-            guard !suspendedFlag.load(ordering: .acquiring) else { return false }
-            guard unitFormatGeneration == formatGeneration.load(ordering: .acquiring) else { return false }
-            state.units.append(QueuedUnit(unit: unit, formatGeneration: unitFormatGeneration))
-            guard !state.drainScheduled else { return false }
+        let (shouldSchedule, shouldRecoverOverflow) = inputQueue.withLock { state -> (Bool, Bool) in
+            guard !suspendedFlag.load(ordering: .acquiring) else { return (false, false) }
+            guard unitFormatGeneration == formatGeneration.load(ordering: .acquiring) else { return (false, false) }
+            let maxQueuedUnits = max(32, 16 * max(1, state.bandCount))
+            var overflowNeedsRecovery = false
+            if state.units.count >= maxQueuedUnits {
+                state.units.append(QueuedUnit(unit: unit, formatGeneration: unitFormatGeneration))
+                if let lastSyncIndex = state.units.lastIndex(where: {
+                    $0.formatGeneration == unitFormatGeneration && $0.unit.isSync
+                }) {
+                    let syncFrameID = state.units[lastSyncIndex].unit.frameID
+                    var keepFrom = lastSyncIndex
+                    while keepFrom > 0,
+                        state.units[keepFrom - 1].formatGeneration == unitFormatGeneration,
+                        state.units[keepFrom - 1].unit.frameID == syncFrameID,
+                        state.units[keepFrom - 1].unit.isSync
+                    {
+                        keepFrom -= 1
+                    }
+                    if keepFrom > 0 {
+                        state.units.removeFirst(keepFrom)
+                        state.units[0].unit.discontinuity = true
+                    } else if state.units.count > maxQueuedUnits {
+                        state.units.removeAll(keepingCapacity: true)
+                        overflowNeedsRecovery = true
+                    }
+                } else {
+                    state.units.removeAll(keepingCapacity: true)
+                    overflowNeedsRecovery = true
+                }
+            } else {
+                state.units.append(QueuedUnit(unit: unit, formatGeneration: unitFormatGeneration))
+            }
+            if overflowNeedsRecovery {
+                return (false, true)
+            }
+            guard !state.units.isEmpty, !state.drainScheduled else { return (false, false) }
             state.drainScheduled = true
-            return true
+            return (true, false)
         }
-        if shouldSchedule {
+        if shouldRecoverOverflow {
+            queue.async { [weak self] in
+                guard let self, !self.isSuspendedNow else { return }
+                guard self.appliedFormatGeneration == unitFormatGeneration else { return }
+                self.recover()
+            }
+        } else if shouldSchedule {
             queue.async { [weak self] in
                 self?.drainPendingUnits()
             }

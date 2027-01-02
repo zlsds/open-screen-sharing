@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -568,5 +569,307 @@ func TestQueryFocusedInputSSHLoopback(t *testing.T) {
 	// 5. Mismatched host key is rejected.
 	if _, err := QueryFocusedInputSSH(context.Background(), host, port, "zeng", "hunter2", "SHA256:bad"); err == nil || !strings.Contains(err.Error(), "SSH host key mismatch") {
 		t.Fatalf("expected SSH host key mismatch error, got: %v", err)
+	}
+}
+
+func startHangingNewSessionSSHServer(t *testing.T, hangAfterChannels int32) (host string, port int32, hostKeyFP string, connCount *atomic.Int32) {
+	t.Helper()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyFP = ssh.FingerprintSHA256(signer.PublicKey())
+
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			if conn.User() == "zeng" && string(password) == "hunter2" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("bad credentials")
+		},
+	}
+	cfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connCount = &atomic.Int32{}
+	stopCh := make(chan struct{})
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		close(stopCh)
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+
+	go func() {
+		for {
+			rawConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dialNum := connCount.Add(1)
+			mu.Lock()
+			conns = append(conns, rawConn)
+			mu.Unlock()
+
+			go func(c net.Conn, connIndex int32) {
+				defer c.Close()
+				sshConn, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				defer sshConn.Close()
+				go ssh.DiscardRequests(reqs)
+				var chanNum int32
+				for newChan := range chans {
+					chanNum++
+					if connIndex == 1 && chanNum > hangAfterChannels {
+						// Simulate half-open TCP link: never accept or reject the channel open.
+						select {
+						case <-stopCh:
+						case <-time.After(5 * time.Second):
+						}
+						return
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						continue
+					}
+					go func(ch ssh.Channel, chReqs <-chan *ssh.Request) {
+						defer ch.Close()
+						for req := range chReqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							_ = req.Reply(true, nil)
+							_, _ = io.WriteString(ch, "ok")
+							var statusPayload [4]byte
+							binary.BigEndian.PutUint32(statusPayload[:], 0)
+							_, _ = ch.SendRequest("exit-status", false, statusPayload[:])
+							return
+						}
+					}(ch, chReqs)
+				}
+			}(rawConn, dialNum)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), int32(addr.Port), hostKeyFP, connCount
+}
+
+func TestExecSSHCommandHalfOpenNewSessionTimeout(t *testing.T) {
+	// P0-2: context.AfterFunc registered before client.NewSession() must abort a hung
+	// half-open NewSession() within the command timeout (~80ms) and mark client closed.
+	host, port, fp, connCount := startHangingNewSessionSSHServer(t, 1)
+	pool := newRemoteAppsSSHClientPool(60*time.Second, 4, time.Now)
+	t.Cleanup(pool.closeAll)
+
+	// 1. First command populates the pool on connection #1.
+	out, gotFP, err := runRemoteAppsSSHCommandWithTimeout(
+		context.Background(), pool, host, port, "zeng", "hunter2", fp, "echo warm", nil, time.Second,
+	)
+	if err != nil || string(out) != "ok" || gotFP != fp {
+		t.Fatalf("warmup failed: out=%q fp=%q err=%v", out, gotFP, err)
+	}
+	if connCount.Load() != 1 {
+		t.Fatalf("expected 1 dial after warmup, got %d", connCount.Load())
+	}
+
+	// 2. Direct execSSHCommandWithClientState on the pooled client whose 2nd NewSession hangs.
+	passHash := sha256.Sum256([]byte("hunter2"))
+	entry := pool.acquireExisting(net.JoinHostPort(host, fmt.Sprintf("%d", port)), "zeng", passHash, fp)
+	if entry == nil {
+		t.Fatal("expected pooled entry")
+	}
+	start := time.Now()
+	_, _, transportErr, _, clientClosed := execSSHCommandWithClientState(
+		context.Background(), entry.client, "echo hung", nil, 80*time.Millisecond,
+	)
+	elapsed := time.Since(start)
+	pool.release(entry, true)
+	if !errors.Is(transportErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on hung NewSession, got %v", transportErr)
+	}
+	if !clientClosed {
+		t.Fatal("expected hung NewSession timeout to force-close underlying ssh.Client")
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("hung NewSession took too long to abort: %v", elapsed)
+	}
+
+	// 3. End-to-end pool retry: fresh server hangs on conn #1's 2nd channel, conn #2 succeeds.
+	host2, port2, fp2, connCount2 := startHangingNewSessionSSHServer(t, 1)
+	pool2 := newRemoteAppsSSHClientPool(60*time.Second, 4, time.Now)
+	t.Cleanup(pool2.closeAll)
+
+	if _, _, err := runRemoteAppsSSHCommandWithTimeout(
+		context.Background(), pool2, host2, port2, "zeng", "hunter2", fp2, "echo warm", nil, time.Second,
+	); err != nil {
+		t.Fatalf("warmup2 failed: %v", err)
+	}
+
+	start = time.Now()
+	out, _, err = runRemoteAppsSSHCommandWithTimeout(
+		context.Background(), pool2, host2, port2, "zeng", "hunter2", fp2, "echo retry", nil, 80*time.Millisecond,
+	)
+	elapsed = time.Since(start)
+	if err != nil || string(out) != "ok" {
+		t.Fatalf("expected transparent reconnect after hung NewSession timeout, got out=%q err=%v", out, err)
+	}
+	if connCount2.Load() != 2 {
+		t.Fatalf("expected 2 dials after evicting half-open connection, got %d", connCount2.Load())
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("reconnect after hung NewSession took too long: %v", elapsed)
+	}
+}
+
+func TestRemoteAppsSSHConcurrentCancelDoesNotKillSibling(t *testing.T) {
+	// P1-1: Cancelling request A on a shared pooled *ssh.Client closes only A's session
+	// channel, does not kill sibling request B, and preserves the healthy pooled connection.
+	pool := newRemoteAppsSSHClientPool(60*time.Second, 4, time.Now)
+	t.Cleanup(pool.closeAll)
+
+	aStarted := make(chan struct{}, 1)
+	bStarted := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+	releaseB := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseA:
+		default:
+			close(releaseA)
+		}
+		select {
+		case <-releaseB:
+		default:
+			close(releaseB)
+		}
+	})
+
+	host, port, wantFP, connCount, _ := startMockSSHServer(
+		t,
+		"zeng",
+		"hunter2",
+		false,
+		func(cmd string, _ []byte) (string, uint32) {
+			switch cmd {
+			case "warm":
+				return "warm-ok", 0
+			case "slow-a":
+				aStarted <- struct{}{}
+				<-releaseA
+				return "a-done", 0
+			case "slow-b":
+				bStarted <- struct{}{}
+				<-releaseB
+				return "b-ok", 0
+			case "after":
+				return "after-ok", 0
+			default:
+				return "", 1
+			}
+		},
+	)
+
+	// Warm up pool so A and B share a single pooled *ssh.Client.
+	out, fp, err := runRemoteAppsSSHCommandWithTimeout(
+		context.Background(), pool, host, port, "zeng", "hunter2", "", "warm", nil, 2*time.Second,
+	)
+	if err != nil || string(out) != "warm-ok" || fp != wantFP {
+		t.Fatalf("warmup failed: out=%q fp=%q err=%v", out, fp, err)
+	}
+	if connCount.Load() != 1 {
+		t.Fatalf("expected 1 dial after warmup, got %d", connCount.Load())
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+
+	errACh := make(chan error, 1)
+	type bResult struct {
+		out string
+		err error
+	}
+	resBCh := make(chan bResult, 1)
+
+	go func() {
+		_, _, err := runRemoteAppsSSHCommandWithTimeout(
+			ctxA, pool, host, port, "zeng", "hunter2", wantFP, "slow-a", nil, 5*time.Second,
+		)
+		errACh <- err
+	}()
+	go func() {
+		out, _, err := runRemoteAppsSSHCommandWithTimeout(
+			context.Background(), pool, host, port, "zeng", "hunter2", wantFP, "slow-b", nil, 5*time.Second,
+		)
+		resBCh <- bResult{out: string(out), err: err}
+	}()
+
+	select {
+	case <-aStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow-a to start")
+	}
+	select {
+	case <-bStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow-b to start")
+	}
+	if connCount.Load() != 1 {
+		t.Fatalf("expected A and B to share 1 SSH connection, got %d dials", connCount.Load())
+	}
+
+	// Cancel A while B is still in flight.
+	cancelA()
+
+	select {
+	case errA := <-errACh:
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("expected request A to fail with context.Canceled, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled request A to exit")
+	}
+
+	// Release B: it must complete cleanly on the same surviving SSH connection.
+	close(releaseB)
+	select {
+	case resB := <-resBCh:
+		if resB.err != nil || resB.out != "b-ok" {
+			t.Fatalf("expected sibling request B to succeed after A canceled, got out=%q err=%v", resB.out, resB.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sibling request B")
+	}
+
+	// Subsequent request must still reuse the exact same healthy pooled connection.
+	out, _, err = runRemoteAppsSSHCommandWithTimeout(
+		context.Background(), pool, host, port, "zeng", "hunter2", wantFP, "after", nil, 2*time.Second,
+	)
+	if err != nil || string(out) != "after-ok" {
+		t.Fatalf("post-cancel pooled request failed: out=%q err=%v", out, err)
+	}
+	if connCount.Load() != 1 {
+		t.Fatalf("expected healthy SSH connection to remain pooled (1 dial total), got %d dials", connCount.Load())
+	}
+	if pool.size() != 1 {
+		t.Fatalf("expected pool size 1, got %d", pool.size())
 	}
 }

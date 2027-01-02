@@ -698,3 +698,161 @@ func TestDaemonEndToEndRFBControlAndBidirectionalMediaLoss(t *testing.T) {
 		t.Fatal("expected daemon session to tear down on control disconnect")
 	}
 }
+
+func TestDaemonRefreshesLocalSrcIPOnEADDRNOTAVAIL(t *testing.T) {
+	if _, _, err := DiscoverLocalSourceIP(""); err != nil {
+		t.Skipf("skipping EADDRNOTAVAIL refresh test (no active non-loopback IPv4 interface): %v", err)
+	}
+
+	// Mock local RFB upstream on 127.0.0.1:0.
+	rfbLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("mock rfb listen: %v", err)
+	}
+	defer rfbLn.Close()
+
+	peerIPCh := make(chan netip.Addr, 2)
+	go func() {
+		for {
+			conn, err := rfbLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+					if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+						peerIPCh <- ip.Unmap()
+					}
+				}
+				_, _ = c.Write([]byte("RFB 003.889\n"))
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	psk, err := GeneratePSKHex()
+	if err != nil {
+		t.Fatalf("GeneratePSKHex: %v", err)
+	}
+	daemon, err := NewDaemon(Config{
+		RFBListen:      "127.0.0.1:0",
+		RFBUpstream:    rfbLn.Addr().String(),
+		ControlListen:  "127.0.0.1:0",
+		VideoListen:    "127.0.0.1:0",
+		AudioListen:    "127.0.0.1:0",
+		PSK:            []byte(psk),
+		DefaultMode:    relay.ModePhase2FECRTX,
+		MaxPayloadSize: relay.DefaultTunnelMaxPayloadSize,
+		Logger:         log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	validIP := daemon.LocalSrcIP()
+	validIface := daemon.LocalSrcIface()
+	staleIP := netip.MustParseAddr("192.0.2.99") // RFC 5737 TEST-NET-1: guaranteed EADDRNOTAVAIL on bind
+
+	var discoverCalls atomic.Int32
+	daemon.discoverSrcFn = func(string) (netip.Addr, string, error) {
+		discoverCalls.Add(1)
+		return validIP, validIface, nil
+	}
+
+	daemon.Start()
+	defer daemon.Close()
+
+	// 1. proxyRFBConn hits EADDRNOTAVAIL on staleIP, refreshes localSrcIP, and retries cleanly.
+	daemon.localSrcMu.Lock()
+	daemon.localSrcIP = staleIP
+	daemon.localSrcIface = "en0-stale"
+	daemon.localSrcMu.Unlock()
+
+	rfbClient, err := net.DialTimeout("tcp4", daemon.RFBAddr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial rfb proxy: %v", err)
+	}
+	_ = rfbClient.SetDeadline(time.Now().Add(3 * time.Second))
+	var banner [12]byte
+	if _, err := io.ReadFull(rfbClient, banner[:]); err != nil {
+		t.Fatalf("expected proxyRFBConn to recover after EADDRNOTAVAIL refresh, got: %v", err)
+	}
+	_ = rfbClient.Close()
+	if string(banner[:]) != "RFB 003.889\n" {
+		t.Fatalf("unexpected banner: %q", string(banner[:]))
+	}
+	if got := discoverCalls.Load(); got != 1 {
+		t.Fatalf("discoverCalls after RFB recovery = %d, want 1", got)
+	}
+	if got := daemon.LocalSrcIP(); got != validIP {
+		t.Fatalf("daemon.LocalSrcIP() = %s, want refreshed %s", got, validIP)
+	}
+	select {
+	case seenIP := <-peerIPCh:
+		if seenIP != validIP {
+			t.Fatalf("upstream saw peer IP %s, want %s", seenIP, validIP)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream peer IP")
+	}
+
+	// 2. bindAndAttachLocalLeg hits EADDRNOTAVAIL on staleIP, refreshes localSrcIP, and binds UDP leg.
+	daemon.localSrcMu.Lock()
+	daemon.localSrcIP = staleIP
+	daemon.localSrcIface = "en0-stale"
+	daemon.localSrcMu.Unlock()
+
+	agentVideoConn, videoPort := allocUnprivilegedLoopbackUDP(t)
+	defer agentVideoConn.Close()
+	agentAudioConn, audioPort := allocUnprivilegedLoopbackUDP(t)
+	defer agentAudioConn.Close()
+
+	ctrlCli, err := relay.NewControlClient([]byte(psk))
+	if err != nil {
+		t.Fatalf("NewControlClient: %v", err)
+	}
+	ctrlSess, resp, err := ctrlCli.OpenSession(context.Background(), daemon.ControlAddr().String(), relay.AnnounceRequest{
+		SessionToken: "refresh-test",
+		SessionID:    0x77112233,
+		Generation:   1,
+		Mode:         relay.ModePhase2FECRTX,
+		Ports: relay.RelayPorts{
+			Video: relay.RelayPortSpec{Port: videoPort, Enabled: true},
+			Audio: relay.RelayPortSpec{Port: audioPort, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected OpenSession local leg bind to recover after EADDRNOTAVAIL refresh, got: %v", err)
+	}
+	_ = ctrlSess.Close()
+	if !resp.Accepted {
+		t.Fatalf("expected Accepted response, got %+v", resp)
+	}
+	if got := discoverCalls.Load(); got != 2 {
+		t.Fatalf("discoverCalls after UDP leg recovery = %d, want 2", got)
+	}
+	if got := daemon.LocalSrcIP(); got != validIP {
+		t.Fatalf("daemon.LocalSrcIP() = %s, want refreshed %s", got, validIP)
+	}
+
+	// 3. When --local-src is explicitly pinned (cfg.LocalSrcIP != ""), EADDRNOTAVAIL must NOT auto-refresh.
+	daemon.cfg.LocalSrcIP = staleIP.String()
+	daemon.localSrcMu.Lock()
+	daemon.localSrcIP = staleIP
+	daemon.localSrcMu.Unlock()
+
+	if _, _, err := ctrlCli.OpenSession(context.Background(), daemon.ControlAddr().String(), relay.AnnounceRequest{
+		SessionToken: "pinned-test",
+		SessionID:    0x77112234,
+		Generation:   2,
+		Mode:         relay.ModePhase2FECRTX,
+		Ports: relay.RelayPorts{
+			Video: relay.RelayPortSpec{Port: videoPort, Enabled: true},
+		},
+	}); err == nil {
+		t.Fatal("expected OpenSession to fail when pinned --local-src IP is unavailable")
+	}
+	if got := discoverCalls.Load(); got != 2 {
+		t.Fatalf("expected no refresh when cfg.LocalSrcIP is explicitly set, discoverCalls = %d, want 2", got)
+	}
+}

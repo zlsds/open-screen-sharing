@@ -36,9 +36,15 @@ private final class AppScrubberIconCache {
 ///   directly above the trigger with an external floating app name pill tracking on the right.
 /// - Commits app activation only on finger lift so scrubbing never flashes intermediate windows.
 struct AppScrubberControl: View {
-    private enum ScrubAxis: Equatable {
-        case horizontal
-        case vertical
+    private enum ScrubDirection: Equatable {
+        case right
+        case left
+        case up
+        case down
+
+        var isHorizontal: Bool {
+            self == .right || self == .left
+        }
     }
 
     private static let tapMoveThreshold: CGFloat = 10
@@ -66,8 +72,11 @@ struct AppScrubberControl: View {
     let controller: SessionController
     var size: CGFloat = 44
     var glassTint: Color? = .black.opacity(0.24)
+    var usesStandaloneGlass: Bool = true
+    var hostAxis: Axis = .horizontal
     var accessibilityID: String = "AppScrubberControl"
     var onTap: (() -> Void)? = nil
+    var onScrubbingChanged: ((Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -77,10 +86,11 @@ struct AppScrubberControl: View {
 
     @State private var isTouching = false
     @State private var didExceedTapThreshold = false
-    @State private var scrubAxis: ScrubAxis?
+    @State private var scrubDirection: ScrubDirection?
     @State private var activeScrubApps: [RemoteSSHAppItem] = []
     @State private var focusedIndex: Int = 0
     @State private var triggerGlobalMidX: CGFloat = 0
+    @State private var triggerGlobalMidY: CGFloat = 0
     @State private var initialAppsRefreshTask: Task<Void, Never>?
     @State private var initialAppsRefreshGeneration: UInt64 = 0
 
@@ -125,15 +135,42 @@ struct AppScrubberControl: View {
         return String(localized: "App Switcher")
     }
 
+    private var opensHorizontalBelow: Bool {
+        guard triggerGlobalMidY > 0 else { return false }
+        return (triggerGlobalMidY - size / 2) < (Self.horizontalDockHeight + 68)
+    }
+
+    private func overlayAlignment(for direction: ScrubDirection?) -> Alignment {
+        switch direction {
+        case .down:
+            return .top
+        case .right, .left:
+            return opensHorizontalBelow ? .top : .bottom
+        case .up, .none:
+            return .bottom
+        }
+    }
+
+    private func overlayScaleAnchor(for direction: ScrubDirection) -> UnitPoint {
+        switch direction {
+        case .down:
+            return .top
+        case .right, .left:
+            return opensHorizontalBelow ? .top : .bottom
+        case .up:
+            return .bottom
+        }
+    }
+
     var body: some View {
         WithPerceptionTracking {
             let iconsRevision = controller.sshRemoteAppIconsRevision
             let currentApp = activeApp
-            let isScrubbing = scrubAxis != nil
+            let isScrubbing = scrubDirection != nil
 
             triggerButton(activeApp: currentApp, iconsRevision: iconsRevision, isScrubbing: isScrubbing)
                 .contentShape(Circle())
-                .gesture(
+                .highPriorityGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .updating($isGestureActive) { _, state, _ in
                             state = true
@@ -145,23 +182,27 @@ struct AppScrubberControl: View {
                             handleDragEnded(value)
                         }
                 )
-                .overlay(alignment: .bottom) {
-                    if let axis = scrubAxis, !activeScrubApps.isEmpty {
-                        scrubberOverlay(axis: axis, apps: activeScrubApps, iconsRevision: iconsRevision)
+                .overlay(alignment: overlayAlignment(for: scrubDirection)) {
+                    if let direction = scrubDirection, !activeScrubApps.isEmpty {
+                        scrubberOverlay(direction: direction, apps: activeScrubApps, iconsRevision: iconsRevision)
                             .allowsHitTesting(false)
                             .transition(
                                 reduceMotion
                                     ? .opacity
-                                    : .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity)
+                                    : .scale(scale: 0.88, anchor: overlayScaleAnchor(for: direction)).combined(with: .opacity)
                             )
                     }
                 }
                 .zIndex(isScrubbing ? 100 : 1)
-                .onGeometryChangeCompat(for: CGFloat.self) { proxy in
-                    proxy.frame(in: .global).midX
-                } action: { midX in
-                    if midX.isFinite, abs(triggerGlobalMidX - midX) > 0.5 {
-                        triggerGlobalMidX = midX
+                .onGeometryChangeCompat(for: CGPoint.self) { proxy in
+                    let frame = proxy.frame(in: .global)
+                    return CGPoint(x: frame.midX, y: frame.midY)
+                } action: { center in
+                    if center.x.isFinite, abs(triggerGlobalMidX - center.x) > 0.5 {
+                        triggerGlobalMidX = center.x
+                    }
+                    if center.y.isFinite, abs(triggerGlobalMidY - center.y) > 0.5 {
+                        triggerGlobalMidY = center.y
                     }
                 }
                 .onAppear {
@@ -172,7 +213,7 @@ struct AppScrubberControl: View {
                         scheduleInitialAppsRefreshIfNeeded()
                     } else {
                         cancelInitialAppsRefresh()
-                        if scrubAxis != nil {
+                        if scrubDirection != nil {
                             dismissScrubberWithoutCommit()
                         }
                     }
@@ -192,7 +233,7 @@ struct AppScrubberControl: View {
                     }
                 }
                 .onChangeCompat(of: isGestureActive) { active in
-                    if !active && (scrubAxis != nil || isTouching) {
+                    if !active && (scrubDirection != nil || isTouching) {
                         dismissScrubberWithoutCommit()
                     }
                 }
@@ -242,6 +283,7 @@ struct AppScrubberControl: View {
         }
         .frame(width: size, height: size)
         .triggerGlassSurface(
+            standalone: usesStandaloneGlass,
             opaque: reduceTransparency,
             tint: isScrubbing ? Color.white.opacity(0.24) : glassTint
         )
@@ -254,15 +296,19 @@ struct AppScrubberControl: View {
 
     @ViewBuilder
     private func scrubberOverlay(
-        axis: ScrubAxis,
+        direction: ScrubDirection,
         apps: [RemoteSSHAppItem],
         iconsRevision: Int
     ) -> some View {
-        switch axis {
-        case .horizontal:
-            horizontalScrubberOverlay(apps: apps, iconsRevision: iconsRevision)
-        case .vertical:
-            verticalScrubberOverlay(apps: apps, iconsRevision: iconsRevision)
+        switch direction {
+        case .right:
+            horizontalScrubberOverlay(apps: apps, iconsRevision: iconsRevision, isLeftward: false, opensBelow: opensHorizontalBelow)
+        case .left:
+            horizontalScrubberOverlay(apps: apps, iconsRevision: iconsRevision, isLeftward: true, opensBelow: opensHorizontalBelow)
+        case .up:
+            verticalScrubberOverlay(apps: apps, iconsRevision: iconsRevision, opensBelow: false)
+        case .down:
+            verticalScrubberOverlay(apps: apps, iconsRevision: iconsRevision, opensBelow: true)
         }
     }
 
@@ -282,7 +328,7 @@ struct AppScrubberControl: View {
         maxDockLength: CGFloat,
         focusedIndex: Int
     ) -> ScrubberViewport {
-        let maxVisible = max(4, Int(floor((maxDockLength - Self.dockInset * 2) / Self.slotSize)))
+        let maxVisible = max(2, Int(floor((maxDockLength - Self.dockInset * 2) / Self.slotSize)))
         let visibleCount = min(appCount, maxVisible)
         let dockLength = CGFloat(visibleCount) * Self.slotSize + Self.dockInset * 2
         let maxScrollOffset = CGFloat(max(0, appCount - visibleCount)) * Self.slotSize
@@ -299,31 +345,35 @@ struct AppScrubberControl: View {
 
     private func horizontalScrubberOverlay(
         apps: [RemoteSSHAppItem],
-        iconsRevision: Int
+        iconsRevision: Int,
+        isLeftward: Bool,
+        opensBelow: Bool
     ) -> some View {
         let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
-        let maxDockWidth = max(Self.slotSize * 4 + Self.dockInset * 2, resolvedScreenWidth - 24)
+        let visualIndex = isLeftward ? max(0, apps.count - 1 - clampedIndex) : clampedIndex
+        let maxDockWidth = max(Self.slotSize * 2 + Self.dockInset * 2, resolvedScreenWidth - 24)
         let viewport = scrubberViewport(
             appCount: apps.count,
             maxDockLength: maxDockWidth,
-            focusedIndex: clampedIndex
+            focusedIndex: visualIndex
         )
         let dockWidth = viewport.dockLength
-        let dockOffsetX = horizontalDockOffsetX(dockWidth: dockWidth)
+        let dockOffsetX = horizontalDockOffsetX(dockWidth: dockWidth, alignTrailing: isLeftward)
         let focusedApp = apps[clampedIndex]
         let positionText = viewport.isScrollable ? "\(clampedIndex + 1)/\(apps.count)" : nil
         let pillOffsetX = horizontalPillOffsetX(
             dockWidth: dockWidth,
             dockOffsetX: dockOffsetX,
-            focusedIndex: clampedIndex,
+            focusedIndex: visualIndex,
             scrollOffset: viewport.scrollOffset,
             showsCounter: viewport.isScrollable
         )
+        let orderedItems: [(offset: Int, element: RemoteSSHAppItem)] = isLeftward
+            ? Array(apps.enumerated().reversed())
+            : Array(apps.enumerated())
 
-        return GlassEffectContainerCompat {
-            // Floating horizontal Liquid Glass capsule dock (pure full-color icons, zero text).
-            HStack(spacing: 0) {
-                ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
+        let dockContent = HStack(spacing: 0) {
+                ForEach(orderedItems, id: \.element.id) { index, app in
                     scrubberIconSlot(
                         app: app,
                         isFocused: index == clampedIndex,
@@ -344,25 +394,52 @@ struct AppScrubberControl: View {
                 fadeLength: Self.edgeFadeLength
             )
             .clipShape(Capsule())
-            .scrubberDockGlassSurface(opaque: reduceTransparency)
+            .scrubberDockGlassSurface(opaque: reduceTransparency, usesNativeGlass: usesStandaloneGlass)
             .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
-            .overlay(alignment: .bottom) {
-                // External floating app name pill centered directly above the focused icon.
+            .overlay(alignment: opensBelow ? .top : .bottom) {
+                // External floating app name pill centered directly above (or below) the focused icon.
                 floatingAppNamePill(name: focusedApp.name, positionText: positionText)
                     .fixedSize()
-                    .offset(x: pillOffsetX, y: -(Self.horizontalDockHeight + 10))
+                    .offset(
+                        x: pillOffsetX,
+                        y: opensBelow ? (Self.horizontalDockHeight + 10) : -(Self.horizontalDockHeight + 10)
+                    )
                     .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: clampedIndex)
             }
+
+        return Group {
+            if usesStandaloneGlass {
+                GlassEffectContainerCompat { dockContent }
+            } else {
+                dockContent
+            }
         }
-        .offset(x: dockOffsetX, y: -(size + 21))
+        .offset(x: dockOffsetX, y: opensBelow ? (size + 16) : -(size + 21))
     }
 
     private func verticalScrubberOverlay(
         apps: [RemoteSSHAppItem],
-        iconsRevision: Int
+        iconsRevision: Int,
+        opensBelow: Bool
     ) -> some View {
         let clampedIndex = min(max(focusedIndex, 0), max(0, apps.count - 1))
-        let availableHeight = max(Self.slotSize * 4 + Self.dockInset * 2, resolvedScreenHeight - size - 150)
+        let offsetsBesideRail = hostAxis == .vertical
+        let verticalAnchorOffset: CGFloat = offsetsBesideRail ? 0 : (opensBelow ? (size + 14) : -(size + 14))
+        let availableSpace: CGFloat
+        if triggerGlobalMidY > 0 {
+            if offsetsBesideRail {
+                availableSpace = opensBelow
+                    ? (resolvedScreenHeight - (triggerGlobalMidY - size / 2) - 16)
+                    : ((triggerGlobalMidY + size / 2) - 16)
+            } else {
+                availableSpace = opensBelow
+                    ? (resolvedScreenHeight - triggerGlobalMidY - size / 2 - 28)
+                    : (triggerGlobalMidY - size / 2 - 28)
+            }
+        } else {
+            availableSpace = resolvedScreenHeight - size - 150
+        }
+        let availableHeight = max(Self.slotSize * 2 + Self.dockInset * 2, availableSpace)
         let viewport = scrubberViewport(
             appCount: apps.count,
             maxDockLength: availableHeight,
@@ -373,12 +450,16 @@ struct AppScrubberControl: View {
         let focusedApp = apps[clampedIndex]
         let positionText = viewport.isScrollable ? "\(clampedIndex + 1)/\(apps.count)" : nil
         let placesPillOnLeft = shouldPlaceVerticalPillOnLeft(dockOffsetX: dockOffsetX)
-        let focusedSlotBottomOffset = Self.dockInset + CGFloat(clampedIndex) * Self.slotSize - viewport.scrollOffset
+        let focusedSlotOffset = Self.dockInset + CGFloat(clampedIndex) * Self.slotSize - viewport.scrollOffset
+        let orderedItems: [(offset: Int, element: RemoteSSHAppItem)] = opensBelow
+            ? Array(apps.enumerated())
+            : Array(apps.enumerated().reversed())
+        let pillAlignment: Alignment = opensBelow
+            ? (placesPillOnLeft ? .topTrailing : .topLeading)
+            : (placesPillOnLeft ? .bottomTrailing : .bottomLeading)
 
-        return GlassEffectContainerCompat {
-            // Floating vertical Liquid Glass capsule dock stacked bottom-to-top (active app at bottom index 0).
-            VStack(spacing: 0) {
-                ForEach(Array(apps.enumerated().reversed()), id: \.element.id) { index, app in
+        let dockContent = VStack(spacing: 0) {
+                ForEach(orderedItems, id: \.element.id) { index, app in
                     scrubberIconSlot(
                         app: app,
                         isFocused: index == clampedIndex,
@@ -388,32 +469,39 @@ struct AppScrubberControl: View {
             }
             .padding(.vertical, Self.dockInset)
             .fixedSize(horizontal: false, vertical: true)
-            .offset(y: viewport.scrollOffset)
-            .frame(width: Self.verticalDockWidth, height: dockHeight, alignment: .bottom)
+            .offset(y: opensBelow ? -viewport.scrollOffset : viewport.scrollOffset)
+            .frame(width: Self.verticalDockWidth, height: dockHeight, alignment: opensBelow ? .top : .bottom)
             .scrubberEdgeFadeMask(
                 isEnabled: viewport.isScrollable,
                 isHorizontal: false,
                 length: dockHeight,
-                fadeStart: viewport.hasHigherIndexOverflow,
-                fadeEnd: viewport.hasLowerIndexOverflow,
+                fadeStart: opensBelow ? viewport.hasLowerIndexOverflow : viewport.hasHigherIndexOverflow,
+                fadeEnd: opensBelow ? viewport.hasHigherIndexOverflow : viewport.hasLowerIndexOverflow,
                 fadeLength: Self.edgeFadeLength
             )
             .clipShape(Capsule())
-            .scrubberDockGlassSurface(opaque: reduceTransparency)
+            .scrubberDockGlassSurface(opaque: reduceTransparency, usesNativeGlass: usesStandaloneGlass)
             .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.18), value: clampedIndex)
-            .overlay(alignment: placesPillOnLeft ? .bottomTrailing : .bottomLeading) {
+            .overlay(alignment: pillAlignment) {
                 // External floating app name pill tracking vertically in lockstep with the focused icon.
                 floatingAppNamePill(name: focusedApp.name, positionText: positionText)
                     .fixedSize()
                     .frame(height: Self.slotSize, alignment: .center)
                     .offset(
                         x: placesPillOnLeft ? -(Self.verticalDockWidth + 12) : (Self.verticalDockWidth + 12),
-                        y: -focusedSlotBottomOffset
+                        y: opensBelow ? focusedSlotOffset : -focusedSlotOffset
                     )
                     .animation(reduceMotion ? nil : .spring(duration: 0.20, bounce: 0.14), value: clampedIndex)
             }
+
+        return Group {
+            if usesStandaloneGlass {
+                GlassEffectContainerCompat { dockContent }
+            } else {
+                dockContent
+            }
         }
-        .offset(x: dockOffsetX, y: -(size + 14))
+        .offset(x: dockOffsetX, y: verticalAnchorOffset)
     }
 
     private func scrubberIconSlot(
@@ -564,23 +652,23 @@ struct AppScrubberControl: View {
             didExceedTapThreshold = true
         }
 
-        if let axis = scrubAxis {
-            updateFocusedIndex(for: axis, translation: value.translation)
+        if let direction = scrubDirection {
+            updateFocusedIndex(for: direction, translation: value.translation)
             return
         }
 
         guard distance >= Self.axisLockThreshold, isInteractiveEnabled else { return }
 
-        let nextAxis: ScrubAxis?
-        if dy < -Self.axisLockThreshold && abs(dy) > abs(dx) {
-            nextAxis = .vertical
+        let nextDirection: ScrubDirection?
+        if abs(dy) > abs(dx) && abs(dy) >= Self.axisLockThreshold {
+            nextDirection = dy < 0 ? .up : .down
         } else if abs(dx) >= abs(dy) && abs(dx) >= Self.axisLockThreshold {
-            nextAxis = .horizontal
+            nextDirection = dx >= 0 ? .right : .left
         } else {
-            nextAxis = nil
+            nextDirection = nil
         }
 
-        guard let lockedAxis = nextAxis else { return }
+        guard let lockedDirection = nextDirection else { return }
 
         let candidates = orderedScrubApps
         guard !candidates.isEmpty else {
@@ -593,44 +681,67 @@ struct AppScrubberControl: View {
         Self.selectionFeedback.prepare()
         Self.commitFeedback.prepare()
         Self.revealFeedback.impactOccurred(intensity: 0.55)
+        onScrubbingChanged?(true)
 
         withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.22, bounce: 0.18)) {
-            scrubAxis = lockedAxis
+            scrubDirection = lockedDirection
         }
-        updateFocusedIndex(for: lockedAxis, translation: value.translation)
+        updateFocusedIndex(for: lockedDirection, translation: value.translation)
     }
 
-    private func stepDistance(for axis: ScrubAxis, appCount: Int) -> CGFloat {
+    private func stepDistance(for direction: ScrubDirection, appCount: Int) -> CGFloat {
         let steps = max(1, appCount - 1)
-        switch axis {
-        case .horizontal:
+        switch direction {
+        case .right:
             let sweepBudget: CGFloat
             if triggerGlobalMidX > 0 {
-                sweepBudget = max(180, resolvedScreenWidth - triggerGlobalMidX - 24 - Self.axisLockThreshold)
+                sweepBudget = max(140, resolvedScreenWidth - triggerGlobalMidX - 24 - Self.axisLockThreshold)
             } else {
-                sweepBudget = max(180, resolvedScreenWidth - 96 - Self.axisLockThreshold)
+                sweepBudget = max(140, resolvedScreenWidth - 96 - Self.axisLockThreshold)
             }
             let idealStep = sweepBudget / CGFloat(steps)
             return min(Self.horizontalStepDistance, max(Self.minHorizontalStepDistance, idealStep))
-        case .vertical:
-            let sweepBudget = max(160, min(320, resolvedScreenHeight - size - 150) - Self.axisLockThreshold)
+        case .left:
+            let sweepBudget: CGFloat
+            if triggerGlobalMidX > 0 {
+                sweepBudget = max(140, triggerGlobalMidX - 24 - Self.axisLockThreshold)
+            } else {
+                sweepBudget = max(140, resolvedScreenWidth - 96 - Self.axisLockThreshold)
+            }
+            let idealStep = sweepBudget / CGFloat(steps)
+            return min(Self.horizontalStepDistance, max(Self.minHorizontalStepDistance, idealStep))
+        case .up:
+            let available = triggerGlobalMidY > 0
+                ? (triggerGlobalMidY - size / 2 - 28)
+                : (resolvedScreenHeight - size - 150)
+            let sweepBudget = max(120, min(320, available) - Self.axisLockThreshold)
+            let idealStep = sweepBudget / CGFloat(steps)
+            return min(Self.verticalStepDistance, max(Self.minVerticalStepDistance, idealStep))
+        case .down:
+            let available = triggerGlobalMidY > 0
+                ? (resolvedScreenHeight - triggerGlobalMidY - size / 2 - 28)
+                : (resolvedScreenHeight - size - 150)
+            let sweepBudget = max(120, min(320, available) - Self.axisLockThreshold)
             let idealStep = sweepBudget / CGFloat(steps)
             return min(Self.verticalStepDistance, max(Self.minVerticalStepDistance, idealStep))
         }
     }
 
-    private func updateFocusedIndex(for axis: ScrubAxis, translation: CGSize) {
+    private func updateFocusedIndex(for direction: ScrubDirection, translation: CGSize) {
         guard !activeScrubApps.isEmpty else { return }
-        let step = stepDistance(for: axis, appCount: activeScrubApps.count)
-        let rawStep: Int
-        switch axis {
-        case .horizontal:
-            let travel = max(0, translation.width - Self.axisLockThreshold)
-            rawStep = Int(floor(travel / step))
-        case .vertical:
-            let upwardTravel = max(0, -translation.height - Self.axisLockThreshold)
-            rawStep = Int(floor(upwardTravel / step))
+        let step = stepDistance(for: direction, appCount: activeScrubApps.count)
+        let travel: CGFloat
+        switch direction {
+        case .right:
+            travel = max(0, translation.width - Self.axisLockThreshold)
+        case .left:
+            travel = max(0, -translation.width - Self.axisLockThreshold)
+        case .up:
+            travel = max(0, -translation.height - Self.axisLockThreshold)
+        case .down:
+            travel = max(0, translation.height - Self.axisLockThreshold)
         }
+        let rawStep = Int(floor(travel / step))
         let nextIndex = min(max(rawStep, 0), activeScrubApps.count - 1)
         if nextIndex != focusedIndex {
             focusedIndex = nextIndex
@@ -640,20 +751,21 @@ struct AppScrubberControl: View {
     }
 
     private func handleDragEnded(_ value: DragGesture.Value) {
-        let committedAxis = scrubAxis
+        let committedDirection = scrubDirection
         let committedApps = activeScrubApps
         let committedIndex = focusedIndex
-        let wasDrag = didExceedTapThreshold || committedAxis != nil
+        let wasDrag = didExceedTapThreshold || committedDirection != nil
 
         isTouching = false
         didExceedTapThreshold = false
 
-        if committedAxis != nil {
+        if committedDirection != nil {
             withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.18, bounce: 0.08)) {
-                scrubAxis = nil
+                scrubDirection = nil
             }
             activeScrubApps = []
             focusedIndex = 0
+            onScrubbingChanged?(false)
 
             if isInteractiveEnabled, committedApps.indices.contains(committedIndex) {
                 let targetApp = committedApps[committedIndex]
@@ -668,15 +780,19 @@ struct AppScrubberControl: View {
     }
 
     private func dismissScrubberWithoutCommit() {
+        let wasScrubbing = scrubDirection != nil
         isTouching = false
         didExceedTapThreshold = false
-        if scrubAxis != nil {
+        if scrubDirection != nil {
             withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.18, bounce: 0.08)) {
-                scrubAxis = nil
+                scrubDirection = nil
             }
         }
         activeScrubApps = []
         focusedIndex = 0
+        if wasScrubbing {
+            onScrubbingChanged?(false)
+        }
     }
 
     private func handleTap() {
@@ -728,15 +844,17 @@ struct AppScrubberControl: View {
 
     // MARK: - Positioning & Screen Clamping
 
-    private func horizontalDockOffsetX(dockWidth: CGFloat) -> CGFloat {
+    private func horizontalDockOffsetX(dockWidth: CGFloat, alignTrailing: Bool = false) -> CGFloat {
         guard triggerGlobalMidX > 0 else { return 0 }
         let screenW = resolvedScreenWidth
         let margin: CGFloat = 12
         if dockWidth + margin * 2 >= screenW {
             return screenW / 2 - triggerGlobalMidX
         }
-        // Align index 0 above the trigger so rightward thumb movement tracks across icons naturally.
-        let index0LocalX = -dockWidth / 2 + Self.dockInset + Self.slotSize / 2
+        // Align index 0 above/below the trigger so thumb movement tracks across icons naturally.
+        let index0LocalX = alignTrailing
+            ? (dockWidth / 2 - Self.dockInset - Self.slotSize / 2)
+            : (-dockWidth / 2 + Self.dockInset + Self.slotSize / 2)
         let desiredCenterX = triggerGlobalMidX - index0LocalX
         let minCenterX = margin + dockWidth / 2
         let maxCenterX = screenW - margin - dockWidth / 2
@@ -770,7 +888,17 @@ struct AppScrubberControl: View {
         guard screenW > Self.verticalDockWidth + margin * 2 else {
             return screenW / 2 - triggerGlobalMidX
         }
-        let clampedCenterX = min(max(triggerGlobalMidX, margin + halfWidth), screenW - margin - halfWidth)
+        let desiredCenterX: CGFloat
+        if hostAxis == .vertical {
+            // Shift inward beside a vertical side rail so the scrubber never overlaps rail buttons or the collapse handle.
+            let railClearance = size / 2 + halfWidth + 12
+            desiredCenterX = triggerGlobalMidX > screenW / 2
+                ? (triggerGlobalMidX - railClearance)
+                : (triggerGlobalMidX + railClearance)
+        } else {
+            desiredCenterX = triggerGlobalMidX
+        }
+        let clampedCenterX = min(max(desiredCenterX, margin + halfWidth), screenW - margin - halfWidth)
         return clampedCenterX - triggerGlobalMidX
     }
 
@@ -843,8 +971,16 @@ private extension View {
     }
 
     @ViewBuilder
-    func triggerGlassSurface(opaque: Bool, tint: Color?) -> some View {
-        if opaque {
+    func triggerGlassSurface(standalone: Bool, opaque: Bool, tint: Color?) -> some View {
+        if !standalone {
+            background {
+                if let tint {
+                    Circle()
+                        .fill(tint)
+                        .allowsHitTesting(false)
+                }
+            }
+        } else if opaque {
             background(Color(white: 0.16), in: Circle())
                 .overlay {
                     if let tint {
@@ -864,7 +1000,7 @@ private extension View {
     }
 
     @ViewBuilder
-    func scrubberDockGlassSurface(opaque: Bool) -> some View {
+    func scrubberDockGlassSurface(opaque: Bool, usesNativeGlass: Bool = true) -> some View {
         if opaque {
             background(Color(white: 0.94), in: Capsule())
                 .overlay {
@@ -874,7 +1010,7 @@ private extension View {
                 }
                 .shadow(color: .black.opacity(0.26), radius: 18, x: 0, y: 8)
                 .environment(\.colorScheme, .light)
-        } else if #available(iOS 26, *) {
+        } else if usesNativeGlass, #available(iOS 26, *) {
             glassEffect(.regular.tint(Color.white.opacity(0.22)), in: Capsule())
                 .overlay {
                     Capsule()

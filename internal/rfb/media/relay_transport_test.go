@@ -699,3 +699,243 @@ func TestStreamRelayFECRecoveryWithInPlaceSRTPDecryption(t *testing.T) {
 type funcCloser func() error
 
 func (f funcCloser) Close() error { return f() }
+
+// Test 5 (P1-5): Server-initiated disconnect of :5902 keepConn closes ControlSession.Done()
+// in <200ms, triggers immediate Stream restart (without waiting 10s), and causes same-port
+// handlePorts to rebuild the relay transport rather than reusing the dead session (and also
+// rebuilds when s.restarts > 0 during silence/NAT-rebind recovery).
+func TestStreamRelayControlDisconnectAndSamePortRebuild(t *testing.T) {
+	const pskHex = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+	pskDecoded, err := hex.DecodeString(pskHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		announceCount atomic.Int32
+		senderMu      sync.Mutex
+		videoSender   *relay.SenderRelay
+	)
+	ctrlSrv, err := relay.NewControlServer("127.0.0.1:0", []byte(pskHex), func(req relay.AnnounceRequest, _ net.Addr) (relay.AnnounceResponse, error) {
+		announceCount.Add(1)
+		cAddr, err := net.ResolveUDPAddr("udp", req.ClientUDPAddr)
+		if err != nil {
+			return relay.AnnounceResponse{}, err
+		}
+		vSrv, err := relay.NewSenderRelay(relay.SenderConfig{
+			SessionID:  req.SessionID,
+			Mode:       req.Mode,
+			ListenAddr: "127.0.0.1:0",
+			RemoteAddr: cAddr,
+		})
+		if err != nil {
+			return relay.AnnounceResponse{}, err
+		}
+		senderMu.Lock()
+		videoSender = vSrv
+		senderMu.Unlock()
+		return relay.AnnounceResponse{
+			Accepted:      true,
+			SessionID:     req.SessionID,
+			RelayUDPPort:  uint16(vSrv.LocalAddr().Port),
+			Mode:          req.Mode,
+			BindingCloser: funcCloser(vSrv.Close),
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlSrv.Close()
+	go func() { _ = ctrlSrv.Serve() }()
+
+	// Local TCP proxy in front of ctrlSrv so we can forcibly close the active :5902
+	// keepConn from the server side while keeping ctrlSrv running for reconnect.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+
+	var (
+		connMu     sync.Mutex
+		activePair [2]net.Conn
+	)
+	go func() {
+		for {
+			cli, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			srv, err := net.Dial("tcp", ctrlSrv.Addr().String())
+			if err != nil {
+				_ = cli.Close()
+				continue
+			}
+			connMu.Lock()
+			activePair = [2]net.Conn{cli, srv}
+			connMu.Unlock()
+			go func(a, b net.Conn) {
+				_, _ = io.Copy(b, a)
+				_ = b.Close()
+			}(cli, srv)
+			go func(a, b net.Conn) {
+				_, _ = io.Copy(a, b)
+				_ = a.Close()
+			}(cli, srv)
+		}
+	}()
+	dropServerKeepConn := func() {
+		connMu.Lock()
+		pair := activePair
+		connMu.Unlock()
+		if pair[0] != nil {
+			_ = pair[0].Close()
+		}
+		if pair[1] != nil {
+			_ = pair[1].Close()
+		}
+	}
+
+	offer, err := NewOffer(OfferOptions{
+		Codecs:           []Codec{CodecHEVC},
+		TilesPerFrame:    1,
+		Audio:            false,
+		ImmediatePlayout: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restartedCh := make(chan struct{}, 4)
+	stream := NewStream(StreamConfig{
+		Offer:  offer,
+		Remote: netip.MustParseAddr("127.0.0.1"),
+		Local:  netip.MustParseAddr("127.0.0.1"),
+		Sink:   noopSink{stopped: make(chan error, 1)},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Restart: func() bool {
+			select {
+			case restartedCh <- struct{}{}:
+			default:
+			}
+			return true
+		},
+		Relay: RelayConfig{
+			Enabled:        true,
+			ControlPort:    proxyLn.Addr().(*net.TCPAddr).Port,
+			PSK:            pskDecoded,
+			Mode:           relay.ModePhase2FECRTX,
+			ConnectTimeout: 500 * time.Millisecond,
+		},
+	})
+	defer stream.Close()
+
+	portsPayload := buildPortsReply(0, false, 16402, false, 0, false)
+	if err := stream.HandleRectangle(portsPayload); err != nil {
+		t.Fatalf("initial HandleRectangle(Ports): %v", err)
+	}
+	if got := announceCount.Load(); got != 1 {
+		t.Fatalf("announceCount = %d, want 1", got)
+	}
+
+	stream.access.Lock()
+	firstRelay := stream.relay
+	stream.access.Unlock()
+	if firstRelay == nil {
+		t.Fatal("expected stream.relay to be initialized")
+	}
+	firstSessionID := firstRelay.sessionID
+	ctrlDone := firstRelay.ControlDone()
+	if ctrlDone == nil {
+		t.Fatal("expected non-nil ControlDone()")
+	}
+	if firstRelay.ControlClosed() {
+		t.Fatal("expected ControlClosed() == false before server disconnect")
+	}
+
+	// 1. Server forcibly disconnects :5902 keepConn.
+	tDrop := time.Now()
+	dropServerKeepConn()
+
+	select {
+	case <-ctrlDone:
+		if elapsed := time.Since(tDrop); elapsed > 200*time.Millisecond {
+			t.Fatalf("ControlSession.Done() took %v, want < 200ms", elapsed)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("ControlSession.Done() did not close within 200ms after server disconnect")
+	}
+	if !firstRelay.ControlClosed() {
+		t.Fatal("expected ControlClosed() == true after server disconnect")
+	}
+
+	// 2. Stream must trigger immediate Restart (far below 10s silence timeout).
+	select {
+	case <-restartedCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Stream did not trigger immediate Restart after control connection closed")
+	}
+
+	// 3. Same-port handlePorts MUST rebuild the relay rather than reusing the dead session.
+	if err := stream.HandleRectangle(portsPayload); err != nil {
+		t.Fatalf("same-port rebuild HandleRectangle(Ports): %v", err)
+	}
+	if got := announceCount.Load(); got != 2 {
+		t.Fatalf("expected announceCount == 2 after control-closed same-port rebuild, got %d", got)
+	}
+
+	stream.access.Lock()
+	secondRelay := stream.relay
+	stream.access.Unlock()
+	if secondRelay == nil || secondRelay == firstRelay {
+		t.Fatal("expected stream.relay to be replaced with a new relayTransport")
+	}
+	if secondRelay.sessionID == firstSessionID {
+		t.Fatalf("expected new relay sessionID, still %d", secondRelay.sessionID)
+	}
+	if secondRelay.ControlClosed() {
+		t.Fatal("expected rebuilt relay ControlClosed() == false")
+	}
+
+	// Verify media packets flow end-to-end on the rebuilt relay session.
+	senderMu.Lock()
+	vSrv2 := videoSender
+	senderMu.Unlock()
+	videoProt := newTestSRTPProtector(t, offer.videoReceive[:])
+	const ssrc uint32 = 0x55667788
+	for seq := uint64(1); seq <= 6; seq++ {
+		pkt := videoProt.protect(ssrc, seq, uint32(seq)*1440, payloadTypeHEVC, seq == 6, []byte{0x40, 0x01, byte(seq), 0xbb})
+		if err := vSrv2.SendPacket(relay.LegVideo1, pkt, false, seq == 6); err != nil {
+			t.Fatalf("vSrv2.SendPacket(%d): %v", seq, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if stream.Stats().VideoPackets >= 6 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := stream.Stats().VideoPackets; got < 6 {
+		t.Fatalf("expected >= 6 VideoPackets after relay rebuild, got %d", got)
+	}
+
+	// 4. Even if :5902 TCP is still open, same-port handlePorts during silence/reconnect
+	// recovery (s.restarts > 0) must also rebuild the relay session (e.g. NAT port rebind).
+	stream.access.Lock()
+	stream.restarts = 1
+	stream.access.Unlock()
+	if err := stream.HandleRectangle(portsPayload); err != nil {
+		t.Fatalf("restarts>0 same-port rebuild HandleRectangle(Ports): %v", err)
+	}
+	if got := announceCount.Load(); got != 3 {
+		t.Fatalf("expected announceCount == 3 after restarts>0 same-port rebuild, got %d", got)
+	}
+	stream.access.Lock()
+	thirdRelay := stream.relay
+	stream.access.Unlock()
+	if thirdRelay == nil || thirdRelay == secondRelay {
+		t.Fatal("expected stream.relay to be rebuilt when s.restarts > 0")
+	}
+}

@@ -194,7 +194,10 @@ nonisolated final class DemoRemoteSession: RemoteSession, @unchecked Sendable {
     func setMode(_ mode: SessionMode) {}
     func selectDisplay(_ selection: DisplaySelection) {}
     func setQuality(_ quality: SessionQuality) {}
-    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) {}
+    @discardableResult
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) -> Bool {
+        false
+    }
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64 { throw FileTransferError(.unsupported) }
     func downloadFile(_ remotePath: String, localFolder: URL) throws -> Int64 { throw FileTransferError(.unsupported) }
     func downloadFiles(_ remotePaths: [String], localFolder: URL) throws { throw FileTransferError(.unsupported) }

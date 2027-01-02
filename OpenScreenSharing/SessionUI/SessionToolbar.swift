@@ -44,6 +44,8 @@ struct FloatingToolbar: View {
         var dragging: Bool
         var hovered: Bool
         var showingResolution: Bool
+        var showingApps: Bool
+        var scrubbingApps: Bool
         var interaction: Int
         var anchor: FloatingToolbarAnchor
         var autoHideMode: FloatingToolbarAutoHideMode
@@ -68,6 +70,7 @@ struct FloatingToolbar: View {
     @State private var dragPoint: CGPoint?
     @State private var barInteractionRevision = 0
     @State private var isConfirmingDisconnect = false
+    @State private var isScrubbingApp = false
     private let settings = AppSettings.shared
 
     private var hasActiveTouchMode: Bool {
@@ -136,6 +139,8 @@ struct FloatingToolbar: View {
                 dragging: dragPoint != nil,
                 hovered: controller.isPointerNearToolbarHandle,
                 showingResolution: controller.isShowingResolution,
+                showingApps: controller.local.isShowingIPadAppsPopover,
+                scrubbingApps: isScrubbingApp,
                 interaction: barInteractionRevision,
                 anchor: settings.floatingToolbarAnchor,
                 autoHideMode: settings.floatingToolbarAutoHideMode
@@ -145,6 +150,8 @@ struct FloatingToolbar: View {
                   !controller.isPointerNearToolbarHandle,
                   controller.isToolbarVisible,
                   !controller.isShowingResolution,
+                  !controller.local.isShowingIPadAppsPopover,
+                  !isScrubbingApp,
                   let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
             else { return }
             do {
@@ -207,6 +214,7 @@ struct FloatingToolbar: View {
                         margin: margin,
                         size: size
                     )
+                    .zIndex(isScrubbingApp ? 20 : 0)
                 }
                 Button {
                     controller.tapToolbarHandle()
@@ -323,7 +331,8 @@ struct FloatingToolbar: View {
             axis: direction.axis,
             onClose: closes ? onClose : nil,
             usesGlassContainer: false,
-            glassNamespace: floatingGlassNamespace
+            glassNamespace: floatingGlassNamespace,
+            onScrubbingChanged: { isScrubbingApp = $0 }
         )
         .environment(\.layoutDirection, layoutDirection)
         .simultaneousGesture(TapGesture().onEnded { barInteractionRevision &+= 1 })
@@ -454,6 +463,9 @@ struct SessionCommandBar: View {
     var onClose: (() -> Void)?
     var usesGlassContainer = true
     var glassNamespace: Namespace.ID? = nil
+    #if os(iOS)
+    var onScrubbingChanged: ((Bool) -> Void)? = nil
+    #endif
 
     @ScaledMetric(relativeTo: .body) private var itemSize = ToolbarLayout.itemSize
     @Environment(\.colorScheme) private var colorScheme
@@ -560,6 +572,11 @@ struct SessionCommandBar: View {
                 isPresented: Binding(
                     get: { controller.isShowingResolution && !plan.inBar.contains(.resolution) },
                     set: { controller.isShowingResolution = $0 }))
+            .remoteAppsPopover(
+                controller: controller,
+                isPresented: Binding(
+                    get: { controller.local.isShowingIPadAppsPopover && !plan.inBar.contains(.remoteApps) },
+                    set: { controller.local.isShowingIPadAppsPopover = $0 }))
             .accessibilityShowsLargeContentViewer(),
             in: Circle(),
             glassID: "commandBarMore"
@@ -570,32 +587,50 @@ struct SessionCommandBar: View {
     @ViewBuilder
     private var commandsBarItem: some View {
         if !plan.inBar.isEmpty {
-            backdrop(
-                AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
-                    ForEach(plan.inBar) { command in
-                        #if os(iOS)
-                        if command == .remoteApps {
-                            AppScrubberControl(
-                                controller: controller,
-                                size: style == .accessory ? ToolbarLayout.itemSize : itemSize,
-                                glassTint: nil,
-                                accessibilityID: "FloatingToolbar.AppScrubber",
-                                onTap: { controller.local.isShowingIPadAppsPopover.toggle() }
+            let stack = AxisStack(axis, spacing: style == .accessory ? ToolbarLayout.accessoryItemSpacing : 0) {
+                ForEach(plan.inBar) { command in
+                    #if os(iOS)
+                    if command == .remoteApps {
+                        AppScrubberControl(
+                            controller: controller,
+                            size: style == .accessory ? ToolbarLayout.itemSize : itemSize,
+                            glassTint: nil,
+                            usesStandaloneGlass: false,
+                            hostAxis: axis,
+                            accessibilityID: "FloatingToolbar.AppScrubber",
+                            onTap: { controller.local.isShowingIPadAppsPopover.toggle() },
+                            onScrubbingChanged: onScrubbingChanged
+                        )
+                        .remoteAppsPopover(
+                            controller: controller,
+                            isPresented: Binding(
+                                get: { controller.local.isShowingIPadAppsPopover && plan.inBar.contains(.remoteApps) },
+                                set: { controller.local.isShowingIPadAppsPopover = $0 }
                             )
-                        } else {
-                            SessionCommandView(command: command, controller: controller, style: .barItem)
-                                .accessibilityShowsLargeContentViewer()
-                        }
-                        #else
+                        )
+                    } else {
                         SessionCommandView(command: command, controller: controller, style: .barItem)
-                            .help(String(localized: command.title))
-                        #endif
+                            .accessibilityShowsLargeContentViewer()
                     }
+                    #else
+                    SessionCommandView(command: command, controller: controller, style: .barItem)
+                        .help(String(localized: command.title))
+                    #endif
                 }
-                .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding),
-                in: Capsule(),
-                glassID: "commandBarCommands"
-            )
+            }
+            .padding(axis == .vertical ? .vertical : .horizontal, style == .flat ? 0 : ToolbarLayout.capsuleGroupPadding)
+
+            #if os(iOS)
+            if style == .flat {
+                stack
+            } else {
+                stack.background {
+                    backdrop(Color.clear, in: Capsule(), glassID: "commandBarCommands")
+                }
+            }
+            #else
+            backdrop(stack, in: Capsule(), glassID: "commandBarCommands")
+            #endif
         }
     }
 

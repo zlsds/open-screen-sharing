@@ -82,10 +82,11 @@ type Session struct {
 	disconnecting       bool
 	finished            bool
 	takenOver           bool
-	highPerformance     *mediaEvents
-	lastRunningOffer    *media.OfferOptions
-	plannedMediaStop    bool
-	pendingMediaRestart *pendingHighPerformance
+	highPerformance        *mediaEvents
+	lastRunningOffer       *media.OfferOptions
+	plannedMediaStop       bool
+	plannedRestartNotified bool
+	pendingMediaRestart    *pendingHighPerformance
 	restartingMedia     bool
 	mediaGeneration     uint64
 	peerMessages        []uint32
@@ -291,24 +292,39 @@ func (s *Session) Connect() error {
 		dial = func(ctx context.Context) (remote, error) {
 			dialHost := resolveDialHost(ctx, s.options.Host)
 			dialOptions := options
-			dialOptions.Prepare = func(client *rfb.Client) error {
-				connected := rfbRemote{Client: client, session: s}
-				if connected.serverInfo().SupportsVirtualDisplay {
-					err := s.waitForDisplay(ctx)
-					if err != nil {
-						return err
+			prepareWith := func(onSetupTaken func()) func(*rfb.Client) error {
+				return func(client *rfb.Client) error {
+					connected := rfbRemote{Client: client, session: s}
+					if connected.serverInfo().SupportsVirtualDisplay {
+						err := s.waitForDisplay(ctx)
+						if err != nil {
+							return err
+						}
 					}
+					setup := s.takeSetup()
+					if onSetupTaken != nil {
+						onSetupTaken()
+					}
+					connected.apply(setup)
+					return nil
 				}
-				connected.apply(s.takeSetup())
-				return nil
 			}
+			dialOptions.Prepare = prepareWith(nil)
 			if s.options.RelayEnabled && s.options.RelayRFBPort > 0 && s.options.RelayRFBPort != s.options.Port {
+				prepared := false
 				relayDialOptions := dialOptions
 				relayDialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.RelayRFBPort)))
 				relayDialOptions.DialTimeout = relayRFBDialTimeout
-				client, err := rfb.Dial(ctx, relayDialOptions, &sessionEvents{session: s})
+				relayDialOptions.Prepare = prepareWith(func() {
+					prepared = true
+				})
+				client, err := rfbDial(ctx, relayDialOptions, &sessionEvents{session: s})
 				if err == nil {
 					return rfbRemote{Client: client, session: s}, nil
+				}
+				if prepared {
+					s.clearHighPerformance()
+					return nil, err
 				}
 				if ctx.Err() != nil || !isRelayFallbackDialError(err) {
 					return nil, err
@@ -318,7 +334,7 @@ func (s *Session) Connect() error {
 				s.relayDisabledForSession.Store(true)
 			}
 			dialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.Port)))
-			client, err := rfb.Dial(ctx, dialOptions, &sessionEvents{session: s})
+			client, err := rfbDial(ctx, dialOptions, &sessionEvents{session: s})
 			if err != nil {
 				return nil, err
 			}
@@ -333,7 +349,21 @@ func (s *Session) Connect() error {
 	return nil
 }
 
-const relayRFBDialTimeout = 600 * time.Millisecond
+const (
+	relayRFBDialTimeout  = 600 * time.Millisecond
+	directRFBDialTimeout = 8 * time.Second
+)
+
+var rfbDial = rfb.Dial
+
+func (s *Session) clearHighPerformance() {
+	s.access.Lock()
+	if s.highPerformance != nil {
+		s.highPerformance.active.Store(false)
+		s.highPerformance = nil
+	}
+	s.access.Unlock()
+}
 
 func isRelayFallbackDialError(err error) bool {
 	if err == nil {
@@ -370,6 +400,7 @@ func verifyFingerprint(trusted string, seen func(fingerprint string), changed er
 func rfbOptions(o *SessionOptions, seen func(fingerprint string)) (rfb.Options, error) {
 	options := rfb.Options{
 		Address:              net.JoinHostPort(o.Host, strconv.Itoa(int(o.Port))),
+		DialTimeout:          directRFBDialTimeout,
 		Username:             o.Username,
 		Password:             o.Password,
 		ClientName:           o.ClientName,
@@ -588,6 +619,11 @@ func (s *Session) cancelPromptsLocked() {
 	clear(s.prompts)
 }
 
+var (
+	disconnectCloseTimeout = 2500 * time.Millisecond
+	abortCloseTimeout      = 200 * time.Millisecond
+)
+
 func (s *Session) Disconnect() {
 	s.access.Lock()
 	if s.finished || s.disconnecting {
@@ -603,13 +639,18 @@ func (s *Session) Disconnect() {
 	s.access.Unlock()
 	s.closeDone()
 	if connected != nil {
-		go connected.Close()
+		timeout := disconnectCloseTimeout
+		go func() {
+			timer := time.AfterFunc(timeout, func() {
+				_ = connected.Abort()
+			})
+			_ = connected.Close()
+			timer.Stop()
+		}()
 	} else if cancel != nil {
 		cancel()
 	}
 }
-
-const abortCloseTimeout = 5 * time.Second
 
 func (s *Session) Abort() {
 	s.access.Lock()
@@ -625,8 +666,9 @@ func (s *Session) Abort() {
 		cancel()
 	}
 	if connected != nil {
+		timeout := abortCloseTimeout
 		go func() {
-			timer := time.AfterFunc(abortCloseTimeout, func() {
+			timer := time.AfterFunc(timeout, func() {
 				_ = connected.Abort()
 			})
 			_ = connected.Close()

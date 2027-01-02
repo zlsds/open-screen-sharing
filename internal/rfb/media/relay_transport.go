@@ -225,6 +225,26 @@ func (t *relayTransport) Close() error {
 	return nil
 }
 
+func (t *relayTransport) ControlDone() <-chan struct{} {
+	if t == nil || t.control == nil {
+		return nil
+	}
+	return t.control.Done()
+}
+
+func (t *relayTransport) ControlClosed() bool {
+	done := t.ControlDone()
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *relayTransport) stats() (fecRecovered, rtxRecovered, dupBlocked uint64) {
 	if t == nil {
 		return 0, 0, 0
@@ -292,15 +312,55 @@ func relaySessionToken(offer *Offer) string {
 }
 
 func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransport, *leg, *leg, error) {
+	videoInbox := newRelayLegInbox(s.done)
+	var audioInbox *relayLegInbox
+	if ports.Audio.Enabled && ports.Audio.Port != 0 {
+		audioInbox = newRelayLegInbox(s.done)
+	}
+	transport, err := s.dialRelayTransport(cfg, ports, videoInbox, audioInbox)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	offer := s.config.Offer
+	videoLeg := &leg{
+		relay:       transport.video,
+		relayLeg:    relay.LegVideo1,
+		relayInbox:  videoInbox,
+		localSSRC:   offer.videoSSRC,
+		srtp:        newSRTPReceiver(offer.videoReceive[:]),
+		reports:     newSRTCPReceiver(offer.videoReceive[:]),
+		sender:      newSRTCPSender(offer.videoSend[:]),
+		sources:     make(map[uint32]*receptionStats),
+		lastHeardAt: time.Now(),
+	}
+	var audioLeg *leg
+	if transport.audio != nil {
+		audioLeg = &leg{
+			relay:       transport.audio,
+			relayLeg:    relay.LegAudio,
+			relayInbox:  audioInbox,
+			localSSRC:   offer.audioSSRC,
+			srtp:        newSRTPReceiver(offer.audioReceive[:]),
+			reports:     newSRTCPReceiver(offer.audioReceive[:]),
+			sender:      newSRTCPSender(offer.audioSend[:]),
+			sources:     make(map[uint32]*receptionStats),
+			lastHeardAt: time.Now(),
+		}
+	}
+	return transport, videoLeg, audioLeg, nil
+}
+
+func (s *Stream) dialRelayTransport(cfg RelayConfig, ports *Ports, videoInbox, audioInbox *relayLegInbox) (*relayTransport, error) {
 	cfg = cfg.normalized()
 	remote := s.config.Remote.Unmap()
 	if !remote.IsValid() {
-		return nil, nil, nil, E.New("media: invalid remote address for plan-a relay")
+		return nil, E.New("media: invalid remote address for plan-a relay")
 	}
 
 	ctrlClient, err := relay.NewControlClient(cfg.PSK)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	// Open unconnected local UDP sockets with Darwin AC_VI / AC_VO QoS before
@@ -308,15 +368,15 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 	// zero-wait peer binding on non-NAT LAN/Tailscale links.
 	videoConn, err := listenRelayUDP(s.config.Local, remote, videoReceiveBuffer, false)
 	if err != nil {
-		return nil, nil, nil, E.Cause(err, "open relay video UDP socket")
+		return nil, E.Cause(err, "open relay video UDP socket")
 	}
 	var audioConn *net.UDPConn
-	wantAudio := ports.Audio.Enabled && ports.Audio.Port != 0
+	wantAudio := ports.Audio.Enabled && ports.Audio.Port != 0 && audioInbox != nil
 	if wantAudio {
 		audioConn, err = listenRelayUDP(s.config.Local, remote, audioReceiveBuffer, true)
 		if err != nil {
 			_ = videoConn.Close()
-			return nil, nil, nil, E.Cause(err, "open relay audio UDP socket")
+			return nil, E.Cause(err, "open relay audio UDP socket")
 		}
 	}
 
@@ -357,7 +417,7 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 	cancel()
 	if err != nil {
 		closeSockets()
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	videoPort := cfg.VideoPort
@@ -374,7 +434,9 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 	}
 
 	remoteIP := net.IP(remote.AsSlice())
-	videoInbox := newRelayLegInbox(s.done)
+	if videoInbox == nil {
+		videoInbox = newRelayLegInbox(s.done)
+	}
 	videoRelay, err := relay.NewReceiverRelay(relay.ReceiverConfig{
 		SessionID:      sessionID,
 		Mode:           effectiveMode,
@@ -391,14 +453,12 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 	if err != nil {
 		_ = ctrlSess.Close()
 		closeSockets()
-		return nil, nil, nil, E.Cause(err, "start video ReceiverRelay")
+		return nil, E.Cause(err, "start video ReceiverRelay")
 	}
 	videoConn = nil // owned by videoRelay now
 
 	var audioRelay *relay.ReceiverRelay
-	var audioInbox *relayLegInbox
 	if wantAudio && audioConn != nil {
-		audioInbox = newRelayLegInbox(s.done)
 		audioRelay, err = relay.NewReceiverRelay(relay.ReceiverConfig{
 			SessionID:      sessionID,
 			Mode:           effectiveMode,
@@ -416,44 +476,16 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 			_ = videoRelay.Close()
 			_ = ctrlSess.Close()
 			_ = audioConn.Close()
-			return nil, nil, nil, E.Cause(err, "start audio ReceiverRelay")
+			return nil, E.Cause(err, "start audio ReceiverRelay")
 		}
 		audioConn = nil // owned by audioRelay now
 	}
 
-	offer := s.config.Offer
-	videoLeg := &leg{
-		relay:       videoRelay,
-		relayLeg:    relay.LegVideo1,
-		relayInbox:  videoInbox,
-		localSSRC:   offer.videoSSRC,
-		srtp:        newSRTPReceiver(offer.videoReceive[:]),
-		reports:     newSRTCPReceiver(offer.videoReceive[:]),
-		sender:      newSRTCPSender(offer.videoSend[:]),
-		sources:     make(map[uint32]*receptionStats),
-		lastHeardAt: time.Now(),
-	}
-	var audioLeg *leg
-	if audioRelay != nil {
-		audioLeg = &leg{
-			relay:       audioRelay,
-			relayLeg:    relay.LegAudio,
-			relayInbox:  audioInbox,
-			localSSRC:   offer.audioSSRC,
-			srtp:        newSRTPReceiver(offer.audioReceive[:]),
-			reports:     newSRTCPReceiver(offer.audioReceive[:]),
-			sender:      newSRTCPSender(offer.audioSend[:]),
-			sources:     make(map[uint32]*receptionStats),
-			lastHeardAt: time.Now(),
-		}
-	}
-
-	transport := &relayTransport{
+	return &relayTransport{
 		control:   ctrlSess,
 		video:     videoRelay,
 		audio:     audioRelay,
 		sessionID: sessionID,
 		ports:     *ports,
-	}
-	return transport, videoLeg, audioLeg, nil
+	}, nil
 }

@@ -136,6 +136,24 @@ nonisolated enum AddressPathClassifier {
         return !trimmed.contains(".")
     }
 
+    static func isPeerToPeerZone(_ host: String) -> Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        guard let percentIndex = trimmed.firstIndex(of: "%") else {
+            return false
+        }
+        var zone = String(trimmed[trimmed.index(after: percentIndex)...])
+        if zone.hasPrefix("25") {
+            let unescaped = String(zone.dropFirst(2))
+            if unescaped.hasPrefix("awdl") || unescaped.hasPrefix("llw") {
+                zone = unescaped
+            }
+        }
+        return zone.hasPrefix("awdl") || zone.hasPrefix("llw")
+    }
+
     private static func isFakeIPv4(_ bytes: [UInt8]) -> Bool {
         // RFC 2544 benchmark range commonly used by Surge/Clash/mihomo FakeIP: 198.18.0.0/15.
         bytes.count == 4 && bytes[0] == 198 && (bytes[1] & 0xfe) == 18

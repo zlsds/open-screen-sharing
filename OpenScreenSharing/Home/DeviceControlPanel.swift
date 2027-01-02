@@ -764,10 +764,10 @@ struct DeviceControlActionTilesRow: View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
                 tileButton(
-                    icon: controller.displayAsleep ? "sun.max.fill" : "moon.zzz.fill",
+                    icon: controller.displayAsleep ? "moon.zzz.fill" : "sun.max.fill",
                     title: controller.displayAsleep
-                        ? String(localized: "Display On", table: "DeviceGallery")
-                        : String(localized: "Display Off", table: "DeviceGallery"),
+                        ? String(localized: "Display Off", table: "DeviceGallery")
+                        : String(localized: "Display On", table: "DeviceGallery"),
                     subtitle: controller.displayAsleep
                         ? String(localized: "Asleep", table: "DeviceGallery")
                         : String(localized: "Awake", table: "DeviceGallery"),

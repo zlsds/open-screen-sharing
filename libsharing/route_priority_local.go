@@ -224,6 +224,17 @@ func clearQuad100NegativeCache() {
 	quad100NegCache.mu.Unlock()
 }
 
+func isTailscaleHost(host string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return isTailscaleIP(addr.WithZone(""))
+	}
+	return isTailscaleDomain(trimmed)
+}
+
 func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets []string, trustedFingerprint string, checksOwnScreen bool) (RouteProbe, error) {
 	type candidate struct {
 		index            int
@@ -231,6 +242,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		port             int32
 		offSubnetPrivate bool
 		p2p              bool
+		tailscale        bool
 	}
 	localSubnets := routeLocalSubnets()
 	var candidates []candidate
@@ -249,6 +261,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			port:             int32(port),
 			offSubnetPrivate: isOffSubnetPrivateHost(host, localSubnets),
 			p2p:              isPeerToPeerHost(host),
+			tailscale:        isTailscaleHost(host),
 		})
 	}
 	if len(candidates) == 0 {
@@ -263,6 +276,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 		index            int
 		offSubnetPrivate bool
 		p2p              bool
+		tailscale        bool
 		probe            ServerProbe
 	}
 	rfbProbe := probeRFBRoute
@@ -279,7 +293,7 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			} else {
 				probe = rfbProbe(probeCtx, entry.host, entry.port, checksOwnScreen)
 			}
-			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, p2p: entry.p2p, probe: probe}
+			results <- outcome{pos: pos, index: entry.index, offSubnetPrivate: entry.offSubnetPrivate, p2p: entry.p2p, tailscale: entry.tailscale, probe: probe}
 		}(pos, entry)
 	}
 
@@ -292,6 +306,9 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 			if item.p2p {
 				return 2
 			}
+			if item.tailscale {
+				return 1
+			}
 			return 0
 		}
 		if !item.offSubnetPrivate && !item.p2p {
@@ -302,6 +319,9 @@ func resolveRouteWithPriority(ctx context.Context, remoteProtocol int32, targets
 	minPossibleTier := func(entry candidate) int {
 		if entry.p2p {
 			return 2
+		}
+		if entry.tailscale {
+			return 1
 		}
 		// Off-subnet private LAN/mDNS candidates are intentionally excluded from
 		// stalling a ready Tier-1 Tailscale/proxy route on away Wi-Fi or cellular

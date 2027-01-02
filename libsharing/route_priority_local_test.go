@@ -455,3 +455,125 @@ func TestResolveLocalLANIPv4PrefersOnSubnetOverVMBridge(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveRouteWithPriorityNativeTailscaleTier1(t *testing.T) {
+	origProbe := probeRFBRoute
+	origGrace := routePriorityGrace
+	origSubnets := routeLocalSubnets
+	t.Cleanup(func() {
+		probeRFBRoute = origProbe
+		routePriorityGrace = origGrace
+		routeLocalSubnets = origSubnets
+	})
+	routePriorityGrace = 200 * time.Millisecond
+
+	t.Run("at home direct LAN (Tier 0) beats faster native Tailscale .ts.net (Tier 1)", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("192.168.173.17/24")}
+		}
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+			switch host {
+			case "mac.tailnet.ts.net":
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+			case "192.168.173.208":
+				select {
+				case <-time.After(35 * time.Millisecond):
+					return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+				case <-ctx.Done():
+					return failedProbe(port, ctx.Err())
+				}
+			default:
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"mac.tailnet.ts.net:5900", "192.168.173.208:5900"}, "", false)
+		if err != nil {
+			t.Fatalf("ResolveRoute err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 1 {
+			t.Fatalf("expected direct LAN index 1 to beat native Tailscale index 0, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+	})
+
+	t.Run("at home direct LAN (Tier 0) beats faster native Tailscale IPv4 and IPv6 (Tier 1)", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("192.168.173.17/24")}
+		}
+		for _, tsTarget := range []string{"100.64.0.22:5900", "[fd7a:115c:a1e0::22]:5900"} {
+			probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+				if host == "192.168.173.208" {
+					select {
+					case <-time.After(35 * time.Millisecond):
+						return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+					case <-ctx.Done():
+						return failedProbe(port, ctx.Err())
+					}
+				}
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+			}
+			res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{tsTarget, "192.168.173.208:5900"}, "", false)
+			if err != nil {
+				t.Fatalf("ResolveRoute(%s) err: %v", tsTarget, err)
+			}
+			if res.Probe.ErrorCode != ErrorNone || res.Index != 1 {
+				t.Fatalf("expected direct LAN index 1 to beat native Tailscale %s, got index=%d", tsTarget, res.Index)
+			}
+		}
+	})
+
+	t.Run("away from home native Tailscale returns immediately when home LAN is offSubnetPrivate", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+			if host == "mac.tailnet.ts.net" {
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+			}
+			<-ctx.Done()
+			return failedProbe(port, ctx.Err())
+		}
+
+		start := time.Now()
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"mac.tailnet.ts.net:5900", "192.168.173.208:5900"}, "", false)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolveRoute err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 0 {
+			t.Fatalf("expected native Tailscale index 0, got index=%d probe=%+v", res.Index, res.Probe)
+		}
+		if elapsed >= 80*time.Millisecond {
+			t.Fatalf("expected zero-wait immediate return (<80ms) for native Tailscale away from home, took %v", elapsed)
+		}
+	})
+
+	t.Run("native Tailscale (Tier 1) beats faster direct AWDL (Tier 2)", func(t *testing.T) {
+		routeLocalSubnets = func() []netip.Prefix {
+			return []netip.Prefix{netip.MustParsePrefix("10.2.37.168/24")}
+		}
+		probeRFBRoute = func(ctx context.Context, host string, port int32, _ bool) ServerProbe {
+			switch host {
+			case "fe80::1%awdl0":
+				return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+			case "mac.tailnet.ts.net":
+				select {
+				case <-time.After(35 * time.Millisecond):
+					return ServerProbe{Protocol: ProtocolRFB, Port: port, ErrorCode: ErrorNone, ViaProxyTunnel: false}
+				case <-ctx.Done():
+					return failedProbe(port, ctx.Err())
+				}
+			default:
+				return ServerProbe{Protocol: -1, Port: port, ErrorCode: ErrorNetwork}
+			}
+		}
+
+		res, err := ResolveRoute(context.Background(), ProtocolRFB, []string{"[fe80::1%awdl0]:5900", "mac.tailnet.ts.net:5900"}, "", false)
+		if err != nil {
+			t.Fatalf("ResolveRoute err: %v", err)
+		}
+		if res.Probe.ErrorCode != ErrorNone || res.Index != 1 {
+			t.Fatalf("expected native Tailscale index 1 (Tier 1) to beat direct AWDL index 0 (Tier 2), got index=%d", res.Index)
+		}
+	})
+}

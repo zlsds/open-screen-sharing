@@ -210,12 +210,14 @@ func (s *Session) runMediaRestartsWithStart(stop func() error, start func(media.
 		s.pendingMediaRestart = nil
 		fallback := cloneOffer(s.lastRunningOffer)
 		s.plannedMediaStop = true
+		s.plannedRestartNotified = false
 		s.access.Unlock()
 
 		select {
 		case <-s.done:
 			s.access.Lock()
 			s.plannedMediaStop = false
+			s.plannedRestartNotified = false
 			s.pendingMediaRestart = nil
 			s.restartingMedia = false
 			s.access.Unlock()
@@ -227,15 +229,19 @@ func (s *Session) runMediaRestartsWithStart(stop func() error, start func(media.
 
 		s.access.Lock()
 		s.plannedMediaStop = false
+		notified := s.plannedRestartNotified
+		s.plannedRestartNotified = false
 		if s.disconnecting || s.finished || s.mediaGeneration != generation {
 			s.pendingMediaRestart = nil
 			s.restartingMedia = false
 			s.access.Unlock()
 			return
 		}
+		coalesced := false
 		if newer := s.pendingMediaRestart; newer != nil {
 			pending = newer
 			s.pendingMediaRestart = nil
+			coalesced = true
 		}
 		s.access.Unlock()
 
@@ -269,6 +275,10 @@ func (s *Session) runMediaRestartsWithStart(stop func() error, start func(media.
 			return
 		}
 		s.access.Unlock()
+
+		if coalesced || (!pending.isRollback && !notified) {
+			s.handler.OnMediaStopped(MediaErrorRestarting, "")
+		}
 
 		offer := resolveOfferForProxyTunnel(*pending, viaProxyTunnel())
 		var fallbackForOffer *media.OfferOptions
@@ -439,6 +449,9 @@ func (e *mediaEvents) handleStreamStopped(err error) {
 			s.restartingMedia = true
 			spawnRestartWorker = true
 		}
+	}
+	if planned || supersededByRestart {
+		s.plannedRestartNotified = true
 	}
 	s.access.Unlock()
 

@@ -38,7 +38,7 @@ extension SessionController {
         return (endpoints, [])
     }
 
-    private var isNetworkExpensiveOrConstrained: Bool {
+    var isNetworkExpensiveOrConstrained: Bool {
         NetworkPathMonitor.shared.isExpensive || NetworkPathMonitor.shared.isConstrained
     }
 
@@ -166,21 +166,30 @@ extension SessionController {
         offersRemoteFullChroma && capabilities.contains(.highPerformance)
     }
 
+    @discardableResult
     func restartMediaWithNetworkConfiguration(
         _ offerNetwork: NetworkConfiguration,
         on targetSession: (any RemoteSession)? = nil
-    ) {
+    ) -> Bool {
+        guard let activeSession = targetSession ?? session else { return false }
+        let previousGeneration = local.mediaConfigGeneration
+        let nextGeneration = previousGeneration &+ 1
+        sink?.expectMediaConfigRestart(generation: nextGeneration)
+        let restarted = activeSession.updateNetworkConfiguration(offerNetwork, restart: true)
+        guard restarted else {
+            sink?.expectMediaConfigRestart(generation: previousGeneration)
+            return false
+        }
         local.offeredVideoBands = offerNetwork.bands
         local.activeVideoBands = nil
         local.serverNegotiatedSingleBand = false
-        local.mediaConfigGeneration &+= 1
+        local.mediaConfigGeneration = nextGeneration
         beginRecoveryGate(
             reason: "media_renegotiation",
-            requiredMediaConfigGeneration: local.mediaConfigGeneration,
+            requiredMediaConfigGeneration: nextGeneration,
             armFallbackIfConnected: phase == .connected
         )
-        sink?.expectMediaConfigRestart(generation: local.mediaConfigGeneration)
-        (targetSession ?? session)?.updateNetworkConfiguration(offerNetwork, restart: true)
+        return true
     }
 
     func setRemoteFullChroma(_ enabled: Bool) {
@@ -381,6 +390,7 @@ extension SessionController {
             )
         }
         if info.hasServerInfo, info.viaProxyTunnel != local.isProxyTunnel {
+            let previousEffectiveNetwork = local.sessionNetworkConfiguration
             local.isProxyTunnel = info.viaProxyTunnel
             var effectiveNetwork = networkConfiguration.effectiveConfiguration(
                 for: activeAddress,
@@ -398,6 +408,25 @@ extension SessionController {
             if newHDR != hdrEnabled {
                 setHDREnabledState(newHDR)
                 session?.setHDR(newHDR)
+            }
+            let mediaConfigChanged =
+                previousEffectiveNetwork?.maximumBitrate != effectiveNetwork.maximumBitrate
+                || previousEffectiveNetwork?.bands != effectiveNetwork.bands
+                || previousEffectiveNetwork?.chroma != effectiveNetwork.chroma
+                || previousEffectiveNetwork?.quality != effectiveNetwork.quality
+                || previousEffectiveNetwork?.usesCoreDevice != effectiveNetwork.usesCoreDevice
+            let goHandlesAutoProxySingleBand =
+                !isNetworkExpensiveOrConstrained
+                && networkConfiguration.usesAutoProxyTunnelSingleBand(for: activeAddress)
+                && effectiveNetwork.quality == .localNetwork
+                && previousEffectiveNetwork?.quality == .localNetwork
+            if usesHighPerformance, mediaConfigChanged, !goHandlesAutoProxySingleBand {
+                let offerNetwork = offerNetworkConfiguration(for: effectiveNetwork)
+                if phase == .connected {
+                    _ = restartMediaWithNetworkConfiguration(offerNetwork)
+                } else {
+                    session?.updateNetworkConfiguration(offerNetwork, restart: false)
+                }
             }
             recordConnectRouteDiagnostics(source: "server_info_tunnel_update")
         } else if !hadServerInfo, info.hasServerInfo {
@@ -682,7 +711,16 @@ extension SessionController {
             }
             noteTransportConnectedForInputGate()
         }
-        guard local.waitingForNetworkPath || (local.reconnectBackoffActive && previous != nil) else { return }
+        let isReconnectingOnChangedPath: Bool
+        if case .reconnecting = phase, pathChanged {
+            isReconnectingOnChangedPath = true
+        } else {
+            isReconnectingOnChangedPath = false
+        }
+        guard local.waitingForNetworkPath
+            || (local.reconnectBackoffActive && previous != nil)
+            || isReconnectingOnChangedPath
+        else { return }
         guard !sceneInBackground, hasConnected, credentials != nil else { return }
         resumeReconnectFromNetworkPath()
     }

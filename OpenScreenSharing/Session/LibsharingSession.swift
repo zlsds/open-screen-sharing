@@ -317,13 +317,19 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         return options
     }
 
-    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) {
+    @discardableResult
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) -> Bool {
         lock.lock()
         self.networkConfiguration = networkConfiguration
         let running = highPerformanceRunning
         lock.unlock()
-        guard restart, running, let session, let options = try? highPerformanceOptions() else { return }
-        try? session.restartHighPerformance(options)
+        guard restart, running, let session, let options = try? highPerformanceOptions() else { return false }
+        do {
+            try session.restartHighPerformance(options)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func uploadFile(_ localURL: URL, remoteFolder: String) throws -> Int64 {

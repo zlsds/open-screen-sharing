@@ -641,18 +641,58 @@ func (s *ControlServer) sendEncryptedJSON(
 // tear down the associated relay session bindings.
 type ControlSession struct {
 	conn net.Conn
+	done chan struct{}
 	once sync.Once
 }
 
+func newControlSession(conn net.Conn) *ControlSession {
+	cs := &ControlSession{
+		conn: conn,
+		done: make(chan struct{}),
+	}
+	if conn == nil {
+		close(cs.done)
+		return cs
+	}
+	go cs.watch()
+	return cs
+}
+
+func (cs *ControlSession) watch() {
+	defer close(cs.done)
+	var buf [64]byte
+	for {
+		if _, err := cs.conn.Read(buf[:]); err != nil {
+			return
+		}
+	}
+}
+
+// Done returns a channel that closes as soon as the persistent control TCP
+// connection is closed by the peer, encounters a read error, or is closed locally.
+func (cs *ControlSession) Done() <-chan struct{} {
+	if cs == nil {
+		return nil
+	}
+	return cs.done
+}
+
 // Close closes the persistent control connection, triggering immediate teardown
-// of the session binding on ControlServer.
+// of the session binding on ControlServer and waiting for the monitor goroutine to exit.
 func (cs *ControlSession) Close() error {
+	if cs == nil {
+		return nil
+	}
 	var err error
 	cs.once.Do(func() {
 		if cs.conn != nil {
+			_ = cs.conn.SetReadDeadline(time.Unix(1, 0))
 			err = cs.conn.Close()
 		}
 	})
+	if cs.done != nil {
+		<-cs.done
+	}
 	return err
 }
 
@@ -876,7 +916,7 @@ func (c *ControlClient) doAnnounce(ctx context.Context, serverAddr string, req A
 			_ = tc.SetKeepAlivePeriod(5 * time.Second)
 		}
 		keepOpen = true
-		return &ControlSession{conn: conn}, resp, nil
+		return newControlSession(conn), resp, nil
 	}
 	return nil, resp, nil
 }

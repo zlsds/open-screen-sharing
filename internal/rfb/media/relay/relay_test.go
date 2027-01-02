@@ -7,8 +7,10 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2174,4 +2176,409 @@ func TestAttachLocalLegUDPJumboDatagram(t *testing.T) {
 	if m := tx.Metrics(); m.FragmentedSent != 1 || m.OversizeDrops != 0 {
 		t.Fatalf("unexpected metrics: frag=%d drop=%d", m.FragmentedSent, m.OversizeDrops)
 	}
+}
+
+func TestSenderRelayWriteErrorPreservesFECSeqMappingAndClearsPartialFragments(t *testing.T) {
+	t.Run("single shard ENOBUFS preserves OuterSeq == baseSeq + FECIdx and FEC recovers", func(t *testing.T) {
+		const sessionID = uint32(0xCAFE0103)
+
+		var (
+			mu        sync.Mutex
+			delivered = make(map[string]int)
+		)
+		rx, err := NewReceiverRelay(ReceiverConfig{
+			SessionID: sessionID,
+			Mode:      ModePhase2FECRTX,
+			OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+				if leg != LegVideo1 || isRTCP {
+					return
+				}
+				mu.Lock()
+				delivered[string(payload)]++
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rx.Close()
+
+		// Proxy between tx and rx: verifies OuterSeq == baseSeq + FECIdx for every
+		// data packet in the FEC group, drops FECIdx == 2, and drops NACKs so recovery
+		// must come purely from RS-FEC.
+		proxyConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxyConn.Close()
+
+		tx, err := NewSenderRelay(SenderConfig{
+			SessionID:         sessionID,
+			Mode:              ModePhase2FECRTX,
+			ListenAddr:        "127.0.0.1:0",
+			RemoteAddr:        proxyConn.LocalAddr().(*net.UDPAddr),
+			NominalK:          4,
+			MaxM:              2,
+			PartialFlushDelay: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+
+		// Force FEC active (m=2).
+		tx.RCTL().ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 45,
+			CongestionState: uint8(CongestionNone),
+		}, time.Now())
+
+		var (
+			seenMu       sync.Mutex
+			dataHdrs     []Header
+			parityBaseSq uint32
+			sawParity    bool
+			droppedIdx2  atomic.Int32
+		)
+		stopProxy := make(chan struct{})
+		var proxyWg sync.WaitGroup
+		proxyWg.Add(1)
+		go func() {
+			defer proxyWg.Done()
+			buf := make([]byte, 2048)
+			for {
+				select {
+				case <-stopProxy:
+					return
+				default:
+				}
+				_ = proxyConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				n, from, rerr := proxyConn.ReadFromUDP(buf)
+				if rerr != nil {
+					continue
+				}
+				if from.Port == rx.LocalAddr().Port {
+					// Drop NACKs so recovery must come from RS-FEC.
+					if h, _, perr := ParsePacket(buf[:n]); perr == nil && h.Type == TypeNACK {
+						continue
+					}
+					_, _ = proxyConn.WriteToUDP(buf[:n], tx.LocalAddr())
+					continue
+				}
+				if h, _, perr := ParsePacket(buf[:n]); perr == nil {
+					if h.Type == TypeData && h.FECM > 0 {
+						seenMu.Lock()
+						dataHdrs = append(dataHdrs, h)
+						seenMu.Unlock()
+						if h.FECIdx == 2 {
+							droppedIdx2.Add(1)
+							continue
+						}
+					} else if h.Type == TypeFECParity {
+						seenMu.Lock()
+						if !sawParity {
+							parityBaseSq = h.OuterSeq
+							sawParity = true
+						}
+						seenMu.Unlock()
+					}
+				}
+				_, _ = proxyConn.WriteToUDP(buf[:n], rx.LocalAddr())
+			}
+		}()
+		defer func() {
+			close(stopProxy)
+			proxyWg.Wait()
+		}()
+
+		// Inject a single transient ENOBUFS on the 3rd data write (after FECIdx 0 and 1 succeed).
+		var writeAttempt atomic.Int32
+		tx.writeToRemoteFn = func(wire []byte, remote netip.AddrPort) (int, error) {
+			if writeAttempt.Add(1) == 3 {
+				return 0, syscall.ENOBUFS
+			}
+			return tx.conn.WriteToUDPAddrPort(wire, remote)
+		}
+
+		pkts := [][]byte{
+			[]byte("video-shard-0000"),
+			[]byte("video-shard-0001"),
+			[]byte("video-shard-0002"),
+			[]byte("video-shard-0003"),
+		}
+		if err := tx.Send(LegVideo1, pkts[0], false); err != nil {
+			t.Fatalf("Send(0): %v", err)
+		}
+		if err := tx.Send(LegVideo1, pkts[1], false); err != nil {
+			t.Fatalf("Send(1): %v", err)
+		}
+		if err := tx.Send(LegVideo1, []byte("dropped-enobufs"), false); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("expected ENOBUFS on 3rd write, got %v", err)
+		}
+		if err := tx.Send(LegVideo1, pkts[2], false); err != nil {
+			t.Fatalf("Send(2): %v", err)
+		}
+		if err := tx.Send(LegVideo1, pkts[3], true); err != nil {
+			t.Fatalf("Send(3): %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			got := len(delivered)
+			mu.Unlock()
+			if got == len(pkts) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rx.Drain()
+
+		seenMu.Lock()
+		if !sawParity {
+			seenMu.Unlock()
+			t.Fatal("expected TypeFECParity to be sent for the group")
+		}
+		if len(dataHdrs) != 4 {
+			seenMu.Unlock()
+			t.Fatalf("expected 4 TypeData packets in FEC group, got %d", len(dataHdrs))
+		}
+		for _, h := range dataHdrs {
+			wantSeq := parityBaseSq + uint32(h.FECIdx)
+			if h.OuterSeq != wantSeq {
+				seenMu.Unlock()
+				t.Fatalf("FECIdx=%d has OuterSeq=%d, want baseSeq(%d)+FECIdx=%d", h.FECIdx, h.OuterSeq, parityBaseSq, wantSeq)
+			}
+		}
+		seenMu.Unlock()
+
+		if droppedIdx2.Load() != 1 {
+			t.Fatalf("expected 1 dropped shard (FECIdx=2), got %d", droppedIdx2.Load())
+		}
+		mu.Lock()
+		for i, p := range pkts {
+			if delivered[string(p)] != 1 {
+				mu.Unlock()
+				t.Fatalf("packet %d (%q) delivered %d times, want 1", i, p, delivered[string(p)])
+			}
+		}
+		mu.Unlock()
+		if rm := rx.Metrics(); rm.FECRecovered < 1 {
+			t.Fatalf("expected FECRecovered >= 1, got %d", rm.FECRecovered)
+		}
+	})
+
+	t.Run("fragmented write error clears incomplete FEC group", func(t *testing.T) {
+		const sessionID = uint32(0xCAFE0104)
+		rx, err := NewReceiverRelay(ReceiverConfig{
+			SessionID:      sessionID,
+			Mode:           ModePhase2FECRTX,
+			MaxPayloadSize: MinTunnelMaxPayloadSize,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rx.Close()
+
+		tx, err := NewSenderRelay(SenderConfig{
+			SessionID:         sessionID,
+			Mode:              ModePhase2FECRTX,
+			ListenAddr:        "127.0.0.1:0",
+			RemoteAddr:        rx.LocalAddr(),
+			MaxPayloadSize:    MinTunnelMaxPayloadSize,
+			NominalK:          4,
+			MaxM:              2,
+			PartialFlushDelay: 500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+
+		tx.RCTL().ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 45,
+			CongestionState: uint8(CongestionNone),
+		}, time.Now())
+
+		// Let fragment 0 succeed, fail fragment 1 with ENOBUFS.
+		var attempts atomic.Int32
+		tx.writeToRemoteFn = func(wire []byte, remote netip.AddrPort) (int, error) {
+			if attempts.Add(1) == 2 {
+				return 0, syscall.ENOBUFS
+			}
+			return tx.conn.WriteToUDPAddrPort(wire, remote)
+		}
+
+		leg := tx.legs[LegVideo1]
+		leg.mu.Lock()
+		groupBefore := leg.groupID
+		leg.mu.Unlock()
+
+		big := bytes.Repeat([]byte{0xAB}, MinTunnelMaxPayloadSize+200)
+		if err := tx.Send(LegVideo1, big, true); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("expected ENOBUFS on 2nd fragment, got %v", err)
+		}
+
+		leg.mu.Lock()
+		bufLen := len(leg.groupBuf)
+		groupAfter := leg.groupID
+		seqAfterFail := leg.nextSeq
+		leg.mu.Unlock()
+
+		if bufLen != 0 {
+			t.Fatalf("expected incomplete groupBuf cleared after fragmented write error, got len=%d", bufLen)
+		}
+		if groupAfter != groupBefore+1 {
+			t.Fatalf("expected groupID incremented from %d to %d after clearGroupLocked, got %d", groupBefore, groupBefore+1, groupAfter)
+		}
+
+		// Subsequent packet must start a clean group with baseSeq == seqAfterFail and FECIdx == 0.
+		if err := tx.Send(LegVideo1, []byte("next-clean-pkt"), false); err != nil {
+			t.Fatalf("Send(next-clean-pkt): %v", err)
+		}
+		leg.mu.Lock()
+		gotBase := leg.groupBaseSeq
+		gotLen := len(leg.groupBuf)
+		leg.mu.Unlock()
+		if gotLen != 1 || gotBase != seqAfterFail {
+			t.Fatalf("unexpected fresh group state after recovery: len=%d baseSeq=%d want len=1 baseSeq=%d", gotLen, gotBase, seqAfterFail)
+		}
+	})
+}
+
+func TestReceiverRelayConcurrentDrainAndCloseNoPanic(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		rx, err := NewReceiverRelay(ReceiverConfig{
+			SessionID: uint32(0xBEEF0000 + i),
+			Mode:      ModePhase2FECRTX,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			rx.Drain()
+		}()
+		go func() {
+			defer wg.Done()
+			rx.Drain()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = rx.Close()
+		}()
+		wg.Wait()
+	}
+}
+
+func TestRouteStepDirect10msToDERP130msNoFalseCongestion(t *testing.T) {
+	t.Run("LastRTT + OnRTT before OnPhysicalTimingProbe avoids CongestionActive on 10ms->130ms jump", func(t *testing.T) {
+		cfg := RCTLConfig{RouteStepSustain: 350 * time.Millisecond}
+		senderRCTL := NewDualLayerRCTL(cfg)
+		recvRCTL := NewDualLayerRCTL(cfg)
+
+		now := time.Unix(2000, 0)
+
+		// Phase 1: Direct LAN/P2P baseline (RTT=10ms, forward OWD=5ms) for 500ms.
+		for i := 0; i < 10; i++ {
+			senderRCTL.OnRTT(10 * time.Millisecond)
+			pingRTTUS := uint32(senderRCTL.LastRTT().Microseconds())
+			if pingRTTUS != 10_000 {
+				t.Fatalf("baseline LastRTT = %d us, want 10000", pingRTTUS)
+			}
+			sendNS := now.UnixNano()
+			recvNS := sendNS + int64(5*time.Millisecond)
+			recvRCTL.OnRTT(time.Duration(pingRTTUS) * time.Microsecond)
+			recvRCTL.OnPhysicalTimingProbe(sendNS, recvNS, now)
+			if recvRCTL.CongestionSignal() != CongestionNone {
+				t.Fatalf("baseline iter %d: got congestion %v, want CongestionNone", i, recvRCTL.CongestionSignal())
+			}
+			now = now.Add(50 * time.Millisecond)
+		}
+
+		// Phase 2: Sudden symmetric route switch to DERP (RTT=130ms, forward OWD=65ms, +60ms OWD / +120ms RTT).
+		// Sender sees raw 130ms RTT on Pong; EWMA RTT() lags far behind (~25ms), while LastRTT() jumps immediately to 130ms.
+		senderRCTL.OnRTT(130 * time.Millisecond)
+		if got := senderRCTL.LastRTT(); got != 130*time.Millisecond {
+			t.Fatalf("sender LastRTT() = %v, want 130ms", got)
+		}
+		if ewma := senderRCTL.RTT(); ewma >= 35*time.Millisecond {
+			t.Fatalf("expected EWMA RTT() to lag well below 35ms after single jump, got %v", ewma)
+		}
+
+		for i := 0; i < 12; i++ {
+			senderRCTL.OnRTT(130 * time.Millisecond)
+			pingRTTUS := uint32(senderRCTL.LastRTT().Microseconds())
+			sendNS := now.UnixNano()
+			recvNS := sendNS + int64(65*time.Millisecond)
+
+			// Receiver processes ControlPing: OnRTT FIRST, then OnPhysicalTimingProbe.
+			if pingRTTUS > 0 {
+				recvRCTL.OnRTT(time.Duration(pingRTTUS) * time.Microsecond)
+			}
+			recvRCTL.OnPhysicalTimingProbe(sendNS, recvNS, now)
+
+			if recvRCTL.CongestionSignal() == CongestionActive {
+				t.Fatalf("iter %d: false CongestionActive during symmetric Direct(10ms)->DERP(130ms) route step", i)
+			}
+			now = now.Add(50 * time.Millisecond)
+		}
+
+		snap := recvRCTL.Snapshot()
+		if snap.RouteStepResets < 1 {
+			t.Fatalf("expected RouteStepResets >= 1 after sustained 10ms->130ms jump, got %d", snap.RouteStepResets)
+		}
+		if snap.Logical.CongestionSignal != CongestionNone || recvRCTL.CongestionSignal() != CongestionNone {
+			t.Fatalf("expected CongestionNone after route-step baseline reset, got snap=%v atomic=%v", snap.Logical.CongestionSignal, recvRCTL.CongestionSignal())
+		}
+		if snap.CongestionEvents != 0 {
+			t.Fatalf("expected 0 CongestionEvents during symmetric route step, got %d", snap.CongestionEvents)
+		}
+	})
+
+	t.Run("evaluateRouteStepLocked resets pre-existing CongestionElevated to CongestionNone", func(t *testing.T) {
+		cfg := RCTLConfig{
+			RouteStepSustain: 350 * time.Millisecond,
+			ElevatedSustain:  100 * time.Millisecond,
+			ActiveSustain:    600 * time.Millisecond,
+		}
+		rctl := NewDualLayerRCTL(cfg)
+		now := time.Unix(3000, 0)
+
+		// Establish 10ms baseline.
+		for i := 0; i < 4; i++ {
+			rctl.OnRTT(10 * time.Millisecond)
+			rctl.OnPhysicalTimingProbe(now.UnixNano(), now.UnixNano()+int64(5*time.Millisecond), now)
+			now = now.Add(50 * time.Millisecond)
+		}
+
+		// Simulate probes arriving with +60ms OWD BEFORE sender's new RTT arrives,
+		// briefly elevating congestion state to CongestionElevated without hitting ActiveSustain.
+		for i := 0; i < 6 && rctl.CongestionSignal() != CongestionElevated; i++ {
+			rctl.OnPhysicalTimingProbe(now.UnixNano(), now.UnixNano()+int64(65*time.Millisecond), now)
+			now = now.Add(50 * time.Millisecond)
+		}
+		if rctl.CongestionSignal() != CongestionElevated {
+			t.Fatalf("expected pre-reset CongestionElevated, got %v", rctl.CongestionSignal())
+		}
+
+		// Now symmetric 130ms RTT arrives and sustains past RouteStepSustain (350ms).
+		for i := 0; i < 10; i++ {
+			rctl.OnRTT(130 * time.Millisecond)
+			rctl.OnPhysicalTimingProbe(now.UnixNano(), now.UnixNano()+int64(65*time.Millisecond), now)
+			if rctl.CongestionSignal() == CongestionActive {
+				t.Fatalf("iter %d: unexpected CongestionActive during route-step reset", i)
+			}
+			now = now.Add(50 * time.Millisecond)
+		}
+
+		snap := rctl.Snapshot()
+		if snap.RouteStepResets != 1 {
+			t.Fatalf("expected RouteStepResets == 1, got %d", snap.RouteStepResets)
+		}
+		if snap.Logical.CongestionSignal != CongestionNone || rctl.CongestionSignal() != CongestionNone {
+			t.Fatalf("expected CongestionNone after route-step reset cleared CongestionElevated, got snap=%v atomic=%v", snap.Logical.CongestionSignal, rctl.CongestionSignal())
+		}
+	})
 }

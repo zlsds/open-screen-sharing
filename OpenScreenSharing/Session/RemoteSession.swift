@@ -46,7 +46,8 @@ nonisolated protocol RemoteSession: AnyObject, Sendable {
     func setMode(_ mode: SessionMode)
     func selectDisplay(_ selection: DisplaySelection)
     func setQuality(_ quality: SessionQuality)
-    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool)
+    @discardableResult
+    func updateNetworkConfiguration(_ networkConfiguration: NetworkConfiguration, restart: Bool) -> Bool
     func startHighPerformance()
     func startHighPerformanceWithConnection()
     func stopHighPerformance()
