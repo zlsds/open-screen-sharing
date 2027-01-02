@@ -36,37 +36,36 @@ func (dc *DeviceController) Close() error {
 }
 
 // Handle implements relay.DeviceControlHandler.
+// Slow external IO (m1ddc, osascript, ioreg, pmset) runs outside dc.mu so a
+// stalled monitor/DDC call never blocks concurrent control or status requests.
 func (dc *DeviceController) Handle(ctx context.Context, req relay.DeviceControlRequest, remoteAddr net.Addr) (relay.DeviceControlResponse, error) {
 	if err := relay.ValidateDeviceControlRequest(req); err != nil {
 		return relay.DeviceControlResponse{OK: false, Error: err.Error()}, err
 	}
 
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-
 	switch req.Action {
 	case relay.DeviceControlActionStatus:
-		st, err := dc.readStatusLocked(ctx)
+		st, err := dc.readStatus(ctx)
 		if err != nil {
 			return relay.DeviceControlResponse{OK: false, Error: err.Error()}, err
 		}
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil
 
 	case relay.DeviceControlActionSetBrightness:
-		if err := dc.setBrightnessLocked(ctx, *req.Value); err != nil {
-			st, _ := dc.readStatusLocked(ctx)
+		if err := dc.setBrightness(ctx, *req.Value); err != nil {
+			st, _ := dc.readStatus(ctx)
 			return relay.DeviceControlResponse{OK: false, Error: err.Error(), Status: st}, err
 		}
-		st, _ := dc.readStatusLocked(ctx)
+		st, _ := dc.readStatus(ctx)
 		st.BrightnessPct = *req.Value
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil
 
 	case relay.DeviceControlActionSetVolume:
-		if err := dc.setVolumeLocked(ctx, req.Value, req.Muted); err != nil {
-			st, _ := dc.readStatusLocked(ctx)
+		if err := dc.setVolume(ctx, req.Value, req.Muted); err != nil {
+			st, _ := dc.readStatus(ctx)
 			return relay.DeviceControlResponse{OK: false, Error: err.Error(), Status: st}, err
 		}
-		st, _ := dc.readStatusLocked(ctx)
+		st, _ := dc.readStatus(ctx)
 		if req.Value != nil && st.VolumePct < 0 {
 			st.VolumePct = *req.Value
 		}
@@ -76,28 +75,28 @@ func (dc *DeviceController) Handle(ctx context.Context, req relay.DeviceControlR
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil
 
 	case relay.DeviceControlActionSetDisplay:
-		if err := dc.setDisplayLocked(ctx, *req.On); err != nil {
-			st, _ := dc.readStatusLocked(ctx)
+		if err := dc.setDisplay(ctx, *req.On); err != nil {
+			st, _ := dc.readStatus(ctx)
 			return relay.DeviceControlResponse{OK: false, Error: err.Error(), Status: st}, err
 		}
-		st, _ := dc.readStatusLocked(ctx)
+		st, _ := dc.readStatus(ctx)
 		st.DisplayAsleep = !*req.On
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil
 
 	case relay.DeviceControlActionSetCaffeinate:
-		if err := dc.setCaffeinateLocked(ctx, *req.Enabled); err != nil {
-			st, _ := dc.readStatusLocked(ctx)
+		if err := dc.setCaffeinate(ctx, *req.Enabled); err != nil {
+			st, _ := dc.readStatus(ctx)
 			return relay.DeviceControlResponse{OK: false, Error: err.Error(), Status: st}, err
 		}
-		st, _ := dc.readStatusLocked(ctx)
+		st, _ := dc.readStatus(ctx)
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil
 
 	case relay.DeviceControlActionRestart:
 		if dc.logger != nil {
 			dc.logger.Printf("device_control: restart requested by %v", remoteAddr)
 		}
-		st, _ := dc.readStatusLocked(ctx)
-		if err := dc.scheduleRestartLocked(); err != nil {
+		st, _ := dc.readStatus(ctx)
+		if err := dc.scheduleRestart(); err != nil {
 			return relay.DeviceControlResponse{OK: false, Error: err.Error(), Status: st}, err
 		}
 		return relay.DeviceControlResponse{OK: true, Status: st}, nil

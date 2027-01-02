@@ -158,11 +158,27 @@ func defaultRCTLConfig(cfg RCTLConfig) RCTLConfig {
 	return cfg
 }
 
+const (
+	owrdWindowBuckets  = 3
+	owrdBucketDuration = 10 * time.Second
+	owrdWindowSpan     = owrdWindowBuckets * owrdBucketDuration // 30s sliding window
+)
+
+type owrdMinBucket struct {
+	start    time.Time
+	minOWDMS float64
+	hasVal   bool
+}
+
 // owrdTracker estimates one-way relative queuing delay (OWRD) from clean,
 // non-recovered forward timing samples without requiring synchronized clocks.
+// A 30-second sliding-window minimum refreshes baseMinMS periodically so
+// long-session crystal clock drift never produces permanent false OWRD.
 type owrdTracker struct {
 	started    bool
 	baseMinMS  float64
+	buckets    [owrdWindowBuckets]owrdMinBucket
+	bucketIdx  int
 	shortEMA   float64
 	longEMA    float64
 	currentMS  float64
@@ -178,6 +194,13 @@ func (o *owrdTracker) observeWithRawQueue(sendTimeNS, recvTimeNS int64, now time
 	if !o.started {
 		o.started = true
 		o.baseMinMS = rawOWDMS
+		o.bucketIdx = 0
+		o.buckets = [owrdWindowBuckets]owrdMinBucket{}
+		o.buckets[0] = owrdMinBucket{
+			start:    now,
+			minOWDMS: rawOWDMS,
+			hasVal:   true,
+		}
 		o.shortEMA = 0
 		o.longEMA = 0
 		o.currentMS = 0
@@ -185,12 +208,42 @@ func (o *owrdTracker) observeWithRawQueue(sendTimeNS, recvTimeNS int64, now time
 		o.lastSample = now
 		return 0, 0
 	}
-	// Latch onto true minimum propagation delay; allow very slow upward drift
-	// only if baseline has shifted over long sessions.
-	if rawOWDMS < o.baseMinMS {
-		o.baseMinMS = rawOWDMS
-	} else if o.sampleCnt > 200 && rawOWDMS-o.baseMinMS < 2.0 {
-		o.baseMinMS = 0.999*o.baseMinMS + 0.001*rawOWDMS
+
+	// Maintain a 30s sliding window (3 x 10s buckets) of minimum raw OWD so
+	// sustained clock drift refreshes the baseline without hiding real multi-second
+	// congestion spikes.
+	cur := &o.buckets[o.bucketIdx]
+	if !cur.hasVal || now.Sub(cur.start) >= owrdBucketDuration {
+		o.bucketIdx = (o.bucketIdx + 1) % owrdWindowBuckets
+		o.buckets[o.bucketIdx] = owrdMinBucket{
+			start:    now,
+			minOWDMS: rawOWDMS,
+			hasVal:   true,
+		}
+		windowMin := rawOWDMS
+		for i := range o.buckets {
+			b := &o.buckets[i]
+			if !b.hasVal {
+				continue
+			}
+			if now.Sub(b.start) > owrdWindowSpan {
+				b.hasVal = false
+				continue
+			}
+			if b.minOWDMS < windowMin {
+				windowMin = b.minOWDMS
+			}
+		}
+		o.baseMinMS = windowMin
+	} else {
+		if rawOWDMS < cur.minOWDMS {
+			cur.minOWDMS = rawOWDMS
+		}
+		if rawOWDMS < o.baseMinMS {
+			o.baseMinMS = rawOWDMS
+		} else if o.sampleCnt > 200 && rawOWDMS-o.baseMinMS < 2.0 {
+			o.baseMinMS = 0.999*o.baseMinMS + 0.001*rawOWDMS
+		}
 	}
 	queueMS := rawOWDMS - o.baseMinMS
 	if queueMS < 0 {
@@ -220,6 +273,13 @@ func (o *owrdTracker) shiftBaseline(step time.Duration, now time.Time) {
 		return
 	}
 	o.baseMinMS += float64(step) / float64(time.Millisecond)
+	o.bucketIdx = 0
+	o.buckets = [owrdWindowBuckets]owrdMinBucket{}
+	o.buckets[0] = owrdMinBucket{
+		start:    now,
+		minOWDMS: o.baseMinMS,
+		hasVal:   true,
+	}
 	o.shortEMA = 0
 	o.longEMA = 0
 	o.currentMS = 0
@@ -1045,6 +1105,20 @@ func (c *DualLayerRCTL) recomputeLocked(now time.Time) {
 
 	if desiredM > c.cfg.MaxM {
 		desiredM = c.cfg.MaxM
+	}
+
+	// RTT-aware LAN bandwidth preservation: on low-RTT paths (< 12ms) where fast
+	// RTX handles isolated single-packet losses cleanly, cap FEC parity at m <= 1
+	// when raw loss < 2.5% and maxBurst <= 1 to preserve LAN bandwidth for video.
+	lowRTTLightLoss := c.rtt > 0 && c.rtt < 12*time.Millisecond && rawLoss < 0.025 && burstMax <= 1
+	if lowRTTLightLoss {
+		if desiredM > 1 {
+			desiredM = 1
+		}
+		if c.currentM > 1 {
+			c.currentM = 1
+			c.lastMChange = now
+		}
 	}
 
 	// Fast ramp-up, damped ramp-down to avoid oscillation.

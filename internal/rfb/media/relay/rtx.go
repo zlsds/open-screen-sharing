@@ -24,36 +24,48 @@ const (
 	DefaultMaxGapAge = 220 * time.Millisecond
 	// DefaultMaxNACKRetries bounds NACK attempts per missing sequence.
 	DefaultMaxNACKRetries = 2
-	// MinNACKCooldown / MaxNACKCooldown clamp RTT-paced NACK retries: clamp(0.65*rtt, 10ms, 60ms).
-	MinNACKCooldown     = 10 * time.Millisecond
-	MaxNACKCooldown     = 60 * time.Millisecond
-	defaultNACKCooldown = 18 * time.Millisecond
+	// MinNACKCooldown / MaxNACKCooldown clamp RTT-paced NACK retries:
+	// clamp(1.15*rtt + 8ms, 15ms, 120ms) so a 2nd NACK never fires before
+	// the 1st RTX has had at least 1 RTT + jitter margin to arrive.
+	MinNACKCooldown     = 15 * time.Millisecond
+	MaxNACKCooldown     = 120 * time.Millisecond
+	defaultNACKCooldown = 25 * time.Millisecond
+	// MinRTXPacing / MaxRTXPacing clamp sender-side RTX pacing:
+	// clamp(0.9*rtt, 10ms, 100ms), strictly below receiver nackCooldown.
+	MinRTXPacing = 10 * time.Millisecond
+	MaxRTXPacing = 100 * time.Millisecond
 	// maxGapInsert caps per-packet gap creation against malformed sequence jumps.
 	maxGapInsert = 256
 )
 
+// rtxSlot is pointer-free so the slice backing RTXBuffer.slots is marked noscan by GC.
 type rtxSlot struct {
-	occupied  bool
-	epoch     uint64
-	header    Header
-	payload   []byte
-	sentAt    time.Time
-	rtxCount  uint8
-	lastRTXAt time.Time
+	occupied     bool
+	rtxCount     uint8
+	payloadLen   uint16
+	epoch        uint64
+	header       Header
+	sentAtRel    int64
+	lastRTXAtRel int64
 }
 
 // RTXBuffer is a sender-side ring buffer bounded by both packet count (power of 2)
-// and wall-clock age (default 250ms), with bounded retries, RTT pacing, and O(1)
-// epoch-based cancellation on uplink FIR keyframe requests.
+// and wall-clock age (default 250ms), with bounded retries, RTT pacing, O(1)
+// epoch-based cancellation on uplink FIR keyframe requests, and a single contiguous
+// pointer-free payload slab to eliminate per-slot heap slices and GC scanning.
 type RTXBuffer struct {
 	mu            sync.Mutex
 	slots         []rtxSlot
+	backing       []byte
 	mask          uint32
 	maxAge        time.Duration
 	maxRetries    uint8
 	epoch         uint64
 	activeInEpoch uint64
-	newestSentAt  time.Time
+	hasBaseTime   bool
+	baseTime      time.Time
+	hasNewestSent bool
+	newestSentRel int64
 
 	stored      uint64
 	hits        uint64
@@ -88,10 +100,20 @@ func NewRTXBuffer(cfg RTXBufferConfig) *RTXBuffer {
 	}
 	return &RTXBuffer{
 		slots:      make([]rtxSlot, capPow2),
+		backing:    make([]byte, capPow2*MaxPayloadSize),
 		mask:       uint32(capPow2 - 1),
 		maxAge:     maxAge,
 		maxRetries: maxRetries,
 	}
+}
+
+func (b *RTXBuffer) relNSLocked(now time.Time) int64 {
+	if !b.hasBaseTime {
+		b.baseTime = now
+		b.hasBaseTime = true
+		return 0
+	}
+	return int64(now.Sub(b.baseTime))
 }
 
 // Store records an outgoing TypeData packet for potential retransmission.
@@ -99,19 +121,29 @@ func (b *RTXBuffer) Store(h Header, payload []byte, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	slot := &b.slots[h.OuterSeq&b.mask]
+	nowRel := b.relNSLocked(now)
+	idx := int(h.OuterSeq & b.mask)
+	slot := &b.slots[idx]
 	if !slot.occupied || slot.epoch != b.epoch {
 		b.activeInEpoch++
 	}
+	n := len(payload)
+	if n > MaxPayloadSize {
+		n = MaxPayloadSize
+	}
+	off := idx * MaxPayloadSize
+	copy(b.backing[off:off+n], payload[:n])
+
 	slot.occupied = true
 	slot.epoch = b.epoch
 	slot.header = h
-	slot.payload = append(slot.payload[:0], payload...)
-	slot.sentAt = now
+	slot.payloadLen = uint16(n)
+	slot.sentAtRel = nowRel
 	slot.rtxCount = 0
-	slot.lastRTXAt = time.Time{}
-	if b.newestSentAt.IsZero() || now.After(b.newestSentAt) {
-		b.newestSentAt = now
+	slot.lastRTXAtRel = 0
+	if !b.hasNewestSent || nowRel > b.newestSentRel {
+		b.newestSentRel = nowRel
+		b.hasNewestSent = true
 	}
 	b.stored++
 }
@@ -125,7 +157,8 @@ func (b *RTXBuffer) CancelAll() uint64 {
 	n := b.activeInEpoch
 	b.epoch++
 	b.activeInEpoch = 0
-	b.newestSentAt = time.Time{}
+	b.hasNewestSent = false
+	b.newestSentRel = 0
 	b.cancelled += n
 	return n
 }
@@ -142,18 +175,21 @@ func (b *RTXBuffer) DropOlderThan(now time.Time, maxAge time.Duration) uint64 {
 	if b.activeInEpoch == 0 {
 		return 0
 	}
-	if !b.newestSentAt.IsZero() && now.Sub(b.newestSentAt) >= maxAge {
+	nowRel := b.relNSLocked(now)
+	maxAgeNS := int64(maxAge)
+	if b.hasNewestSent && nowRel-b.newestSentRel >= maxAgeNS {
 		n := b.activeInEpoch
 		b.epoch++
 		b.activeInEpoch = 0
-		b.newestSentAt = time.Time{}
+		b.hasNewestSent = false
+		b.newestSentRel = 0
 		b.cancelled += n
 		return n
 	}
 	var dropped uint64
 	for i := range b.slots {
 		slot := &b.slots[i]
-		if slot.occupied && slot.epoch == b.epoch && now.Sub(slot.sentAt) >= maxAge {
+		if slot.occupied && slot.epoch == b.epoch && nowRel-slot.sentAtRel >= maxAgeNS {
 			slot.occupied = false
 			dropped++
 		}
@@ -161,13 +197,29 @@ func (b *RTXBuffer) DropOlderThan(now time.Time, maxAge time.Duration) uint64 {
 	if dropped > 0 {
 		if dropped >= b.activeInEpoch {
 			b.activeInEpoch = 0
-			b.newestSentAt = time.Time{}
+			b.hasNewestSent = false
+			b.newestSentRel = 0
 		} else {
 			b.activeInEpoch -= dropped
 		}
 		b.cancelled += dropped
 	}
 	return dropped
+}
+
+// rtxPacing computes sender-side per-packet RTX cooldown: clamp(0.9*rtt, 10ms, 100ms).
+func rtxPacing(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return MinRTXPacing
+	}
+	pacing := time.Duration(float64(rtt) * 0.9)
+	if pacing < MinRTXPacing {
+		return MinRTXPacing
+	}
+	if pacing > MaxRTXPacing {
+		return MaxRTXPacing
+	}
+	return pacing
 }
 
 // LookupForRTX retrieves a stored packet for retransmission if it is still within
@@ -182,12 +234,14 @@ func (b *RTXBuffer) LookupForRTXInto(dst []byte, seq uint32, now time.Time, rtt 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	slot := &b.slots[seq&b.mask]
+	idx := int(seq & b.mask)
+	slot := &b.slots[idx]
 	if !slot.occupied || slot.epoch != b.epoch || slot.header.OuterSeq != seq {
 		b.misses++
 		return Header{}, nil, false
 	}
-	if now.Sub(slot.sentAt) > b.maxAge {
+	nowRel := b.relNSLocked(now)
+	if nowRel-slot.sentAtRel > int64(b.maxAge) {
 		b.misses++
 		return Header{}, nil, false
 	}
@@ -196,30 +250,24 @@ func (b *RTXBuffer) LookupForRTXInto(dst []byte, seq uint32, now time.Time, rtt 
 		return Header{}, nil, false
 	}
 	if slot.rtxCount > 0 {
-		// Align sender RTX pacing below the receiver's clamp(0.65*rtt, 10ms, 60ms)
-		// NACK cooldown so legitimate 2nd NACK retries are never rate-limited.
-		pacing := time.Duration(float64(rtt) * 0.55)
-		if rtt <= 0 {
-			pacing = 10 * time.Millisecond
-		}
-		if pacing < 8*time.Millisecond {
-			pacing = 8 * time.Millisecond
-		} else if pacing > 50*time.Millisecond {
-			pacing = 50 * time.Millisecond
-		}
-		if now.Sub(slot.lastRTXAt) < pacing {
+		// Align sender RTX pacing (clamp(0.9*rtt, 10ms, 100ms)) strictly below
+		// receiver nackCooldown (clamp(1.15*rtt+8ms, 15ms, 120ms)) so legitimate
+		// 2nd NACK retries are never rate-limited while duplicate bursts are suppressed.
+		pacing := rtxPacing(rtt)
+		if nowRel-slot.lastRTXAtRel < int64(pacing) {
 			b.rateLimited++
 			return Header{}, nil, false
 		}
 	}
 
 	slot.rtxCount++
-	slot.lastRTXAt = now
+	slot.lastRTXAtRel = nowRel
 	b.hits++
 
 	hdr := slot.header
 	hdr.Type = TypeRTX
-	out := append(dst[:0], slot.payload...)
+	off := idx * MaxPayloadSize
+	out := append(dst[:0], b.backing[off:off+int(slot.payloadLen)]...)
 	return hdr, out, true
 }
 
@@ -257,16 +305,18 @@ type GapDetectorConfig struct {
 // reorder/FEC grace interval, emits compact NACKBlocks with RTT-paced bounded
 // retries, and reports expired (unrecovered) packets.
 type GapDetector struct {
-	mu           sync.Mutex
-	started      bool
-	highestSeq   uint32
-	missing      map[uint32]missingEntry
-	pendingCount atomic.Int32
-	readyBuf     []uint32
-	reorderGrace time.Duration
-	fecWaitGrace time.Duration
-	maxGapAge    time.Duration
-	maxRetries   uint8
+	mu               sync.Mutex
+	started          bool
+	startedAtomic    atomic.Bool
+	highestSeq       uint32
+	highestSeqAtomic atomic.Uint32
+	missing          map[uint32]missingEntry
+	pendingCount     atomic.Int32
+	readyBuf         []uint32
+	reorderGrace     time.Duration
+	fecWaitGrace     time.Duration
+	maxGapAge        time.Duration
+	maxRetries       uint8
 
 	totalDetected uint64
 	totalResolved uint64
@@ -310,6 +360,8 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 	if !g.started {
 		g.started = true
 		g.highestSeq = seq
+		g.highestSeqAtomic.Store(seq)
+		g.startedAtomic.Store(true)
 		return
 	}
 
@@ -330,6 +382,7 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 	gap := uint32(diff - 1)
 	if gap == 0 {
 		g.highestSeq = seq
+		g.highestSeqAtomic.Store(seq)
 		return
 	}
 	start := g.highestSeq + 1
@@ -353,6 +406,7 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 	}
 	g.pendingCount.Store(int32(len(g.missing)))
 	g.highestSeq = seq
+	g.highestSeqAtomic.Store(seq)
 }
 
 // MarkReceived cancels any pending NACK for seq (called when original, FEC, or RTX delivers seq).
@@ -379,12 +433,37 @@ func (g *GapDetector) PendingCount() int {
 	return int(g.pendingCount.Load())
 }
 
-// nackCooldown computes the RTT-paced NACK retry interval: clamp(0.65 * rtt, 10ms, 60ms).
+// HighestSeq returns the highest original sequence observed so far lock-free.
+func (g *GapDetector) HighestSeq() (uint32, bool) {
+	if !g.startedAtomic.Load() {
+		return 0, false
+	}
+	return g.highestSeqAtomic.Load(), true
+}
+
+// HasNACKedInRange reports whether any missing sequence in [baseSeq, baseSeq+count)
+// has already triggered at least one NACK.
+func (g *GapDetector) HasNACKedInRange(baseSeq uint32, count uint32) bool {
+	if count == 0 || g.pendingCount.Load() == 0 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i := uint32(0); i < count; i++ {
+		if entry, ok := g.missing[baseSeq+i]; ok && entry.nackCount > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// nackCooldown computes the RTT-paced NACK retry interval:
+// clamp(1.15 * rtt + 8ms, 15ms, 120ms).
 func nackCooldown(rtt time.Duration) time.Duration {
 	if rtt <= 0 {
 		return defaultNACKCooldown
 	}
-	d := time.Duration(float64(rtt) * 0.65)
+	d := time.Duration(float64(rtt)*1.15) + 8*time.Millisecond
 	if d < MinNACKCooldown {
 		return MinNACKCooldown
 	}

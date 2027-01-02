@@ -456,3 +456,98 @@ func TestDaemonDisplayTopologyBindUnbindAndDelayedCheck(t *testing.T) {
 		t.Fatalf("missing delayed post-unbind topology log:\n%s", out)
 	}
 }
+
+func TestParseKernProcArgs2AndCGSLoginGuard(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only procargs2 and CGS guard test")
+	}
+
+	// Build a synthetic KERN_PROCARGS2 payload: argc=3, exec_path="/usr/bin/caffeinate",
+	// argv=["/usr/bin/caffeinate", "-i", "-w", "12345"] (wait flag -> NOT standalone).
+	buildProcArgs := func(execPath string, argv []string) []byte {
+		var buf bytes.Buffer
+		argc := uint32(len(argv))
+		buf.Write([]byte{byte(argc), byte(argc >> 8), byte(argc >> 16), byte(argc >> 24)})
+		buf.WriteString(execPath)
+		buf.Write([]byte{0, 0, 0}) // exec_path NUL + padding
+		for _, a := range argv {
+			buf.WriteString(a)
+			buf.WriteByte(0)
+		}
+		return buf.Bytes()
+	}
+
+	rawWait := buildProcArgs("/usr/bin/caffeinate", []string{"/usr/bin/caffeinate", "-i", "-w", "12345"})
+	args, ok := parseKernProcArgs2(rawWait)
+	if !ok || len(args) != 4 {
+		t.Fatalf("parseKernProcArgs2(wait) = (%v, %v), want 4 args", args, ok)
+	}
+	if isStandaloneCaffeinateArgs(args[1:]) {
+		t.Fatalf("expected -w caffeinate args %v to be classified non-standalone", args[1:])
+	}
+
+	rawStandalone := buildProcArgs("/usr/bin/caffeinate", []string{"/usr/bin/caffeinate", "-dmi"})
+	args, ok = parseKernProcArgs2(rawStandalone)
+	if !ok || len(args) != 2 {
+		t.Fatalf("parseKernProcArgs2(standalone) = (%v, %v), want 2 args", args, ok)
+	}
+	if !isStandaloneCaffeinateArgs(args[1:]) {
+		t.Fatalf("expected -dmi caffeinate args %v to be classified standalone", args[1:])
+	}
+
+	// CGS login guard: when no GUI user is logged into /dev/console,
+	// snapshotDisplayTopology must safely return Supported=false without calling CGS.
+	origFn := hasConsoleGUIUserFn
+	hasConsoleGUIUserFn = func() bool { return false }
+	t.Cleanup(func() { hasConsoleGUIUserFn = origFn })
+
+	snap := snapshotDisplayTopology()
+	if snap.Supported {
+		t.Fatalf("expected Supported=false when no console GUI user is logged in, got %+v", snap)
+	}
+}
+
+func TestDeviceControllerConcurrentStatusAndCaffeinateRaceFree(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only concurrent device control test")
+	}
+	dc := NewDeviceController(log.New(io.Discard, "", 0))
+	defer dc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				resp, err := dc.Handle(ctx, relay.DeviceControlRequest{
+					Action: relay.DeviceControlActionStatus,
+				}, nil)
+				if err != nil || !resp.OK {
+					t.Errorf("concurrent Status[%d] failed: resp=%+v err=%v", idx, resp, err)
+				}
+			} else {
+				en := true
+				resp, err := dc.Handle(ctx, relay.DeviceControlRequest{
+					Action:  relay.DeviceControlActionSetCaffeinate,
+					Enabled: &en,
+				}, nil)
+				if err != nil || !resp.OK {
+					t.Errorf("concurrent SetCaffeinate[%d] failed: resp=%+v err=%v", idx, resp, err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	dis := false
+	if resp, err := dc.Handle(ctx, relay.DeviceControlRequest{
+		Action:  relay.DeviceControlActionSetCaffeinate,
+		Enabled: &dis,
+	}, nil); err != nil || !resp.OK {
+		t.Fatalf("final disable caffeinate failed: resp=%+v err=%v", resp, err)
+	}
+}

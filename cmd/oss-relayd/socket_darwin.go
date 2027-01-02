@@ -39,11 +39,8 @@ func listenOuterUDP(listenAddr string, audio bool) (*net.UDPConn, error) {
 				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_NET_SERVICE_TYPE, serviceType)
 
 				// Prevent silent IP fragmentation on outer Tailscale/Wi-Fi paths.
-				if network == "udp6" {
-					_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_DONTFRAG, 1)
-				} else {
-					_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_DONTFRAG, 1)
-				}
+				// Set both IPv4 and IPv6 DF bits so dual-stack sockets enforce DF on both families.
+				setDontFragment(int(fd))
 			}); err != nil {
 				return err
 			}
@@ -103,6 +100,11 @@ func listenLocalLegUDP(bindAddr string, audio bool) (*net.UDPConn, error) {
 	}
 	setSocketBuffersBestEffort(uconn, bufBytes)
 	return uconn, nil
+}
+
+func setDontFragment(fd int) {
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_DONTFRAG, 1)
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_DONTFRAG, 1)
 }
 
 func verifySocketQoS(audio bool) error {

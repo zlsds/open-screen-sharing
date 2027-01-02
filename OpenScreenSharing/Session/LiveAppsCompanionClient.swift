@@ -610,6 +610,20 @@ nonisolated struct LiveAppsHTTPResponseParser: Sendable {
     private var headerParsed = false
     private(set) var statusCode: Int = 0
     private var declaredContentLength: Int?
+    private(set) var serverRequestedClose = false
+
+    var hasReceivedAnyBytes: Bool {
+        headerParsed || !headerBuffer.isEmpty || bodyBuffer.byteCount > 0
+    }
+
+    var hasCompletedMessage: Bool {
+        guard headerParsed, let declaredContentLength else { return false }
+        return bodyBuffer.byteCount == declaredContentLength
+    }
+
+    var isReusableForKeepAlive: Bool {
+        hasCompletedMessage && !serverRequestedClose
+    }
 
     init(
         maxHeaderBytes: Int = LiveAppsProtocol.maxHeaderBytes,
@@ -624,6 +638,9 @@ nonisolated struct LiveAppsHTTPResponseParser: Sendable {
         guard !chunk.isEmpty else { return }
 
         if headerParsed {
+            if let declaredContentLength, bodyBuffer.byteCount + chunk.count > declaredContentLength {
+                throw LiveAppsClientError.protocolMismatch
+            }
             try bodyBuffer.append(chunk)
             return
         }
@@ -649,6 +666,9 @@ nonisolated struct LiveAppsHTTPResponseParser: Sendable {
         headerParsed = true
 
         if !bodyRemainder.isEmpty {
+            if let declaredContentLength, bodyRemainder.count > declaredContentLength {
+                throw LiveAppsClientError.protocolMismatch
+            }
             try bodyBuffer.append(bodyRemainder)
         }
     }
@@ -687,6 +707,8 @@ nonisolated struct LiveAppsHTTPResponseParser: Sendable {
         statusCode = parsedStatus
 
         var seenContentLength: Int?
+        var sawClose = false
+        var sawKeepAlive = false
         var seenHeaders = Set<String>()
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else {
@@ -711,9 +733,20 @@ nonisolated struct LiveAppsHTTPResponseParser: Sendable {
                     throw LiveAppsClientError.responseTooLarge(len)
                 }
                 seenContentLength = len
+            } else if name == "connection" {
+                for token in value.split(separator: ",") {
+                    let normalized = token.trimmingCharacters(in: .whitespaces).lowercased()
+                    if normalized == "close" {
+                        sawClose = true
+                    } else if normalized == "keep-alive" {
+                        sawKeepAlive = true
+                    }
+                }
             }
         }
         declaredContentLength = seenContentLength
+        let isHTTP10 = parts[0] == "HTTP/1.0"
+        serverRequestedClose = sawClose || (isHTTP10 && !sawKeepAlive)
     }
 }
 
@@ -1677,6 +1710,7 @@ nonisolated protocol LiveAppsHTTPTransport: Sendable {
 nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
     private static let verifyQueue = DispatchQueue(label: "oss.liveapps.client.tls-verify", qos: .userInitiated)
     private static let ioQueue = DispatchQueue(label: "oss.liveapps.client.io", qos: .userInitiated)
+    private let pool = IdleConnectionPool()
 
     init() {}
 
@@ -1700,25 +1734,7 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             throw LiveAppsClientError.invalidSPKIFingerprint
         }
 
-        let state = TransportState()
-        let verifyQueue = Self.verifyQueue
-        let ioQueue = Self.ioQueue
-
-        let tlsOptions = try LiveAppsCrypto.makeTLS13PinnedClientOptions(
-            expectedSPKISHA256: normalizedPin,
-            queue: verifyQueue
-        ) { matched in
-            state.recordPinVerification(matched: matched)
-        }
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.connectionTimeout = max(1, Int(ceil(timeoutSeconds)))
-        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-        // Bypass system HTTP/SOCKS proxies (e.g., Surge) for direct LAN/Tailscale companion probes.
-        params.preferNoProxies = true
-        let connection = NWConnection(host: NWEndpoint.Host(normalizedHost), port: nwPort, using: params)
-        state.attach(connection: connection)
-
+        let poolKey = PoolKey(host: normalizedHost, port: port, spkiPin: normalizedPin)
         let payload = Self.buildHTTP11Request(
             host: normalizedHost,
             port: port,
@@ -1727,6 +1743,71 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             headers: headers,
             body: body
         )
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let overallDeadline = ProcessInfo.processInfo.systemUptime + effectiveTimeout
+
+        if let pooled = pool.checkout(for: poolKey) {
+            let state = TransportState()
+            state.recordPinVerification(matched: true)
+            state.recordTLSVersion(pooled.negotiatedTLS)
+            do {
+                return try await sendOnce(
+                    connection: pooled.connection,
+                    isPooled: true,
+                    poolKey: poolKey,
+                    payload: payload,
+                    state: state,
+                    timeoutSeconds: effectiveTimeout
+                )
+            } catch {
+                let shouldRedial: Bool
+                if Task.isCancelled || state.didPinFail || state.hasReceivedAnyBytes {
+                    shouldRedial = false
+                } else if let clientError = error as? LiveAppsClientError {
+                    shouldRedial = clientError == .networkUnavailable || clientError == .protocolMismatch
+                } else {
+                    shouldRedial = false
+                }
+                guard shouldRedial else { throw error }
+            }
+        }
+
+        let remainingTimeout = max(min(effectiveTimeout, 0.25), overallDeadline - ProcessInfo.processInfo.systemUptime)
+        let state = TransportState()
+        let verifyQueue = Self.verifyQueue
+        let tlsOptions = try LiveAppsCrypto.makeTLS13PinnedClientOptions(
+            expectedSPKISHA256: normalizedPin,
+            queue: verifyQueue
+        ) { matched in
+            state.recordPinVerification(matched: matched)
+        }
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.connectionTimeout = max(1, Int(ceil(remainingTimeout)))
+        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        // Bypass system HTTP/SOCKS proxies (e.g., Surge) for direct LAN/Tailscale companion probes.
+        params.preferNoProxies = true
+        let connection = NWConnection(host: NWEndpoint.Host(normalizedHost), port: nwPort, using: params)
+        return try await sendOnce(
+            connection: connection,
+            isPooled: false,
+            poolKey: poolKey,
+            payload: payload,
+            state: state,
+            timeoutSeconds: remainingTimeout
+        )
+    }
+
+    private func sendOnce(
+        connection: NWConnection,
+        isPooled: Bool,
+        poolKey: PoolKey,
+        payload: Data,
+        state: TransportState,
+        timeoutSeconds: TimeInterval
+    ) async throws -> LiveAppsRawHTTPResponse {
+        let ioQueue = Self.ioQueue
+        let pool = self.pool
+        state.attach(connection: connection)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1745,6 +1826,18 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                                 return
                             }
                         }
+                        if state.hasCompletedMessage {
+                            do {
+                                let response = try state.finalizeResponse()
+                                let canReuse = !isComplete && error == nil && state.isReusableForKeepAlive
+                                state.finishSuccess(response, keepAlive: canReuse) { conn, tlsVersion in
+                                    pool.park(connection: conn, negotiatedTLS: tlsVersion, for: poolKey, ioQueue: ioQueue)
+                                }
+                            } catch {
+                                state.finishError(error)
+                            }
+                            return
+                        }
                         if let error {
                             state.finishError(Self.mapNetworkError(error, state: state))
                             return
@@ -1752,7 +1845,7 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                         if isComplete {
                             do {
                                 let response = try state.finalizeResponse()
-                                state.finishSuccess(response)
+                                state.finishSuccess(response, keepAlive: false)
                             } catch {
                                 state.finishError(error)
                             }
@@ -1762,28 +1855,34 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                     }
                 }
 
+                @Sendable func verifyTLSAndSend() {
+                    // Defense in depth: confirm TLS 1.3 and SPKI pin BEFORE sending any HTTP bytes.
+                    guard let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
+                        state.finishError(LiveAppsClientError.tlsPinMismatch)
+                        return
+                    }
+                    let negotiated = sec_protocol_metadata_get_negotiated_tls_protocol_version(meta.securityProtocolMetadata)
+                    state.recordTLSVersion(negotiated)
+                    guard negotiated == .TLSv13, state.isPinVerified else {
+                        state.finishError(LiveAppsClientError.tlsPinMismatch)
+                        return
+                    }
+                    connection.send(content: payload, completion: .contentProcessed { sendErr in
+                        if let sendErr {
+                            state.finishError(Self.mapNetworkError(sendErr, state: state))
+                            return
+                        }
+                        receiveNext()
+                    })
+                }
+
                 connection.stateUpdateHandler = { [weak connection] connState in
-                    guard let connection else { return }
+                    guard connection != nil else { return }
                     switch connState {
                     case .ready:
-                        // Defense in depth: confirm TLS 1.3 and SPKI pin BEFORE sending any HTTP bytes.
-                        guard let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
-                            state.finishError(LiveAppsClientError.tlsPinMismatch)
-                            return
+                        if !isPooled {
+                            verifyTLSAndSend()
                         }
-                        let negotiated = sec_protocol_metadata_get_negotiated_tls_protocol_version(meta.securityProtocolMetadata)
-                        state.recordTLSVersion(negotiated)
-                        guard negotiated == .TLSv13, state.isPinVerified else {
-                            state.finishError(LiveAppsClientError.tlsPinMismatch)
-                            return
-                        }
-                        connection.send(content: payload, completion: .contentProcessed { sendErr in
-                            if let sendErr {
-                                state.finishError(Self.mapNetworkError(sendErr, state: state))
-                                return
-                            }
-                            receiveNext()
-                        })
                     case .waiting(let err):
                         state.finishError(Self.mapNetworkError(err, state: state))
                     case .failed(let err):
@@ -1804,7 +1903,14 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                 }
                 ioQueue.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWork)
                 if !state.isFinished {
-                    connection.start(queue: ioQueue)
+                    if isPooled {
+                        ioQueue.async {
+                            guard !state.isFinished else { return }
+                            verifyTLSAndSend()
+                        }
+                    } else {
+                        connection.start(queue: ioQueue)
+                    }
                 }
             }
         } onCancel: {
@@ -1831,7 +1937,7 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             lines.append("Content-Type: application/json")
         }
         lines.append("Content-Length: \(body.count)")
-        lines.append("Connection: close")
+        lines.append("Connection: keep-alive")
         lines.append("")
         lines.append("")
         var requestData = Data(lines.joined(separator: "\r\n").utf8)
@@ -1849,6 +1955,111 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
         return .networkUnavailable
     }
 
+    private nonisolated struct PoolKey: Hashable, Sendable {
+        let host: String
+        let port: UInt16
+        let spkiPin: String
+    }
+
+    private nonisolated final class IdleConnectionPool: @unchecked Sendable {
+        private static let idleTTLSeconds: TimeInterval = 30.0
+        private let lock = NSLock()
+        private var slot: (
+            id: UInt64,
+            key: PoolKey,
+            connection: NWConnection,
+            negotiatedTLS: tls_protocol_version_t,
+            expiresAt: TimeInterval,
+            evictionWorkItem: DispatchWorkItem
+        )?
+        private var nextID: UInt64 = 0
+
+        deinit {
+            let old = lock.withLock { () -> (NWConnection, DispatchWorkItem)? in
+                guard let current = slot else { return nil }
+                slot = nil
+                return (current.connection, current.evictionWorkItem)
+            }
+            old?.1.cancel()
+            old?.0.stateUpdateHandler = nil
+            old?.0.cancel()
+        }
+
+        func checkout(for key: PoolKey) -> (connection: NWConnection, negotiatedTLS: tls_protocol_version_t)? {
+            let now = ProcessInfo.processInfo.systemUptime
+            var expiredToCancel: (NWConnection, DispatchWorkItem)?
+            let checkedOut: (NWConnection, tls_protocol_version_t, DispatchWorkItem)? = lock.withLock {
+                guard let current = slot, current.key == key else { return nil }
+                slot = nil
+                if current.expiresAt <= now {
+                    expiredToCancel = (current.connection, current.evictionWorkItem)
+                    return nil
+                }
+                current.connection.stateUpdateHandler = nil
+                return (current.connection, current.negotiatedTLS, current.evictionWorkItem)
+            }
+            if let expiredToCancel {
+                expiredToCancel.1.cancel()
+                expiredToCancel.0.stateUpdateHandler = nil
+                expiredToCancel.0.cancel()
+                return nil
+            }
+            guard let (conn, tlsVersion, timer) = checkedOut else { return nil }
+            timer.cancel()
+            return (conn, tlsVersion)
+        }
+
+        func park(
+            connection: NWConnection,
+            negotiatedTLS: tls_protocol_version_t,
+            for key: PoolKey,
+            ioQueue: DispatchQueue
+        ) {
+            let (workItem, evicted): (DispatchWorkItem, (NWConnection, DispatchWorkItem)?) = lock.withLock {
+                nextID &+= 1
+                let id = nextID
+                let previous = slot.map { ($0.connection, $0.evictionWorkItem) }
+                let item = DispatchWorkItem { [weak self] in
+                    self?.evictIfMatching(id: id)
+                }
+                connection.stateUpdateHandler = { [weak self] connState in
+                    switch connState {
+                    case .failed, .cancelled, .waiting:
+                        self?.evictIfMatching(id: id)
+                    default:
+                        break
+                    }
+                }
+                slot = (
+                    id: id,
+                    key: key,
+                    connection: connection,
+                    negotiatedTLS: negotiatedTLS,
+                    expiresAt: ProcessInfo.processInfo.systemUptime + Self.idleTTLSeconds,
+                    evictionWorkItem: item
+                )
+                return (item, previous)
+            }
+            if let evicted {
+                evicted.1.cancel()
+                evicted.0.stateUpdateHandler = nil
+                evicted.0.cancel()
+            }
+            ioQueue.asyncAfter(deadline: .now() + Self.idleTTLSeconds, execute: workItem)
+        }
+
+        private func evictIfMatching(id: UInt64) {
+            let evicted = lock.withLock { () -> (NWConnection, DispatchWorkItem)? in
+                guard let current = slot, current.id == id else { return nil }
+                slot = nil
+                return (current.connection, current.evictionWorkItem)
+            }
+            evicted?.1.cancel()
+            evicted?.0.stateUpdateHandler = nil
+            evicted?.0.cancel()
+        }
+    }
+
     private nonisolated final class TransportState: @unchecked Sendable {
         private let lock = NSLock()
         private var finished = false
@@ -1864,6 +2075,9 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
         var isFinished: Bool { lock.withLock { finished } }
         var isPinVerified: Bool { lock.withLock { pinVerified && !pinFailed } }
         var didPinFail: Bool { lock.withLock { pinFailed } }
+        var hasReceivedAnyBytes: Bool { lock.withLock { parser.hasReceivedAnyBytes } }
+        var hasCompletedMessage: Bool { lock.withLock { parser.hasCompletedMessage } }
+        var isReusableForKeepAlive: Bool { lock.withLock { parser.isReusableForKeepAlive } }
 
         private func lockedCancellationError() -> Error {
             if pinFailed {
@@ -1938,22 +2152,31 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
             }
         }
 
-        func finishSuccess(_ response: LiveAppsRawHTTPResponse) {
-            let (conn, item, cont) = lock.withLock {
-                () -> (NWConnection?, DispatchWorkItem?, CheckedContinuation<LiveAppsRawHTTPResponse, Error>?) in
-                guard !finished else { return (nil, nil, nil) }
+        func finishSuccess(
+            _ response: LiveAppsRawHTTPResponse,
+            keepAlive: Bool = false,
+            onKeepAlive: ((NWConnection, tls_protocol_version_t) -> Void)? = nil
+        ) {
+            let (conn, tlsVersion, item, cont) = lock.withLock {
+                () -> (NWConnection?, tls_protocol_version_t?, DispatchWorkItem?, CheckedContinuation<LiveAppsRawHTTPResponse, Error>?) in
+                guard !finished else { return (nil, nil, nil, nil) }
                 finished = true
                 let c = connection
                 connection = nil
+                let v = negotiatedTLS
                 let t = timeoutWorkItem
                 timeoutWorkItem = nil
                 let k = continuation
                 continuation = nil
-                return (c, t, k)
+                return (c, v, t, k)
             }
             item?.cancel()
             conn?.stateUpdateHandler = nil
-            conn?.cancel()
+            if keepAlive, let conn, let tlsVersion, let onKeepAlive {
+                onKeepAlive(conn, tlsVersion)
+            } else {
+                conn?.cancel()
+            }
             cont?.resume(returning: response)
         }
 

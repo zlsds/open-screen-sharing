@@ -311,27 +311,7 @@ func (s *Session) Connect() error {
 			}
 			dialOptions.Prepare = prepareWith(nil)
 			if s.options.RelayEnabled && s.options.RelayRFBPort > 0 && s.options.RelayRFBPort != s.options.Port {
-				prepared := false
-				relayDialOptions := dialOptions
-				relayDialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.RelayRFBPort)))
-				relayDialOptions.DialTimeout = relayRFBDialTimeout
-				relayDialOptions.Prepare = prepareWith(func() {
-					prepared = true
-				})
-				client, err := rfbDial(ctx, relayDialOptions, &sessionEvents{session: s})
-				if err == nil {
-					return rfbRemote{Client: client, session: s}, nil
-				}
-				if prepared {
-					s.clearHighPerformance()
-					return nil, err
-				}
-				if ctx.Err() != nil || !isRelayFallbackDialError(err) {
-					return nil, err
-				}
-				options.Logger.Warn("libsharing: plan-a relay RFB proxy unavailable, falling back to direct RFB",
-					"relayPort", s.options.RelayRFBPort, "directPort", s.options.Port, "error", err)
-				s.relayDisabledForSession.Store(true)
+				return s.dialRFBWithRelayHappyEyeballs(ctx, dialHost, dialOptions)
 			}
 			dialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.Port)))
 			client, err := rfbDial(ctx, dialOptions, &sessionEvents{session: s})
@@ -350,11 +330,223 @@ func (s *Session) Connect() error {
 }
 
 const (
-	relayRFBDialTimeout  = 600 * time.Millisecond
+	relayRFBDialTimeout  = 2500 * time.Millisecond
 	directRFBDialTimeout = 8 * time.Second
 )
 
-var rfbDial = rfb.Dial
+var (
+	relayRFBStaggerDelay = 500 * time.Millisecond
+	rfbDial              = rfb.Dial
+)
+
+// dialRFBWithRelayHappyEyeballs dials the Plan A RFB proxy (:5901) immediately
+// and, if it has not entered Prepare within relayRFBStaggerDelay (150ms), starts
+// the direct RFB (:5900) dial in parallel. Whichever enters Prepare first claims
+// s.setup and cancels the other leg; once relay enters Prepare (P1-2), direct
+// fallback is strictly forbidden.
+func (s *Session) dialRFBWithRelayHappyEyeballs(ctx context.Context, dialHost string, dialOptions rfb.Options) (remote, error) {
+	const (
+		winnerNone   = 0
+		winnerRelay  = 1
+		winnerDirect = 2
+	)
+
+	relayCtx, relayCancel := context.WithCancel(ctx)
+	directCtx, directCancel := context.WithCancel(ctx)
+	defer relayCancel()
+	defer directCancel()
+
+	var (
+		mu            sync.Mutex
+		winner        int
+		relayPrepared bool
+	)
+
+	claimWinner := func(leg int) bool {
+		mu.Lock()
+		if winner != winnerNone {
+			won := winner == leg
+			mu.Unlock()
+			return won
+		}
+		winner = leg
+		if leg == winnerRelay {
+			relayPrepared = true
+		} else {
+			s.relayDisabledForSession.Store(true)
+		}
+		mu.Unlock()
+		if leg == winnerRelay {
+			directCancel()
+		} else {
+			relayCancel()
+		}
+		return true
+	}
+
+	makePrepare := func(leg int) func(*rfb.Client) error {
+		return func(client *rfb.Client) error {
+			if !claimWinner(leg) {
+				return context.Canceled
+			}
+			connected := rfbRemote{Client: client, session: s}
+			if connected.serverInfo().SupportsVirtualDisplay {
+				if err := s.waitForDisplay(ctx); err != nil {
+					return err
+				}
+			}
+			setup := s.takeSetup()
+			connected.apply(setup)
+			return nil
+		}
+	}
+
+	type dialResult struct {
+		client *rfb.Client
+		err    error
+	}
+	relayCh := make(chan dialResult, 1)
+	directCh := make(chan dialResult, 1)
+
+	relayDialOptions := dialOptions
+	relayDialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.RelayRFBPort)))
+	relayDialOptions.DialTimeout = relayRFBDialTimeout
+	relayDialOptions.Prepare = makePrepare(winnerRelay)
+	go func() {
+		client, err := rfbDial(relayCtx, relayDialOptions, &sessionEvents{session: s})
+		relayCh <- dialResult{client: client, err: err}
+	}()
+
+	directStarted := false
+	startDirect := func() {
+		if directStarted {
+			return
+		}
+		mu.Lock()
+		alreadyWon := winner != winnerNone
+		mu.Unlock()
+		if alreadyWon {
+			return
+		}
+		directStarted = true
+		directDialOptions := dialOptions
+		directDialOptions.Address = net.JoinHostPort(dialHost, strconv.Itoa(int(s.options.Port)))
+		directDialOptions.Prepare = makePrepare(winnerDirect)
+		go func() {
+			client, err := rfbDial(directCtx, directDialOptions, &sessionEvents{session: s})
+			directCh <- dialResult{client: client, err: err}
+		}()
+	}
+
+	abortLoser := func(ch <-chan dialResult, started, done bool) {
+		if !started || done {
+			return
+		}
+		go func() {
+			res := <-ch
+			if res.client != nil {
+				_ = res.client.Abort()
+			}
+		}()
+	}
+
+	staggerTimer := time.NewTimer(relayRFBStaggerDelay)
+	defer staggerTimer.Stop()
+	staggerC := staggerTimer.C
+
+	var (
+		relayDone  bool
+		directDone bool
+		directRes  dialResult
+	)
+	rCh := (<-chan dialResult)(relayCh)
+	dCh := (<-chan dialResult)(directCh)
+
+	for {
+		select {
+		case <-staggerC:
+			staggerC = nil
+			startDirect()
+
+		case res := <-rCh:
+			relayDone = true
+			rCh = nil
+			staggerTimer.Stop()
+			staggerC = nil
+
+			if res.err == nil && res.client != nil {
+				if claimWinner(winnerRelay) {
+					abortLoser(directCh, directStarted, directDone)
+					return rfbRemote{Client: res.client, session: s}, nil
+				}
+				_ = res.client.Abort()
+				continue
+			}
+
+			mu.Lock()
+			w := winner
+			rp := relayPrepared
+			mu.Unlock()
+			if rp {
+				abortLoser(directCh, directStarted, directDone)
+				s.clearHighPerformance()
+				return nil, res.err
+			}
+			if w == winnerDirect {
+				if directDone {
+					if directRes.err == nil && directRes.client != nil {
+						return rfbRemote{Client: directRes.client, session: s}, nil
+					}
+					return nil, directRes.err
+				}
+				continue
+			}
+			if ctx.Err() != nil || !isRelayFallbackDialError(res.err) {
+				directCancel()
+				abortLoser(directCh, directStarted, directDone)
+				return nil, res.err
+			}
+			dialOptions.Logger.Warn("libsharing: plan-a relay RFB proxy unavailable, falling back to direct RFB",
+				"relayPort", s.options.RelayRFBPort, "directPort", s.options.Port, "error", res.err)
+			s.relayDisabledForSession.Store(true)
+			if !directStarted {
+				startDirect()
+			} else if directDone {
+				return nil, directRes.err
+			}
+
+		case res := <-dCh:
+			directDone = true
+			directRes = res
+			dCh = nil
+
+			if res.err == nil && res.client != nil {
+				if claimWinner(winnerDirect) {
+					relayCancel()
+					abortLoser(relayCh, true, relayDone)
+					dialOptions.Logger.Warn("libsharing: direct RFB won staggered dial over slow plan-a relay",
+						"relayPort", s.options.RelayRFBPort, "directPort", s.options.Port)
+					return rfbRemote{Client: res.client, session: s}, nil
+				}
+				_ = res.client.Abort()
+				continue
+			}
+
+			mu.Lock()
+			w := winner
+			mu.Unlock()
+			if w == winnerDirect {
+				relayCancel()
+				abortLoser(relayCh, true, relayDone)
+				s.clearHighPerformance()
+				return nil, res.err
+			}
+			if relayDone {
+				return nil, res.err
+			}
+		}
+	}
+}
 
 func (s *Session) clearHighPerformance() {
 	s.access.Lock()

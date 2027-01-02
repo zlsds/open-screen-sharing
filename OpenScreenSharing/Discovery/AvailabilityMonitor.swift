@@ -250,6 +250,12 @@ nonisolated final class VerifiedRouteRegistry: @unchecked Sendable {
                   (flags & IFF_LOOPBACK) == 0,
                   let addr = current.pointee.ifa_addr
             else { continue }
+            if let rawName = current.pointee.ifa_name {
+                let ifName = String(cString: rawName)
+                if ifName.hasPrefix("pdp_ip") {
+                    continue
+                }
+            }
             let family = Int32(addr.pointee.sa_family)
             if family == AF_INET {
                 let raw = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }

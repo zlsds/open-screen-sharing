@@ -101,6 +101,8 @@ func (s *Session) startMediaStreamWithGeneration(client *rfb.Client, offer media
 	}
 	if s.relayDisabledForSession.Load() {
 		offer.Relay.Enabled = false
+	} else if s.options.RelayEnabled && s.options.RelayRFBPort > 0 && offer.Relay.Enabled {
+		offer.Relay.RFBProxied = true
 	}
 	events := &mediaEvents{
 		session:       s,

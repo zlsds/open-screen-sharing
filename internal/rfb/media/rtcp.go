@@ -224,6 +224,8 @@ type rateFeedback struct {
 	received            uint32
 	delay               owrdEstimator
 	congestionOWRDFloor float64
+	advisoryBurstFloor  uint32
+	congestionActive    bool
 	sequences           map[uint32]*rateLossWindow
 	seqCache            [4]rateWindowSlot
 	videoArrived        bool
@@ -408,6 +410,15 @@ func (f *rateFeedback) setCongestionOWRDFloor(floor time.Duration) {
 	f.congestionOWRDFloor = floor.Seconds()
 }
 
+func (f *rateFeedback) setCongestionSignal(owrdFloor time.Duration, advisoryBurstFloor uint32, active bool) {
+	f.setCongestionOWRDFloor(owrdFloor)
+	if advisoryBurstFloor > 15 {
+		advisoryBurstFloor = 15
+	}
+	f.advisoryBurstFloor = advisoryBurstFloor
+	f.congestionActive = active && owrdFloor > 0
+}
+
 func (f *rateFeedback) effectiveOWRDSeconds() float64 {
 	return max(f.delay.value, f.congestionOWRDFloor)
 }
@@ -426,7 +437,9 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 			window.gapLen = 0
 			window.extra = nil
 		}
-		return out, false
+		if !f.congestionActive || f.congestionOWRDFloor <= 0 {
+			return out, false
+		}
 	}
 	// AVConference sendRateControlFeedback passes serializer configuration bytes
 	// {2,1,1,1,0,0}, shifts the echo timestamp right by 8 when
@@ -476,6 +489,9 @@ func (f *rateFeedback) appendReport(out []byte, sender uint32, now time.Time) ([
 		}
 	} else if !pendingGaps {
 		f.lossStreak = 0
+	}
+	if f.advisoryBurstFloor > burstLoss {
+		burstLoss = f.advisoryBurstFloor
 	}
 	binary.BigEndian.PutUint16(report[28:], uint16(min(burstLoss, 15)<<12|f.sampleReceived&0xfff))
 	return out, true

@@ -275,6 +275,7 @@ func listenRelayUDP(local netip.Addr, remote netip.Addr, receiveBuffer int, audi
 				}
 				if optionErr == nil {
 					configureMediaSocket(fd, audio)
+					setRelayDontFragment(fd)
 				}
 			})
 			return E.Errors(err, optionErr)
@@ -288,6 +289,32 @@ func listenRelayUDP(local netip.Addr, remote netip.Addr, receiveBuffer int, audi
 	setReadBufferBestEffort(udpConn, receiveBuffer)
 	_ = udpConn.SetWriteBuffer(2 << 20)
 	return udpConn, nil
+}
+
+// dialRelayControlTCP dials the Plan A control channel (:5902) using the same
+// direct-interface bypass as listenRelayUDP when local is a Surge FakeIP so TCP
+// and UDP arrive at oss-relayd from the exact same outbound path.
+func dialRelayControlTCP(ctx context.Context, local netip.Addr, remote netip.Addr, addr string) (net.Conn, error) {
+	local = local.Unmap()
+	remote = remote.Unmap()
+
+	var dialer net.Dialer
+	if local.IsValid() && isFakeIPv4(local) && remote.IsValid() && !isFakeIPv4(remote) {
+		if directIP, ifIndex, ok := findDirectInterface(local, remote); ok && directIP.Is4() == remote.Is4() {
+			dialer.LocalAddr = &net.TCPAddr{IP: directIP.AsSlice()}
+			if ifIndex > 0 {
+				isV6 := directIP.Is6()
+				dialer.Control = func(network string, address string, raw syscall.RawConn) error {
+					var optionErr error
+					err := raw.Control(func(fd uintptr) {
+						optionErr = bindMediaSocketInterface(fd, ifIndex, isV6)
+					})
+					return E.Errors(err, optionErr)
+				}
+			}
+		}
+	}
+	return dialer.DialContext(ctx, "tcp", addr)
 }
 
 // setReadBufferBestEffort requests target SO_RCVBUF and halves down if the OS

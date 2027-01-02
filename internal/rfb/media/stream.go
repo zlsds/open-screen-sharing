@@ -175,6 +175,7 @@ type Stream struct {
 	restartedAt              time.Time
 	restarts                 int
 	restartExpected          bool
+	restartExpectedAt        time.Time
 	displaysAsleep           bool
 	stats                    StreamStats
 	videoPackets             atomic.Uint64
@@ -275,6 +276,7 @@ func (s *Stream) HandleRectangle(payload []byte) error {
 			s.latestAnswer.Store(message)
 			s.stats.Answer = *message
 			s.restartExpected = false
+			s.restartExpectedAt = time.Time{}
 			s.rate.restart()
 			s.stats.OneWayDelay = 0
 			s.owrd.Store(0)
@@ -323,6 +325,7 @@ func (s *Stream) handlePorts(ports *Ports) error {
 			// Idempotent same-port display resize (keeps direct sockets OR active Plan A relay open without teardown).
 			s.ports = ports
 			s.restartExpected = false
+			s.restartExpectedAt = time.Time{}
 			s.awaitPacketsLocked()
 			s.access.Unlock()
 			return nil
@@ -335,6 +338,7 @@ func (s *Stream) handlePorts(ports *Ports) error {
 		relayCfg := s.config.Relay
 		s.ports = ports
 		s.restartExpected = false
+		s.restartExpectedAt = time.Time{}
 		s.awaitPacketsLocked()
 		s.access.Unlock()
 
@@ -449,6 +453,9 @@ func (s *Stream) handlePorts(ports *Ports) error {
 		}
 		if s.isDone() {
 			return os.ErrClosed
+		}
+		if relayCfg.RFBProxied {
+			return E.Cause(relayErr, "media: plan-a relay control failed on proxied RFB session")
 		}
 		s.logger.Warn("media: plan-a relay unavailable, falling back to direct UDP", "error", relayErr)
 	}
@@ -652,6 +659,7 @@ func (s *Stream) ExpectRestart() {
 	s.access.Lock()
 	defer s.access.Unlock()
 	s.restartExpected = true
+	s.restartExpectedAt = time.Time{}
 	s.refusedAt = time.Time{}
 	s.refusedPending.Store(false)
 }
@@ -671,6 +679,7 @@ func (s *Stream) SetDisplaysAsleep(asleep bool) bool {
 	s.displaysAsleep = asleep
 	if !asleep {
 		s.restartExpected = false
+		s.restartExpectedAt = time.Time{}
 	}
 	s.restartedAt = time.Time{}
 	s.awaitPacketsLocked()
@@ -1286,10 +1295,11 @@ func (l *leg) unprotectRelayRTPRun(datagrams []relayPacket, packets []receivedRT
 
 func (s *Stream) syncRelayCongestionFloorLocked() {
 	if s.relay == nil {
-		s.rate.setCongestionOWRDFloor(0)
+		s.rate.setCongestionSignal(0, 0, false)
 		return
 	}
-	s.rate.setCongestionOWRDFloor(s.relay.physicalCongestionFloor())
+	owrdFloor, burstFloor, active := s.relay.physicalCongestionSignal()
+	s.rate.setCongestionSignal(owrdFloor, burstFloor, active)
 }
 
 func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool, awaitingSync bool) {
@@ -1549,11 +1559,20 @@ func (s *Stream) evaluateVideoSilenceLocked(video *leg, assembler *videoAssemble
 	}
 	restartTimedOut := !s.restartedAt.IsZero() && now.Sub(s.restartedAt) > restartReconfigureLimit
 	if s.restartExpected && s.restartedAt.IsZero() {
-		return false, false, false
+		if s.restartExpectedAt.IsZero() {
+			s.restartExpectedAt = now
+		}
+		if now.Sub(s.restartExpectedAt) > restartReconfigureLimit {
+			s.restartExpected = false
+			s.restartExpectedAt = time.Time{}
+		} else {
+			return false, false, false
+		}
 	}
 	refused = !s.refusedAt.IsZero() && now.Sub(s.refusedAt) > restartLimit
 	videoHeard := video.heard.Load()
-	unheard := restartTimedOut || (!videoHeard && !s.answeredAt.IsZero() && now.Sub(s.answeredAt) > restartLimit)
+	noVideoRTP := s.videoPackets.Load() == 0 && !s.answeredAt.IsZero() && now.Sub(s.answeredAt) > restartLimit
+	unheard := restartTimedOut || noVideoRTP || (!videoHeard && !s.answeredAt.IsZero() && now.Sub(s.answeredAt) > restartLimit)
 	// A stationary display can pause RTP. Only time out an established leg
 	// when a known RTCP heartbeat disappears or an ongoing FIR goes unanswered.
 	quiet := now.Sub(video.lastHeardAt)
@@ -1963,7 +1982,8 @@ func (s *Stream) feedback() {
 		var delay time.Duration
 		switch {
 		case !s.displaysAsleep && s.rate.haveSample && s.rate.videoArrived &&
-			now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow:
+			(now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow ||
+				(s.rate.congestionActive && s.rate.congestionOWRDFloor > 0)):
 			s.rateIdle = false
 			delay = rateFeedbackInterval
 		case !s.displaysAsleep && heard && s.rate.haveSample && s.rate.videoArrived:

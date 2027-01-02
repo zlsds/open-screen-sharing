@@ -198,6 +198,28 @@ func TestDualLayerRCTLRecoveredPacketIsolation(t *testing.T) {
 			t.Fatalf("expected cleared congestion floor to restore clean OWRD <= 50, got %d", packedDelay2)
 		}
 	})
+
+	t.Run("mapRelayCongestionToRCTL maps Elevated and Active tiers accurately", func(t *testing.T) {
+		floor, burst, active := mapRelayCongestionToRCTL(relay.CongestionNone, 5*time.Millisecond)
+		if floor != 0 || burst != 0 || active {
+			t.Fatalf("CongestionNone = (%v, %d, %v), want (0, 0, false)", floor, burst, active)
+		}
+
+		floor, burst, active = mapRelayCongestionToRCTL(relay.CongestionElevated, 18*time.Millisecond)
+		if floor != relayElevatedMinFloor || burst != 1 || active {
+			t.Fatalf("CongestionElevated(18ms) = (%v, %d, %v), want (%v, 1, false)", floor, burst, active, relayElevatedMinFloor)
+		}
+
+		floor, burst, active = mapRelayCongestionToRCTL(relay.CongestionActive, 55*time.Millisecond)
+		if floor != 55*time.Millisecond || burst != 2 || !active {
+			t.Fatalf("CongestionActive(55ms) = (%v, %d, %v), want (55ms, 2, true)", floor, burst, active)
+		}
+
+		floor, burst, active = mapRelayCongestionToRCTL(relay.CongestionActive, 90*time.Millisecond)
+		if floor != 90*time.Millisecond || burst != 3 || !active {
+			t.Fatalf("CongestionActive(90ms) = (%v, %d, %v), want (90ms, 3, true)", floor, burst, active)
+		}
+	})
 }
 
 // Test 2: Full media.Stream HandleRectangle(Ports) with RelayConfig.Enabled = true

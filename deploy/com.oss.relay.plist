@@ -23,7 +23,7 @@
         <string>--mode</string>
         <string>phase2</string>
         <string>--max-payload</string>
-        <string>1360</string>
+        <string>1180</string>
     </array>
 
     <key>RunAtLoad</key>
@@ -77,6 +77,10 @@
     <dict>
         <key>GOMAXPROCS</key>
         <string>2</string>
+        <key>GOMEMLIMIT</key>
+        <string>128MiB</string>
+        <key>GOGC</key>
+        <string>400</string>
     </dict>
 </dict>
 </plist>

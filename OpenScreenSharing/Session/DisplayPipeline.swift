@@ -197,6 +197,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var requestedQuality = NetworkQuality.localNetwork
     private var requestedLowLatency = false
     private var isVerifiedLANRoute = false
+    private let prefersDoubleBufferingAtomic = ManagedAtomic<Bool>(false)
     private var presentationProfile = PresentationProfile.localNetwork
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
@@ -317,6 +318,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return isVerifiedLANRoute
+    }
+
+    var prefersDoubleBuffering: Bool {
+        prefersDoubleBufferingAtomic.load(ordering: .acquiring)
     }
 
     var pixelFormatFourCC: String? {
@@ -593,6 +598,13 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return lowLatency ? .lowLatency : .localNetwork
     }
 
+    private static func shouldPreferDoubleBuffering(
+        lowLatency: Bool,
+        isVerifiedLAN: Bool
+    ) -> Bool {
+        lowLatency || isVerifiedLAN
+    }
+
     func setSchedulesPresentation(
         _ schedules: Bool,
         quality: NetworkQuality = .localNetwork,
@@ -610,6 +622,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             quality: requestedQuality,
             lowLatency: requestedLowLatency,
             isVerifiedLAN: isVerifiedLANRoute
+        )
+        prefersDoubleBufferingAtomic.store(
+            Self.shouldPreferDoubleBuffering(lowLatency: requestedLowLatency, isVerifiedLAN: isVerifiedLANRoute),
+            ordering: .releasing
         )
         resetPresentation()
         lock.unlock()
@@ -652,6 +668,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             quality: requestedQuality,
             lowLatency: requestedLowLatency,
             isVerifiedLAN: isVerifiedLANRoute
+        )
+        prefersDoubleBufferingAtomic.store(
+            Self.shouldPreferDoubleBuffering(lowLatency: requestedLowLatency, isVerifiedLAN: isVerifiedLANRoute),
+            ordering: .releasing
         )
         guard schedulesPresentation else { return nil }
         let cap = presentationProfile.maxJitterBuffer

@@ -109,3 +109,48 @@ func TestBindMediaSocketInterfaceDarwin(t *testing.T) {
 		t.Fatalf("IPV6_BOUND_IF: setErr=%v getErr=%v got=%d want=%d", setErr, getErr, gotIdx, lo.Index)
 	}
 }
+
+func TestListenRelayUDPDontFragmentDarwin(t *testing.T) {
+	v4 := netip.MustParseAddr("127.0.0.1")
+	conn4, err := listenRelayUDP(v4, v4, videoReceiveBuffer, false)
+	if err != nil {
+		t.Fatalf("listenRelayUDP(v4): %v", err)
+	}
+	defer conn4.Close()
+
+	raw4, err := conn4.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var df4 int
+	var optErr error
+	if err := raw4.Control(func(fd uintptr) {
+		df4, optErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_DONTFRAG)
+	}); err != nil {
+		t.Fatalf("raw4.Control: %v", err)
+	}
+	if optErr != nil || df4 != 1 {
+		t.Fatalf("listenRelayUDP(v4) IP_DONTFRAG = %d (err=%v), want 1", df4, optErr)
+	}
+
+	v6 := netip.IPv6Loopback()
+	conn6, err := listenRelayUDP(v6, v6, audioReceiveBuffer, true)
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer conn6.Close()
+
+	raw6, err := conn6.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var df6 int
+	if err := raw6.Control(func(fd uintptr) {
+		df6, optErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_DONTFRAG)
+	}); err != nil {
+		t.Fatalf("raw6.Control: %v", err)
+	}
+	if optErr != nil || df6 != 1 {
+		t.Fatalf("listenRelayUDP(v6) IPV6_DONTFRAG = %d (err=%v), want 1", df6, optErr)
+	}
+}

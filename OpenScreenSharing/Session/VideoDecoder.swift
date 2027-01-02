@@ -341,7 +341,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             && VTDecompressionSessionCanAcceptFormatDescription(session!, formatDescription: nextFormatDescription)
         if canReuseSession {
             invalidationEpoch &+= 1
-            resetForDiscontinuity()
+            resetForDiscontinuity(waitForAsynchronousFrames: true)
             clearQueuedUnits(strictlyBefore: targetFormatGeneration)
         } else {
             invalidateSession(strictlyBefore: targetFormatGeneration)
@@ -977,10 +977,14 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         }
     }
 
-    private func resetForDiscontinuity() {
+    private func resetForDiscontinuity(waitForAsynchronousFrames: Bool = false) {
         let hadInFlight = !inFlight.isEmpty
         resetPipelineState()
-        guard let session, hadInFlight else { return }
+        // For in-format discontinuities (packet loss / stream jump), skip synchronous
+        // VTDecompressionSessionWaitForAsynchronousFrames so the next IDR submits immediately;
+        // stale callbacks carry older tickets absent from `inFlight` and are dropped in drainCompletions().
+        // Only synchronously drain on compatible format switches (setFormat) before changing formatDescription.
+        guard waitForAsynchronousFrames, let session, hadInFlight else { return }
         let status = VTDecompressionSessionWaitForAsynchronousFrames(session)
         completions.withLock { $0.items.removeAll(keepingCapacity: true) }
         if status != noErr {
@@ -1058,6 +1062,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             retainedContext.release()
             throw SessionCreateError.status(status)
         }
+        // Keep MaximizePowerEfficiency unset (default NULL == false): Apple's VTDecompressionProperties.h
+        // explicitly documents setting both RealTime and MaximizePowerEfficiency as unsupported/UB.
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         var hwAccelerated = false
         if #available(iOS 17, *) {

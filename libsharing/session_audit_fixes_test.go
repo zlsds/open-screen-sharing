@@ -156,14 +156,168 @@ func TestSessionConnectNoRelayFallbackAfterPrepare(t *testing.T) {
 			t.Fatal("expected relayDisabledForSession == true after pre-Prepare fallback")
 		}
 	})
+
+	t.Run("staggered Happy Eyeballs connects direct after 150ms when relay blackholes", func(t *testing.T) {
+		origStagger := relayRFBStaggerDelay
+		relayRFBStaggerDelay = 60 * time.Millisecond
+		t.Cleanup(func() { relayRFBStaggerDelay = origStagger })
+
+		mockClient := dialMockRFBClient(t)
+		connectedCh := make(chan struct{}, 1)
+		handler := &stateCaptureHandler{
+			disconnected: make(chan int32, 1),
+			connected:    connectedCh,
+		}
+		opts := NewSessionOptions()
+		opts.Host = "127.0.0.1"
+		opts.Port = 5900
+		opts.LoginType = LoginNone
+		opts.RelayEnabled = true
+		opts.RelayRFBPort = 5901
+
+		s, err := NewSession(opts, handler)
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		relayCanceled := make(chan struct{}, 1)
+		var directPrepareSawRelayDisabled atomic.Bool
+		rfbDial = func(ctx context.Context, dialOpts rfb.Options, events rfb.Handler) (*rfb.Client, error) {
+			if dialOpts.Address == "127.0.0.1:5901" {
+				// Simulate blackholed :5901 that would hang for 600ms unless canceled.
+				select {
+				case <-ctx.Done():
+					select {
+					case relayCanceled <- struct{}{}:
+					default:
+					}
+					return nil, ctx.Err()
+				case <-time.After(600 * time.Millisecond):
+					return nil, context.DeadlineExceeded
+				}
+			}
+			if dialOpts.Prepare != nil {
+				if err := dialOpts.Prepare(mockClient); err != nil {
+					return nil, err
+				}
+				directPrepareSawRelayDisabled.Store(s.relayDisabledForSession.Load())
+			}
+			return mockClient, nil
+		}
+
+		start := time.Now()
+		if err := s.Connect(); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		select {
+		case <-connectedCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for staggered direct RFB connect")
+		}
+		elapsed := time.Since(start)
+		if elapsed >= 350*time.Millisecond {
+			t.Fatalf("Happy Eyeballs took %v, want well under 600ms relay timeout", elapsed)
+		}
+		if !directPrepareSawRelayDisabled.Load() {
+			t.Fatal("expected relayDisabledForSession == true before direct Prepare applied setup")
+		}
+		select {
+		case <-relayCanceled:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected losing relay dial context to be canceled when direct won")
+		}
+		s.Abort()
+	})
+
+	t.Run("staggered Happy Eyeballs lets relay win and cancels direct when relay enters Prepare first", func(t *testing.T) {
+		origStagger := relayRFBStaggerDelay
+		relayRFBStaggerDelay = 30 * time.Millisecond
+		t.Cleanup(func() { relayRFBStaggerDelay = origStagger })
+
+		mockClient := dialMockRFBClient(t)
+		connectedCh := make(chan struct{}, 1)
+		handler := &stateCaptureHandler{
+			disconnected: make(chan int32, 1),
+			connected:    connectedCh,
+		}
+		opts := NewSessionOptions()
+		opts.Host = "127.0.0.1"
+		opts.Port = 5900
+		opts.LoginType = LoginNone
+		opts.RelayEnabled = true
+		opts.RelayRFBPort = 5901
+
+		s, err := NewSession(opts, handler)
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		directStarted := make(chan struct{}, 1)
+		directCanceled := make(chan struct{}, 1)
+		rfbDial = func(ctx context.Context, dialOpts rfb.Options, events rfb.Handler) (*rfb.Client, error) {
+			if dialOpts.Address == "127.0.0.1:5901" {
+				// Wait until direct has started after stagger, then relay wins Prepare first.
+				select {
+				case <-directStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if dialOpts.Prepare != nil {
+					if err := dialOpts.Prepare(mockClient); err != nil {
+						return nil, err
+					}
+				}
+				return mockClient, nil
+			}
+			select {
+			case directStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				select {
+				case directCanceled <- struct{}{}:
+				default:
+				}
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				return nil, context.DeadlineExceeded
+			}
+		}
+
+		if err := s.Connect(); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		select {
+		case <-connectedCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for relay win")
+		}
+		if s.relayDisabledForSession.Load() {
+			t.Fatal("expected relayDisabledForSession == false when relay won")
+		}
+		select {
+		case <-directCanceled:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected direct dial context to be canceled when relay won")
+		}
+		s.Abort()
+	})
 }
 
 type stateCaptureHandler struct {
 	stubSessionHandler
 	disconnected chan int32
+	connected    chan struct{}
 }
 
 func (h *stateCaptureHandler) OnStateChanged(state int32, errorCode int32, message string) {
+	if state == StateConnected && h.connected != nil {
+		select {
+		case h.connected <- struct{}{}:
+		default:
+		}
+	}
 	if state == StateDisconnected {
 		select {
 		case h.disconnected <- errorCode:

@@ -795,3 +795,63 @@ func TestVideoAssemblerNextTickDeadlineExtensionAndMonotonicEpoch(t *testing.T) 
 		}
 	})
 }
+
+func TestStreamSilenceDetectsRTCPSROnlyBlackholeAndExpectRestartTimeout(t *testing.T) {
+	t.Run("RTCP SR without any video RTP triggers silence timeout after restartLimit", func(t *testing.T) {
+		sink := streamTestSink{stopped: make(chan error, 1)}
+		restarts := 0
+		stream := NewStream(StreamConfig{
+			Offer: &Offer{},
+			Sink:  sink,
+			Restart: func() bool {
+				restarts++
+				return true
+			},
+		})
+		now := time.Unix(500, 0)
+		video := &leg{heardSenderReport: true, lastHeardAt: now}
+		video.heard.Store(true)
+		stream.video = video
+		stream.answeredAt = now.Add(-(restartLimit + time.Second))
+
+		if stream.checkVideoSilence(video, nil, now) {
+			t.Fatal("should trigger first restart rather than stop immediately")
+		}
+		if restarts != 1 {
+			t.Fatalf("expected RTCP-SR-only blackhole with 0 video RTP to trigger restart, got restarts=%d", restarts)
+		}
+	})
+
+	t.Run("ExpectRestart without restartedAt expires after restartReconfigureLimit", func(t *testing.T) {
+		sink := streamTestSink{stopped: make(chan error, 1)}
+		restarts := 0
+		stream := NewStream(StreamConfig{
+			Offer: &Offer{},
+			Sink:  sink,
+			Restart: func() bool {
+				restarts++
+				return true
+			},
+		})
+		now := time.Unix(600, 0)
+		video := &leg{lastHeardAt: now.Add(-time.Minute)}
+		stream.video = video
+		stream.answeredAt = now.Add(-(restartLimit + time.Second))
+		stream.ExpectRestart()
+
+		// Within restartReconfigureLimit, ExpectRestart suppresses silence timeout.
+		if stream.checkVideoSilence(video, nil, now) {
+			t.Fatal("unexpected stop while within ExpectRestart window")
+		}
+		if restarts != 0 {
+			t.Fatalf("expected 0 restarts while within ExpectRestart window, got %d", restarts)
+		}
+		// Past restartReconfigureLimit, ExpectRestart auto-clears and silence recovery resumes.
+		if stream.checkVideoSilence(video, nil, now.Add(restartReconfigureLimit+time.Millisecond)) {
+			t.Fatal("should trigger first restart rather than immediate stop")
+		}
+		if restarts != 1 {
+			t.Fatalf("expected ExpectRestart timeout to resume silence recovery, got restarts=%d", restarts)
+		}
+	})
+}

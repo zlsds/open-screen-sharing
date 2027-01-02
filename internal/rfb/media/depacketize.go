@@ -21,9 +21,16 @@ const (
 	hevcNALVPS         = 32
 	hevcNALSPS         = 33
 	hevcNALPPS         = 34
+	hevcNALAUD         = 35
+	hevcNALFiller      = 38
+	hevcNALPrefixSEI   = 39
+	hevcNALSuffixSEI   = 40
 	h264NALSPS         = 7
 	h264NALPPS         = 8
 	h264NALIDR         = 5
+	h264NALSEI         = 6
+	h264NALAUD         = 9
+	h264NALFiller      = 12
 	decodeOrderAbsent     = -1
 	maxSparePackets       = 1024
 	initialSparePacketCap = 1500
@@ -75,6 +82,103 @@ func isParameterSetByte(codec Codec, first byte) bool {
 	default:
 		nalType := first & 0x1f
 		return nalType == h264NALSPS || nalType == h264NALPPS
+	}
+}
+
+func isDroppableNonVCLNAL(codec Codec, nalType int) bool {
+	switch codec {
+	case CodecHEVC:
+		return nalType == hevcNALAUD || nalType == hevcNALFiller || nalType == hevcNALPrefixSEI || nalType == hevcNALSuffixSEI
+	default:
+		return nalType == h264NALSEI || nalType == h264NALAUD || nalType == h264NALFiller
+	}
+}
+
+func isDroppableNonVCLByte(codec Codec, first byte) bool {
+	switch codec {
+	case CodecHEVC:
+		return isDroppableNonVCLNAL(CodecHEVC, int(first>>1)&0x3f)
+	default:
+		return isDroppableNonVCLNAL(CodecH264, int(first&0x1f))
+	}
+}
+
+func isDroppableNonVCLPayload(codec Codec, payload []byte, decodeOrders bool) bool {
+	switch codec {
+	case CodecHEVC:
+		if len(payload) < 3 {
+			return false
+		}
+		nalType := int(payload[0]>>1) & 0x3f
+		switch {
+		case nalType < hevcNALAggregation:
+			return isDroppableNonVCLNAL(CodecHEVC, nalType)
+		case nalType == hevcNALFragment:
+			return isDroppableNonVCLNAL(CodecHEVC, int(payload[2]&0x3f))
+		case nalType == hevcNALAggregation:
+			body := payload[2:]
+			if decodeOrders {
+				if len(body) < 2 {
+					return false
+				}
+				body = body[2:]
+			}
+			count := 0
+			for len(body) > 0 {
+				if len(body) < 2 {
+					return false
+				}
+				size := int(binary.BigEndian.Uint16(body))
+				if size == 0 || len(body) < 2+size {
+					return false
+				}
+				if !isDroppableNonVCLByte(CodecHEVC, body[2]) {
+					return false
+				}
+				count++
+				body = body[2+size:]
+			}
+			return count > 0
+		default:
+			return false
+		}
+	default:
+		if len(payload) == 0 {
+			return false
+		}
+		nalType := int(payload[0] & 0x1f)
+		switch {
+		case nalType >= 1 && nalType <= 23:
+			return isDroppableNonVCLNAL(CodecH264, nalType)
+		case (nalType == h264NALFUA || nalType == h264NALFUB) && len(payload) >= 2:
+			return isDroppableNonVCLNAL(CodecH264, int(payload[1]&0x1f))
+		case nalType == h264NALSTAPA || nalType == h264NALSTAPB:
+			body := payload[1:]
+			if nalType == h264NALSTAPB {
+				if len(body) < 2 {
+					return false
+				}
+				body = body[2:]
+			}
+			count := 0
+			for len(body) > 0 {
+				if len(body) < 2 {
+					return false
+				}
+				size := int(binary.BigEndian.Uint16(body))
+				if size == 0 || len(body) < 2+size {
+					return false
+				}
+				if !isDroppableNonVCLByte(CodecH264, body[2]) {
+					return false
+				}
+				count++
+				body = body[2+size:]
+			}
+			return count > 0
+		default:
+			return false
+		}
 	}
 }
 
@@ -149,6 +253,7 @@ type ssrcDepacketizer struct {
 	fragmentStart   int
 	inFragment      bool
 	fragmentInParam bool
+	fragmentNonVCL  bool
 	avcC            [][]byte
 
 	emit               func(unit accessUnit, damaged bool)
@@ -393,12 +498,21 @@ func (d *ssrcDepacketizer) stalledOnDamagedWithNewer() bool {
 	return idx >= 0 && d.held[idx].packet.timestamp == d.unit.timestamp
 }
 
+func (d *ssrcDepacketizer) hasCompletePicture() bool {
+	return d.haveUnit && !d.damaged && d.unit.hasPicture && d.unit.frameEnd && (!d.inFragment || d.fragmentNonVCL)
+}
+
 func (d *ssrcDepacketizer) giveUp(now int64) {
 	if d.heldCount > 0 {
 		d.skipGap(now)
 		return
 	}
 	if d.haveUnit {
+		if d.hasCompletePicture() {
+			d.dropFragment()
+			d.finish()
+			return
+		}
 		d.damaged = true
 		d.finish()
 	}
@@ -408,7 +522,30 @@ func (d *ssrcDepacketizer) skipGap(now int64) {
 	if d.heldCount == 0 {
 		return
 	}
-	lowest := d.held[d.lowestHeldIndex()].packet.sequence
+	lowestPkt := d.held[d.lowestHeldIndex()].packet
+	lowest := lowestPkt.sequence
+	gap := uint16(lowest - d.nextSequence)
+	if d.hasCompletePicture() {
+		if lowestPkt.timestamp == d.unit.timestamp && isDroppableNonVCLPayload(d.codec, lowestPkt.payload, d.decodeOrders) {
+			d.dropFragment()
+			d.nextSequence = lowest
+			d.drainHeld(now)
+			return
+		}
+		if lowestPkt.timestamp != d.unit.timestamp {
+			d.dropFragment()
+			d.finish()
+			if d.resetPending != nil && *d.resetPending {
+				return
+			}
+			if gap > 1 {
+				d.damaged = true
+			}
+			d.nextSequence = lowest
+			d.drainHeld(now)
+			return
+		}
+	}
 	d.damaged = true
 	d.dropFragment()
 	d.nextSequence = lowest
@@ -473,6 +610,7 @@ func (d *ssrcDepacketizer) reset() {
 	d.damaged = false
 	d.inFragment = false
 	d.fragmentInParam = false
+	d.fragmentNonVCL = false
 	d.nalUnits = d.nalUnits[:0]
 	d.paramBuf = d.paramBuf[:0]
 	d.count = 0
@@ -517,6 +655,9 @@ func (d *ssrcDepacketizer) process(packet rtpPacket, arrival int64) {
 }
 
 func (d *ssrcDepacketizer) finish() {
+	if d.inFragment && d.fragmentNonVCL {
+		d.dropFragment()
+	}
 	unit := d.unit
 	haveUnit := d.haveUnit
 	damaged := d.damaged || d.inFragment
@@ -529,6 +670,7 @@ func (d *ssrcDepacketizer) finish() {
 	d.damaged = false
 	d.inFragment = false
 	d.fragmentInParam = false
+	d.fragmentNonVCL = false
 	d.nalUnits = d.nalUnits[:0]
 	d.paramBuf = d.paramBuf[:0]
 	d.count = 0
@@ -660,11 +802,13 @@ func (d *ssrcDepacketizer) startFragment(header ...byte) bool {
 	}
 	if isParameterSetByte(d.codec, header[0]) {
 		d.fragmentInParam = true
+		d.fragmentNonVCL = false
 		d.fragmentStart = len(d.paramBuf)
 		d.paramBuf = append(d.paramBuf, 0, 0, 0, 0)
 		d.paramBuf = append(d.paramBuf, header...)
 	} else {
 		d.fragmentInParam = false
+		d.fragmentNonVCL = isDroppableNonVCLByte(d.codec, header[0])
 		d.fragmentStart = len(d.nalUnits)
 		d.nalUnits = append(d.nalUnits, 0, 0, 0, 0)
 		d.nalUnits = append(d.nalUnits, header...)
@@ -700,6 +844,7 @@ func (d *ssrcDepacketizer) continueFragment(body []byte, end bool) bool {
 		return true
 	}
 	d.inFragment = false
+	d.fragmentNonVCL = false
 	length := len(d.nalUnits) - d.fragmentStart - 4
 	if d.count >= maxNALUnitsPerUnit {
 		d.nalUnits = d.nalUnits[:d.fragmentStart]
@@ -723,6 +868,7 @@ func (d *ssrcDepacketizer) dropFragment() {
 		}
 		d.inFragment = false
 		d.fragmentInParam = false
+		d.fragmentNonVCL = false
 	}
 }
 
@@ -787,7 +933,7 @@ func (d *ssrcDepacketizer) processHEVC(payload []byte) bool {
 				return false
 			}
 		} else if !d.inFragment {
-			return false
+			return isDroppableNonVCLNAL(CodecHEVC, int(fragmentHeader&0x3f))
 		}
 		return d.continueFragment(body, end)
 	default:
@@ -868,7 +1014,7 @@ func (d *ssrcDepacketizer) processH264(payload []byte) bool {
 				return false
 			}
 		} else if !d.inFragment {
-			return false
+			return isDroppableNonVCLNAL(CodecH264, int(fragmentHeader&0x1f))
 		}
 		return d.continueFragment(body, end)
 	default:

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -18,17 +19,29 @@ const (
 	DefaultNormalStalenessFlush    = 250 * time.Millisecond
 	DefaultCongestedStalenessFlush = 180 * time.Millisecond
 	defaultPingInterval            = 20 * time.Millisecond
-	defaultTelemetryInterval  = 40 * time.Millisecond
-	defaultTickInterval       = 1 * time.Millisecond
-	defaultFECDecodeGrace     = 3 * time.Millisecond
-	DefaultMaxActiveFECGroups = 128
-	defaultRxFECGroupTTL      = 250 * time.Millisecond
-	maxReassemblyMsgs         = 256
-	defaultReassemblyTTL      = 250 * time.Millisecond
-	ingressErrWarnInterval    = 5 * time.Second
-	DefaultDeliveryQueueSize  = 2048
-	udpSocketBufferBytes      = 2 << 20 // 2 MiB
-	maxRecoveryLatencySamples = 100000
+	defaultTelemetryInterval       = 40 * time.Millisecond
+	defaultFECDecodeGrace          = 1 * time.Millisecond
+	defaultAudioDupDelay           = 10 * time.Millisecond
+	delayedQueueCapacity           = 32
+	emsgsizeStepBytes              = 64
+	emsgsizeFloorPayload           = MinTunnelMaxPayloadSize
+	pmtudMinProbeInterval          = 300 * time.Millisecond
+	pmtudMaxProbeInterval          = 500 * time.Millisecond
+	pmtudMissesBeforeShrink        = 2
+	pmtudSmallPongsBeforeMiss      = 3
+	rtxBudgetWindow                = 10 * time.Millisecond
+	rtxBudgetMaxPkts               = 32
+	rtxBudgetMaxBytes              = 40 * 1024 // 40 KiB per 10ms window (~32 Mbps RTX cap)
+	activeGapTickInterval          = 2 * time.Millisecond
+	minTimerDelay                  = 500 * time.Microsecond
+	DefaultMaxActiveFECGroups      = 128
+	defaultRxFECGroupTTL           = 250 * time.Millisecond
+	maxReassemblyMsgs              = 256
+	defaultReassemblyTTL           = 250 * time.Millisecond
+	ingressErrWarnInterval         = 5 * time.Second
+	DefaultDeliveryQueueSize       = 2048
+	udpSocketBufferBytes           = 2 << 20 // 2 MiB
+	recoveryLatencyRingSize        = 1024
 )
 
 // DeliveryMeta describes how a payload was delivered to the upper SRTP/SRTCP layer.
@@ -63,12 +76,17 @@ type peerBinding struct {
 }
 
 type peerGuard struct {
-	mu  sync.Mutex
-	cur atomic.Pointer[peerBinding]
+	mu              sync.Mutex
+	cur             atomic.Pointer[peerBinding]
+	allowIPFallback bool
 }
 
 func newPeerGuard(initialAddr *net.UDPAddr, allowedIP net.IP) *peerGuard {
-	g := &peerGuard{}
+	return newPeerGuardWithFallback(initialAddr, allowedIP, false)
+}
+
+func newPeerGuardWithFallback(initialAddr *net.UDPAddr, allowedIP net.IP, allowIPFallback bool) *peerGuard {
+	g := &peerGuard{allowIPFallback: allowIPFallback}
 	g.rebind(initialAddr, allowedIP)
 	return g
 }
@@ -160,7 +178,7 @@ func (g *peerGuard) validateAndLearnAddrPort(from netip.AddrPort) (netip.AddrPor
 		}
 		return b.addrPort, true
 	}
-	if b != nil && b.allowedIP.IsValid() && fromIP != b.allowedIP {
+	if b != nil && b.allowedIP.IsValid() && fromIP != b.allowedIP && !g.allowIPFallback {
 		return netip.AddrPort{}, false
 	}
 	ap := netip.AddrPortFrom(fromAddr, fromPort)
@@ -224,9 +242,10 @@ type SenderConfig struct {
 	ListenAddr        string // Local UDP bind address (default "127.0.0.1:0")
 	Conn              *net.UDPConn
 	KeepConnOpen      bool // If true with Conn != nil, Close() leaves Conn open for reuse
-	RemoteAddr        *net.UDPAddr
-	AllowedPeerIP     net.IP // Optional peer IP fence before one-shot UDP port learning
-	MaxPayloadSize    int    // Default 1360B (fits 1420B Tailscale IPv4 & 1500B IPv6); hard ceiling 1440B
+	RemoteAddr             *net.UDPAddr
+	AllowedPeerIP          net.IP // Optional peer IP fence before one-shot UDP port learning
+	AllowNATPeerIPFallback bool   // When RemoteAddr==nil (NAT), permit one-shot learning on authenticated SessionID even if TCP/UDP egress IPs differ (CGNAT/Surge split)
+	MaxPayloadSize         int    // Default 1180B (fits 1280B IPv6/Tailscale/5G MTU); hard ceiling 1440B
 	NominalK          int    // Default 8
 	MaxM              int    // Default 4
 	PartialFlushDelay time.Duration
@@ -365,23 +384,133 @@ func (l *senderLeg) clearLocalSocket() {
 	l.localMu.Unlock()
 }
 
+type delayedWireEntry struct {
+	sendAt  time.Time
+	remote  netip.AddrPort
+	wireLen uint16
+	wire    [ParityHeaderSize + 2 + MaxPayloadSize]byte
+}
+
+// delayedWireQueue is a fixed-capacity ring queue ordered by sendAt used for
+// staggered 10ms audio 1+1 duplicates and multi-shard FEC parity smoothing.
+type delayedWireQueue struct {
+	mu      sync.Mutex
+	entries [delayedQueueCapacity]delayedWireEntry
+	head    int
+	count   int
+	nextDue atomic.Int64 // UnixNano of earliest entry, or 0 when empty
+}
+
+func (q *delayedWireQueue) enqueue(wire []byte, remote netip.AddrPort, sendAt time.Time) bool {
+	if len(wire) == 0 || len(wire) > len(q.entries[0].wire) {
+		return false
+	}
+	q.mu.Lock()
+	prevDue := q.nextDue.Load()
+	if q.count == delayedQueueCapacity {
+		q.head = (q.head + 1) % delayedQueueCapacity
+		q.count--
+	}
+	pos := q.count
+	q.count++
+	for pos > 0 {
+		curIdx := (q.head + pos) % delayedQueueCapacity
+		prevIdx := (q.head + pos - 1) % delayedQueueCapacity
+		if !sendAt.Before(q.entries[prevIdx].sendAt) {
+			break
+		}
+		q.entries[curIdx] = q.entries[prevIdx]
+		pos--
+	}
+	dst := &q.entries[(q.head+pos)%delayedQueueCapacity]
+	dst.sendAt = sendAt
+	dst.remote = remote
+	dst.wireLen = uint16(len(wire))
+	copy(dst.wire[:len(wire)], wire)
+	headDue := q.entries[q.head].sendAt.UnixNano()
+	q.nextDue.Store(headDue)
+	q.mu.Unlock()
+	return prevDue == 0 || headDue < prevDue
+}
+
+func (q *delayedWireQueue) popDue(now time.Time, dst []byte) ([]byte, netip.AddrPort, bool) {
+	dueNS := q.nextDue.Load()
+	if dueNS == 0 || now.UnixNano() < dueNS {
+		return nil, netip.AddrPort{}, false
+	}
+	q.mu.Lock()
+	if q.count == 0 || now.Before(q.entries[q.head].sendAt) {
+		q.mu.Unlock()
+		return nil, netip.AddrPort{}, false
+	}
+	e := &q.entries[q.head]
+	n := int(e.wireLen)
+	out := append(dst[:0], e.wire[:n]...)
+	remote := e.remote
+	q.head = (q.head + 1) % delayedQueueCapacity
+	q.count--
+	if q.count == 0 {
+		q.nextDue.Store(0)
+	} else {
+		q.nextDue.Store(q.entries[q.head].sendAt.UnixNano())
+	}
+	q.mu.Unlock()
+	return out, remote, true
+}
+
+func (q *delayedWireQueue) nextDueNS() int64 {
+	return q.nextDue.Load()
+}
+
+// rtxRateLimiter enforces a per-10ms packet and byte budget on SenderRelay RTX
+// responses so large NACK storms cannot starve recvLoop or overflow shallow queues.
+type rtxRateLimiter struct {
+	windowStart time.Time
+	pktsSent    int
+	bytesSent   int
+}
+
+func (l *rtxRateLimiter) allow(now time.Time) bool {
+	if l.windowStart.IsZero() || now.Sub(l.windowStart) >= rtxBudgetWindow {
+		l.windowStart = now
+		l.pktsSent = 0
+		l.bytesSent = 0
+	}
+	return l.pktsSent < rtxBudgetMaxPkts && l.bytesSent < rtxBudgetMaxBytes
+}
+
+func (l *rtxRateLimiter) record(now time.Time, wireBytes int) {
+	if l.windowStart.IsZero() || now.Sub(l.windowStart) >= rtxBudgetWindow {
+		l.windowStart = now
+		l.pktsSent = 0
+		l.bytesSent = 0
+	}
+	l.pktsSent++
+	l.bytesSent += wireBytes
+}
+
 // SenderRelay implements the Mac-side transparent UDP FEC/RTX relay sender
 // with bidirectional uplink forwarding back into ScreensharingAgent's local UDP legs.
 type SenderRelay struct {
-	cfg            SenderConfig
-	maxPayloadSize int
-	audioDupOnLoss bool
-	conn           *net.UDPConn
-	peer           *peerGuard
-	codec          *RSCodec
-	rctl           *DualLayerRCTL
-	legs           [numRelayLegs]*senderLeg
+	cfg                 SenderConfig
+	maxPayloadSize      int
+	effectiveMaxPayload atomic.Int32
+	audioDupOnLoss      bool
+	audioDupDelay       time.Duration
+	conn                *net.UDPConn
+	peer                *peerGuard
+	codec               *RSCodec
+	rctl                *DualLayerRCTL
+	legs                [numRelayLegs]*senderLeg
+	audioDupQueue       delayedWireQueue
+	parityPaceQueue     delayedWireQueue
 
 	sent              atomic.Uint64
 	fragmentedSent    atomic.Uint64
 	oversizeDrops     atomic.Uint64
 	paritySent        atomic.Uint64
 	rtxSent           atomic.Uint64
+	rtxBudgetDrops    atomic.Uint64
 	audioDupSent      atomic.Uint64
 	nacksReceived     atomic.Uint64
 	telemetryReceived atomic.Uint64
@@ -394,23 +523,126 @@ type SenderRelay struct {
 	wireBytesSent     atomic.Uint64
 	pingSeq           atomic.Uint32
 	lastIngressErrNS  atomic.Int64
+	tickWakeups       atomic.Uint64
 
 	// lifecycleMu guards closed + ingressConns registration + wg.Add(1) so
 	// StartIngressUDP / AttachLocalLegUDP never race with Close().
 	lifecycleMu  sync.Mutex
 	ingressConns []*net.UDPConn
 
-	// writeToRemoteFn is an optional test hook overriding s.conn.WriteToUDPAddrPort.
-	writeToRemoteFn func([]byte, netip.AddrPort) (int, error)
+	// writeToRemoteHook is an optional test hook overriding s.conn.WriteToUDPAddrPort.
+	writeToRemoteHook atomic.Pointer[func([]byte, netip.AddrPort) (int, error)]
 
-	stopCh chan struct{}
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	// RFC 8899 DPLPMTUD state for detecting silent downstream MTU blackholes
+	// (e.g. home router SNAT or nested VPN/5G tunnels with MTU < local NIC MTU).
+	// Uses wire-compatible padded TypeControlPing probes (ReceiverRelay parses
+	// the first 16B and echoes ProbeSeq back in TypeControlPong).
+	pmtudMu              sync.Mutex
+	pmtudConfirmed       int
+	pmtudPendingSeq      uint32
+	pmtudPendingSize     int
+	pmtudPendingSentAt   time.Time
+	pmtudSmallPongs      int
+	pmtudConsecutiveMiss int
+	pmtudLastProbeAt     time.Time
+
+	tickWakeCh chan struct{}
+	stopCh     chan struct{}
+	closed     atomic.Bool
+	wg         sync.WaitGroup
+}
+
+func (s *SenderRelay) wakeTick() {
+	select {
+	case s.tickWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *SenderRelay) resetPMTUD() {
+	s.pmtudMu.Lock()
+	s.pmtudConfirmed = 0
+	s.pmtudPendingSeq = 0
+	s.pmtudPendingSize = 0
+	s.pmtudPendingSentAt = time.Time{}
+	s.pmtudSmallPongs = 0
+	s.pmtudConsecutiveMiss = 0
+	s.pmtudLastProbeAt = time.Time{}
+	s.pmtudMu.Unlock()
+}
+
+var pmtudPayloadLadder = [...]int{1180, 1080, 960, 840, 720, MinTunnelMaxPayloadSize}
+
+func nextLowerPMTUDPayload(cur int) int {
+	for _, step := range pmtudPayloadLadder {
+		if step < cur {
+			return step
+		}
+	}
+	return MinTunnelMaxPayloadSize
+}
+
+func (s *SenderRelay) stepDownEffectivePayload(next int) bool {
+	if next < MinTunnelMaxPayloadSize {
+		next = MinTunnelMaxPayloadSize
+	}
+	for {
+		cur := int(s.effectiveMaxPayload.Load())
+		if cur <= next {
+			return false
+		}
+		if s.effectiveMaxPayload.CompareAndSwap(int32(cur), int32(next)) {
+			// Drop any open partial FEC groups built at the oversized MTU so
+			// subsequent video shards and parity fit the reduced payload ceiling.
+			for _, leg := range s.legs {
+				if leg == nil || leg.legID == LegAudio || leg.groupLen.Load() == 0 {
+					continue
+				}
+				leg.mu.Lock()
+				if len(leg.groupBuf) > 0 {
+					leg.clearGroupLocked()
+				}
+				leg.mu.Unlock()
+			}
+			return true
+		}
+	}
+}
+
+func (s *SenderRelay) handleEMSGSIZE(err error) bool {
+	if !errors.Is(err, syscall.EMSGSIZE) {
+		return false
+	}
+	floor := emsgsizeFloorPayload
+	if s.maxPayloadSize < floor {
+		floor = MinTunnelMaxPayloadSize
+	}
+	for {
+		cur := int(s.effectiveMaxPayload.Load())
+		if cur <= floor {
+			return true
+		}
+		next := cur - emsgsizeStepBytes
+		if next < floor {
+			next = floor
+		}
+		if s.effectiveMaxPayload.CompareAndSwap(int32(cur), int32(next)) {
+			return true
+		}
+	}
+}
+
+func (s *SenderRelay) setWriteToRemoteHook(fn func([]byte, netip.AddrPort) (int, error)) {
+	if fn == nil {
+		s.writeToRemoteHook.Store(nil)
+		return
+	}
+	s.writeToRemoteHook.Store(&fn)
 }
 
 func (s *SenderRelay) writeToRemote(wire []byte, remote netip.AddrPort) (int, error) {
-	if s.writeToRemoteFn != nil {
-		return s.writeToRemoteFn(wire, remote)
+	if fn := s.writeToRemoteHook.Load(); fn != nil {
+		return (*fn)(wire, remote)
 	}
 	return s.conn.WriteToUDPAddrPort(wire, remote)
 }
@@ -469,18 +701,25 @@ func NewSenderRelay(cfg SenderConfig) (*SenderRelay, error) {
 		cfg:            cfg,
 		maxPayloadSize: maxPayload,
 		audioDupOnLoss: audioDupOnLoss,
+		audioDupDelay:  defaultAudioDupDelay,
 		conn:           conn,
-		peer:           newPeerGuard(cfg.RemoteAddr, cfg.AllowedPeerIP),
+		peer:           newPeerGuardWithFallback(cfg.RemoteAddr, cfg.AllowedPeerIP, cfg.AllowNATPeerIPFallback),
 		codec:          NewRSCodec(),
 		rctl:           NewDualLayerRCTL(cfg.RCTLConfig),
+		tickWakeCh:     make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
 	}
+	s.effectiveMaxPayload.Store(int32(maxPayload))
 	for i := 0; i < numRelayLegs; i++ {
+		rtxCfg := cfg.RTXConfig
+		if LegID(i) == LegAudio && rtxCfg.Capacity == 0 {
+			rtxCfg.Capacity = 512
+		}
 		s.legs[i] = &senderLeg{
 			legID:       LegID(i),
 			nextSeq:     1,
 			groupBuf:    make([][]byte, 0, cfg.NominalK),
-			rtxBuf:      NewRTXBuffer(cfg.RTXConfig),
+			rtxBuf:      NewRTXBuffer(rtxCfg),
 			uplinkDedup: NewDedupWindow(),
 		}
 	}
@@ -496,9 +735,10 @@ func (s *SenderRelay) LocalAddr() *net.UDPAddr {
 	return s.conn.LocalAddr().(*net.UDPAddr)
 }
 
-// MaxPayloadSize returns the active per-tunnel path-MTU payload ceiling.
+// MaxPayloadSize returns the active per-tunnel path-MTU payload ceiling
+// (reflecting any automatic EMSGSIZE downshift).
 func (s *SenderRelay) MaxPayloadSize() int {
-	return s.maxPayloadSize
+	return int(s.effectiveMaxPayload.Load())
 }
 
 // RebindPeer updates the authenticated destination UDP peer address (e.g. after
@@ -506,6 +746,8 @@ func (s *SenderRelay) MaxPayloadSize() int {
 func (s *SenderRelay) RebindPeer(addr *net.UDPAddr) {
 	if addr != nil {
 		s.peer.rebind(addr, addr.IP)
+		s.resetPMTUD()
+		s.wakeTick()
 	}
 }
 
@@ -700,14 +942,15 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 		}
 	}
 
-	// Fast path: 100% zero overhead when payload fits inside maxPayloadSize.
-	if len(payload) <= s.maxPayloadSize {
+	// Fast path: 100% zero overhead when payload fits inside effectiveMaxPayload.
+	effMaxPayload := int(s.effectiveMaxPayload.Load())
+	if len(payload) <= effMaxPayload {
 		return s.sendSingleShardLocked(leg, legID, payload, isRTCP, frameEnd, false, stalledAtBoundary, remote, now)
 	}
 
 	// Transparent relay-level fragmentation path for oversized ingress datagrams
 	// (e.g. 1380-1460B LAN or up to 16384B lo0 jumbo UDP packets).
-	maxShardData := s.maxPayloadSize - FragmentHeaderSize
+	maxShardData := effMaxPayload - FragmentHeaderSize
 	fragCount := (len(payload) + maxShardData - 1) / maxShardData
 	if fragCount > 255 {
 		s.oversizeDrops.Add(1)
@@ -720,7 +963,12 @@ func (s *SenderRelay) sendPacketAt(legID LegID, payload []byte, isRTCP bool, fra
 	var shardBuf [MaxPayloadSize]byte
 	off := 0
 	for idx := 0; idx < fragCount; idx++ {
-		chunk := len(payload) - off
+		// Distribute bytes evenly across fragments (e.g. 1300B -> 650B + 650B instead of
+		// 1176B + 124B) so every shard stays well below path MTU and RS-FEC parity avoids
+		// zero-padding bloat on short trailing shards.
+		rem := len(payload) - off
+		chunksLeft := fragCount - idx
+		chunk := (rem + chunksLeft - 1) / chunksLeft
 		if chunk > maxShardData {
 			chunk = maxShardData
 		}
@@ -769,7 +1017,7 @@ func (s *SenderRelay) sendSingleShardLocked(
 	// unfragmented packets) so TypeFECParity's ExtFlagFragmented bit uniquely
 	// identifies recovered shards on the receiver without extra wire overhead.
 	if m > 0 && len(leg.groupBuf) > 0 && leg.groupFragmented != isFragmented {
-		s.flushGroupLocked(leg, m, remote)
+		s.flushGroupLocked(leg, m, remote, now)
 	}
 
 	seq := leg.nextSeq
@@ -824,6 +1072,7 @@ func (s *SenderRelay) sendSingleShardLocked(
 	}
 	n, err := s.writeToRemote(wire, remote)
 	if err != nil {
+		s.handleEMSGSIZE(err)
 		return err
 	}
 	leg.nextSeq++
@@ -835,15 +1084,22 @@ func (s *SenderRelay) sendSingleShardLocked(
 
 	leg.rtxBuf.Store(hdr, payload, now)
 
-	// LegAudio low-latency 1+1 duplication (bypasses video FEC batching and video
-	// congestion throttling so audio stays protected even during video backoff).
+	// LegAudio staggered 10ms 1+1 duplication (bypasses video FEC batching and video
+	// congestion throttling so audio stays protected across 2-10ms wireless loss bursts
+	// while the primary packet still ships immediately at 0ms).
 	if isAudio && s.shouldDuplicateAudio() {
 		dupHdr := hdr
 		dupHdr.Flags |= FlagDuplicate
 		if dupWire, derr := AppendPacket(wireBuf[:0], dupHdr, payload); derr == nil {
-			if dn, werr := s.conn.WriteToUDPAddrPort(dupWire, remote); werr == nil {
-				s.audioDupSent.Add(1)
-				s.wireBytesSent.Add(uint64(dn))
+			if s.audioDupDelay <= 0 {
+				if dn, werr := s.conn.WriteToUDPAddrPort(dupWire, remote); werr == nil {
+					s.audioDupSent.Add(1)
+					s.wireBytesSent.Add(uint64(dn))
+				} else {
+					s.handleEMSGSIZE(werr)
+				}
+			} else if s.audioDupQueue.enqueue(dupWire, remote, now.Add(s.audioDupDelay)) {
+				s.wakeTick()
 			}
 		}
 	}
@@ -861,7 +1117,9 @@ func (s *SenderRelay) sendSingleShardLocked(
 		leg.groupBuf = append(leg.groupBuf, pktCopy)
 		leg.groupLen.Store(int32(len(leg.groupBuf)))
 		if len(leg.groupBuf) >= k || frameEnd {
-			s.flushGroupLocked(leg, m, remote)
+			s.flushGroupLocked(leg, m, remote, now)
+		} else if slotIdx == 0 {
+			s.wakeTick()
 		}
 	}
 
@@ -902,6 +1160,7 @@ func (s *SenderRelay) FlushAll() {
 	if !ok {
 		return
 	}
+	now := time.Now()
 	for _, leg := range s.legs {
 		if leg.legID == LegAudio {
 			continue
@@ -910,7 +1169,7 @@ func (s *SenderRelay) FlushAll() {
 		if len(leg.groupBuf) > 0 {
 			m := s.rctl.CurrentM()
 			if m > 0 {
-				s.flushGroupLocked(leg, m, remote)
+				s.flushGroupLocked(leg, m, remote, now)
 			} else {
 				leg.clearGroupLocked()
 			}
@@ -919,7 +1178,7 @@ func (s *SenderRelay) FlushAll() {
 	}
 }
 
-func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote netip.AddrPort) {
+func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote netip.AddrPort, now time.Time) {
 	actualK := len(leg.groupBuf)
 	if actualK == 0 || nominalM <= 0 {
 		leg.groupBuf = leg.groupBuf[:0]
@@ -948,6 +1207,7 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote neti
 		if leg.groupFragmented {
 			reserved |= ExtFlagFragmented
 		}
+		paceExtraShards := len(parity) > 1 && s.rctl.RTT() >= 2*time.Millisecond
 		var wireBuf [ParityHeaderSize + 2 + MaxPayloadSize]byte
 		for pIdx, shard := range parity {
 			hdr := Header{
@@ -969,9 +1229,17 @@ func (s *SenderRelay) flushGroupLocked(leg *senderLeg, nominalM int, remote neti
 			if err != nil {
 				continue
 			}
-			if n, err := s.conn.WriteToUDPAddrPort(wire, remote); err == nil {
+			if pIdx > 0 && paceExtraShards {
+				if s.parityPaceQueue.enqueue(wire, remote, now.Add(time.Duration(pIdx)*time.Millisecond)) {
+					s.wakeTick()
+				}
+				continue
+			}
+			if n, err := s.writeToRemote(wire, remote); err == nil {
 				s.paritySent.Add(1)
 				s.wireBytesSent.Add(uint64(n))
+			} else if s.handleEMSGSIZE(err) {
+				break
 			}
 		}
 	}
@@ -985,6 +1253,7 @@ func (s *SenderRelay) recvLoop() {
 	var wireBuf [HeaderSize + MaxPayloadSize]byte
 	var rtxScratch [MaxPayloadSize]byte
 	var nackBlocksBuf [MaxNACKBlocks]NACKBlock
+	var rtxLimiter rtxRateLimiter
 
 	for {
 		n, addr, err := s.conn.ReadFromUDPAddrPort(buf)
@@ -1022,10 +1291,14 @@ func (s *SenderRelay) recvLoop() {
 			continue
 		}
 		// 3. Validate peer IP (and port once bound/learned), learning at most once.
+		_, hadPeer := s.peer.addrPort()
 		remote, ok := s.peer.validateAndLearnAddrPort(addr)
 		if !ok {
 			s.rejectedPackets.Add(1)
 			continue
+		}
+		if !hadPeer {
+			s.wakeTick()
 		}
 		now := time.Now()
 
@@ -1041,29 +1314,46 @@ func (s *SenderRelay) recvLoop() {
 			}
 			leg := s.legs[hdr.LegID]
 			rtt := s.rctl.RTT()
-			sendRTX := func(seq uint32) {
+			budgetExhausted := false
+			sendRTX := func(seq uint32) bool {
+				if !rtxLimiter.allow(now) {
+					s.rtxBudgetDrops.Add(1)
+					budgetExhausted = true
+					return false
+				}
 				rtxHdr, rtxPayload, ok := leg.rtxBuf.LookupForRTXInto(rtxScratch[:0], seq, now, rtt)
 				if !ok {
-					return
+					return true
 				}
 				wire, err := AppendPacket(wireBuf[:0], rtxHdr, rtxPayload)
 				if err != nil {
-					return
+					return true
 				}
 				if wn, err := s.conn.WriteToUDPAddrPort(wire, remote); err == nil {
+					rtxLimiter.record(now, wn)
 					s.rtxSent.Add(1)
 					s.wireBytesSent.Add(uint64(wn))
 					s.rctl.OnRTXSent()
+				} else {
+					s.handleEMSGSIZE(err)
 				}
+				return true
 			}
 			for _, b := range blocks {
-				sendRTX(b.BaseSeq)
+				if !sendRTX(b.BaseSeq) {
+					break
+				}
 				mask := b.Bitmask
 				for i := uint32(0); mask != 0 && i < 64; i++ {
 					if mask&1 != 0 {
-						sendRTX(b.BaseSeq + 1 + i)
+						if !sendRTX(b.BaseSeq + 1 + i) {
+							break
+						}
 					}
 					mask >>= 1
+				}
+				if budgetExhausted {
+					break
 				}
 			}
 
@@ -1072,9 +1362,27 @@ func (s *SenderRelay) recvLoop() {
 			if err != nil {
 				continue
 			}
-			rtt := time.Duration(now.UnixNano() - pong.SendTimeNS)
-			if rtt > 0 && rtt < 5*time.Second {
-				s.rctl.OnRTT(rtt)
+			isPMTUDProbe := false
+			s.pmtudMu.Lock()
+			if s.pmtudPendingSeq != 0 {
+				if pong.ProbeSeq == s.pmtudPendingSeq {
+					isPMTUDProbe = true
+					s.pmtudConfirmed = s.pmtudPendingSize
+					s.pmtudPendingSeq = 0
+					s.pmtudPendingSize = 0
+					s.pmtudPendingSentAt = time.Time{}
+					s.pmtudSmallPongs = 0
+					s.pmtudConsecutiveMiss = 0
+				} else {
+					s.pmtudSmallPongs++
+				}
+			}
+			s.pmtudMu.Unlock()
+			if !isPMTUDProbe {
+				rtt := time.Duration(now.UnixNano() - pong.SendTimeNS)
+				if rtt > 0 && rtt < 5*time.Second {
+					s.rctl.OnRTT(rtt)
+				}
 			}
 
 		case TypeTelemetry:
@@ -1123,29 +1431,123 @@ func (s *SenderRelay) recvLoop() {
 	}
 }
 
+func (s *SenderRelay) nextTickDelay(now time.Time, lastPing time.Time, hasPeer bool) time.Duration {
+	minDelay := s.cfg.PingInterval
+	if hasPeer {
+		if lastPing.IsZero() {
+			minDelay = 0
+		} else {
+			pingRem := s.cfg.PingInterval - now.Sub(lastPing)
+			if pingRem < 0 {
+				pingRem = 0
+			}
+			if pingRem < minDelay {
+				minDelay = pingRem
+			}
+		}
+	}
+	nowNS := now.UnixNano()
+	if dueNS := s.audioDupQueue.nextDueNS(); dueNS > 0 {
+		rem := time.Duration(dueNS - nowNS)
+		if rem < 0 {
+			rem = 0
+		}
+		if rem < minDelay {
+			minDelay = rem
+		}
+	}
+	if dueNS := s.parityPaceQueue.nextDueNS(); dueNS > 0 {
+		rem := time.Duration(dueNS - nowNS)
+		if rem < 0 {
+			rem = 0
+		}
+		if rem < minDelay {
+			minDelay = rem
+		}
+	}
+	if s.cfg.Mode == ModePhase2FECRTX && hasPeer {
+		for _, leg := range s.legs {
+			if leg.legID == LegAudio || leg.groupLen.Load() == 0 {
+				continue
+			}
+			if openedNS := leg.groupOpenedNS.Load(); openedNS > 0 {
+				rem := s.cfg.PartialFlushDelay - time.Duration(nowNS-openedNS)
+				if rem < 0 {
+					rem = 0
+				}
+				if rem < minDelay {
+					minDelay = rem
+				}
+			}
+		}
+	}
+	if minDelay < minTimerDelay {
+		minDelay = minTimerDelay
+	}
+	return minDelay
+}
+
 func (s *SenderRelay) tickLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(defaultTickInterval)
-	defer ticker.Stop()
+	if s.cfg.Mode == ModeRaw {
+		<-s.stopCh
+		return
+	}
 
 	var lastPing time.Time
-	var pingWire [HeaderSize + pingPayloadSize]byte
-	var pingBody [pingPayloadSize]byte
+	var pingWire [HeaderSize + MaxPayloadSize]byte
+	var pingBody [MaxPayloadSize]byte
+	var delayedWireBuf [ParityHeaderSize + 2 + MaxPayloadSize]byte
+
+	_, hasPeer := s.peer.addrPort()
+	initialDelay := s.cfg.PingInterval
+	if hasPeer {
+		initialDelay = minTimerDelay
+	}
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-s.stopCh:
 			return
-		case now := <-ticker.C:
-			if s.cfg.Mode == ModeRaw {
-				continue
-			}
-			remote, ok := s.peer.addrPort()
-			if !ok {
-				continue
-			}
+		case <-timer.C:
+		case <-s.tickWakeCh:
+		}
+		s.tickWakeups.Add(1)
+		now := time.Now()
 
-			// 1. Flush partial FEC groups on video legs (or drop if stalled past staleness guard).
+		// 1. Drain due staggered 10ms audio 1+1 duplicates.
+		for {
+			wire, dstRemote, ok := s.audioDupQueue.popDue(now, delayedWireBuf[:0])
+			if !ok {
+				break
+			}
+			if dn, werr := s.conn.WriteToUDPAddrPort(wire, dstRemote); werr == nil {
+				s.audioDupSent.Add(1)
+				s.wireBytesSent.Add(uint64(dn))
+			} else {
+				s.handleEMSGSIZE(werr)
+			}
+		}
+
+		// 2. Drain due paced FEC parity shards.
+		for {
+			wire, dstRemote, ok := s.parityPaceQueue.popDue(now, delayedWireBuf[:0])
+			if !ok {
+				break
+			}
+			if wn, werr := s.writeToRemote(wire, dstRemote); werr == nil {
+				s.paritySent.Add(1)
+				s.wireBytesSent.Add(uint64(wn))
+			} else {
+				s.handleEMSGSIZE(werr)
+			}
+		}
+
+		remote, ok := s.peer.addrPort()
+		if ok {
+			// 3. Flush partial FEC groups on video legs (or drop if stalled past staleness guard).
 			if s.cfg.Mode == ModePhase2FECRTX {
 				nowNS := now.UnixNano()
 				flushDelayNS := int64(s.cfg.PartialFlushDelay)
@@ -1168,7 +1570,7 @@ func (s *SenderRelay) tickLoop() {
 							s.stalenessFlushes.Add(1)
 						} else if age >= s.cfg.PartialFlushDelay {
 							if m > 0 {
-								s.flushGroupLocked(leg, m, remote)
+								s.flushGroupLocked(leg, m, remote, now)
 							} else {
 								leg.clearGroupLocked()
 							}
@@ -1178,7 +1580,7 @@ func (s *SenderRelay) tickLoop() {
 				}
 			}
 
-			// 2. Send clean forward timing probe (ControlPing) for physical OWRD & RTT.
+			// 4. Send clean forward timing probe (ControlPing) for physical OWRD & RTT.
 			if lastPing.IsZero() || now.Sub(lastPing) >= s.cfg.PingInterval {
 				pingNow := time.Now()
 				lastPing = pingNow
@@ -1197,12 +1599,116 @@ func (s *SenderRelay) tickLoop() {
 					OuterSeq:  pSeq,
 				}
 				if wire, err := AppendPacket(pingWire[:0], hdr, body); err == nil {
-					if wn, err := s.conn.WriteToUDPAddrPort(wire, remote); err == nil {
+					if wn, err := s.writeToRemote(wire, remote); err == nil {
 						s.wireBytesSent.Add(uint64(wn))
+					}
+				}
+
+				// 5. Wire-compatible RFC 8899 DPLPMTUD probe: send a padded ControlPing
+				// sized to effectiveMaxPayload until confirmed once. If small Pongs keep
+				// arriving while 2 consecutive padded probes disappear, step down MTU.
+				effMax := int(s.effectiveMaxPayload.Load())
+				if effMax > MinTunnelMaxPayloadSize {
+					rtt := s.rctl.RTT()
+					probeInterval := 3 * rtt
+					if probeInterval < pmtudMinProbeInterval {
+						probeInterval = pmtudMinProbeInterval
+					} else if probeInterval > pmtudMaxProbeInterval {
+						probeInterval = pmtudMaxProbeInterval
+					}
+					missTimeout := 4 * rtt
+					if missTimeout < 600*time.Millisecond {
+						missTimeout = 600 * time.Millisecond
+					} else if missTimeout > 1500*time.Millisecond {
+						missTimeout = 1500 * time.Millisecond
+					}
+					fastMissWait := 2 * rtt
+					if fastMissWait < 200*time.Millisecond {
+						fastMissWait = 200 * time.Millisecond
+					}
+
+					var (
+						needProbe   bool
+						shrinkTo    int
+						probeTarget int
+					)
+					s.pmtudMu.Lock()
+					if s.pmtudConfirmed < effMax {
+						if s.pmtudPendingSeq != 0 {
+							elapsed := pingNow.Sub(s.pmtudPendingSentAt)
+							smallPathAlive := s.pmtudSmallPongs >= pmtudSmallPongsBeforeMiss && elapsed >= fastMissWait
+							if smallPathAlive || elapsed >= missTimeout {
+								s.pmtudPendingSeq = 0
+								s.pmtudPendingSize = 0
+								s.pmtudPendingSentAt = time.Time{}
+								s.pmtudSmallPongs = 0
+								if smallPathAlive {
+									s.pmtudConsecutiveMiss++
+									if s.pmtudConsecutiveMiss >= pmtudMissesBeforeShrink {
+										shrinkTo = nextLowerPMTUDPayload(effMax)
+										s.pmtudConsecutiveMiss = 0
+									}
+								}
+							}
+						}
+						if shrinkTo > 0 {
+							effMax = shrinkTo
+						}
+						if s.pmtudPendingSeq == 0 && effMax > MinTunnelMaxPayloadSize &&
+							(s.pmtudLastProbeAt.IsZero() || pingNow.Sub(s.pmtudLastProbeAt) >= probeInterval || shrinkTo > 0) {
+							needProbe = true
+							probeTarget = effMax
+							s.pmtudLastProbeAt = pingNow
+						}
+					}
+					s.pmtudMu.Unlock()
+
+					if shrinkTo > 0 {
+						s.stepDownEffectivePayload(shrinkTo)
+					}
+					if needProbe && probeTarget >= pingPayloadSize && probeTarget <= MaxPayloadSize {
+						probeSeq := s.pingSeq.Add(1)
+						probeBody := AppendPingPayload(pingBody[:0], ControlPing{
+							SendTimeNS: pingNow.UnixNano(),
+							ProbeSeq:   probeSeq,
+							RTTUS:      uint32(max(int64(0), s.rctl.LastRTT().Microseconds())),
+						})
+						// Zero-pad to probeTarget bytes; ReceiverRelay parses [0:16] and echoes ProbeSeq.
+						if len(probeBody) < probeTarget {
+							clear(pingBody[len(probeBody):probeTarget])
+							probeBody = pingBody[:probeTarget]
+						}
+						probeHdr := Header{
+							Magic:     ProtocolMagic,
+							Version:   ProtocolVersion,
+							Type:      TypeControlPing,
+							SessionID: s.cfg.SessionID,
+							LegID:     LegVideo1,
+							OuterSeq:  probeSeq,
+						}
+						if wire, err := AppendPacket(pingWire[:0], probeHdr, probeBody); err == nil {
+							s.pmtudMu.Lock()
+							s.pmtudPendingSeq = probeSeq
+							s.pmtudPendingSize = probeTarget
+							s.pmtudPendingSentAt = pingNow
+							s.pmtudSmallPongs = 0
+							s.pmtudMu.Unlock()
+							if wn, werr := s.writeToRemote(wire, remote); werr == nil {
+								s.wireBytesSent.Add(uint64(wn))
+							} else if s.handleEMSGSIZE(werr) {
+								s.pmtudMu.Lock()
+								s.pmtudPendingSeq = 0
+								s.pmtudPendingSize = 0
+								s.pmtudConsecutiveMiss = 0
+								s.pmtudMu.Unlock()
+							}
+						}
 					}
 				}
 			}
 		}
+
+		timer.Reset(s.nextTickDelay(time.Now(), lastPing, ok))
 	}
 }
 
@@ -1295,6 +1801,10 @@ type ReceiverConfig struct {
 	// AllocPayload optionally supplies a buffer of length n for delivered payloads
 	// (e.g., from a sync.Pool recycled by the downstream consumer). When nil, make([]byte, n) is used.
 	AllocPayload func(n int) []byte
+	// ReleasePayload optionally returns a buffer previously obtained from AllocPayload
+	// when ReceiverRelay discards or finishes consuming it internally (e.g. fragment
+	// reassembly completion/eviction, duplicate FEC recovery, or full delivery queue drop).
+	ReleasePayload func([]byte)
 	// Optional downstream UDP forwarding target (for live --client daemon mode).
 	ForwardToAddr *net.UDPAddr
 }
@@ -1322,6 +1832,11 @@ type ReceiverMetrics struct {
 }
 
 var (
+	relayPayloadPool = sync.Pool{
+		New: func() any {
+			return new([MaxPayloadSize]byte)
+		},
+	}
 	fecShardPool = sync.Pool{
 		New: func() any {
 			return new([2 + MaxPayloadSize]byte)
@@ -1352,6 +1867,7 @@ type rxFECGroup struct {
 	parityCount    int
 	createdAt      time.Time
 	readyAt        time.Time
+	waitingGrace   bool
 	decoded        bool
 }
 
@@ -1394,6 +1910,7 @@ type receiverLeg struct {
 	gap            *GapDetector
 	fecGroups      map[uint16]*rxFECGroup
 	fecGroupCount  atomic.Int32
+	fecReadyCount  atomic.Int32
 	nextGroupOrder uint64
 	fragMap        map[uint16]*fragReassemblyEntry
 	fragMapCount   atomic.Int32
@@ -1436,16 +1953,27 @@ type ReceiverRelay struct {
 	deliveryDrops     atomic.Uint64
 	rejectedPackets   atomic.Uint64
 
-	sampleMu        sync.Mutex
-	recoverySamples []time.Duration
-	lastCongState   atomic.Uint32
+	sampleMu          sync.Mutex
+	recoverySamples   [recoveryLatencyRingSize]time.Duration
+	recoverySampleIdx int
+	recoverySampleCnt int
+	lastCongState     atomic.Uint32
+	tickWakeups       atomic.Uint64
 
 	lifecycleMu sync.Mutex
 	deliverCh   chan queuedDelivery
+	tickWakeCh  chan struct{}
 	stopCh      chan struct{}
 	closed      atomic.Bool
 	prodWg      sync.WaitGroup
 	deliverWg   sync.WaitGroup
+}
+
+func (r *ReceiverRelay) wakeTick() {
+	select {
+	case r.tickWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // NewReceiverRelay binds (or adopts) a UDP socket and starts the packet receiver,
@@ -1512,6 +2040,7 @@ func NewReceiverRelay(cfg ReceiverConfig) (*ReceiverRelay, error) {
 		codec:              NewRSCodec(),
 		rctl:               NewDualLayerRCTL(cfg.RCTLConfig),
 		deliverCh:          make(chan queuedDelivery, queueSize),
+		tickWakeCh:         make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
 	}
 	for i := 0; i < numRelayLegs; i++ {
@@ -1548,6 +2077,7 @@ func (r *ReceiverRelay) MaxPayloadSize() int {
 func (r *ReceiverRelay) RebindPeer(addr *net.UDPAddr) {
 	if addr != nil {
 		r.peer.rebind(addr, addr.IP)
+		r.wakeTick()
 	}
 }
 
@@ -1678,6 +2208,9 @@ func (r *ReceiverRelay) deliverLoop() {
 		if r.cfg.OnDeliverMeta != nil {
 			r.cfg.OnDeliverMeta(item.legID, item.seq, item.payload, item.meta)
 		}
+		if r.cfg.OnDeliver == nil && r.cfg.OnDeliverMeta == nil {
+			r.releasePayload(item.payload)
+		}
 	}
 }
 
@@ -1686,6 +2219,39 @@ func (r *ReceiverRelay) allocPayload(n int) []byte {
 		return r.cfg.AllocPayload(n)
 	}
 	return make([]byte, n)
+}
+
+func (r *ReceiverRelay) allocFragShard(n int) []byte {
+	if r.cfg.AllocPayload != nil {
+		return r.cfg.AllocPayload(n)
+	}
+	if n <= MaxPayloadSize {
+		bp := relayPayloadPool.Get().(*[MaxPayloadSize]byte)
+		return bp[:n]
+	}
+	return make([]byte, n)
+}
+
+func (r *ReceiverRelay) releasePayload(b []byte) {
+	if b == nil {
+		return
+	}
+	if r.cfg.ReleasePayload != nil {
+		r.cfg.ReleasePayload(b)
+		return
+	}
+	if r.cfg.AllocPayload == nil && cap(b) == MaxPayloadSize {
+		relayPayloadPool.Put((*[MaxPayloadSize]byte)(b[:MaxPayloadSize]))
+	}
+}
+
+func (r *ReceiverRelay) releaseFragShards(shards [][]byte) {
+	for i, s := range shards {
+		if s != nil {
+			r.releasePayload(s)
+			shards[i] = nil
+		}
+	}
 }
 
 func (r *ReceiverRelay) recvLoop() {
@@ -1734,10 +2300,14 @@ func (r *ReceiverRelay) recvLoop() {
 			continue
 		}
 		// 3. Validate peer IP (and port once bound/learned), learning at most once.
+		_, hadPeer := r.peer.addrPort()
 		replyAddr, ok := r.peer.validateAndLearnAddrPort(addr)
 		if !ok {
 			r.rejectedPackets.Add(1)
 			continue
+		}
+		if !hadPeer {
+			r.wakeTick()
 		}
 
 		switch hdr.Type {
@@ -1750,6 +2320,9 @@ func (r *ReceiverRelay) recvLoop() {
 				r.rctl.OnRTT(time.Duration(ping.RTTUS) * time.Microsecond)
 			}
 			r.rctl.OnPhysicalTimingProbe(ping.SendTimeNS, now.UnixNano(), now)
+			if uint32(r.rctl.CongestionSignal()) != r.lastCongState.Load() {
+				r.wakeTick()
+			}
 			if replyAddr.IsValid() {
 				body := AppendPongPayload(pongBody[:0], ControlPong{
 					SendTimeNS: ping.SendTimeNS,
@@ -1806,12 +2379,17 @@ func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, n
 	}
 	msgID, idx, count, data, ok := ParseFragmentHeader(d.payload)
 	if !ok {
+		r.releasePayload(d.payload)
 		return pendingDelivery{}, false
 	}
 
+	var toRelease [][]byte
 	leg.mu.Lock()
 	entry, exists := leg.fragMap[msgID]
 	if !exists || entry.fragCount != count {
+		if exists && entry.fragCount != count {
+			toRelease = entry.shards
+		}
 		if !exists && len(leg.fragMap) >= maxReassemblyMsgs {
 			var (
 				victimID uint16
@@ -1825,6 +2403,7 @@ func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, n
 			}
 			if victim != nil {
 				delete(leg.fragMap, victimID)
+				toRelease = victim.shards
 			}
 		}
 		leg.nextFragOrder++
@@ -1838,10 +2417,14 @@ func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, n
 		leg.fragMap[msgID] = entry
 		leg.fragMapCount.Store(int32(len(leg.fragMap)))
 	}
+	var dupBuf []byte
 	if entry.shards[idx] == nil {
-		entry.shards[idx] = data
+		// Store full d.payload so releasePayload returns the original pooled slice.
+		entry.shards[idx] = d.payload
 		entry.received++
 		entry.totalBytes += len(data)
+	} else {
+		dupBuf = d.payload
 	}
 	if d.meta.Recovered {
 		entry.anyRecovered = true
@@ -1854,6 +2437,12 @@ func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, n
 	}
 	if entry.received < entry.fragCount {
 		leg.mu.Unlock()
+		if dupBuf != nil {
+			r.releasePayload(dupBuf)
+		}
+		if toRelease != nil {
+			r.releaseFragShards(toRelease)
+		}
 		return pendingDelivery{}, false
 	}
 	delete(leg.fragMap, msgID)
@@ -1865,13 +2454,22 @@ func (r *ReceiverRelay) routeOrReassemble(leg *receiverLeg, d pendingDelivery, n
 	frameEnd := entry.frameEnd
 	leg.mu.Unlock()
 
+	if dupBuf != nil {
+		r.releasePayload(dupBuf)
+	}
+	if toRelease != nil {
+		r.releaseFragShards(toRelease)
+	}
+
 	if totalBytes > MaxIngressDatagramSize {
+		r.releaseFragShards(shards)
 		return pendingDelivery{}, false
 	}
 	full := make([]byte, 0, totalBytes)
 	for _, s := range shards {
-		full = append(full, s...)
+		full = append(full, s[FragmentHeaderSize:]...)
 	}
+	r.releaseFragShards(shards)
 	if !isRTCP {
 		isRTCP = IsRTCPPayload(full)
 	}
@@ -1896,6 +2494,12 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 	isFrag := hdr.Reserved&ExtFlagFragmented != 0
 	isRTCP := hdr.Flags&FlagRTCP != 0 || (!isFrag && IsRTCPPayload(rawPayload))
 	isDup := !isRTX && hdr.Flags&FlagDuplicate != 0
+	allocBuf := func(n int) []byte {
+		if isFrag {
+			return r.allocFragShard(n)
+		}
+		return r.allocPayload(n)
+	}
 
 	var toDeliverBuf [MaxDataShards + 1]pendingDelivery
 	toDeliver := toDeliverBuf[:0]
@@ -1904,10 +2508,14 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 	case !isRTX && !isDup:
 		// Clean original physical transmission: update per-leg physical loss tracker & gap detector.
 		r.rctl.OnOriginalPacketForLeg(hdr.LegID, hdr.OuterSeq, now)
+		prevPending := leg.gap.PendingCount()
 		leg.gap.OnOriginalSeq(hdr.OuterSeq, now, hdr.FECM > 0, leg.dedup.HasSeen)
+		if leg.gap.PendingCount() > prevPending {
+			r.wakeTick()
+		}
 
 		if leg.dedup.TryAccept(hdr.OuterSeq) {
-			pktCopy := r.allocPayload(len(rawPayload))
+			pktCopy := allocBuf(len(rawPayload))
 			copy(pktCopy, rawPayload)
 			r.delivered.Add(1)
 			r.deliveredOriginal.Add(1)
@@ -1932,7 +2540,7 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 		// in physTrackers; cancel pending gaps and deliver at-most-once if primary was dropped.
 		_, _ = leg.gap.MarkReceived(hdr.OuterSeq)
 		if leg.dedup.TryAccept(hdr.OuterSeq) {
-			pktCopy := r.allocPayload(len(rawPayload))
+			pktCopy := allocBuf(len(rawPayload))
 			copy(pktCopy, rawPayload)
 			r.delivered.Add(1)
 			r.fecRecovered.Add(1)
@@ -1962,7 +2570,7 @@ func (r *ReceiverRelay) handleDataPacket(leg *receiverLeg, hdr Header, rawPayloa
 			recLat = now.Sub(detectedAt)
 		}
 		if leg.dedup.TryAccept(hdr.OuterSeq) {
-			pktCopy := r.allocPayload(len(rawPayload))
+			pktCopy := allocBuf(len(rawPayload))
 			copy(pktCopy, rawPayload)
 			r.delivered.Add(1)
 			r.rtxRecovered.Add(1)
@@ -2113,6 +2721,10 @@ func (leg *receiverLeg) getOrCreateGroupLocked(groupID uint16, now time.Time, ma
 		if victim == nil {
 			break
 		}
+		if victim.waitingGrace {
+			victim.waitingGrace = false
+			leg.fecReadyCount.Add(-1)
+		}
 		delete(leg.fecGroups, victimID)
 		victim.release()
 		evicted++
@@ -2146,28 +2758,59 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 	}
 	if presentData == k {
 		grp.decoded = true
+		if grp.waitingGrace {
+			grp.waitingGrace = false
+			leg.fecReadyCount.Add(-1)
+		}
 		return dst
 	}
 	if presentData+grp.parityCount < k {
 		return dst
 	}
 
+	// Avoid blind 3ms fixed stall once k shards are available:
+	// Decode immediately when forced, when excess parity confirms coverage, when
+	// packets past the end of this group have already arrived (reorder confirmed),
+	// or when a NACK has already fired for a missing slot in this group.
+	// Otherwise hold only a brief 1ms reorder grace before tickLoop forces decode.
 	if !force {
-		if grp.readyAt.IsZero() {
-			grp.readyAt = now
+		postGroupArrived := false
+		if highestSeq, hasHigh := leg.gap.HighestSeq(); hasHigh {
+			postGroupArrived = int32(highestSeq-(grp.baseSeq+uint32(k))) >= 0
 		}
-		if now.Sub(grp.readyAt) < defaultFECDecodeGrace {
-			return dst
+		canDecodeNow := presentData+grp.parityCount > k ||
+			postGroupArrived ||
+			leg.gap.HasNACKedInRange(grp.baseSeq, uint32(k))
+		if !canDecodeNow {
+			if grp.readyAt.IsZero() {
+				grp.readyAt = now
+			}
+			if now.Sub(grp.readyAt) < defaultFECDecodeGrace {
+				if !grp.waitingGrace {
+					grp.waitingGrace = true
+					leg.fecReadyCount.Add(1)
+					r.wakeTick()
+				}
+				return dst
+			}
 		}
 	}
 
+	allocOut := r.allocPayload
+	if grp.fragmented {
+		allocOut = r.allocFragShard
+	}
 	var completeBuf [MaxDataShards][]byte
 	var recIdxBuf [MaxDataShards]int
-	complete, recoveredIdx, err := r.codec.decodeGroupInto(r.allocPayload, completeBuf[:0], recIdxBuf[:0], k, m, grp.data[:k], grp.parity[:m], grp.maxOrigLen)
+	complete, recoveredIdx, err := r.codec.decodeGroupInto(allocOut, completeBuf[:0], recIdxBuf[:0], k, m, grp.data[:k], grp.parity[:m], grp.maxOrigLen)
 	if err != nil {
 		return dst
 	}
 	grp.decoded = true
+	if grp.waitingGrace {
+		grp.waitingGrace = false
+		leg.fecReadyCount.Add(-1)
+	}
 
 	for _, idx := range recoveredIdx {
 		seq := grp.baseSeq + uint32(idx)
@@ -2202,6 +2845,7 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 				},
 			})
 		} else {
+			r.releasePayload(recPayload)
 			r.duplicatesBlocked.Add(1)
 		}
 	}
@@ -2211,6 +2855,7 @@ func (r *ReceiverRelay) attemptFECDecodeLocked(leg *receiverLeg, grp *rxFECGroup
 func (r *ReceiverRelay) emitDelivery(legID LegID, seq uint32, payload []byte, meta DeliveryMeta) {
 	select {
 	case <-r.stopCh:
+		r.releasePayload(payload)
 		return
 	default:
 	}
@@ -2222,8 +2867,10 @@ func (r *ReceiverRelay) emitDelivery(legID LegID, seq uint32, payload []byte, me
 		meta:    meta,
 	}:
 	case <-r.stopCh:
+		r.releasePayload(payload)
 	default:
 		r.deliveryDrops.Add(1)
+		r.releasePayload(payload)
 	}
 }
 
@@ -2232,16 +2879,55 @@ func (r *ReceiverRelay) recordRecoveryLatency(d time.Duration) {
 		d = 0
 	}
 	r.sampleMu.Lock()
-	if len(r.recoverySamples) < maxRecoveryLatencySamples {
-		r.recoverySamples = append(r.recoverySamples, d)
+	r.recoverySamples[r.recoverySampleIdx] = d
+	r.recoverySampleIdx = (r.recoverySampleIdx + 1) % recoveryLatencyRingSize
+	if r.recoverySampleCnt < recoveryLatencyRingSize {
+		r.recoverySampleCnt++
 	}
 	r.sampleMu.Unlock()
 }
 
+func (r *ReceiverRelay) nextTickDelay(now time.Time, lastTelemetry time.Time, hasSender bool) time.Duration {
+	minDelay := r.cfg.TelemetryInterval
+	if hasSender {
+		if uint32(r.rctl.CongestionSignal()) != r.lastCongState.Load() {
+			return minTimerDelay
+		}
+		if lastTelemetry.IsZero() {
+			minDelay = 0
+		} else {
+			telRem := r.cfg.TelemetryInterval - now.Sub(lastTelemetry)
+			if telRem < 0 {
+				telRem = 0
+			}
+			if telRem < minDelay {
+				minDelay = telRem
+			}
+		}
+	}
+	for _, leg := range r.legs {
+		if leg.fecReadyCount.Load() > 0 {
+			if defaultFECDecodeGrace < minDelay {
+				minDelay = defaultFECDecodeGrace
+			}
+		} else if leg.gap.PendingCount() > 0 {
+			if activeGapTickInterval < minDelay {
+				minDelay = activeGapTickInterval
+			}
+		}
+	}
+	if minDelay < minTimerDelay {
+		minDelay = minTimerDelay
+	}
+	return minDelay
+}
+
 func (r *ReceiverRelay) tickLoop() {
 	defer r.prodWg.Done()
-	ticker := time.NewTicker(defaultTickInterval)
-	defer ticker.Stop()
+	if r.cfg.Mode == ModeRaw {
+		<-r.stopCh
+		return
+	}
 
 	var lastTelemetry time.Time
 	var nackWire [HeaderSize + MaxPayloadSize]byte
@@ -2250,90 +2936,111 @@ func (r *ReceiverRelay) tickLoop() {
 	var telWire [HeaderSize + telemetryWireSize]byte
 	var telBody [telemetryWireSize]byte
 	var fecDeliveries []pendingDelivery
+	var expiredFragShards [][][]byte
+
+	_, hasInitSender := r.peer.addrPort()
+	initialDelay := r.cfg.TelemetryInterval
+	if hasInitSender {
+		initialDelay = minTimerDelay
+	}
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-r.stopCh:
 			return
-		case now := <-ticker.C:
-			if r.cfg.Mode == ModeRaw {
-				continue
-			}
-			sender, hasSender := r.peer.addrPort()
-			rtt := r.rctl.RTT()
+		case <-timer.C:
+		case <-r.tickWakeCh:
+		}
+		r.tickWakeups.Add(1)
+		now := time.Now()
+		sender, hasSender := r.peer.addrPort()
+		rtt := r.rctl.RTT()
 
-			for _, leg := range r.legs {
-				if leg.fecGroupCount.Load() > 0 || leg.fragMapCount.Load() > 0 {
-					fecDeliveries = fecDeliveries[:0]
-					leg.mu.Lock()
-					for id, g := range leg.fecGroups {
-						if !g.decoded && !g.readyAt.IsZero() && now.Sub(g.readyAt) >= defaultFECDecodeGrace {
-							fecDeliveries = r.attemptFECDecodeLocked(leg, g, now, true, fecDeliveries)
-						}
-						age := now.Sub(g.createdAt)
-						if (g.decoded && age > 50*time.Millisecond) || age > defaultRxFECGroupTTL {
-							delete(leg.fecGroups, id)
-							g.release()
-						}
+		for _, leg := range r.legs {
+			if leg.fecGroupCount.Load() > 0 || leg.fragMapCount.Load() > 0 {
+				fecDeliveries = fecDeliveries[:0]
+				expiredFragShards = expiredFragShards[:0]
+				leg.mu.Lock()
+				for id, g := range leg.fecGroups {
+					if !g.decoded && !g.readyAt.IsZero() && now.Sub(g.readyAt) >= defaultFECDecodeGrace {
+						fecDeliveries = r.attemptFECDecodeLocked(leg, g, now, true, fecDeliveries)
 					}
-					leg.fecGroupCount.Store(int32(len(leg.fecGroups)))
-					for id, entry := range leg.fragMap {
-						if now.Sub(entry.createdAt) > defaultReassemblyTTL {
-							delete(leg.fragMap, id)
+					age := now.Sub(g.createdAt)
+					if (g.decoded && age > 50*time.Millisecond) || age > defaultRxFECGroupTTL {
+						if g.waitingGrace {
+							g.waitingGrace = false
+							leg.fecReadyCount.Add(-1)
 						}
-					}
-					leg.fragMapCount.Store(int32(len(leg.fragMap)))
-					leg.mu.Unlock()
-					for _, d := range fecDeliveries {
-						if out, ok := r.routeOrReassemble(leg, d, now); ok {
-							r.emitDelivery(leg.legID, out.seq, out.payload, out.meta)
-						}
-					}
-					clear(fecDeliveries)
-				}
-
-				blocks, expired := leg.gap.PollNACKsInto(nackBlocksBuf[:0], now, rtt)
-				if expired > 0 {
-					r.unrecovered.Add(uint64(expired))
-					r.rctl.OnUnrecoveredLoss(expired, now)
-				}
-				if len(blocks) > 0 && hasSender {
-					body := AppendNACKPayload(nackBody[:0], blocks)
-					hdr := Header{
-						Magic:     ProtocolMagic,
-						Version:   ProtocolVersion,
-						Type:      TypeNACK,
-						SessionID: r.cfg.SessionID,
-						LegID:     leg.legID,
-					}
-					if wire, err := AppendPacket(nackWire[:0], hdr, body); err == nil {
-						if _, err := r.conn.WriteToUDPAddrPort(wire, sender); err == nil {
-							r.nacksSent.Add(1)
-						}
+						delete(leg.fecGroups, id)
+						g.release()
 					}
 				}
+				leg.fecGroupCount.Store(int32(len(leg.fecGroups)))
+				for id, entry := range leg.fragMap {
+					if now.Sub(entry.createdAt) > defaultReassemblyTTL {
+						expiredFragShards = append(expiredFragShards, entry.shards)
+						delete(leg.fragMap, id)
+					}
+				}
+				leg.fragMapCount.Store(int32(len(leg.fragMap)))
+				leg.mu.Unlock()
+				for _, shards := range expiredFragShards {
+					r.releaseFragShards(shards)
+				}
+				clear(expiredFragShards)
+				for _, d := range fecDeliveries {
+					if out, ok := r.routeOrReassemble(leg, d, now); ok {
+						r.emitDelivery(leg.legID, out.seq, out.payload, out.meta)
+					}
+				}
+				clear(fecDeliveries)
 			}
 
-			congNow := uint32(r.rctl.CongestionSignal())
-			prevCong := r.lastCongState.Swap(congNow)
-			if hasSender && (congNow != prevCong || lastTelemetry.IsZero() || now.Sub(lastTelemetry) >= r.cfg.TelemetryInterval) {
-				lastTelemetry = now
-				rep := r.rctl.BuildTelemetryReport(now)
-				body := AppendTelemetryPayload(telBody[:0], rep)
+			blocks, expired := leg.gap.PollNACKsInto(nackBlocksBuf[:0], now, rtt)
+			if expired > 0 {
+				r.unrecovered.Add(uint64(expired))
+				r.rctl.OnUnrecoveredLoss(expired, now)
+			}
+			if len(blocks) > 0 && hasSender {
+				body := AppendNACKPayload(nackBody[:0], blocks)
 				hdr := Header{
 					Magic:     ProtocolMagic,
 					Version:   ProtocolVersion,
-					Type:      TypeTelemetry,
+					Type:      TypeNACK,
 					SessionID: r.cfg.SessionID,
-					LegID:     LegVideo1,
+					LegID:     leg.legID,
 				}
-				if wire, err := AppendPacket(telWire[:0], hdr, body); err == nil {
+				if wire, err := AppendPacket(nackWire[:0], hdr, body); err == nil {
 					if _, err := r.conn.WriteToUDPAddrPort(wire, sender); err == nil {
-						r.telemetrySent.Add(1)
+						r.nacksSent.Add(1)
 					}
 				}
 			}
 		}
+
+		congNow := uint32(r.rctl.CongestionSignal())
+		prevCong := r.lastCongState.Swap(congNow)
+		if hasSender && (congNow != prevCong || lastTelemetry.IsZero() || now.Sub(lastTelemetry) >= r.cfg.TelemetryInterval) {
+			lastTelemetry = now
+			rep := r.rctl.BuildTelemetryReport(now)
+			body := AppendTelemetryPayload(telBody[:0], rep)
+			hdr := Header{
+				Magic:     ProtocolMagic,
+				Version:   ProtocolVersion,
+				Type:      TypeTelemetry,
+				SessionID: r.cfg.SessionID,
+				LegID:     LegVideo1,
+			}
+			if wire, err := AppendPacket(telWire[:0], hdr, body); err == nil {
+				if _, err := r.conn.WriteToUDPAddrPort(wire, sender); err == nil {
+					r.telemetrySent.Add(1)
+				}
+			}
+		}
+
+		timer.Reset(r.nextTickDelay(time.Now(), lastTelemetry, hasSender))
 	}
 }
 
@@ -2354,8 +3061,17 @@ func (r *ReceiverRelay) RecoveryCounters() (fecRecovered, rtxRecovered, dupBlock
 // Metrics returns a snapshot of ReceiverRelay counters, recovery percentiles, and RCTL state.
 func (r *ReceiverRelay) Metrics() ReceiverMetrics {
 	r.sampleMu.Lock()
-	samples := make([]time.Duration, len(r.recoverySamples))
-	copy(samples, r.recoverySamples)
+	cnt := r.recoverySampleCnt
+	var samples []time.Duration
+	if cnt > 0 {
+		samples = make([]time.Duration, cnt)
+		if cnt < recoveryLatencyRingSize {
+			copy(samples, r.recoverySamples[:cnt])
+		} else {
+			copy(samples, r.recoverySamples[r.recoverySampleIdx:])
+			copy(samples[recoveryLatencyRingSize-r.recoverySampleIdx:], r.recoverySamples[:r.recoverySampleIdx])
+		}
+	}
 	r.sampleMu.Unlock()
 
 	var p50, p99 time.Duration
@@ -2416,10 +3132,18 @@ func (r *ReceiverRelay) Close() error {
 	for _, leg := range r.legs {
 		leg.mu.Lock()
 		for id, g := range leg.fecGroups {
+			if g.waitingGrace {
+				g.waitingGrace = false
+				leg.fecReadyCount.Add(-1)
+			}
 			delete(leg.fecGroups, id)
 			g.release()
 		}
 		leg.fecGroupCount.Store(0)
+		leg.fecReadyCount.Store(0)
+		for _, entry := range leg.fragMap {
+			r.releaseFragShards(entry.shards)
+		}
 		clear(leg.fragMap)
 		leg.fragMapCount.Store(0)
 		leg.mu.Unlock()

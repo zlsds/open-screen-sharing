@@ -1,7 +1,7 @@
 package filecopy
 
 import (
-	"compress/zlib"
+	"github.com/klauspost/compress/zlib"
 	"context"
 	"io"
 	"io/fs"

@@ -2,7 +2,7 @@ package media
 
 import (
 	"bytes"
-	"compress/zlib"
+	"github.com/klauspost/compress/zlib"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -85,7 +85,8 @@ const (
 	endpointAVConferenceVersion = "2215.5.1"
 	endpointClientVersion       = 1
 	minimumVideoBitrate         = 5_000_000
-	maximumVideoBitrate         = 60_000_000
+	defaultVideoBitrate         = 60_000_000
+	maximumVideoBitrate         = 100_000_000
 
 	// AVConference caps negotiator mode 9 by the smaller of 40 Mbit/s and the
 	// field-9 entry with bit 4096: Nearby settings use operatingMode 8
@@ -228,7 +229,7 @@ func NewOffer(options OfferOptions) (*Offer, error) {
 		return nil, E.New("media: unsupported maximum frame rate ", options.MaximumFrameRate)
 	}
 	if options.MaximumBitrate == 0 {
-		options.MaximumBitrate = maximumVideoBitrate
+		options.MaximumBitrate = defaultVideoBitrate
 	}
 	if options.MaximumBitrate < minimumVideoBitrate || options.MaximumBitrate > maximumVideoBitrate {
 		return nil, E.New("media: maximum bitrate ", options.MaximumBitrate, " bit/s is outside ", minimumVideoBitrate, " to ", maximumVideoBitrate, " bit/s")

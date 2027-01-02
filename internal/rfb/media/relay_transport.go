@@ -18,23 +18,27 @@ const (
 	defaultRelayControlPort    = 5902
 	defaultRelayVideoPort      = 5903
 	defaultRelayAudioPort      = 5904
-	defaultRelayConnectTimeout = 500 * time.Millisecond
+	defaultRelayConnectTimeout = 3 * time.Second
 
 	relayInboxCapacity      = 2048
+	relayElevatedMinFloor   = 22 * time.Millisecond
+	relayElevatedMaxFloor   = 45 * time.Millisecond
 	relayCongestionMinFloor = 45 * time.Millisecond
 	relayCongestionMaxFloor = 120 * time.Millisecond
+	relaySevereQueueFloor   = 75 * time.Millisecond
 )
 
 // RelayConfig configures optional Plan A anti-loss relay transport (oss-relayd).
 // When Enabled is false or PSK is empty, Stream uses direct UDP legs unchanged.
 type RelayConfig struct {
 	Enabled        bool
+	RFBProxied     bool             // True when RFB TCP is proxied via :5901; forbids dead direct-UDP fallback
 	ControlPort    int              // default 5902
 	VideoPort      int              // default 5903
 	AudioPort      int              // default 5904
 	PSK            []byte           // 32-byte key (decoded from 64-char hex)
 	Mode           relay.TunnelMode // default relay.ModePhase2FECRTX
-	ConnectTimeout time.Duration    // default 500ms
+	ConnectTimeout time.Duration    // default 3s
 }
 
 func (c RelayConfig) active() bool {
@@ -265,21 +269,45 @@ func (t *relayTransport) stats() (fecRecovered, rtxRecovered, dupBlocked uint64)
 }
 
 func (t *relayTransport) physicalCongestionFloor() time.Duration {
+	floor, _, _ := t.physicalCongestionSignal()
+	return floor
+}
+
+func (t *relayTransport) physicalCongestionSignal() (owrdFloor time.Duration, advisoryBurstFloor uint32, active bool) {
 	if t == nil || t.video == nil {
-		return 0
+		return 0, 0, false
 	}
 	rctl := t.video.RCTL()
-	if rctl.CongestionSignal() < relay.CongestionActive {
-		return 0
+	return mapRelayCongestionToRCTL(rctl.CongestionSignal(), rctl.PhysicalOWRD())
+}
+
+func mapRelayCongestionToRCTL(level relay.CongestionState, physOWRD time.Duration) (owrdFloor time.Duration, advisoryBurstFloor uint32, active bool) {
+	switch {
+	case level >= relay.CongestionActive:
+		floor := physOWRD
+		if floor < relayCongestionMinFloor {
+			floor = relayCongestionMinFloor
+		}
+		if floor > relayCongestionMaxFloor {
+			floor = relayCongestionMaxFloor
+		}
+		burst := uint32(2)
+		if physOWRD >= relaySevereQueueFloor {
+			burst = 3
+		}
+		return floor, burst, true
+	case level == relay.CongestionElevated:
+		floor := physOWRD
+		if floor < relayElevatedMinFloor {
+			floor = relayElevatedMinFloor
+		}
+		if floor > relayElevatedMaxFloor {
+			floor = relayElevatedMaxFloor
+		}
+		return floor, 1, false
+	default:
+		return 0, 0, false
 	}
-	floor := rctl.PhysicalOWRD()
-	if floor < relayCongestionMinFloor {
-		floor = relayCongestionMinFloor
-	}
-	if floor > relayCongestionMaxFloor {
-		floor = relayCongestionMaxFloor
-	}
-	return floor
 }
 
 func relayPortsFromMedia(ports *Ports) relay.RelayPorts {
@@ -361,6 +389,9 @@ func (s *Stream) dialRelayTransport(cfg RelayConfig, ports *Ports, videoInbox, a
 	ctrlClient, err := relay.NewControlClient(cfg.PSK)
 	if err != nil {
 		return nil, err
+	}
+	ctrlClient.DialContext = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+		return dialRelayControlTCP(ctx, s.config.Local, remote, addr)
 	}
 
 	// Open unconnected local UDP sockets with Darwin AC_VI / AC_VO QoS before

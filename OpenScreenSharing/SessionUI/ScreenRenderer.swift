@@ -2203,6 +2203,12 @@ final class ScreenPresenter {
     private var sharpenText = AppSettings.shared.sharpenText
     private nonisolated(unsafe) var sharpenTextObserver: (any NSObjectProtocol)?
     #if os(iOS)
+    private static let doubleBufferStallThresholdMs: Double = 6.0
+    private static let doubleBufferStallStreakLimit = 3
+    private static let doubleBufferFallbackDuration: CFTimeInterval = 10.0
+    private var currentMaximumDrawableCount = 3
+    private var doubleBufferStallStreak = 0
+    private var doubleBufferFallbackUntil: CFTimeInterval = 0
     private let backdropSampleQueue = DispatchQueue(label: "io.nekohasekai.screensharing.backdrop-luma", qos: .utility)
     private var backdropSampleInFlight = false
     private var lastBackdropSampleTime: CFTimeInterval = 0
@@ -2228,6 +2234,9 @@ final class ScreenPresenter {
         self.layer = layer
         do {
             renderer = try ScreenRenderer(layer: layer, context: context)
+            #if os(iOS)
+            currentMaximumDrawableCount = layer.maximumDrawableCount
+            #endif
             if controller.displaySupportsHDR {
                 renderer?.prewarmHDRIfNeeded()
             }
@@ -2292,6 +2301,12 @@ final class ScreenPresenter {
         lastArrivalInterval = .infinity
         lastPictureGeneration = nil
         lowCadenceStreak = 0
+        #if os(iOS)
+        currentMaximumDrawableCount = layer.maximumDrawableCount
+        doubleBufferStallStreak = 0
+        doubleBufferFallbackUntil = 0
+        updateMaximumDrawableCountIfNeeded()
+        #endif
         renderer?.resetDiagnosticCounters()
         syncRenderDiagnosticCounters()
         if controller.displaySupportsHDR {
@@ -2322,6 +2337,14 @@ final class ScreenPresenter {
         consecutiveCommandBufferErrors = 0
         lastGPUErrorEpoch = -1
         gpuErrorPendingReset.store(false, ordering: .releasing)
+        #if os(iOS)
+        doubleBufferStallStreak = 0
+        doubleBufferFallbackUntil = 0
+        if currentMaximumDrawableCount != 3 {
+            layer.maximumDrawableCount = 3
+            currentMaximumDrawableCount = 3
+        }
+        #endif
         renderer?.flushCache(releaseBuffers: true)
         syncRenderDiagnosticCounters()
     }
@@ -2709,6 +2732,32 @@ final class ScreenPresenter {
         }
     }
 
+    #if os(iOS)
+    private func updateMaximumDrawableCountIfNeeded(now: CFTimeInterval = CACurrentMediaTime()) {
+        let desired = (pipeline.prefersDoubleBuffering && now >= doubleBufferFallbackUntil) ? 2 : 3
+        guard desired != currentMaximumDrawableCount else { return }
+        layer.maximumDrawableCount = desired
+        currentMaximumDrawableCount = desired
+        if desired == 2 {
+            doubleBufferStallStreak = 0
+        }
+    }
+
+    private func noteDrawableWaitForDoubleBuffering(_ milliseconds: Double, now: CFTimeInterval = CACurrentMediaTime()) {
+        guard currentMaximumDrawableCount == 2 else { return }
+        if milliseconds >= Self.doubleBufferStallThresholdMs {
+            doubleBufferStallStreak += 1
+            if doubleBufferStallStreak >= Self.doubleBufferStallStreakLimit {
+                doubleBufferStallStreak = 0
+                doubleBufferFallbackUntil = now + Self.doubleBufferFallbackDuration
+                updateMaximumDrawableCountIfNeeded(now: now)
+            }
+        } else if milliseconds < 3.0 {
+            doubleBufferStallStreak = 0
+        }
+    }
+    #endif
+
     private func retryRender() -> RenderResult {
         renderer?.recordRenderRetry()
         syncRenderDiagnosticCounters()
@@ -2727,6 +2776,9 @@ final class ScreenPresenter {
         }
         let viewSize = screen.bounds.size
         guard let renderer, viewSize.width > 0, viewSize.height > 0 else { return .deferUntilChanged }
+        #if os(iOS)
+        updateMaximumDrawableCountIfNeeded()
+        #endif
         if controller.displaySupportsHDR {
             renderer.prewarmHDRIfNeeded()
         }
@@ -2947,6 +2999,9 @@ final class ScreenPresenter {
             },
             onDrawableWait: { [pipeline] milliseconds in
                 pipeline.recordDrawableWait(milliseconds: milliseconds)
+                #if os(iOS)
+                self.noteDrawableWaitForDoubleBuffering(milliseconds)
+                #endif
             }
         )
         if let fatalPipelineError {

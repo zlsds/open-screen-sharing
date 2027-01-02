@@ -65,13 +65,15 @@ const (
 	// MaxPayloadSize is the hard protocol upper ceiling (1440B).
 	MaxPayloadSize = 1440
 
-	// DefaultTunnelMaxPayloadSize (1360B) is the default per-tunnel payload budget:
-	// fits 1420B Tailscale/WireGuard IPv4 and 1500B LAN IPv4/IPv6 with zero fragmentation.
-	DefaultTunnelMaxPayloadSize = 1360
+	// DefaultTunnelMaxPayloadSize (1180B) is the universal safe per-tunnel payload
+	// budget: outer wire size is <= 1232B (IPv4) / 1252B (IPv6), staying strictly
+	// below the 1280B IPv6 / Tailscale utun / 5G cellular / QUIC / WireGuard MTU
+	// floor even behind router SNAT, PPPoE, or Surge tunnels.
+	DefaultTunnelMaxPayloadSize = 1180
 
-	// DefaultIPv6TailscaleMaxPayloadSize (1340B) fits 1420B IPv6 tunnels cleanly
-	// (40B IPv6 + 8B UDP + 22B ParityHeader + 2B RS len = 72B -> 1412B <= 1420B).
-	DefaultIPv6TailscaleMaxPayloadSize = 1340
+	// DefaultIPv6TailscaleMaxPayloadSize matches the universal 1180B safe floor
+	// (40B IPv6 + 8B UDP + 22B ParityHeader + 2B RS len = 72B -> 1252B <= 1280B).
+	DefaultIPv6TailscaleMaxPayloadSize = 1180
 
 	// MinTunnelMaxPayloadSize is the minimum configurable tunnel payload ceiling.
 	MinTunnelMaxPayloadSize = 512

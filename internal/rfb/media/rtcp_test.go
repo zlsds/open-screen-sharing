@@ -601,3 +601,49 @@ func TestRateFeedbackStaleWindowClearsOldLossGaps(t *testing.T) {
 		t.Fatalf("burstLoss leaked from stale window after resume = %d, want 0", got)
 	}
 }
+
+func TestRateFeedbackCongestionAdvisoryBurstFloorAndStaleBypass(t *testing.T) {
+	epoch := time.Unix(200, 0)
+	feedback := newRateFeedback(epoch)
+	feedback.videoArrived = true
+	feedback.record(1, 10, 24000, epoch)
+	feedback.record(1, 11, 24400, epoch.Add(16*time.Millisecond))
+
+	// Level 1 (CongestionElevated): applies OWRD floor + gentle advisoryBurstFloor=1,
+	// while still honoring stale window on idle.
+	feedback.setCongestionSignal(28*time.Millisecond, 1, false)
+	data, ok := feedback.appendReport(nil, 42, epoch.Add(40*time.Millisecond))
+	if !ok {
+		t.Fatal("expected RCTL report under CongestionElevated")
+	}
+	if burst := binary.BigEndian.Uint16(data[28:]) >> 12; burst != 1 {
+		t.Fatalf("CongestionElevated burstLoss = %d, want 1", burst)
+	}
+	if packedDelay := binary.BigEndian.Uint16(data[26:]); packedDelay < 200 {
+		t.Fatalf("CongestionElevated packed OWRD = %d, want >= 200 (~28ms)", packedDelay)
+	}
+	// Past stale window under Level 1 (not active): suppressed as idle.
+	if _, ok := feedback.appendReport(nil, 42, epoch.Add(rateFeedbackStaleWindow+50*time.Millisecond)); ok {
+		t.Fatal("expected stale report under non-active Level 1 to be suppressed")
+	}
+
+	// Level 2 (CongestionActive): applies OWRD floor + advisoryBurstFloor=2..3
+	// AND bypasses 250ms rateFeedbackStaleWindow so Apple RCTL keeps receiving backoff signals.
+	feedback.setCongestionSignal(80*time.Millisecond, 3, true)
+	data, ok = feedback.appendReport(nil, 42, epoch.Add(rateFeedbackStaleWindow+200*time.Millisecond))
+	if !ok {
+		t.Fatal("expected active congestion to keep emitting RCTL past stale window")
+	}
+	if burst := binary.BigEndian.Uint16(data[28:]) >> 12; burst != 3 {
+		t.Fatalf("CongestionActive burstLoss = %d, want 3", burst)
+	}
+	if packedDelay := binary.BigEndian.Uint16(data[26:]); packedDelay < 600 {
+		t.Fatalf("CongestionActive packed OWRD = %d, want >= 600 (~80ms)", packedDelay)
+	}
+
+	// Clearing congestion restores normal stale suppression.
+	feedback.setCongestionSignal(0, 0, false)
+	if _, ok := feedback.appendReport(nil, 42, epoch.Add(rateFeedbackStaleWindow+250*time.Millisecond)); ok {
+		t.Fatal("expected cleared congestion signal to restore stale suppression")
+	}
+}

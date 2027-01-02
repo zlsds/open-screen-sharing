@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -14,7 +15,22 @@ import (
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 )
 
+const (
+	defaultGOMEMLIMITBytes = 128 << 20
+	defaultGOGCPercent     = 400
+)
+
+func configureRuntimeGC() {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
+		debug.SetMemoryLimit(defaultGOMEMLIMITBytes)
+	}
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		debug.SetGCPercent(defaultGOGCPercent)
+	}
+}
+
 func main() {
+	configureRuntimeGC()
 	rfbListen := flag.String("rfb-listen", DefaultRFBListen, "TCP listen address for transparent RFB proxy")
 	rfbUpstream := flag.String("rfb-upstream", DefaultRFBUpstream, "Local Apple screensharingd TCP RFB upstream address")
 	controlListen := flag.String("control-listen", DefaultControlListen, "TCP listen address for PSK-authenticated control channel")
@@ -76,6 +92,9 @@ func main() {
 	}
 
 	logger := log.New(os.Stdout, "[oss-relayd] ", log.LstdFlags)
+	flightRec := newFlightRecorderManager(defaultFlightDumpDir, defaultFlightDumpCooldown, logger)
+	defer flightRec.Close()
+
 	daemon, err := NewDaemon(Config{
 		RFBListen:      *rfbListen,
 		RFBUpstream:    *rfbUpstream,
@@ -103,6 +122,9 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	dumpSigCh := make(chan os.Signal, 1)
+	registerFlightDumpSignal(dumpSigCh)
+
 	var tickerCh <-chan time.Time
 	var ticker *time.Ticker
 	if *statusInterval > 0 {
@@ -118,6 +140,12 @@ func main() {
 			_ = daemon.Close()
 			logger.Printf("stopped.")
 			return
+		case <-dumpSigCh:
+			if path, derr := flightRec.Dump("SIGUSR1"); derr != nil {
+				logger.Printf("flight recorder dump failed: %v", derr)
+			} else if path != "" {
+				logger.Printf("flight recorder dumped trace to %s", path)
+			}
 		case <-tickerCh:
 			active, sid, gen, vm, am := daemon.ActiveSessionStats()
 			if !active {

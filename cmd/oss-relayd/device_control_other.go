@@ -15,7 +15,7 @@ type platformDeviceControl struct{}
 
 func (dc *DeviceController) closeLocked() error { return nil }
 
-func (dc *DeviceController) readStatusLocked(_ context.Context) (relay.DeviceControlStatus, error) {
+func (dc *DeviceController) readStatus(_ context.Context) (relay.DeviceControlStatus, error) {
 	return relay.DeviceControlStatus{
 		BrightnessPct:   -1,
 		VolumePct:       -1,
@@ -24,23 +24,23 @@ func (dc *DeviceController) readStatusLocked(_ context.Context) (relay.DeviceCon
 	}, errDeviceControlUnsupported
 }
 
-func (dc *DeviceController) setBrightnessLocked(_ context.Context, _ int) error {
+func (dc *DeviceController) setBrightness(_ context.Context, _ int) error {
 	return errDeviceControlUnsupported
 }
 
-func (dc *DeviceController) setVolumeLocked(_ context.Context, _ *int, _ *bool) error {
+func (dc *DeviceController) setVolume(_ context.Context, _ *int, _ *bool) error {
 	return errDeviceControlUnsupported
 }
 
-func (dc *DeviceController) setDisplayLocked(_ context.Context, _ bool) error {
+func (dc *DeviceController) setDisplay(_ context.Context, _ bool) error {
 	return errDeviceControlUnsupported
 }
 
-func (dc *DeviceController) setCaffeinateLocked(_ context.Context, _ bool) error {
+func (dc *DeviceController) setCaffeinate(_ context.Context, _ bool) error {
 	return errDeviceControlUnsupported
 }
 
-func (dc *DeviceController) scheduleRestartLocked() error {
+func (dc *DeviceController) scheduleRestart() error {
 	return errDeviceControlUnsupported
 }
 

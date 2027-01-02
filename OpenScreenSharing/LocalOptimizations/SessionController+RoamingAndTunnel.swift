@@ -475,6 +475,21 @@ extension SessionController {
             restartHighPerformance()
             return
         }
+        if tcpAlive, !hasPicture,
+            failure.kind == .silent || failure.kind == .network,
+            local.inPlaceMediaRestartAttempts >= Self.maxInPlaceMediaRestarts
+        {
+            // Never stall for 6 full TCP reconnect rounds (~180s) on "Waiting for Screen…"
+            // when TCP RFB is healthy and zero video frames have ever arrived (e.g. cellular
+            // UDP block or asymmetric proxy): drop straight to standard RFB after 1 in-place retry.
+            Diagnostics.record(category: "session", event: "video_first_frame_fast_fallback", fields: [
+                "failureKind": "\(failure.kind)",
+                "inPlaceAttempts": "\(local.inPlaceMediaRestartAttempts)",
+            ])
+            beginRecoveryGate(reason: "video_fallback_standard_no_first_frame", armFallbackIfConnected: true)
+            fallbackToStandardMode(reason: failure)
+            return
+        }
         if hasConnected, !sceneInBackground, !isClosing,
             failure.kind == .silent || failure.kind == .network,
             reconnectAttempts < Self.reconnectLimit,
@@ -798,14 +813,48 @@ extension SessionController {
                                 "fromKind": "\(self.activeAddress.kind)",
                                 "fromProxyTunnel": self.local.isProxyTunnel ? "true" : "false",
                             ])
+                        let needsVNCCooldown = self.route.remoteProtocol != .rdp || self.usesHighPerformance
                         self.beginRecoveryGate(reason: "path_roam_upgrade_lan", armFallbackIfConnected: false)
                         self.releaseAllKeys()
                         self.teardown()
                         self.setPhaseState(.reconnecting(attempt: 1))
-                        self.connect(
-                            with: credentials,
-                            resolvedEndpoint: resolved.endpoint,
-                            viaProxyTunnel: resolved.viaProxyTunnel)
+                        if needsVNCCooldown {
+                            // Arm the macOS 27 screensharingd close cooldown immediately (before async abort()
+                            // completes on inputDispatchQueue) and wait on reconnectTask, since teardown()
+                            // cancels local.pathRoamTask.
+                            AvailabilityProbe.noteVNCSessionClosed()
+                            self.reconnectTask?.cancel()
+                            self.local.reconnectBackoffActive = true
+                            self.reconnectTask = Task { [weak self] in
+                                await AvailabilityProbe.waitAfterVNCSessionClose()
+                                guard let self, !Task.isCancelled, !self.isClosing, case .reconnecting = self.phase else { return }
+                                self.reconnectTask = nil
+                                self.local.reconnectBackoffActive = false
+                                if self.sceneInBackground {
+                                    self.reconnectsOnReturn = true
+                                    return
+                                }
+                                if !NetworkPathMonitor.shared.isSatisfied {
+                                    self.local.waitingForNetworkPath = true
+                                    return
+                                }
+                                if self.local.pathGeneration != targetPathGeneration {
+                                    self.connect(with: credentials)
+                                } else {
+                                    self.connect(
+                                        with: credentials,
+                                        resolvedEndpoint: resolved.endpoint,
+                                        viaProxyTunnel: resolved.viaProxyTunnel)
+                                }
+                                if case .failed = self.phase { return }
+                                self.setPhaseState(.reconnecting(attempt: 1))
+                            }
+                        } else {
+                            self.connect(
+                                with: credentials,
+                                resolvedEndpoint: resolved.endpoint,
+                                viaProxyTunnel: resolved.viaProxyTunnel)
+                        }
                         return
                     }
                 }

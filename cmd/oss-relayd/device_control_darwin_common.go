@@ -77,6 +77,13 @@ func consoleUserUID() (int, bool) {
 	return int(st.Uid), true
 }
 
+func hasConsoleGUIUser() bool {
+	_, ok := consoleUserUID()
+	return ok
+}
+
+var hasConsoleGUIUserFn = hasConsoleGUIUser
+
 func runOsascript(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
 	if os.Geteuid() == 0 {
 		if uid, ok := consoleUserUID(); ok {
@@ -124,10 +131,71 @@ func shellDetectDisplayAsleep(ctx context.Context) bool {
 			return asleep
 		}
 	}
-	if out, err := runOsascript(ctx, 1500*time.Millisecond, "-l", "JavaScript", "-e", `ObjC.import("CoreGraphics"); Boolean($.CGDisplayIsAsleep($.CGMainDisplayID()))`); err == nil {
-		return strings.EqualFold(strings.TrimSpace(string(out)), "true")
+	if hasConsoleGUIUserFn() {
+		if out, err := runOsascript(ctx, 1500*time.Millisecond, "-l", "JavaScript", "-e", `ObjC.import("CoreGraphics"); Boolean($.CGDisplayIsAsleep($.CGMainDisplayID()))`); err == nil {
+			return strings.EqualFold(strings.TrimSpace(string(out)), "true")
+		}
 	}
 	return false
+}
+
+// isStandaloneCaffeinateArgs reports whether argv[1:] of a `caffeinate` process
+// represents a standalone invocation (NOT bound to another PID via `-w`).
+func isStandaloneCaffeinateArgs(args []string) bool {
+	skipNext := false
+	for _, tok := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if tok == "--" {
+			break
+		}
+		if tok == "-t" {
+			skipNext = true
+			continue
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if strings.ContainsRune(tok[1:], 'w') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseKernProcArgs2 parses the raw byte buffer returned by macOS
+// sysctl(CTL_KERN, KERN_PROCARGS2, pid) into argv strings.
+func parseKernProcArgs2(raw []byte) ([]string, bool) {
+	if len(raw) < 4 {
+		return nil, false
+	}
+	argc := int(int32(raw[0]) | int32(raw[1])<<8 | int32(raw[2])<<16 | int32(raw[3])<<24)
+	if argc <= 0 || argc > 1024 {
+		return nil, false
+	}
+	// Skip exec_path (NUL-terminated) and trailing NUL padding bytes.
+	i := 4
+	for i < len(raw) && raw[i] != 0 {
+		i++
+	}
+	for i < len(raw) && raw[i] == 0 {
+		i++
+	}
+	if i >= len(raw) {
+		return nil, false
+	}
+	args := make([]string, 0, argc)
+	for len(args) < argc && i < len(raw) {
+		start := i
+		for i < len(raw) && raw[i] != 0 {
+			i++
+		}
+		args = append(args, string(raw[start:i]))
+		i++ // skip NUL separator
+	}
+	return args, len(args) > 0
 }
 
 // parseExternalCaffeinatePIDs parses `ps -axo pid=,args=` output (avoiding BSD
@@ -148,41 +216,23 @@ func parseExternalCaffeinatePIDs(output string, ownPID int) (allPIDs []int, stan
 			continue
 		}
 		allPIDs = append(allPIDs, pid)
-		hasWaitFlag := false
-		skipNext := false
-		for _, tok := range fields[2:] {
-			if skipNext {
-				skipNext = false
-				continue
-			}
-			if tok == "--" {
-				break
-			}
-			if tok == "-t" {
-				skipNext = true
-				continue
-			}
-			if !strings.HasPrefix(tok, "-") || tok == "-" {
-				break
-			}
-			if strings.ContainsRune(tok[1:], 'w') {
-				hasWaitFlag = true
-				break
-			}
-		}
-		if !hasWaitFlag {
+		if isStandaloneCaffeinateArgs(fields[2:]) {
 			standalonePIDs = append(standalonePIDs, pid)
 		}
 	}
 	return allPIDs, standalonePIDs
 }
 
-func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
+func findExternalCaffeinatePIDsShell(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
 	out, err := runCommandTimeout(ctx, 1500*time.Millisecond, "/bin/ps", "-axo", "pid=,args=")
 	if err != nil {
 		return nil, nil
 	}
 	return parseExternalCaffeinatePIDs(string(out), ownPID)
+}
+
+func findExternalCaffeinatePIDs(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
+	return findExternalCaffeinatePIDsPlatform(ctx, ownPID)
 }
 
 func detectExternalCaffeinate(ctx context.Context, ownPID int) (active bool, detail string) {

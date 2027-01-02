@@ -20,7 +20,21 @@ func TestOfferClampsField9BitrateTiersToMaximumBitrate(t *testing.T) {
 		{
 			name:       "default 60 Mbps clamps 100M/75M tiers to 60M",
 			maxBitrate: 0,
-			wantMax:    maximumVideoBitrate,
+			wantMax:    defaultVideoBitrate,
+			want20M:    20_000_000,
+			want6M:     6_000_000,
+		},
+		{
+			name:       "explicit 75 Mbps preserves 75M tier and clamps 100M to 75M",
+			maxBitrate: 75_000_000,
+			wantMax:    75_000_000,
+			want20M:    20_000_000,
+			want6M:     6_000_000,
+		},
+		{
+			name:       "explicit 100 Mbps LAN cap preserves 100M tier without clamping to 60M",
+			maxBitrate: 100_000_000,
+			wantMax:    100_000_000,
 			want20M:    20_000_000,
 			want6M:     6_000_000,
 		},
@@ -60,10 +74,14 @@ func TestOfferClampsField9BitrateTiersToMaximumBitrate(t *testing.T) {
 					}
 				}
 			}
-			for _, flags := range []uint64{1048576, 524288, 262144} {
+			for _, flags := range []uint64{1048576, 262144} {
 				if got := tiers[flags]; got != tc.wantMax {
 					t.Errorf("tier %d = %d, want %d", flags, got, tc.wantMax)
 				}
+			}
+			want75M := min(uint64(75_000_000), tc.wantMax)
+			if got := tiers[524288]; got != want75M {
+				t.Errorf("tier 524288 = %d, want %d", got, want75M)
 			}
 			if got := tiers[98304]; got != tc.want20M {
 				t.Errorf("tier 98304 = %d, want %d", got, tc.want20M)
@@ -98,5 +116,12 @@ func TestOfferClampsField9BitrateTiersToMaximumBitrate(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	if _, err := NewOffer(OfferOptions{
+		Codecs:         []Codec{CodecHEVC},
+		MaximumBitrate: maximumVideoBitrate + 1,
+	}); err == nil {
+		t.Fatalf("expected NewOffer to reject bitrate above %d", maximumVideoBitrate)
 	}
 }

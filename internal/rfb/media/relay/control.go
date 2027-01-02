@@ -698,7 +698,16 @@ func (cs *ControlSession) Close() error {
 
 // ControlClient performs the mutually authenticated PSK handshake with ControlServer.
 type ControlClient struct {
-	psk []byte
+	psk         []byte
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (c *ControlClient) dialTCP(ctx context.Context, serverAddr string) (net.Conn, error) {
+	if c.DialContext != nil {
+		return c.DialContext(ctx, "tcp", serverAddr)
+	}
+	dialer := &net.Dialer{Timeout: controlIOTimeout}
+	return dialer.DialContext(ctx, "tcp", serverAddr)
 }
 
 // NewControlClient constructs a control client with the shared PSK.
@@ -743,8 +752,7 @@ func (c *ControlClient) DeviceControl(ctx context.Context, serverAddr string, re
 		return DeviceControlResponse{}, err
 	}
 
-	dialer := &net.Dialer{Timeout: controlIOTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", serverAddr)
+	conn, err := c.dialTCP(ctx, serverAddr)
 	if err != nil {
 		return DeviceControlResponse{}, err
 	}
@@ -834,8 +842,7 @@ func (c *ControlClient) doAnnounce(ctx context.Context, serverAddr string, req A
 	if req.SessionToken == "" || req.SessionID == 0 {
 		return nil, AnnounceResponse{}, ErrControlInvalidSession
 	}
-	dialer := &net.Dialer{Timeout: controlIOTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", serverAddr)
+	conn, err := c.dialTCP(ctx, serverAddr)
 	if err != nil {
 		return nil, AnnounceResponse{}, err
 	}

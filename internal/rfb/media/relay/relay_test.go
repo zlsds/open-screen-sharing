@@ -899,6 +899,10 @@ func TestBidirectionalUplinkFIRAndRTCPBypass(t *testing.T) {
 			t.Fatalf("timed out waiting for SRTCP(%v) and Audio(%v)", gotSR, gotAudio)
 		}
 	}
+	dupDeadline := time.Now().Add(200 * time.Millisecond)
+	for tx.Metrics().AudioDupSent == 0 && time.Now().Before(dupDeadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
 	if tx.Metrics().AudioDupSent == 0 {
 		t.Fatal("expected LegAudio 1+1 duplication to bypass video CongestionActive throttling")
 	}
@@ -1791,15 +1795,15 @@ func TestSymmetricRouteStepDetectionVsAsymmetricCongestion(t *testing.T) {
 }
 
 func TestNACKCooldownRTTClampingAndStalenessFlush(t *testing.T) {
-	t.Run("GapDetector NACK cooldown clamps 0.65*RTT to [10ms, 60ms]", func(t *testing.T) {
+	t.Run("GapDetector NACK cooldown clamps 1.15*RTT+8ms to [15ms, 120ms]", func(t *testing.T) {
 		cases := []struct {
 			name     string
 			rtt      time.Duration
 			wantWait time.Duration
 		}{
-			{name: "low RTT clamps to 10ms floor", rtt: 10 * time.Millisecond, wantWait: 10 * time.Millisecond},
-			{name: "mid RTT uses 0.65x", rtt: 40 * time.Millisecond, wantWait: 26 * time.Millisecond},
-			{name: "high RTT clamps to 60ms ceiling", rtt: 120 * time.Millisecond, wantWait: 60 * time.Millisecond},
+			{name: "low RTT clamps to 15ms floor", rtt: 4 * time.Millisecond, wantWait: 15 * time.Millisecond},
+			{name: "mid RTT uses 1.15x+8ms", rtt: 40 * time.Millisecond, wantWait: 54 * time.Millisecond},
+			{name: "high RTT clamps to 120ms ceiling", rtt: 120 * time.Millisecond, wantWait: 120 * time.Millisecond},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2292,12 +2296,12 @@ func TestSenderRelayWriteErrorPreservesFECSeqMappingAndClearsPartialFragments(t 
 
 		// Inject a single transient ENOBUFS on the 3rd data write (after FECIdx 0 and 1 succeed).
 		var writeAttempt atomic.Int32
-		tx.writeToRemoteFn = func(wire []byte, remote netip.AddrPort) (int, error) {
-			if writeAttempt.Add(1) == 3 {
+		tx.setWriteToRemoteHook(func(wire []byte, remote netip.AddrPort) (int, error) {
+			if len(wire) >= HeaderSize && PacketType(wire[3]) == TypeData && writeAttempt.Add(1) == 3 {
 				return 0, syscall.ENOBUFS
 			}
 			return tx.conn.WriteToUDPAddrPort(wire, remote)
-		}
+		})
 
 		pkts := [][]byte{
 			[]byte("video-shard-0000"),
@@ -2401,12 +2405,12 @@ func TestSenderRelayWriteErrorPreservesFECSeqMappingAndClearsPartialFragments(t 
 
 		// Let fragment 0 succeed, fail fragment 1 with ENOBUFS.
 		var attempts atomic.Int32
-		tx.writeToRemoteFn = func(wire []byte, remote netip.AddrPort) (int, error) {
-			if attempts.Add(1) == 2 {
+		tx.setWriteToRemoteHook(func(wire []byte, remote netip.AddrPort) (int, error) {
+			if len(wire) >= HeaderSize && PacketType(wire[3]) == TypeData && attempts.Add(1) == 2 {
 				return 0, syscall.ENOBUFS
 			}
 			return tx.conn.WriteToUDPAddrPort(wire, remote)
-		}
+		})
 
 		leg := tx.legs[LegVideo1]
 		leg.mu.Lock()
@@ -2580,5 +2584,761 @@ func TestRouteStepDirect10msToDERP130msNoFalseCongestion(t *testing.T) {
 		if snap.Logical.CongestionSignal != CongestionNone || rctl.CongestionSignal() != CongestionNone {
 			t.Fatalf("expected CongestionNone after route-step reset cleared CongestionElevated, got snap=%v atomic=%v", snap.Logical.CongestionSignal, rctl.CongestionSignal())
 		}
+	})
+}
+
+func TestNACKCooldownExceedsOneRTTAndRTXRateCap(t *testing.T) {
+	// 1. Verify nackCooldown(rtt) >= rtt for every RTT in [1ms..120ms] (especially 16..92ms)
+	// and sender rtxPacing(rtt) is strictly below nackCooldown(rtt).
+	for ms := 1; ms <= 150; ms++ {
+		rtt := time.Duration(ms) * time.Millisecond
+		cd := nackCooldown(rtt)
+		pacing := rtxPacing(rtt)
+		if rtt <= MaxNACKCooldown && cd < rtt {
+			t.Fatalf("rtt=%v: nackCooldown=%v < 1 RTT (would cause double RTX)", rtt, cd)
+		}
+		if pacing >= cd {
+			t.Fatalf("rtt=%v: sender rtxPacing=%v >= receiver nackCooldown=%v", rtt, pacing, cd)
+		}
+		if cd < MinNACKCooldown || cd > MaxNACKCooldown {
+			t.Fatalf("rtt=%v: nackCooldown=%v outside [%v, %v]", rtt, cd, MinNACKCooldown, MaxNACKCooldown)
+		}
+		if pacing < MinRTXPacing || pacing > MaxRTXPacing {
+			t.Fatalf("rtt=%v: rtxPacing=%v outside [%v, %v]", rtt, pacing, MinRTXPacing, MaxRTXPacing)
+		}
+	}
+
+	// Verify RTXBuffer.LookupForRTXInto honors clamp(0.9*rtt, 10ms, 100ms).
+	t0 := time.Now()
+	buf := NewRTXBuffer(RTXBufferConfig{Capacity: 16, MaxAge: 500 * time.Millisecond, MaxRetries: 2})
+	buf.Store(Header{Type: TypeData, OuterSeq: 100, LegID: LegVideo1}, []byte("payload-100"), t0)
+	if _, _, ok := buf.LookupForRTX(100, t0.Add(5*time.Millisecond), 50*time.Millisecond); !ok {
+		t.Fatal("1st RTX must succeed")
+	}
+	// At RTT=50ms, pacing=45ms: +44ms must be blocked, +45ms must succeed.
+	if _, _, ok := buf.LookupForRTX(100, t0.Add(49*time.Millisecond), 50*time.Millisecond); ok {
+		t.Fatal("expected 2nd RTX at +44ms (< 0.9*50ms=45ms) to be rate-limited")
+	}
+	if _, _, ok := buf.LookupForRTX(100, t0.Add(50*time.Millisecond), 50*time.Millisecond); !ok {
+		t.Fatal("expected 2nd RTX at +45ms to succeed")
+	}
+
+	// 2. Verify SenderRelay per-10ms RTX rate cap under a 60-packet NACK storm.
+	const sessionID = uint32(0x1122AA33)
+	peerConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:  sessionID,
+		Mode:       ModePhase1RTX,
+		ListenAddr: "127.0.0.1:0",
+		RemoteAddr: peerConn.LocalAddr().(*net.UDPAddr),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	// Send 60 packets of 1200B each so they populate RTXBuffer (seq 1..60).
+	pkt := bytes.Repeat([]byte{0x42}, 1200)
+	for i := 0; i < 60; i++ {
+		if err := tx.Send(LegVideo1, pkt, false); err != nil {
+			t.Fatalf("Send(%d): %v", i, err)
+		}
+	}
+	// Drain initial data packets on peerConn.
+	_ = peerConn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	drainBuf := make([]byte, 2048)
+	for {
+		if _, _, rerr := peerConn.ReadFromUDP(drainBuf); rerr != nil {
+			break
+		}
+	}
+
+	// Blast a single NACK requesting all 60 seqs (1..60) in one 10ms window.
+	seqs := make([]uint32, 60)
+	for i := range seqs {
+		seqs[i] = uint32(i + 1)
+	}
+	nackBody := AppendNACKPayload(nil, PackNACKBlocks(seqs))
+	nackWire, err := AppendPacket(nil, Header{
+		Type:      TypeNACK,
+		SessionID: sessionID,
+		LegID:     LegVideo1,
+	}, nackBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peerConn.WriteToUDP(nackWire, tx.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait briefly for recvLoop to process the NACK storm.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for tx.Metrics().NACKsReceived == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	rtxAfterBurst := tx.Metrics().RTXSent
+	if rtxAfterBurst == 0 || rtxAfterBurst > rtxBudgetMaxPkts {
+		t.Fatalf("expected 1 <= RTXSent <= %d during single 10ms NACK storm, got %d", rtxBudgetMaxPkts, rtxAfterBurst)
+	}
+	if tx.rtxBudgetDrops.Load() == 0 {
+		t.Fatal("expected rtxBudgetDrops > 0 for 60-packet NACK storm")
+	}
+
+	// After the 10ms budget window resets, a follow-up NACK for seq 60 (which was
+	// skipped without burning its rtxCount) MUST still be retransmitted!
+	time.Sleep(15 * time.Millisecond)
+	nack60Body := AppendNACKPayload(nil, PackNACKBlocks([]uint32{60}))
+	nack60Wire, _ := AppendPacket(nil, Header{
+		Type:      TypeNACK,
+		SessionID: sessionID,
+		LegID:     LegVideo1,
+	}, nack60Body)
+	if _, err := peerConn.WriteToUDP(nack60Wire, tx.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(200 * time.Millisecond)
+	for tx.Metrics().RTXSent <= rtxAfterBurst && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if tx.Metrics().RTXSent <= rtxAfterBurst {
+		t.Fatalf("expected seq 60 to retransmit in next 10ms window, RTXSent stayed %d", tx.Metrics().RTXSent)
+	}
+}
+
+func TestAudioStaggered10msDuplication(t *testing.T) {
+	const sessionID = uint32(0xA0D10D09)
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		ListenAddr:     "127.0.0.1:0",
+		RemoteAddr:     sink.LocalAddr().(*net.UDPAddr),
+		AudioDupAlways: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	payload := []byte("opus-audio-frame-20ms-stagger-test")
+	sentAt := time.Now()
+	if err := tx.SendPacket(LegAudio, payload, false, false); err != nil {
+		t.Fatalf("SendPacket(LegAudio): %v", err)
+	}
+
+	var origTime, dupTime time.Time
+	var origSeq, dupSeq uint32
+	buf := make([]byte, 2048)
+	_ = sink.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	for origTime.IsZero() || dupTime.IsZero() {
+		n, _, rerr := sink.ReadFromUDP(buf)
+		if rerr != nil {
+			t.Fatalf("timed out waiting for original(%v) and dup(%v) audio packets: %v", !origTime.IsZero(), !dupTime.IsZero(), rerr)
+		}
+		h, p, perr := ParsePacket(buf[:n])
+		if perr != nil || h.Type != TypeData || h.LegID != LegAudio {
+			continue
+		}
+		if !bytes.Equal(p, payload) {
+			t.Fatalf("audio payload mismatch: got %q", p)
+		}
+		if h.Flags&FlagDuplicate == 0 {
+			origTime = time.Now()
+			origSeq = h.OuterSeq
+		} else {
+			dupTime = time.Now()
+			dupSeq = h.OuterSeq
+		}
+	}
+
+	if origSeq != dupSeq {
+		t.Fatalf("original seq=%d != dup seq=%d", origSeq, dupSeq)
+	}
+	if origTime.Sub(sentAt) > 20*time.Millisecond {
+		t.Fatalf("original audio packet should ship immediately at 0ms, took %v", origTime.Sub(sentAt))
+	}
+	stagger := dupTime.Sub(origTime)
+	if stagger < 6*time.Millisecond || stagger > 80*time.Millisecond {
+		t.Fatalf("expected audio duplicate staggered by ~10ms (in [6ms, 80ms]), got %v", stagger)
+	}
+	if tx.Metrics().AudioDupSent != 1 {
+		t.Fatalf("expected AudioDupSent=1, got %d", tx.Metrics().AudioDupSent)
+	}
+}
+
+func TestSenderEMSGSIZEAutoDownshift(t *testing.T) {
+	const sessionID = uint32(0xE056512E)
+	deliveredCh := make(chan []byte, 4)
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID: sessionID,
+		Mode:      ModePhase2FECRTX,
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			if leg == LegVideo1 {
+				cp := make([]byte, len(payload))
+				copy(cp, payload)
+				deliveredCh <- cp
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		ListenAddr:     "127.0.0.1:0",
+		RemoteAddr:     rx.LocalAddr(),
+		MaxPayloadSize: 1360,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	// Simulate a path that rejects any outer wire datagram > HeaderSize + 1260B with EMSGSIZE.
+	const wireLimit = HeaderSize + 1260
+	tx.setWriteToRemoteHook(func(wire []byte, remote netip.AddrPort) (int, error) {
+		if len(wire) > wireLimit {
+			return 0, syscall.EMSGSIZE
+		}
+		return tx.conn.WriteToUDPAddrPort(wire, remote)
+	})
+
+	pkt := make([]byte, 1360)
+	pkt[0] = 0x80
+	pkt[1] = 0x60
+	for i := 2; i < len(pkt); i++ {
+		pkt[i] = byte(i * 7)
+	}
+
+	// 1st attempt: 1360B exceeds wireLimit -> EMSGSIZE, effectiveMaxPayload drops 1360 -> 1296.
+	if err := tx.Send(LegVideo1, pkt, true); !errors.Is(err, syscall.EMSGSIZE) {
+		t.Fatalf("expected EMSGSIZE on 1st 1360B send, got %v", err)
+	}
+	if got := tx.MaxPayloadSize(); got != 1360-emsgsizeStepBytes {
+		t.Fatalf("expected MaxPayloadSize=%d after 1st EMSGSIZE, got %d", 1360-emsgsizeStepBytes, got)
+	}
+
+	// 2nd attempt: 1360B now splits evenly into 2x 684B shards (<= 1260B), arriving bit-exact!
+	if err := tx.Send(LegVideo1, pkt, true); err != nil {
+		t.Fatalf("expected 2nd send to succeed with balanced fragmentation at %dB, got %v", tx.MaxPayloadSize(), err)
+	}
+	select {
+	case got := <-deliveredCh:
+		if !bytes.Equal(got, pkt) {
+			t.Fatalf("reassembled payload mismatch after EMSGSIZE downshift: got len=%d want len=%d", len(got), len(pkt))
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for reassembled payload after EMSGSIZE auto-downshift")
+	}
+
+	// Repeated EMSGSIZE must clamp at emsgsizeFloorPayload (MinTunnelMaxPayloadSize = 512B).
+	for i := 0; i < 20; i++ {
+		tx.handleEMSGSIZE(syscall.EMSGSIZE)
+	}
+	if got := tx.MaxPayloadSize(); got != emsgsizeFloorPayload {
+		t.Fatalf("expected floor MaxPayloadSize=%d, got %d", emsgsizeFloorPayload, got)
+	}
+}
+
+func TestSenderRelayDPLPMTUDBlackholeAutoShrink(t *testing.T) {
+	const sessionID = uint32(0x55AA1180)
+	deliveredCh := make(chan []byte, 4)
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID: sessionID,
+		Mode:      ModePhase2FECRTX,
+		OnDeliver: func(_ LegID, payload []byte, _ bool, _ bool) {
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			deliveredCh <- cp
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+
+	tx, err := NewSenderRelay(SenderConfig{
+		SessionID:      sessionID,
+		Mode:           ModePhase2FECRTX,
+		ListenAddr:     "127.0.0.1:0",
+		RemoteAddr:     rx.LocalAddr(),
+		MaxPayloadSize: DefaultTunnelMaxPayloadSize, // 1180B
+		PingInterval:   15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+
+	// Simulate silent downstream MTU blackhole (no EMSGSIZE): any outer datagram
+	// > HeaderSize + 1080B is silently dropped, while smaller datagrams pass!
+	const pathWireLimit = HeaderSize + 1080
+	tx.setWriteToRemoteHook(func(wire []byte, remote netip.AddrPort) (int, error) {
+		if len(wire) > pathWireLimit {
+			return len(wire), nil // silent drop like SNAT/5G blackhole
+		}
+		return tx.conn.WriteToUDPAddrPort(wire, remote)
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tx.MaxPayloadSize() <= 1080 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := tx.MaxPayloadSize(); got != 1080 {
+		t.Fatalf("expected DPLPMTUD auto-shrink from 1180B to 1080B under silent blackhole, got %dB", got)
+	}
+
+	// Now a 1300B video packet splits into balanced ~654B shards and arrives bit-exact!
+	pkt := bytes.Repeat([]byte{0x5A}, 1300)
+	if err := tx.Send(LegVideo1, pkt, true); err != nil {
+		t.Fatalf("Send after DPLPMTUD shrink failed: %v", err)
+	}
+	select {
+	case got := <-deliveredCh:
+		if !bytes.Equal(got, pkt) {
+			t.Fatalf("reassembled payload mismatch: got len=%d want len=%d", len(got), len(pkt))
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for video packet after DPLPMTUD shrink")
+	}
+}
+
+func TestRTXBufferContinuousSlabConcurrentNoRace(t *testing.T) {
+	buf := NewRTXBuffer(RTXBufferConfig{
+		Capacity:   256,
+		MaxAge:     250 * time.Millisecond,
+		MaxRetries: 4,
+	})
+	if len(buf.backing) != 256*MaxPayloadSize {
+		t.Fatalf("expected contiguous slab len=%d, got %d", 256*MaxPayloadSize, len(buf.backing))
+	}
+
+	base := time.Now()
+	// Verify variable lengths (0B, 1B, 777B, MaxPayloadSize) roundtrip bit-for-bit from slab.
+	lens := []int{0, 1, 777, MaxPayloadSize}
+	for i, sz := range lens {
+		seq := uint32(i + 1)
+		p := make([]byte, sz)
+		for j := range p {
+			p[j] = byte((i*53 + j*19) & 0xff)
+		}
+		buf.Store(Header{Type: TypeData, OuterSeq: seq, LegID: LegVideo1}, p, base)
+		h, got, ok := buf.LookupForRTX(seq, base.Add(1*time.Millisecond), 10*time.Millisecond)
+		if !ok || h.OuterSeq != seq || h.Type != TypeRTX || !bytes.Equal(got, p) {
+			t.Fatalf("slab roundtrip failed for len=%d: ok=%v hdr=%+v gotLen=%d", sz, ok, h, len(got))
+		}
+	}
+
+	// Concurrent Store + LookupForRTXInto + DropOlderThan + CancelAll under -race.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		var p [MaxPayloadSize]byte
+		for i := uint32(1); i <= 2000; i++ {
+			sz := int(i % (MaxPayloadSize + 1))
+			if sz > 0 {
+				p[0] = byte(i)
+				p[sz-1] = byte(i >> 8)
+			}
+			buf.Store(Header{Type: TypeData, OuterSeq: i, LegID: LegVideo1}, p[:sz], base.Add(time.Duration(i)*100*time.Microsecond))
+		}
+	}()
+	for reader := 0; reader < 2; reader++ {
+		wg.Add(1)
+		go func(offset uint32) {
+			defer wg.Done()
+			var scratch [MaxPayloadSize]byte
+			for i := uint32(1); i <= 2000; i++ {
+				seq := i + offset
+				_, out, ok := buf.LookupForRTXInto(scratch[:0], seq, base.Add(time.Duration(i)*100*time.Microsecond+time.Millisecond), 20*time.Millisecond)
+				if ok && len(out) > MaxPayloadSize {
+					t.Errorf("invalid payload length %d", len(out))
+				}
+			}
+		}(uint32(reader))
+	}
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			buf.DropOlderThan(base.Add(time.Duration(i)*10*time.Millisecond), 50*time.Millisecond)
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			time.Sleep(500 * time.Microsecond)
+			buf.CancelAll()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _, _, _ = buf.Stats()
+			_ = buf.Cancelled()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestReceiverPayloadPoolReleaseAndNoLeaks(t *testing.T) {
+	var allocated atomic.Int64
+	var released atomic.Int64
+	var delivered atomic.Int64
+
+	blockDeliver := make(chan struct{})
+	deliverBlocked := make(chan struct{}, 1)
+
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID:         0xC0019001,
+		Mode:              ModePhase2FECRTX,
+		DeliveryQueueSize: 1,
+		AllocPayload: func(n int) []byte {
+			allocated.Add(1)
+			return make([]byte, n)
+		},
+		ReleasePayload: func(b []byte) {
+			if b != nil {
+				released.Add(1)
+			}
+		},
+		OnDeliver: func(leg LegID, payload []byte, recovered bool, isRTCP bool) {
+			select {
+			case deliverBlocked <- struct{}{}:
+			default:
+			}
+			<-blockDeliver
+			delivered.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leg := rx.legs[LegVideo1]
+	now := time.Now()
+
+	// 1. Complete 2-shard fragment reassembly -> both shard buffers MUST be released!
+	relBefore := released.Load()
+	s0 := rx.allocPayload(FragmentHeaderSize + 10)
+	copy(s0, AppendFragmentHeader(nil, 1, 0, 2))
+	s1 := rx.allocPayload(FragmentHeaderSize + 10)
+	copy(s1, AppendFragmentHeader(nil, 1, 1, 2))
+	if _, ok := rx.routeOrReassemble(leg, pendingDelivery{seq: 1, payload: s0, fragmented: true}, now); ok {
+		t.Fatal("expected incomplete after shard 0")
+	}
+	if _, ok := rx.routeOrReassemble(leg, pendingDelivery{seq: 2, payload: s1, fragmented: true}, now); !ok {
+		t.Fatal("expected complete after shard 1")
+	}
+	if got := released.Load() - relBefore; got != 2 {
+		t.Fatalf("expected 2 fragment shard buffers released on completion, got %d", got)
+	}
+
+	// 2. Fragment capacity eviction (> maxReassemblyMsgs) -> evicted shards MUST be released!
+	relBefore = released.Load()
+	for msgID := uint16(10); msgID < 10+maxReassemblyMsgs+15; msgID++ {
+		sh := rx.allocPayload(FragmentHeaderSize + 4)
+		copy(sh, AppendFragmentHeader(nil, msgID, 0, 2))
+		_, _ = rx.routeOrReassemble(leg, pendingDelivery{seq: uint32(msgID), payload: sh, fragmented: true}, now)
+	}
+	if got := released.Load() - relBefore; got != 15 {
+		t.Fatalf("expected 15 evicted fragment shard buffers released, got %d", got)
+	}
+
+	// 3. emitDelivery full-queue drop -> dropped payload MUST be released!
+	// First item occupies deliverLoop (blocked on blockDeliver); second fills queue cap=1;
+	// items 3..7 MUST drop and call ReleasePayload!
+	relBefore = released.Load()
+	p0 := rx.allocPayload(16)
+	rx.emitDelivery(LegVideo1, 100, p0, DeliveryMeta{Method: DeliveredOriginal})
+	<-deliverBlocked
+	p1 := rx.allocPayload(16)
+	rx.emitDelivery(LegVideo1, 101, p1, DeliveryMeta{Method: DeliveredOriginal})
+	for i := 0; i < 5; i++ {
+		pDrop := rx.allocPayload(16)
+		rx.emitDelivery(LegVideo1, uint32(102+i), pDrop, DeliveryMeta{Method: DeliveredOriginal})
+	}
+	if got := released.Load() - relBefore; got != 5 {
+		t.Fatalf("expected 5 dropped delivery payloads released, got %d (deliveryDrops=%d)", got, rx.Metrics().DeliveryDrops)
+	}
+
+	// Unblock delivery and close rx -> remaining incomplete fragments in fragMap MUST also be released!
+	close(blockDeliver)
+	if err := rx.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every allocated buffer was either delivered to OnDeliver or returned to ReleasePayload.
+	if got := delivered.Load() + released.Load(); got != allocated.Load() {
+		t.Fatalf("pool accounting leak: allocated=%d, delivered(%d)+released(%d)=%d",
+			allocated.Load(), delivered.Load(), released.Load(), got)
+	}
+}
+
+func TestRecoverySamplesRingBufferP99(t *testing.T) {
+	rx, err := NewReceiverRelay(ReceiverConfig{
+		SessionID: 0x5A091E01,
+		Mode:      ModePhase2FECRTX,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+
+	// Record 4000 stale high-latency samples (100ms), then overwrite entire 1024-slot ring
+	// with 1024 fresh low-latency samples (1ms..1024ms in microseconds: 1000us..2023us).
+	for i := 0; i < 4000; i++ {
+		rx.recordRecoveryLatency(100 * time.Millisecond)
+	}
+	for i := 1; i <= recoveryLatencyRingSize; i++ {
+		rx.recordRecoveryLatency(time.Duration(i) * 10 * time.Microsecond) // 10us .. 10.24ms
+	}
+
+	m := rx.Metrics()
+	if len(m.RecoveryLatencySamples) != recoveryLatencyRingSize {
+		t.Fatalf("expected ring cap %d samples, got %d", recoveryLatencyRingSize, len(m.RecoveryLatencySamples))
+	}
+	if m.P99RecoveryLatency >= 20*time.Millisecond {
+		t.Fatalf("old 100ms samples should have been evicted from 1024-slot ring; got P99=%v", m.P99RecoveryLatency)
+	}
+	wantP50 := 513 * 10 * time.Microsecond
+	if m.P50RecoveryLatency != wantP50 {
+		t.Fatalf("P50=%v, want %v", m.P50RecoveryLatency, wantP50)
+	}
+	ringN := recoveryLatencyRingSize
+	wantP99Idx := int(float64(ringN-1) * 0.99)
+	wantP99 := time.Duration(wantP99Idx+1) * 10 * time.Microsecond
+	if m.P99RecoveryLatency != wantP99 {
+		t.Fatalf("P99=%v, want %v", m.P99RecoveryLatency, wantP99)
+	}
+}
+
+func TestIdleTickLoopLowWakeupsAndFastFECDecode(t *testing.T) {
+	t.Run("idle SenderRelay and ReceiverRelay avoid 1ms polling storm", func(t *testing.T) {
+		rx, err := NewReceiverRelay(ReceiverConfig{
+			SessionID: 0x1D1E0001,
+			Mode:      ModePhase2FECRTX,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rx.Close()
+
+		tx, err := NewSenderRelay(SenderConfig{
+			SessionID:  0x1D1E0001,
+			Mode:       ModePhase2FECRTX,
+			RemoteAddr: rx.LocalAddr(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+		rx.SetSenderAddr(tx.LocalAddr())
+
+		// Let initial startup wakeups settle, then measure wakeups over 160ms of idle time.
+		time.Sleep(30 * time.Millisecond)
+		txBefore := tx.tickWakeups.Load()
+		rxBefore := rx.tickWakeups.Load()
+		time.Sleep(160 * time.Millisecond)
+		txWakeups := tx.tickWakeups.Load() - txBefore
+		rxWakeups := rx.tickWakeups.Load() - rxBefore
+
+		// With 1ms ticker this would be ~160 wakeups each; dynamic timer runs at ~20ms/40ms!
+		if txWakeups > 25 {
+			t.Fatalf("idle SenderRelay woke up %d times in 160ms (expected <= 25, not 1ms polling)", txWakeups)
+		}
+		if rxWakeups > 20 {
+			t.Fatalf("idle ReceiverRelay woke up %d times in 160ms (expected <= 20, not 1ms polling)", rxWakeups)
+		}
+	})
+
+	t.Run("attemptFECDecodeLocked decodes immediately without 3ms stall when k shards and reorder confirmed", func(t *testing.T) {
+		rx, err := NewReceiverRelay(ReceiverConfig{
+			SessionID: 0xFEC0FA57,
+			Mode:      ModePhase2FECRTX,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rx.Close()
+
+		codec := NewRSCodec()
+		pkts := [][]byte{
+			[]byte("shard-0-payload"),
+			[]byte("shard-1-payload"),
+			[]byte("shard-2-payload"),
+			[]byte("shard-3-payload"),
+		}
+		parity, maxLen, err := codec.EncodeGroup(pkts, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		leg := rx.legs[LegVideo1]
+		now := time.Now()
+		// Deliver shards 0, 1, 3 (drop shard 2), plus post-group seq 5 so reorder is confirmed!
+		for _, idx := range []int{0, 1, 3} {
+			rx.handleDataPacket(leg, Header{
+				Type:       TypeData,
+				SessionID:  0xFEC0FA57,
+				LegID:      LegVideo1,
+				OuterSeq:   uint32(1 + idx),
+				FECGroupID: 1,
+				FECIdx:     uint8(idx),
+				FECK:       4,
+				FECM:       1,
+			}, pkts[idx], now, false)
+		}
+		// Arrival of seq 5 (next group) confirms reorder window for group [1..4].
+		rx.handleDataPacket(leg, Header{
+			Type:       TypeData,
+			SessionID:  0xFEC0FA57,
+			LegID:      LegVideo1,
+			OuterSeq:   5,
+			FECGroupID: 2,
+			FECIdx:     0,
+			FECK:       4,
+			FECM:       1,
+		}, []byte("next-group-pkt"), now, false)
+
+		// Now parity 0 arrives at the EXACT same timestamp (0ms elapsed): MUST decode immediately!
+		rx.handleParityPacket(leg, Header{
+			Type:       TypeFECParity,
+			SessionID:  0xFEC0FA57,
+			LegID:      LegVideo1,
+			OuterSeq:   1,
+			FECGroupID: 1,
+			FECIdx:     0,
+			FECK:       4,
+			FECM:       1,
+			OrigLen:    uint16(maxLen),
+		}, parity[0], now)
+
+		if got := rx.fecRecovered.Load(); got != 1 {
+			t.Fatalf("expected immediate 0ms FEC recovery once k shards + post-group seq arrived, got FECRecovered=%d", got)
+		}
+	})
+}
+
+func TestOWRD30sDriftRefreshAndLowRTTLANFECCap(t *testing.T) {
+	t.Run("owrdTracker 30s sliding window refreshes baseline under long-session crystal drift", func(t *testing.T) {
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		now := time.Unix(5000, 0)
+		ctrl.OnRTT(10 * time.Millisecond)
+
+		// Simulate +1ms per 10 seconds crystal clock drift over 180 seconds (+18ms cumulative drift).
+		// Without a 30s sliding window refresh, this exceeds ElevatedQueueThreshold (16ms)!
+		for sec := 0; sec <= 180; sec++ {
+			drift := time.Duration(sec*100) * time.Microsecond // +0.1ms/s -> +18ms at 180s
+			sendNS := now.UnixNano()
+			recvNS := sendNS + int64(5*time.Millisecond+drift)
+			ctrl.OnPhysicalTimingProbe(sendNS, recvNS, now)
+			now = now.Add(1 * time.Second)
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.Logical.CongestionSignal != CongestionNone {
+			t.Fatalf("clock drift over 180s must NOT cause false congestion, got %v (cleanOWRD=%v)",
+				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD)
+		}
+		if snap.Logical.CleanOWRD >= 5*time.Millisecond {
+			t.Fatalf("expected CleanOWRD < 5ms with 30s sliding window baseline refresh, got %v", snap.Logical.CleanOWRD)
+		}
+	})
+
+	t.Run("low RTT (<12ms) light random loss (<2.5%, maxBurst<=1) caps FEC m <= 1", func(t *testing.T) {
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		now := time.Now()
+
+		// First ramp up to m=3 under high loss (10%) on LAN RTT=6ms.
+		ctrl.OnRTT(6 * time.Millisecond)
+		ctrl.ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 100, // 10%
+			MaxBurstLen:     1,
+			CongestionState: uint8(CongestionNone),
+			RTTUS:           6000,
+		}, now)
+		if m := ctrl.CurrentM(); m < 3 {
+			t.Fatalf("expected m>=3 at 10%% loss even on low-RTT LAN, got %d", m)
+		}
+
+		// Now loss drops to 1.8% (< 2.5%) with maxBurst=1 on RTT=6ms (< 12ms):
+		// RTT-aware LAN policy MUST immediately cap m <= 1!
+		now = now.Add(40 * time.Millisecond)
+		ctrl.ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 18, // 1.8%
+			MaxBurstLen:     1,
+			CongestionState: uint8(CongestionNone),
+			RTTUS:           6000,
+		}, now)
+		if m := ctrl.CurrentM(); m > 1 {
+			t.Fatalf("expected m <= 1 for RTT=6ms (<12ms), rawLoss=1.8%% (<2.5%%), maxBurst=1, got %d", m)
+		}
+
+		// If burst loss occurs (maxBurst=4, burstAvg=3.0) on low-RTT LAN, FEC MUST still ramp > 1!
+		now = now.Add(40 * time.Millisecond)
+		ctrl.ApplyRemoteTelemetry(TelemetryReport{
+			RawLossPermille: 20, // 2.0%
+			MaxBurstLen:     4,
+			BurstAvgTenths:  30,
+			CongestionState: uint8(CongestionNone),
+			RTTUS:           6000,
+		}, now)
+		if m := ctrl.CurrentM(); m < 3 {
+			t.Fatalf("expected bursty loss (maxBurst=4) to still ramp FEC m>=3, got %d", m)
+		}
+	})
+
+	t.Run("DualLayerRCTL atomic lock-free reads concurrent with writers", func(t *testing.T) {
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			now := time.Now()
+			for i := 1; i <= 500; i++ {
+				now = now.Add(time.Millisecond)
+				ctrl.OnRTT(time.Duration(5+i%20) * time.Millisecond)
+				ctrl.OnOriginalPacket(uint32(i), now)
+				if i%10 == 0 {
+					ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(6*time.Millisecond).UnixNano(), now)
+				}
+			}
+		}()
+		for r := 0; r < 2; r++ {
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 2000; i++ {
+					_ = ctrl.CurrentM()
+					_ = ctrl.CongestionSignal()
+					_ = ctrl.RTT()
+					_ = ctrl.LastRTT()
+					_ = ctrl.HasPhysicalLoss()
+					_ = ctrl.PhysicalOWRD()
+				}
+			}()
+		}
+		wg.Wait()
 	})
 }

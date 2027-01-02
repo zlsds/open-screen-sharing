@@ -175,14 +175,31 @@ func LoadPSK(flagPSK, pskFile, envPSK string) ([]byte, string, error) {
 }
 
 type relaySessionBinding struct {
-	daemon       *Daemon
-	sessionID    uint32
-	generation   uint64
-	videoRelay   *relay.SenderRelay
-	audioRelay   *relay.SenderRelay
-	ports        relay.RelayPorts
-	bindTopology DisplayTopologySnapshot
-	closeOnce    sync.Once
+	daemon          *Daemon
+	sessionID       uint32
+	generation      uint64
+	videoRelay      *relay.SenderRelay
+	audioRelay      *relay.SenderRelay
+	ports           relay.RelayPorts
+	topoMu          sync.Mutex
+	bindTopology    DisplayTopologySnapshot
+	bindTopologySet bool
+	closeOnce       sync.Once
+}
+
+func (b *relaySessionBinding) setBindTopology(snap DisplayTopologySnapshot) {
+	b.topoMu.Lock()
+	b.bindTopology = snap
+	b.bindTopologySet = true
+	b.topoMu.Unlock()
+}
+
+func (b *relaySessionBinding) getBindTopology() (DisplayTopologySnapshot, bool) {
+	b.topoMu.Lock()
+	snap := b.bindTopology
+	ok := b.bindTopologySet
+	b.topoMu.Unlock()
+	return snap, ok
 }
 
 func (b *relaySessionBinding) Close() error {
@@ -196,8 +213,12 @@ func (b *relaySessionBinding) Close() error {
 		b.daemon.clearActiveBinding(b)
 		b.daemon.logf("session closed: id=0x%08x gen=%d", b.sessionID, b.generation)
 		unbindSnap := b.daemon.takeDisplayTopologySnapshot()
-		baseline := b.bindTopology
-		b.daemon.logf("%s", formatDisplayTopologyLog("unbind", b.sessionID, b.generation, unbindSnap, &baseline))
+		baseline, hasBaseline := b.getBindTopology()
+		var basePtr *DisplayTopologySnapshot
+		if hasBaseline {
+			basePtr = &baseline
+		}
+		b.daemon.logf("%s", formatDisplayTopologyLog("unbind", b.sessionID, b.generation, unbindSnap, basePtr))
 		b.daemon.schedulePostUnbindTopologyCheck(b.sessionID, b.generation, baseline)
 	})
 	return nil
@@ -222,6 +243,7 @@ type Daemon struct {
 	deviceControl  *DeviceController
 	videoOuterConn *net.UDPConn
 	audioOuterConn *net.UDPConn
+	netMon         networkMonitor
 
 	rfbMu       sync.Mutex
 	closed      bool
@@ -347,8 +369,15 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	return d, nil
 }
 
-// Start launches the RFB TCP proxy and authenticated ControlServer accept loops.
+// Start launches the RFB TCP proxy, authenticated ControlServer accept loops,
+// and event-driven network/power monitor for proactive local source IP refresh.
 func (d *Daemon) Start() {
+	d.rfbMu.Lock()
+	if !d.closed && d.netMon == nil {
+		d.netMon = startNetworkMonitor(200*time.Millisecond, d.refreshLocalSrcIPOnNetworkChange, d.logger)
+	}
+	d.rfbMu.Unlock()
+
 	d.wg.Add(2)
 	go func() {
 		defer d.wg.Done()
@@ -363,7 +392,7 @@ func (d *Daemon) Start() {
 }
 
 // Close shuts down the RFB proxy, ControlServer (and any active media bindings),
-// and outer Video/Audio UDP sockets cleanly.
+// network/power monitor, and outer Video/Audio UDP sockets cleanly.
 func (d *Daemon) Close() error {
 	d.rfbMu.Lock()
 	if d.closed {
@@ -373,12 +402,17 @@ func (d *Daemon) Close() error {
 	d.closed = true
 	close(d.closeCh)
 	d.closeCancel()
+	netMon := d.netMon
+	d.netMon = nil
 	conns := make([]net.Conn, 0, len(d.rfbConns))
 	for c := range d.rfbConns {
 		conns = append(conns, c)
 	}
 	d.rfbMu.Unlock()
 
+	if netMon != nil {
+		_ = netMon.Close()
+	}
 	_ = d.rfbListener.Close()
 	for _, c := range conns {
 		_ = c.Close()
@@ -445,6 +479,29 @@ func (d *Daemon) refreshLocalSrcIP(failedIP netip.Addr) (netip.Addr, bool) {
 		d.logf("refreshed local source IP after EADDRNOTAVAIL: %s (%s) -> %s (%s)", oldIP, oldIface, newIP, newIface)
 	}
 	return newIP, newIP != failedIP
+}
+
+// refreshLocalSrcIPOnNetworkChange proactively refreshes localSrcIP when macOS
+// reports a PF_ROUTE interface/route change or system wake event.
+func (d *Daemon) refreshLocalSrcIPOnNetworkChange() {
+	if strings.TrimSpace(d.cfg.LocalSrcIP) != "" {
+		return
+	}
+	newIP, newIface, err := d.discoverLocalSrcIP()
+	if err != nil || !newIP.IsValid() {
+		return
+	}
+	d.localSrcMu.Lock()
+	oldIP, oldIface := d.localSrcIP, d.localSrcIface
+	changed := newIP != oldIP || newIface != oldIface
+	if changed {
+		d.localSrcIP = newIP
+		d.localSrcIface = newIface
+	}
+	d.localSrcMu.Unlock()
+	if changed {
+		d.logf("refreshed local source IP on network/power change: %s (%s) -> %s (%s)", oldIP, oldIface, newIP, newIface)
+	}
 }
 
 // ActiveSessionStats returns a consistent summary of the active relay session.
@@ -647,16 +704,17 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 	videoRemote := resolvePeerUDPAddr(req.ClientUDPAddr, controlPeerIP)
 	audioRemote := resolvePeerUDPAddr(req.ClientAudioUDPAddr, controlPeerIP)
 
-	bindTopology := d.takeDisplayTopologySnapshot()
-	d.logf("%s", formatDisplayTopologyLog("bind", req.SessionID, req.Generation, bindTopology, nil))
-
 	binding := &relaySessionBinding{
-		daemon:       d,
-		sessionID:    req.SessionID,
-		generation:   req.Generation,
-		ports:        req.Ports,
-		bindTopology: bindTopology,
+		daemon:     d,
+		sessionID:  req.SessionID,
+		generation: req.Generation,
+		ports:      req.Ports,
 	}
+	go func() {
+		snap := d.takeDisplayTopologySnapshot()
+		binding.setBindTopology(snap)
+		d.logf("%s", formatDisplayTopologyLog("bind", req.SessionID, req.Generation, snap, nil))
+	}()
 
 	cleanupOnErr := func() {
 		if binding.videoRelay != nil {
@@ -672,15 +730,16 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 	// 1. Wire Video SenderRelay on outer AC_VI socket (:5903) for Video1 & Video2.
 	if req.Ports.Video.Enabled || req.Ports.Video2.Enabled {
 		vRelay, err := relay.NewSenderRelay(relay.SenderConfig{
-			SessionID:      req.SessionID,
-			Mode:           mode,
-			Conn:           d.videoOuterConn,
-			KeepConnOpen:   true,
-			RemoteAddr:     videoRemote,
-			AllowedPeerIP:  controlPeerIP,
-			MaxPayloadSize: sessionMaxPayload,
-			NominalK:       8,
-			MaxM:           4,
+			SessionID:              req.SessionID,
+			Mode:                   mode,
+			Conn:                   d.videoOuterConn,
+			KeepConnOpen:           true,
+			RemoteAddr:             videoRemote,
+			AllowedPeerIP:          controlPeerIP,
+			AllowNATPeerIPFallback: videoRemote == nil,
+			MaxPayloadSize:         sessionMaxPayload,
+			NominalK:               8,
+			MaxM:                   4,
 		})
 		if err != nil {
 			return relay.AnnounceResponse{}, fmt.Errorf("init video relay: %w", err)
@@ -704,15 +763,16 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 	// 2. Wire Audio SenderRelay on separate outer AC_VO socket (:5904) for LegAudio.
 	if req.Ports.Audio.Enabled {
 		aRelay, err := relay.NewSenderRelay(relay.SenderConfig{
-			SessionID:      req.SessionID,
-			Mode:           mode,
-			Conn:           d.audioOuterConn,
-			KeepConnOpen:   true,
-			RemoteAddr:     audioRemote,
-			AllowedPeerIP:  controlPeerIP,
-			MaxPayloadSize: sessionMaxPayload,
-			NominalK:       8,
-			MaxM:           4,
+			SessionID:              req.SessionID,
+			Mode:                   mode,
+			Conn:                   d.audioOuterConn,
+			KeepConnOpen:           true,
+			RemoteAddr:             audioRemote,
+			AllowedPeerIP:          controlPeerIP,
+			AllowNATPeerIPFallback: audioRemote == nil,
+			MaxPayloadSize:         sessionMaxPayload,
+			NominalK:               8,
+			MaxM:                   4,
 		})
 		if err != nil {
 			cleanupOnErr()
@@ -750,23 +810,19 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 }
 
 // effectiveMaxPayloadForPeer caps Tailscale peers (100.64.0.0/10 and fd7a:115c:a1e0::/48)
-// to 1200B inner payload so outer UDP datagrams stay <= 1280B WireGuard MTU over both IPv4 & IPv6.
+// and any peer above the universal safe ceiling (1180B) so outer wire packets stay strictly
+// <= 1232B (IPv4) / 1252B (IPv6), fitting under 1280B Tailscale utun / 5G / IPv6 / PPPoE /
+// Surge tunnels even when traffic arrives via home-router SNAT (e.g. 192.168.173.1).
 func effectiveMaxPayloadForPeer(peerIP net.IP, configured int) int {
-	const tailscaleSafePayload = 1200
-	if peerIP == nil || configured <= tailscaleSafePayload {
+	const universalSafePayload = relay.DefaultTunnelMaxPayloadSize // 1180B
+	if configured <= 0 {
+		return universalSafePayload
+	}
+	if peerIP != nil && peerIP.IsLoopback() {
 		return configured
 	}
-	if v4 := peerIP.To4(); v4 != nil {
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return tailscaleSafePayload
-		}
-		return configured
-	}
-	if len(peerIP) == net.IPv6len &&
-		peerIP[0] == 0xfd && peerIP[1] == 0x7a &&
-		peerIP[2] == 0x11 && peerIP[3] == 0x5c &&
-		peerIP[4] == 0xa1 && peerIP[5] == 0xe0 {
-		return tailscaleSafePayload
+	if configured > universalSafePayload {
+		return universalSafePayload
 	}
 	return configured
 }

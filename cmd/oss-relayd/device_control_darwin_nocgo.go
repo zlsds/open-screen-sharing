@@ -47,7 +47,11 @@ func (dc *DeviceController) isManagedCaffeinateAliveLocked() bool {
 	}
 }
 
-func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceControlStatus, error) {
+func findExternalCaffeinatePIDsPlatform(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
+	return findExternalCaffeinatePIDsShell(ctx, ownPID)
+}
+
+func (dc *DeviceController) readStatus(ctx context.Context) (relay.DeviceControlStatus, error) {
 	st := relay.DeviceControlStatus{
 		BrightnessPct:   -1,
 		VolumePct:       -1,
@@ -64,7 +68,11 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 	}
 	st.DisplayAsleep = shellDetectDisplayAsleep(ctx)
 
-	if dc.isManagedCaffeinateAliveLocked() {
+	dc.mu.Lock()
+	ossActive := dc.isManagedCaffeinateAliveLocked()
+	dc.mu.Unlock()
+
+	if ossActive {
 		st.CaffeinateState = "oss"
 		st.CaffeinateDetail = "OSS Relay"
 	} else if ext, detail := detectExternalCaffeinate(ctx, os.Getpid()); ext {
@@ -75,15 +83,15 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 	return st, nil
 }
 
-func (dc *DeviceController) setBrightnessLocked(ctx context.Context, pct int) error {
+func (dc *DeviceController) setBrightness(ctx context.Context, pct int) error {
 	return setM1DDCBrightness(ctx, pct)
 }
 
-func (dc *DeviceController) setVolumeLocked(ctx context.Context, value *int, muted *bool) error {
+func (dc *DeviceController) setVolume(ctx context.Context, value *int, muted *bool) error {
 	return osascriptSetVolume(ctx, value, muted)
 }
 
-func (dc *DeviceController) setDisplayLocked(ctx context.Context, on bool) error {
+func (dc *DeviceController) setDisplay(ctx context.Context, on bool) error {
 	if !on {
 		_, err := runCommandTimeout(ctx, 2*time.Second, "/usr/bin/pmset", "displaysleepnow")
 		return err
@@ -92,13 +100,16 @@ func (dc *DeviceController) setDisplayLocked(ctx context.Context, on bool) error
 	return err
 }
 
-func (dc *DeviceController) setCaffeinateLocked(ctx context.Context, enabled bool) error {
+func (dc *DeviceController) setCaffeinate(ctx context.Context, enabled bool) error {
+	dc.mu.Lock()
 	if enabled {
 		if dc.isManagedCaffeinateAliveLocked() {
+			dc.mu.Unlock()
 			return nil
 		}
 		cmd := exec.Command("/usr/bin/caffeinate", "-dimsu")
 		if err := cmd.Start(); err != nil {
+			dc.mu.Unlock()
 			return err
 		}
 		done := make(chan struct{})
@@ -109,19 +120,22 @@ func (dc *DeviceController) setCaffeinateLocked(ctx context.Context, enabled boo
 		dc.plat.caffeinateCmd = cmd
 		dc.plat.caffeinatePID = cmd.Process.Pid
 		dc.plat.caffeinateDone = done
+		dc.mu.Unlock()
 		return nil
 	}
 
 	if dc.isManagedCaffeinateAliveLocked() {
 		dc.stopManagedCaffeinateLocked()
+		dc.mu.Unlock()
 		return nil
 	}
+	dc.mu.Unlock()
 
 	stopStandaloneExternalCaffeinate(ctx, os.Getpid())
 	return nil
 }
 
-func (dc *DeviceController) scheduleRestartLocked() error {
+func (dc *DeviceController) scheduleRestart() error {
 	logger := dc.logger
 	time.AfterFunc(150*time.Millisecond, func() {
 		performMacRestart(logger)

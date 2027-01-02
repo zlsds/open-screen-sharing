@@ -398,6 +398,7 @@ final class SessionController: Identifiable {
     @PerceptionIgnored private var clipboardInitialSyncFallbackTask: Task<Void, Never>?
     @PerceptionIgnored private var cursorAssetsDeferredUntilPicture = false
     @PerceptionIgnored private var cursorAssetsFallbackTask: Task<Void, Never>?
+    @PerceptionIgnored private var virtualDisplayHoldWatchdogTask: Task<Void, Never>?
     @PerceptionIgnored private var awaitsResolutionChange = false {
         didSet {
             if awaitsResolutionChange != oldValue {
@@ -935,6 +936,27 @@ final class SessionController: Identifiable {
         if verifiedMatches.count == 1, let only = verifiedMatches.first {
             return (only.endpoint, only.viaProxyTunnel, "verified_route")
         }
+        // When multiple endpoints are verified on the current path (e.g. LAN + Tailscale both online),
+        // prefer a verified Tier 0 direct on-subnet private LAN endpoint; pendingFastRouteFallback
+        // still falls back to full ResolveRoute if it fails to connect.
+        let directLANMatches = verifiedMatches.filter { match in
+            guard !match.viaProxyTunnel,
+                match.endpoint.address.kind == .privateNetwork,
+                !AddressPathClassifier.isAmbiguousHost(match.endpoint.address.host),
+                !NetworkConfiguration.isPrivateIPv4OffSubnet(match.endpoint.address)
+            else { return false }
+            if let monitor = Self.availabilityMonitor,
+                monitor.availability(of: match.endpoint.address) == .unavailable
+            {
+                return false
+            }
+            return true
+        }
+        if let preferred = directLANMatches.first(where: {
+            Self.availabilityMonitor?.availability(of: $0.endpoint.address) == .available
+        }) ?? directLANMatches.first {
+            return (preferred.endpoint, false, "verified_direct_lan")
+        }
         return nil
     }
 
@@ -1057,6 +1079,8 @@ final class SessionController: Identifiable {
         updateRemoteWakefulness()
         virtualDisplayDebounceTask?.cancel()
         virtualDisplayDebounceTask = nil
+        virtualDisplayHoldWatchdogTask?.cancel()
+        virtualDisplayHoldWatchdogTask = nil
         virtualDisplayRenegotiationPlanner.reset()
         virtualDisplayWidthMultiple = max(1, session.displayWidthMultiple)
         virtualDisplayRequests.reset(widthMultiple: virtualDisplayWidthMultiple, sizedByConnection: route.remoteProtocol == .rdp) {
@@ -1244,6 +1268,8 @@ final class SessionController: Identifiable {
         sink = nil
         virtualDisplayDebounceTask?.cancel()
         virtualDisplayDebounceTask = nil
+        virtualDisplayHoldWatchdogTask?.cancel()
+        virtualDisplayHoldWatchdogTask = nil
         virtualDisplayRenegotiationPlanner.reset()
         virtualDisplayWidthMultiple = 1
         virtualDisplayRequests.reset(sender: nil)
@@ -1513,6 +1539,7 @@ final class SessionController: Identifiable {
             }
             requestVirtualDisplay(immediate: true)
             startHighPerformanceIfDisplayReady()
+            armVirtualDisplayHoldWatchdogIfNeeded()
             if usesHighPerformance {
                 deferCursorAssetsUntilPicture()
             } else {
@@ -1673,7 +1700,36 @@ final class SessionController: Identifiable {
         session?.startHighPerformance()
     }
 
+    private func armVirtualDisplayHoldWatchdogIfNeeded() {
+        virtualDisplayHoldWatchdogTask?.cancel()
+        virtualDisplayHoldWatchdogTask = nil
+        guard phase == .connected, !isClosing, awaitsVirtualDisplay || awaitsResolutionChange else {
+            return
+        }
+        let targetSession = session
+        virtualDisplayHoldWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(seconds: 4)
+            guard !Task.isCancelled, let self,
+                  self.phase == .connected, !self.isClosing,
+                  self.session === targetSession,
+                  self.awaitsVirtualDisplay || self.awaitsResolutionChange
+            else { return }
+            Diagnostics.record(category: "display", event: "virtual_display_hold_watchdog_released", fields: [
+                "awaitsVirtualDisplay": self.awaitsVirtualDisplay ? "true" : "false",
+                "awaitsResolutionChange": self.awaitsResolutionChange ? "true" : "false",
+            ])
+            self.awaitsVirtualDisplay = false
+            self.awaitsResolutionChange = false
+            if self.highPerformanceStartPending, self.usesHighPerformance {
+                self.highPerformanceStartPending = false
+                self.session?.startHighPerformance()
+            }
+        }
+    }
+
     private func virtualDisplayDidSettle() {
+        virtualDisplayHoldWatchdogTask?.cancel()
+        virtualDisplayHoldWatchdogTask = nil
         awaitsVirtualDisplay = false
         awaitsResolutionChange = false
         startHighPerformanceIfDisplayReady()
@@ -2763,6 +2819,7 @@ final class SessionController: Identifiable {
         virtualDisplayRequests.request(mode)
         if holdingPicture, phase == .connected, !virtualDisplayRequests.isIdle {
             awaitsResolutionChange = true
+            armVirtualDisplayHoldWatchdogIfNeeded()
         }
     }
 

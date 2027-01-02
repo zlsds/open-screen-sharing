@@ -5,10 +5,14 @@ package main
 /*
 #cgo LDFLAGS: -framework CoreGraphics -framework IOKit -framework CoreFoundation -framework CoreAudio -framework AudioToolbox
 #include <dlfcn.h>
+#include <libproc.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreAudio/CoreAudio.h>
@@ -154,6 +158,62 @@ static int oss_snapshot_displays(oss_display_entry_t *out, int max_count) {
 	return (int)count;
 }
 
+static int oss_sleep_display(void) {
+	io_registry_entry_t reg = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources/IODisplayWrangler");
+	if (reg == IO_OBJECT_NULL) {
+		return -1;
+	}
+	kern_return_t kr = IORegistryEntrySetCFProperty(reg, CFSTR("IORequestIdle"), kCFBooleanTrue);
+	IOObjectRelease(reg);
+	return (kr == KERN_SUCCESS) ? 0 : (int)kr;
+}
+
+static int oss_find_caffeinate_pids(int own_pid, int *out_pids, int max_pids) {
+	if (!out_pids || max_pids <= 0) {
+		return -1;
+	}
+	int est_bytes = proc_listallpids(NULL, 0);
+	if (est_bytes <= 0) {
+		return -1;
+	}
+	int cap = (est_bytes / (int)sizeof(pid_t)) + 64;
+	pid_t *pids = (pid_t *)malloc((size_t)cap * sizeof(pid_t));
+	if (!pids) {
+		return -1;
+	}
+	int actual_bytes = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+	if (actual_bytes <= 0) {
+		free(pids);
+		return -1;
+	}
+	int total = actual_bytes / (int)sizeof(pid_t);
+	int found = 0;
+	char name[64];
+	for (int i = 0; i < total && found < max_pids; i++) {
+		pid_t pid = pids[i];
+		if (pid <= 0 || pid == own_pid) {
+			continue;
+		}
+		name[0] = '\0';
+		if (proc_name((int)pid, name, sizeof(name)) > 0 && strcmp(name, "caffeinate") == 0) {
+			out_pids[found++] = (int)pid;
+		}
+	}
+	free(pids);
+	return found;
+}
+
+static int oss_read_procargs2(int pid, void *buf, size_t *buflen) {
+	if (!buf || !buflen || *buflen == 0) {
+		return -1;
+	}
+	int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+	if (sysctl(mib, 3, buf, buflen, NULL, 0) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
 static int oss_wake_display(void) {
 	IOPMAssertionID id = 0;
 	IOReturn ret = IOPMAssertionDeclareUserActivity(
@@ -297,6 +357,7 @@ import (
 	"math"
 	"os"
 	"time"
+	"unsafe"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 )
@@ -317,7 +378,38 @@ func (dc *DeviceController) closeLocked() error {
 	return nil
 }
 
-func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceControlStatus, error) {
+func findExternalCaffeinatePIDsPlatform(ctx context.Context, ownPID int) (allPIDs []int, standalonePIDs []int) {
+	const maxCandidates = 64
+	var pids [maxCandidates]C.int
+	n := int(C.oss_find_caffeinate_pids(C.int(ownPID), &pids[0], C.int(maxCandidates)))
+	if n < 0 {
+		return findExternalCaffeinatePIDsShell(ctx, ownPID)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	var argBuf [8192]byte
+	for i := 0; i < n; i++ {
+		pid := int(pids[i])
+		bufLen := C.size_t(len(argBuf))
+		if C.oss_read_procargs2(C.int(pid), unsafe.Pointer(&argBuf[0]), &bufLen) != 0 {
+			// Permission denied or race reading another user's KERN_PROCARGS2:
+			// fall back to /bin/ps so we never misclassify `-w` helper processes.
+			return findExternalCaffeinatePIDsShell(ctx, ownPID)
+		}
+		args, ok := parseKernProcArgs2(argBuf[:int(bufLen)])
+		if !ok {
+			return findExternalCaffeinatePIDsShell(ctx, ownPID)
+		}
+		allPIDs = append(allPIDs, pid)
+		if isStandaloneCaffeinateArgs(args[1:]) {
+			standalonePIDs = append(standalonePIDs, pid)
+		}
+	}
+	return allPIDs, standalonePIDs
+}
+
+func (dc *DeviceController) readStatus(ctx context.Context) (relay.DeviceControlStatus, error) {
 	st := relay.DeviceControlStatus{
 		BrightnessPct:   -1,
 		VolumePct:       -1,
@@ -325,17 +417,24 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 		Transport:       "relay",
 	}
 
-	// 1. Brightness: native DisplayServices.framework -> fallback m1ddc.
-	if b := float64(C.oss_get_brightness()); b >= 0 {
-		pct := int(math.Round(b * 100))
-		if pct < 0 {
-			pct = 0
-		} else if pct > 100 {
-			pct = 100
+	guiLoggedIn := hasConsoleGUIUserFn()
+
+	// 1. Brightness: native DisplayServices.framework (only when GUI user logged in) -> fallback m1ddc.
+	if guiLoggedIn {
+		if b := float64(C.oss_get_brightness()); b >= 0 {
+			pct := int(math.Round(b * 100))
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+			st.BrightnessPct = pct
 		}
-		st.BrightnessPct = pct
-	} else if pct, ok := getM1DDCBrightness(ctx); ok {
-		st.BrightnessPct = pct
+	}
+	if st.BrightnessPct < 0 {
+		if pct, ok := getM1DDCBrightness(ctx); ok {
+			st.BrightnessPct = pct
+		}
 	}
 
 	// 2. Volume & Mute: native CoreAudio -> fallback osascript.
@@ -355,8 +454,12 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 		st.Muted = muted
 	}
 
-	// 3. Display sleep state: native CoreGraphics -> fallback ioreg/JXA.
-	switch int(C.oss_display_is_asleep()) {
+	// 3. Display sleep state: native CoreGraphics (only when GUI user logged in) -> fallback ioreg.
+	cgsSleep := -1
+	if guiLoggedIn {
+		cgsSleep = int(C.oss_display_is_asleep())
+	}
+	switch cgsSleep {
 	case 1:
 		st.DisplayAsleep = true
 	case 0:
@@ -365,8 +468,11 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 		st.DisplayAsleep = shellDetectDisplayAsleep(ctx)
 	}
 
-	// 4. Caffeinate state: OSS assertion first, then system-wide detection.
-	if dc.plat.caffeinateActive {
+	// 4. Caffeinate state: lock briefly for OSS assertion flag, then in-process libproc detection.
+	dc.mu.Lock()
+	ossActive := dc.plat.caffeinateActive
+	dc.mu.Unlock()
+	if ossActive {
 		st.CaffeinateState = "oss"
 		st.CaffeinateDetail = "OSS Relay"
 	} else if ext, detail := detectExternalCaffeinate(ctx, os.Getpid()); ext {
@@ -377,14 +483,14 @@ func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceC
 	return st, nil
 }
 
-func (dc *DeviceController) setBrightnessLocked(ctx context.Context, pct int) error {
-	if C.oss_set_brightness(C.float(float64(pct)/100.0)) == 0 {
+func (dc *DeviceController) setBrightness(ctx context.Context, pct int) error {
+	if hasConsoleGUIUserFn() && C.oss_set_brightness(C.float(float64(pct)/100.0)) == 0 {
 		return nil
 	}
 	return setM1DDCBrightness(ctx, pct)
 }
 
-func (dc *DeviceController) setVolumeLocked(ctx context.Context, value *int, muted *bool) error {
+func (dc *DeviceController) setVolume(ctx context.Context, value *int, muted *bool) error {
 	var cVol C.float
 	var setVol C.int
 	var cMuted C.int
@@ -405,8 +511,11 @@ func (dc *DeviceController) setVolumeLocked(ctx context.Context, value *int, mut
 	return osascriptSetVolume(ctx, value, muted)
 }
 
-func (dc *DeviceController) setDisplayLocked(ctx context.Context, on bool) error {
+func (dc *DeviceController) setDisplay(ctx context.Context, on bool) error {
 	if !on {
+		if C.oss_sleep_display() == 0 {
+			return nil
+		}
 		_, err := runCommandTimeout(ctx, 2*time.Second, "/usr/bin/pmset", "displaysleepnow")
 		return err
 	}
@@ -417,18 +526,22 @@ func (dc *DeviceController) setDisplayLocked(ctx context.Context, on bool) error
 	return err
 }
 
-func (dc *DeviceController) setCaffeinateLocked(ctx context.Context, enabled bool) error {
+func (dc *DeviceController) setCaffeinate(ctx context.Context, enabled bool) error {
+	dc.mu.Lock()
 	if enabled {
 		if dc.plat.caffeinateActive {
+			dc.mu.Unlock()
 			return nil
 		}
 		var dispID, sysID C.uint32_t
 		if rc := C.oss_create_caffeinate_assertions(&dispID, &sysID); rc != 0 {
+			dc.mu.Unlock()
 			return fmt.Errorf("IOPMAssertionCreateWithName failed (code %d)", int(rc))
 		}
 		dc.plat.displayAssertID = uint32(dispID)
 		dc.plat.systemAssertID = uint32(sysID)
 		dc.plat.caffeinateActive = true
+		dc.mu.Unlock()
 		return nil
 	}
 
@@ -437,15 +550,18 @@ func (dc *DeviceController) setCaffeinateLocked(ctx context.Context, enabled boo
 		dc.plat.caffeinateActive = false
 		dc.plat.displayAssertID = 0
 		dc.plat.systemAssertID = 0
+		dc.mu.Unlock()
 		return nil
 	}
+	dc.mu.Unlock()
 
-	// If no OSS assertion is active, stop standalone external CLI `caffeinate` processes cleanly.
+	// If no OSS assertion is active, stop standalone external CLI `caffeinate` processes cleanly
+	// outside dc.mu so polling does not block other device control calls.
 	stopStandaloneExternalCaffeinate(ctx, os.Getpid())
 	return nil
 }
 
-func (dc *DeviceController) scheduleRestartLocked() error {
+func (dc *DeviceController) scheduleRestart() error {
 	logger := dc.logger
 	time.AfterFunc(150*time.Millisecond, func() {
 		performMacRestart(logger)
@@ -454,6 +570,9 @@ func (dc *DeviceController) scheduleRestartLocked() error {
 }
 
 func snapshotDisplayTopology() DisplayTopologySnapshot {
+	if !hasConsoleGUIUserFn() {
+		return DisplayTopologySnapshot{Supported: false}
+	}
 	const maxDisplays = 32
 	var entries [maxDisplays]C.oss_display_entry_t
 	n := int(C.oss_snapshot_displays(&entries[0], C.int(maxDisplays)))

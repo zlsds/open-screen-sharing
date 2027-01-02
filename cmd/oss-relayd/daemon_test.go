@@ -856,3 +856,117 @@ func TestDaemonRefreshesLocalSrcIPOnEADDRNOTAVAIL(t *testing.T) {
 		t.Fatalf("expected no refresh when cfg.LocalSrcIP is explicitly set, discoverCalls = %d, want 2", got)
 	}
 }
+
+func TestEffectiveMaxPayloadForPeer(t *testing.T) {
+	tests := []struct {
+		name       string
+		peerIP     net.IP
+		configured int
+		want       int
+	}{
+		{name: "Tailscale IPv4 capped at 1180B", peerIP: net.ParseIP("100.80.12.34"), configured: 1360, want: 1180},
+		{name: "Tailscale IPv4 respects lower configured", peerIP: net.ParseIP("100.80.12.34"), configured: 1080, want: 1080},
+		{name: "Tailscale IPv6 capped at 1180B", peerIP: net.ParseIP("fd7a:115c:a1e0::42"), configured: 1360, want: 1180},
+		{name: "Tailscale IPv6 respects lower configured", peerIP: net.ParseIP("fd7a:115c:a1e0::42"), configured: 1080, want: 1080},
+		{name: "LAN/SNAT IPv4 capped at universal 1180B", peerIP: net.ParseIP("192.168.1.50"), configured: 1360, want: 1180},
+		{name: "LAN IPv6 capped at universal 1180B", peerIP: net.ParseIP("fe80::1"), configured: 1360, want: 1180},
+		{name: "loopback keeps configured", peerIP: net.ParseIP("127.0.0.1"), configured: 1360, want: 1360},
+		{name: "nil peer capped at universal 1180B", peerIP: nil, configured: 1360, want: 1180},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := effectiveMaxPayloadForPeer(tc.peerIP, tc.configured); got != tc.want {
+				t.Fatalf("effectiveMaxPayloadForPeer(%v, %d) = %d, want %d", tc.peerIP, tc.configured, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlightRecorderDumpCooldownAndDegrade(t *testing.T) {
+	dir := t.TempDir()
+	mgr := newFlightRecorderManager(dir, 500*time.Millisecond, log.New(io.Discard, "", 0))
+	defer mgr.Close()
+
+	path1, err := mgr.Dump("test")
+	if err != nil {
+		t.Fatalf("first Dump failed: %v", err)
+	}
+	if path1 == "" {
+		t.Fatal("expected non-empty trace dump path")
+	}
+	info, err := os.Stat(path1)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty trace file at %s (info=%v err=%v)", path1, info, err)
+	}
+
+	// Second dump within cooldown must be skipped cleanly without error.
+	path2, err := mgr.Dump("test-cooldown")
+	if err != nil || path2 != "" {
+		t.Fatalf("expected cooldown skip, got path=%q err=%v", path2, err)
+	}
+
+	// Unwritable path degrades with error instead of panicking.
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.dumpDir = filepath.Join(blockingFile, "sub")
+	mgr.lastDump = time.Time{}
+	mgr.mu.Unlock()
+	if _, err := mgr.Dump("test-unwritable"); err == nil {
+		t.Fatal("expected error when dump directory cannot be created")
+	}
+
+	mgr.Close()
+	// Repeated Close and post-Close Dump must be safe no-ops.
+	mgr.Close()
+	if path3, err := mgr.Dump("after-close"); err != nil || path3 != "" {
+		t.Fatalf("post-Close Dump = (%q, %v), want (\"\", nil)", path3, err)
+	}
+}
+
+func TestDaemonProactiveNetworkChangeRefresh(t *testing.T) {
+	if _, _, err := DiscoverLocalSourceIP(""); err != nil {
+		t.Skipf("no active non-loopback IPv4 interface: %v", err)
+	}
+	psk, err := GeneratePSKHex()
+	if err != nil {
+		t.Fatalf("GeneratePSKHex: %v", err)
+	}
+	d, err := NewDaemon(Config{
+		RFBListen:     "127.0.0.1:0",
+		RFBUpstream:   "127.0.0.1:5900",
+		ControlListen: "127.0.0.1:0",
+		VideoListen:   "127.0.0.1:0",
+		AudioListen:   "127.0.0.1:0",
+		PSK:           []byte(psk),
+		Logger:        log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer d.Close()
+
+	nextIP := netip.MustParseAddr("192.0.2.55")
+	d.discoverSrcFn = func(string) (netip.Addr, string, error) {
+		return nextIP, "en7", nil
+	}
+	d.refreshLocalSrcIPOnNetworkChange()
+	if got := d.LocalSrcIP(); got != nextIP {
+		t.Fatalf("LocalSrcIP() = %s, want %s", got, nextIP)
+	}
+	if got := d.LocalSrcIface(); got != "en7" {
+		t.Fatalf("LocalSrcIface() = %q, want en7", got)
+	}
+
+	// Explicit --local-src override must not be overwritten on network change.
+	d.cfg.LocalSrcIP = nextIP.String()
+	d.discoverSrcFn = func(string) (netip.Addr, string, error) {
+		return netip.MustParseAddr("192.0.2.99"), "en8", nil
+	}
+	d.refreshLocalSrcIPOnNetworkChange()
+	if got := d.LocalSrcIP(); got != nextIP {
+		t.Fatalf("pinned LocalSrcIP was overwritten: got %s want %s", got, nextIP)
+	}
+}
