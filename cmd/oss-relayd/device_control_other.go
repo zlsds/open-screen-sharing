@@ -43,3 +43,7 @@ func (dc *DeviceController) setCaffeinateLocked(_ context.Context, _ bool) error
 func (dc *DeviceController) scheduleRestartLocked() error {
 	return errDeviceControlUnsupported
 }
+
+func snapshotDisplayTopology() DisplayTopologySnapshot {
+	return DisplayTopologySnapshot{Supported: false}
+}

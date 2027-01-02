@@ -20,9 +20,33 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
 
         var maximumTarget: Double {
             switch self {
-            case .lowLatency: 0.25
-            case .balanced: 0.25
+            case .lowLatency: 0.12
+            case .balanced: 0.20
             case .resilient: 0.32
+            }
+        }
+
+        var windowDuration: Double {
+            switch self {
+            case .lowLatency: 3.0
+            case .balanced: 4.0
+            case .resilient: 6.0
+            }
+        }
+
+        var jitterQuantile: Double {
+            switch self {
+            case .lowLatency: 0.95
+            case .balanced: 0.95
+            case .resilient: 0.98
+            }
+        }
+
+        var targetDecay: Double {
+            switch self {
+            case .lowLatency: 0.030
+            case .balanced: 0.025
+            case .resilient: 0.012
             }
         }
     }
@@ -95,9 +119,9 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     private var lastArrival: CFTimeInterval = 0
     private var mediaFrames: Int64 = 0
     private var lastLag = 0.0
-    private var lagWindow = SlidingMinMax(window: AudioPlayer.lagWindow)
-    private var earliestLag = 0.0
+    private var lagWindow: SlidingQuantileWindow
     private var unreviewed = 0
+    private var lastObservedUnderruns = 0
     private var jitterProfile: JitterProfile
     private var target: Double
     private var lastSound = -CFTimeInterval.infinity
@@ -110,9 +134,11 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     var testPlayHook: (@Sendable () -> Bool)?
     #endif
 
-    private static let lagWindow = 1000
-    private static let reviewInterval = 25
-    private static let targetDecay = 0.008
+    private static let maxLagWindowCapacity = 480
+    private static let minLagWindowSize = 40
+    private static let reviewInterval = 20
+    private static let baselineQuantile = 0.05
+    private static let underrunBoost = 0.012
     private static let recoveryRetryDelays: [TimeInterval] = [0.15, 0.40, 0.80]
     private static let maximumFilledLoss = 0.11
     private static let fadedPackets = 3
@@ -176,6 +202,10 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
         packetFrames = Int(format.framesPerPacket)
         sampleRate = format.sampleRate
+        lagWindow = SlidingQuantileWindow(
+            capacity: Self.maxLagWindowCapacity,
+            windowSize: Self.lagWindowSize(for: jitterProfile, sampleRate: format.sampleRate, packetFrames: Int(format.framesPerPacket))
+        )
         fadeFrames = AudioOutput.fadeFrames(sampleRate: format.sampleRate)
         ring = AudioRing(channels: Int(format.channels), frames: Int(2 * format.sampleRate))
         ring.target.store(Int(jitterProfile.minimumTarget * format.sampleRate), ordering: .relaxed)
@@ -235,6 +265,19 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 
     #if DEBUG
+    func enqueueForTesting(_ unit: AudioAccessUnit, arrival: CFTimeInterval) {
+        guard !stoppedAtomic.load(ordering: .acquiring) else { return }
+        inputQueue.withLock { state in
+            guard !stoppedAtomic.load(ordering: .acquiring) else { return }
+            state.items.append(.audio(unit: unit, arrival: arrival))
+            guard !state.drainScheduled else { return }
+            state.drainScheduled = true
+            queue.async { [weak self] in
+                self?.drainPendingItems()
+            }
+        }
+    }
+
     @discardableResult
     func flushQueueForTesting(timeoutSeconds: TimeInterval = 2.0) -> Bool {
         let deadline = CACurrentMediaTime() + timeoutSeconds
@@ -254,16 +297,24 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
     #endif
 
+    private static func lagWindowSize(for profile: JitterProfile, sampleRate: Double, packetFrames: Int) -> Int {
+        let frames = max(1, packetFrames)
+        let packetsPerSecond = sampleRate / Double(frames)
+        let desired = Int((profile.windowDuration * packetsPerSecond).rounded())
+        return min(max(desired, Self.minLagWindowSize), Self.maxLagWindowCapacity)
+    }
+
     func setJitterProfile(_ profile: JitterProfile) {
         let minMicros = Int((profile.minimumTarget * 1_000_000).rounded())
         minimumTargetMicrosecondsAtomic.store(minMicros, ordering: .relaxed)
         enqueueControl { [self] in
             guard jitterProfile != profile else { return }
             jitterProfile = profile
+            lagWindow.setWindowSize(Self.lagWindowSize(for: profile, sampleRate: sampleRate, packetFrames: packetFrames))
             if target < profile.minimumTarget {
                 target = profile.minimumTarget
             } else if target > profile.maximumTarget {
-                target = max(profile.maximumTarget, target - 0.02)
+                target = profile.maximumTarget
             }
             ring.target.store(Int(target * sampleRate), ordering: .relaxed)
             targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
@@ -277,6 +328,20 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         concealCountAtomic.store(0, ordering: .relaxed)
         lostPacketsAtomic.store(0, ordering: .relaxed)
         output.resetTelemetry()
+        enqueueControl { [self] in
+            hasReceivedAudio = false
+            origin = nil
+            lastTimestamp = 0
+            lastArrival = 0
+            mediaFrames = 0
+            lastLag = 0
+            lagWindow.reset()
+            unreviewed = 0
+            lastObservedUnderruns = 0
+            target = jitterProfile.minimumTarget
+            ring.target.store(Int(target * sampleRate), ordering: .relaxed)
+            targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
+        }
     }
 
     var audioTargetMilliseconds: Double {
@@ -853,17 +918,27 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         }
         lastLag = lag
         lagWindow.push(lag)
-        earliestLag = min(earliestLag, lag)
         let minTarget = jitterProfile.minimumTarget
         let maxTarget = jitterProfile.maximumTarget
-        target = max(target, min(lag - earliestLag + minTarget, maxTarget))
+        let observedUnderruns = output.underrunCount.load(ordering: .relaxed)
+        if observedUnderruns > lastObservedUnderruns {
+            lastObservedUnderruns = observedUnderruns
+            target = min(max(target + Self.underrunBoost, minTarget), maxTarget)
+        }
         unreviewed += 1
-        if unreviewed >= Self.reviewInterval {
+        let warmupReady = lagWindow.count >= 6 && lagWindow.count < Self.reviewInterval && unreviewed >= 6
+        if unreviewed >= Self.reviewInterval || warmupReady {
+            let reviewedPackets = unreviewed
             unreviewed = 0
-            earliestLag = lagWindow.minimum ?? lag
-            let wanted = min((lagWindow.maximum ?? lag) - earliestLag + minTarget, maxTarget)
-            let decay = Self.targetDecay * Double(Self.reviewInterval * packetFrames) / sampleRate
-            target = max(wanted, target - decay)
+            let lowLag = lagWindow.quantile(Self.baselineQuantile) ?? lag
+            let highLag = lagWindow.quantile(jitterProfile.jitterQuantile) ?? lag
+            let wanted = min(max(highLag - lowLag, 0) + minTarget, maxTarget)
+            if wanted >= target {
+                target = wanted
+            } else {
+                let decay = jitterProfile.targetDecay * Double(reviewedPackets * packetFrames) / sampleRate
+                target = max(wanted, target - decay)
+            }
         }
         ring.target.store(Int(target * sampleRate), ordering: .relaxed)
         targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
@@ -876,8 +951,8 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
         mediaFrames = 0
         lastLag = 0
         lagWindow.reset()
-        earliestLag = 0
         unreviewed = 0
+        lastObservedUnderruns = output.underrunCount.load(ordering: .relaxed)
         target = jitterProfile.minimumTarget
         ring.target.store(Int(target * sampleRate), ordering: .relaxed)
         targetMicrosecondsAtomic.store(Int((target * 1_000_000).rounded()), ordering: .relaxed)
@@ -1031,83 +1106,108 @@ nonisolated final class AudioPlayer: @unchecked Sendable {
     }
 }
 
-private nonisolated struct SlidingMinMax {
-    private struct Entry {
-        var seq: Int
-        var value: Double
-    }
+private nonisolated struct SlidingQuantileWindow {
+    private let capacity: Int
+    private var windowSize: Int
+    private var ring: [Double]
+    private var sorted: [Double]
+    private var tail = 0
+    private(set) var count = 0
 
-    private let window: Int
-    private let mask: Int
-    private var minDeque: [Entry]
-    private var maxDeque: [Entry]
-    private var minHead = 0
-    private var minTail = 0
-    private var maxHead = 0
-    private var maxTail = 0
-    private var seq = 0
-
-    init(window: Int) {
-        self.window = max(1, window)
-        var cap = 1
-        while cap <= self.window {
-            cap <<= 1
-        }
-        self.mask = cap - 1
-        let zero = Entry(seq: 0, value: 0)
-        self.minDeque = Array(repeating: zero, count: cap)
-        self.maxDeque = Array(repeating: zero, count: cap)
-    }
-
-    var minimum: Double? {
-        minHead == minTail ? nil : minDeque[minHead].value
-    }
-
-    var maximum: Double? {
-        maxHead == maxTail ? nil : maxDeque[maxHead].value
+    init(capacity: Int, windowSize: Int) {
+        let cap = max(1, capacity)
+        self.capacity = cap
+        self.windowSize = min(max(1, windowSize), cap)
+        self.ring = [Double](repeating: 0, count: cap)
+        self.sorted = [Double](repeating: 0, count: cap)
     }
 
     mutating func reset() {
-        minHead = 0
-        minTail = 0
-        maxHead = 0
-        maxTail = 0
-        seq = 0
+        tail = 0
+        count = 0
+    }
+
+    mutating func setWindowSize(_ newWindow: Int) {
+        let clamped = min(max(1, newWindow), capacity)
+        windowSize = clamped
+        while count > clamped {
+            let evicted = ring[tail]
+            tail = (tail + 1) % capacity
+            removeSorted(evicted)
+            count -= 1
+        }
+        if count == 0 {
+            tail = 0
+        }
+    }
+
+    func quantile(_ q: Double) -> Double? {
+        guard count > 0 else { return nil }
+        let clampedQ = min(max(q, 0.0), 1.0)
+        let index = min(max(Int(Double(count - 1) * clampedQ), 0), count - 1)
+        return sorted[index]
     }
 
     mutating func push(_ value: Double) {
-        let current = seq
-        seq &+= 1
-        let expireBefore = current - window + 1
-        let mask = self.mask
-
-        while minHead != minTail && minDeque[minHead].seq < expireBefore {
-            minHead = (minHead &+ 1) & mask
+        if count < windowSize {
+            let writeIdx = (tail + count) % capacity
+            ring[writeIdx] = value
+            let ins = lowerBound(value, lo: 0, hi: count)
+            if ins < count {
+                for i in stride(from: count, to: ins, by: -1) {
+                    sorted[i] = sorted[i - 1]
+                }
+            }
+            sorted[ins] = value
+            count += 1
+            return
         }
-        while minHead != minTail {
-            let last = (minTail &- 1) & mask
-            if minDeque[last].value >= value {
-                minTail = last
+        let evicted = ring[tail]
+        ring[tail] = value
+        tail = (tail + 1) % capacity
+        guard evicted != value else { return }
+        let oldIdx = min(lowerBound(evicted, lo: 0, hi: count), count - 1)
+        if value > evicted {
+            let pos = lowerBound(value, lo: oldIdx + 1, hi: count)
+            let target = pos - 1
+            if target > oldIdx {
+                for i in oldIdx..<target {
+                    sorted[i] = sorted[i + 1]
+                }
+            }
+            sorted[target] = value
+        } else {
+            let target = lowerBound(value, lo: 0, hi: oldIdx)
+            if target < oldIdx {
+                for i in stride(from: oldIdx, to: target, by: -1) {
+                    sorted[i] = sorted[i - 1]
+                }
+            }
+            sorted[target] = value
+        }
+    }
+
+    private func lowerBound(_ value: Double, lo start: Int, hi end: Int) -> Int {
+        var lo = start
+        var hi = end
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if sorted[mid] < value {
+                lo = mid + 1
             } else {
-                break
+                hi = mid
             }
         }
-        minDeque[minTail] = Entry(seq: current, value: value)
-        minTail = (minTail &+ 1) & mask
+        return lo
+    }
 
-        while maxHead != maxTail && maxDeque[maxHead].seq < expireBefore {
-            maxHead = (maxHead &+ 1) & mask
-        }
-        while maxHead != maxTail {
-            let last = (maxTail &- 1) & mask
-            if maxDeque[last].value <= value {
-                maxTail = last
-            } else {
-                break
+    private mutating func removeSorted(_ value: Double) {
+        let idx = min(lowerBound(value, lo: 0, hi: count), count - 1)
+        if idx + 1 < count {
+            for i in idx..<(count - 1) {
+                sorted[i] = sorted[i + 1]
             }
         }
-        maxDeque[maxTail] = Entry(seq: current, value: value)
-        maxTail = (maxTail &+ 1) & mask
     }
 }
 
@@ -1195,11 +1295,6 @@ nonisolated final class AudioRing: @unchecked Sendable {
             (destination + first).update(from: base, count: remaining)
         }
     }
-
-    @inline(__always)
-    func sample(_ channel: Int, _ index: Int) -> Float {
-        samples[channel &* capacity &+ (index & mask)]
-    }
 }
 
 nonisolated final class AudioOutput: @unchecked Sendable {
@@ -1251,21 +1346,6 @@ nonisolated final class AudioOutput: @unchecked Sendable {
         smoothedSlackMicroseconds.store(0, ordering: .relaxed)
         underrunCount.store(0, ordering: .relaxed)
         skipCount.store(0, ordering: .relaxed)
-    }
-
-    func resetWhileStopped() {
-        let written = ring.written.load(ordering: .acquiring)
-        ring.flushTarget.store(-1, ordering: .releasing)
-        position = written
-        phase = 0
-        playing = false
-        fastResumeAllowed = false
-        stableFramesSinceResume = 0
-        fadeIn = 0
-        smoothedSlack = 0
-        adjusting = false
-        smoothedSlackMicroseconds.store(0, ordering: .relaxed)
-        ring.read.store(written, ordering: .releasing)
     }
 
     func render(_ count: Int, into list: UnsafeMutableAudioBufferListPointer) -> Bool {

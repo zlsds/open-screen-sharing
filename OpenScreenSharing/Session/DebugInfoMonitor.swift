@@ -8,6 +8,9 @@ final class DebugInfoMonitor {
     struct Figures: Equatable {
         var readyPerSecond: Double?
         var shownPerSecond: Double?
+        var decodedPerSecond: Double? = nil
+        var presentedPerSecond: Double? = nil
+        var frameIntervalP95Milliseconds: Double? = nil
         var bitsPerSecond: Double?
         var encoding: String?
         var networkMilliseconds: Double?
@@ -30,6 +33,10 @@ final class DebugInfoMonitor {
         var relayActive: Bool = false
         var relayFECRecovered: Int64 = 0
         var relayRTXRecovered: Int64 = 0
+        var lateDroppedFrames: Int? = nil
+        var recoveryToFirstFrameMilliseconds: Double? = nil
+        var recoveryReason: String? = nil
+        var recoveryStaticDesktop: Bool? = nil
     }
 
     nonisolated struct SampleContext: Equatable, Sendable {
@@ -45,6 +52,8 @@ final class DebugInfoMonitor {
         var scheduledQueueDepth: Int?
         var drawableWaitMs: Double?
         var droppedFrames: Int?
+        var decodedFrames: Int? = nil
+        var lateDroppedFrames: Int? = nil
         var audioTargetMs: Double? = nil
         var audioSlackMs: Double? = nil
         var audioUnderruns: Int? = nil
@@ -97,6 +106,20 @@ final class DebugInfoMonitor {
         var videoLosses: Int64?
         var videoLatePackets: Int64?
         var droppedFrames: Int?
+        var lateDroppedFrames: Int?
+        var decodedFrames: Int?
+    }
+
+    private nonisolated struct PendingRecovery: Sendable {
+        var reason: String
+        var startedAt: CFTimeInterval
+        var observedStaticDesktop = false
+    }
+
+    private nonisolated struct CompletedRecovery: Sendable, Equatable {
+        var reason: String
+        var elapsedMs: Double
+        var staticDesktop: Bool
     }
 
     private nonisolated struct MonotonicCounter<Value: FixedWidthInteger & Sendable>: Equatable, Sendable {
@@ -151,6 +174,12 @@ final class DebugInfoMonitor {
         var totalRemoteDelayCount: UInt64 = 0
         var activeCaptureDeltaSum = 0.0
         var activeCaptureDeltaCount = 0
+        var presentIntervalRing: [TimeInterval] = []
+        var presentIntervalHead = 0
+        var presentIntervalCount = 0
+        var pendingRecovery: PendingRecovery?
+        var latestCompletedRecovery: CompletedRecovery?
+        var pendingRecoveryEvent: CompletedRecovery?
         var pendingLongFreezeEvents: [DiagnosticLongFreezeEvent] = []
     }
 
@@ -174,6 +203,9 @@ final class DebugInfoMonitor {
         var activeMaxStall: TimeInterval?
         var activeCaptureDeltaSum: Double
         var activeCaptureDeltaCount: Int
+        var presentIntervals: [TimeInterval]
+        var latestCompletedRecovery: CompletedRecovery?
+        var recoveryEvent: CompletedRecovery?
         var longFreezeEvents: [DiagnosticLongFreezeEvent]
     }
 
@@ -192,6 +224,8 @@ final class DebugInfoMonitor {
     private nonisolated static let judderThreshold: TimeInterval = 0.006
     private nonisolated static let cadenceHitTolerance: TimeInterval = 0.005
     private nonisolated static let cadenceWindowSize = 120
+    private nonisolated static let presentIntervalWindowSize = 120
+    private nonisolated static let maxPendingRecoveryAgeSeconds: CFTimeInterval = 60.0
     private static let minimumPublishInterval: CFTimeInterval = 0.25
 
     private(set) var figures: Figures?
@@ -203,7 +237,7 @@ final class DebugInfoMonitor {
     @PerceptionIgnored var sessionID: String
     @PerceptionIgnored var sessionTitle: String
     @PerceptionIgnored var hostID: String?
-    @PerceptionIgnored var diagnostics: Diagnostics = .shared
+    @PerceptionIgnored var diagnostics: Diagnostics
     @PerceptionIgnored private var sessionStartedAt: Date?
     @PerceptionIgnored private var timelineRing: [Span] = []
     @PerceptionIgnored private var timelineHead = 0
@@ -225,6 +259,9 @@ final class DebugInfoMonitor {
     @PerceptionIgnored private var videoLossesCounter = MonotonicCounter<Int64>()
     @PerceptionIgnored private var videoLatePacketsCounter = MonotonicCounter<Int64>()
     @PerceptionIgnored private var droppedFramesCounter = MonotonicCounter<Int>()
+    @PerceptionIgnored private var lateDroppedFramesCounter = MonotonicCounter<Int>()
+    @PerceptionIgnored private var decodedFramesCounter = MonotonicCounter<Int>()
+    @PerceptionIgnored private var previousMonotonicDecodedFrames: Int?
 
     @PerceptionIgnored private(set) var presentationRun: Int?
 
@@ -268,9 +305,10 @@ final class DebugInfoMonitor {
         }
     }
 
-    init(sessionID: String = UUID().uuidString, sessionTitle: String = "") {
+    init(sessionID: String = UUID().uuidString, sessionTitle: String = "", diagnostics: Diagnostics? = nil) {
         self.sessionID = sessionID
         self.sessionTitle = sessionTitle
+        self.diagnostics = diagnostics ?? .shared
     }
 
     func setPublishesUIState(_ enabled: Bool) {
@@ -305,6 +343,37 @@ final class DebugInfoMonitor {
         if sessionChanged {
             resetMonotonicCounters()
             resetFreezeAttribution()
+            let now = CACurrentMediaTime()
+            timingState.withLock { state in
+                state.latestCompletedRecovery = nil
+                state.pendingRecoveryEvent = nil
+                if let pending = state.pendingRecovery, (now - pending.startedAt) > Self.maxPendingRecoveryAgeSeconds {
+                    state.pendingRecovery = nil
+                }
+            }
+        }
+    }
+
+    nonisolated func beginRecoveryTracking(
+        reason: String,
+        at now: CFTimeInterval = CACurrentMediaTime(),
+        overwriteExisting: Bool = true
+    ) {
+        guard now.isFinite else { return }
+        timingState.withLock { state in
+            if !overwriteExisting, let existing = state.pendingRecovery,
+                (now - existing.startedAt) <= Self.maxPendingRecoveryAgeSeconds
+            {
+                return
+            }
+            state.pendingRecovery = PendingRecovery(reason: reason, startedAt: now)
+        }
+    }
+
+    nonisolated func clearRecoveryTracking() {
+        timingState.withLock { state in
+            state.pendingRecovery = nil
+            state.pendingRecoveryEvent = nil
         }
     }
 
@@ -382,6 +451,15 @@ final class DebugInfoMonitor {
             state.totalRemoteDelayCount = 0
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
+            if state.presentIntervalRing.count != Self.presentIntervalWindowSize {
+                state.presentIntervalRing = Array(repeating: 0, count: Self.presentIntervalWindowSize)
+            }
+            state.presentIntervalHead = 0
+            state.presentIntervalCount = 0
+            if let pending = state.pendingRecovery, (now - pending.startedAt) > Self.maxPendingRecoveryAgeSeconds {
+                state.pendingRecovery = nil
+            }
+            state.pendingRecoveryEvent = nil
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: false)
             return state.run
         }
@@ -421,6 +499,14 @@ final class DebugInfoMonitor {
             state.totalRemoteDelayCount = 0
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
+            state.presentIntervalRing.removeAll(keepingCapacity: false)
+            state.presentIntervalHead = 0
+            state.presentIntervalCount = 0
+            state.pendingRecovery = nil
+            if finalizeSession {
+                state.latestCompletedRecovery = nil
+            }
+            state.pendingRecoveryEvent = nil
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: false)
         }
         timelineRing.removeAll(keepingCapacity: false)
@@ -442,7 +528,7 @@ final class DebugInfoMonitor {
         }
     }
 
-    nonisolated func resetVideoPendingFrames() {
+    nonisolated func resetVideoPendingFrames(at now: CFTimeInterval = CACurrentMediaTime()) {
         timingState.withLock { state in
             if state.waitingRing.count != Self.maxWaiting {
                 state.waitingRing = Array(repeating: Ready(picture: 0, arrival: 0, capture: nil, composed: nil), count: Self.maxWaiting)
@@ -465,6 +551,11 @@ final class DebugInfoMonitor {
             state.currentWindowActiveMaxStall = nil
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
+            state.presentIntervalHead = 0
+            state.presentIntervalCount = 0
+            if state.pendingRecovery == nil, state.hasEverReceivedOrPresentedPicture, now.isFinite {
+                state.pendingRecovery = PendingRecovery(reason: "renegotiation", startedAt: now)
+            }
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: true)
         }
     }
@@ -494,7 +585,6 @@ final class DebugInfoMonitor {
 
     nonisolated func picturePresented(_ picture: Int, at time: CFTimeInterval, run: Int) {
         guard isRunning.load(ordering: .relaxed), time.isFinite, time > 0 else { return }
-        let attribution = freezeAttribution.withLock { $0 }
         timingState.withLock { state in
             guard run == state.run, time >= state.startedAt else { return }
             if let lastPicture = state.lastPicture, picture <= lastPicture { return }
@@ -561,6 +651,34 @@ final class DebugInfoMonitor {
             state.waitingCount = keptCount
             let hasQueuedBacklog = poppedCount > 1
             let interPresentDelta = prevPresentation.map { time - $0 }
+            if let interPresentDelta,
+                interPresentDelta.isFinite,
+                interPresentDelta > 0,
+                (interPresentDelta <= Self.activeTransitionMaxInterval || hasQueuedBacklog),
+                state.presentIntervalRing.count == Self.presentIntervalWindowSize
+            {
+                if state.presentIntervalCount == Self.presentIntervalWindowSize {
+                    state.presentIntervalRing[state.presentIntervalHead] = interPresentDelta
+                    state.presentIntervalHead = (state.presentIntervalHead + 1) % Self.presentIntervalWindowSize
+                } else {
+                    let idx = (state.presentIntervalHead + state.presentIntervalCount) % Self.presentIntervalWindowSize
+                    state.presentIntervalRing[idx] = interPresentDelta
+                    state.presentIntervalCount += 1
+                }
+            }
+            if let pending = state.pendingRecovery, time >= pending.startedAt {
+                let elapsedMs = max(0, (time - pending.startedAt) * 1000.0)
+                if elapsedMs.isFinite {
+                    let completed = CompletedRecovery(
+                        reason: pending.reason,
+                        elapsedMs: elapsedMs,
+                        staticDesktop: pending.observedStaticDesktop
+                    )
+                    state.latestCompletedRecovery = completed
+                    state.pendingRecoveryEvent = completed
+                }
+                state.pendingRecovery = nil
+            }
             var isActiveTransition = (interPresentDelta.map { $0 >= 0 && $0 <= Self.activeTransitionMaxInterval } ?? false) || hasQueuedBacklog
             guard let newest else { return }
             if let capture = newest.capture {
@@ -615,6 +733,7 @@ final class DebugInfoMonitor {
             if isActiveTransition && late.isFinite && late >= 0 {
                 state.currentWindowActiveMaxStall = max(state.currentWindowActiveMaxStall ?? 0, late)
                 if late >= Self.longFreezeThreshold {
+                    let attribution = freezeAttribution.withLock { $0 }
                     let liveRemoteMs = newest.composed.flatMap { Self.finiteNonnegative((newest.arrival - $0) * 1000) } ?? attribution.remoteMs
                     let liveDeviceMs = Self.finiteNonnegative((time - newest.arrival) * 1000) ?? attribution.deviceMs
                     if state.pendingLongFreezeEvents.count >= Self.maxPendingLongFreezeEvents {
@@ -662,6 +781,25 @@ final class DebugInfoMonitor {
     func sampleAt(_ statistics: SessionStatistics?, context: SampleContext? = nil, now: CFTimeInterval) {
         guard isRunning.load(ordering: .relaxed) else { return }
         let counters = timingState.withLock { state -> WindowCounters in
+            if var pending = state.pendingRecovery,
+                state.ready == 0,
+                state.shown == 0,
+                state.waitingCount == 0,
+                now.isFinite,
+                (now - pending.startedAt) >= Self.staticIdleThreshold
+            {
+                pending.observedStaticDesktop = true
+                state.pendingRecovery = pending
+            }
+            var presentIntervals: [TimeInterval] = []
+            if diagnostics.isEnabled, state.presentIntervalCount > 0, state.presentIntervalRing.count == Self.presentIntervalWindowSize {
+                presentIntervals.reserveCapacity(state.presentIntervalCount)
+                for offset in 0..<state.presentIntervalCount {
+                    presentIntervals.append(
+                        state.presentIntervalRing[(state.presentIntervalHead + offset) % Self.presentIntervalWindowSize]
+                    )
+                }
+            }
             let snapshot = WindowCounters(
                 ready: state.ready,
                 shown: state.shown,
@@ -682,6 +820,9 @@ final class DebugInfoMonitor {
                 activeMaxStall: state.currentWindowActiveMaxStall,
                 activeCaptureDeltaSum: state.activeCaptureDeltaSum,
                 activeCaptureDeltaCount: state.activeCaptureDeltaCount,
+                presentIntervals: presentIntervals,
+                latestCompletedRecovery: state.latestCompletedRecovery,
+                recoveryEvent: state.pendingRecoveryEvent,
                 longFreezeEvents: state.pendingLongFreezeEvents
             )
             state.ready = 0
@@ -695,6 +836,7 @@ final class DebugInfoMonitor {
             state.currentWindowActiveMaxStall = nil
             state.activeCaptureDeltaSum = 0
             state.activeCaptureDeltaCount = 0
+            state.pendingRecoveryEvent = nil
             state.pendingLongFreezeEvents.removeAll(keepingCapacity: true)
             return snapshot
         }
@@ -735,8 +877,33 @@ final class DebugInfoMonitor {
             firCount: firCountCounter.update(statistics.video?.keyframeRequests),
             videoLosses: videoLossesCounter.update(statistics.video?.losses),
             videoLatePackets: videoLatePacketsCounter.update(statistics.video?.videoLatePackets),
-            droppedFrames: droppedFramesCounter.update(context?.droppedFrames)
+            droppedFrames: droppedFramesCounter.update(context?.droppedFrames),
+            lateDroppedFrames: lateDroppedFramesCounter.update(context?.lateDroppedFrames),
+            decodedFrames: decodedFramesCounter.update(context?.decodedFrames)
         )
+        let decodedPerSecond: Double?
+        if let monotonicDecoded = sessionCounters.decodedFrames {
+            if measured {
+                let baseline = previousMonotonicDecodedFrames ?? 0
+                let delta = max(0, monotonicDecoded - baseline)
+                decodedPerSecond = Double(delta) / elapsed
+            } else {
+                decodedPerSecond = nil
+            }
+            previousMonotonicDecodedFrames = monotonicDecoded
+        } else {
+            decodedPerSecond = measured ? Double(counters.ready) / elapsed : nil
+        }
+        let presentedPerSecond: Double? = measured ? Double(counters.shown) / elapsed : nil
+        let frameIntervalP95Milliseconds: Double?
+        if !counters.presentIntervals.isEmpty {
+            let sorted = counters.presentIntervals.sorted()
+            let p95Index = min(sorted.count - 1, max(0, Int((Double(sorted.count) * 0.95).rounded(.up)) - 1))
+            let p95 = sorted[p95Index] * 1000.0
+            frameIntervalP95Milliseconds = (p95.isFinite && p95 >= 0) ? p95 : nil
+        } else {
+            frameIntervalP95Milliseconds = nil
+        }
         let windowDeviceMs: Double? = counters.delayCount > 0
             ? (counters.delaySum / Double(counters.delayCount)) * 1000
             : nil
@@ -776,9 +943,8 @@ final class DebugInfoMonitor {
             activeStallHistory.append((at: now, stallSeconds: windowMax))
         }
         let activeMaxStallMilliseconds: Double? = activeStallHistory
-            .map(\.stallSeconds)
-            .max()
-            .map { $0 * 1000 }
+            .max(by: { $0.stallSeconds < $1.stallSeconds })
+            .map { $0.stallSeconds * 1000 }
         let isPictureStatic = counters.hasEverReceivedOrPresentedPicture
             && counters.waitingCount == 0
             && !hasRecentFrameUpdates
@@ -787,7 +953,10 @@ final class DebugInfoMonitor {
         }
         let nextFigures = Figures(
             readyPerSecond: measured ? Double(counters.ready) / elapsed : nil,
-            shownPerSecond: measured ? Double(counters.shown) / elapsed : nil,
+            shownPerSecond: presentedPerSecond,
+            decodedPerSecond: decodedPerSecond,
+            presentedPerSecond: presentedPerSecond,
+            frameIntervalP95Milliseconds: frameIntervalP95Milliseconds,
             bitsPerSecond: bitsPerSecond,
             encoding: statistics.encoding,
             networkMilliseconds: statistics.roundTripMilliseconds.map { $0 / 2 },
@@ -809,8 +978,25 @@ final class DebugInfoMonitor {
             hasRecentFrameUpdates: hasRecentFrameUpdates,
             relayActive: statistics.video?.relayActive ?? false,
             relayFECRecovered: statistics.video?.relayFECRecovered ?? 0,
-            relayRTXRecovered: statistics.video?.relayRTXRecovered ?? 0
+            relayRTXRecovered: statistics.video?.relayRTXRecovered ?? 0,
+            lateDroppedFrames: sessionCounters.lateDroppedFrames,
+            recoveryToFirstFrameMilliseconds: counters.latestCompletedRecovery?.elapsedMs,
+            recoveryReason: counters.latestCompletedRecovery?.reason,
+            recoveryStaticDesktop: counters.latestCompletedRecovery?.staticDesktop
         )
+        if let recoveryEvent = counters.recoveryEvent, diagnostics.isEnabled {
+            diagnostics.recordEvent(
+                category: "media",
+                event: "recovery_first_frame",
+                fields: [
+                    "sessionID": sessionID,
+                    "hostID": context?.hostID ?? hostID ?? Diagnostics.noDataValue,
+                    "reason": recoveryEvent.reason,
+                    "recoveryToFirstFrameMs": String(format: "%.2f", recoveryEvent.elapsedMs),
+                    "staticDesktop": recoveryEvent.staticDesktop ? "true" : "false",
+                ]
+            )
+        }
         latestFigures = nextFigures
         if publishesUIState && figures != nextFigures && (figures == nil || now - lastFiguresPublish >= Self.minimumPublishInterval) {
             figures = nextFigures
@@ -898,6 +1084,9 @@ final class DebugInfoMonitor {
         videoLossesCounter = MonotonicCounter<Int64>()
         videoLatePacketsCounter = MonotonicCounter<Int64>()
         droppedFramesCounter = MonotonicCounter<Int>()
+        lateDroppedFramesCounter = MonotonicCounter<Int>()
+        decodedFramesCounter = MonotonicCounter<Int>()
+        previousMonotonicDecodedFrames = nil
     }
 
     private func resetFreezeAttribution() {
@@ -948,6 +1137,9 @@ final class DebugInfoMonitor {
                 monotonicMs: max(0, Int64(ProcessInfo.processInfo.systemUptime * 1000)),
                 readyFPS: figures.readyPerSecond,
                 shownFPS: figures.shownPerSecond,
+                decodedFPS: figures.decodedPerSecond,
+                presentedFPS: figures.presentedPerSecond,
+                frameIntervalP95Ms: figures.frameIntervalP95Milliseconds,
                 expectedFrameIntervalMs: figures.expectedFrameIntervalMilliseconds,
                 bitsPerSecond: figures.bitsPerSecond,
                 encoding: context?.videoCodec ?? figures.encoding,
@@ -971,10 +1163,14 @@ final class DebugInfoMonitor {
                 scheduledQueueDepth: context?.scheduledQueueDepth,
                 drawableWaitMs: context?.drawableWaitMs,
                 droppedFrames: sessionCounters.droppedFrames,
+                lateDroppedFrames: sessionCounters.lateDroppedFrames,
                 receivedFrames: figures.totalReceivedFrames,
                 presentedFrames: figures.totalPresentedFrames,
                 judderCount: hasCadenceSamples ? figures.judderCount : nil,
                 cadenceHitPercent: hasCadenceSamples ? figures.cadenceHitPercent : nil,
+                recoveryToFirstFrameMs: figures.recoveryToFirstFrameMilliseconds,
+                recoveryReason: figures.recoveryReason,
+                recoveryStaticDesktop: figures.recoveryStaticDesktop,
                 audioTargetMs: context?.audioTargetMs,
                 audioSlackMs: context?.audioSlackMs,
                 audioUnderruns: context?.audioUnderruns,

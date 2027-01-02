@@ -153,6 +153,7 @@ final class SessionController: Identifiable {
     private(set) var displaySelection: DisplaySelection = .display(1)
     private(set) var capabilities: SessionCapabilities = []
     private(set) var usesHighPerformance: Bool
+    private(set) var preferPhysicalDisplay = false
     private(set) var quality: SessionQuality = .adaptive
     var networkConfiguration = NetworkConfiguration()
     private(set) var clipboardSharing = true
@@ -431,7 +432,9 @@ final class SessionController: Identifiable {
         server = route.server
         device = route.model.map { DeviceInfo(model: $0, enclosureColor: "") }
         usesHighPerformance = !headlessFileTransfer && route.remoteProtocol == .vnc && route.usesHighPerformance
-        windowSize = route.computerID.flatMap { store.stored($0) }?.memory.windowSize
+        let initialStored = route.computerID.flatMap { store.stored($0) }
+        preferPhysicalDisplay = initialStored?.preferPhysicalDisplay ?? false
+        windowSize = initialStored?.memory.windowSize
         debugInfo.configureDiagnostics(sessionID: UUID().uuidString, title: route.name)
         local.diagnosticsSettingsObserver = NotificationCenter.default.addObserver(
             forName: AppSettings.diagnosticsSettingsDidChange, object: nil, queue: .main
@@ -552,10 +555,12 @@ final class SessionController: Identifiable {
             restore(stored.memory)
             device = device ?? stored.device
             usesHighPerformance = !local.isHeadlessFileTransfer && stored.usesHighPerformance
+            preferPhysicalDisplay = stored.preferPhysicalDisplay
             keyboardSources = stored.keyboardSources.map(MacInputSource.init(id:))
             trustedFingerprint = stored.trustedFingerprint
             preConnectionPinnedFingerprint = stored.trustedFingerprint
         } else {
+            preferPhysicalDisplay = false
             preConnectionPinnedFingerprint = ""
         }
         if local.isHeadlessFileTransfer {
@@ -833,6 +838,7 @@ final class SessionController: Identifiable {
             keepsAlive = computer.keepsAlive
             disablesUDP = computer.disablesUDP
             reversesScrolling = computer.reversesScrolling
+            preferPhysicalDisplay = computer.preferPhysicalDisplay
         }
         if route.pinnedEndpointID != nil {
             guard let selected = route.selectedEndpoint(in: computer?.endpoints) else {
@@ -989,7 +995,6 @@ final class SessionController: Identifiable {
         cancelRemoteSwitcherChordIfActive()
         handleBiometricSessionGenerationAdvanced()
         let effectiveNetwork = configureSessionNetwork(endpoint: endpoint, viaProxyTunnel: viaProxyTunnel)
-        recordConnectRouteDiagnostics(source: routeSource)
         hdrEnabled = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         highPerformanceStartPending = usesHighPerformance
         hasPicture = false
@@ -999,7 +1004,8 @@ final class SessionController: Identifiable {
         pipeline.setSchedulesPresentation(
             effectiveNetwork.schedulesPresentation,
             quality: effectiveNetwork.quality,
-            lowLatency: effectiveNetwork.isLocalGaming
+            lowLatency: effectiveNetwork.isLocalGaming,
+            isVerifiedLAN: isVerifiedLANTransport
         )
         let awaitsInitialVirtualDisplay = wantsVirtualDisplay && virtualDisplaySizingSource == .automatic
         let relayConfiguration: RelayConfiguration =
@@ -1031,6 +1037,7 @@ final class SessionController: Identifiable {
         )
         let sessionGeneration = pipeline.advanceSessionGeneration()
         debugInfo.beginNewConnectionDiagnostics(title: title)
+        recordConnectRouteDiagnostics(source: routeSource)
         let sink = SessionEventSink(controller: self, pipeline: pipeline, sessionGeneration: sessionGeneration)
         sink.setAudioJitterProfile(resolvedAudioJitterProfile)
         let session = Demo.current?.makeSession(self, sink) ?? LibsharingRemoteSession(configuration: configuration, delegate: sink)
@@ -1054,7 +1061,7 @@ final class SessionController: Identifiable {
         virtualDisplayWidthMultiple = max(1, session.displayWidthMultiple)
         virtualDisplayRequests.reset(widthMultiple: virtualDisplayWidthMultiple, sizedByConnection: route.remoteProtocol == .rdp) {
             [weak self, weak session] mode in
-            guard let self else { return }
+            guard let self, self.wantsVirtualDisplay else { return }
             session?.setVirtualDisplay(
                 mode, largestSide: VirtualDisplayMode.largestSide(onScreen: screenSize, screenScale: displayScale))
         }
@@ -1070,9 +1077,22 @@ final class SessionController: Identifiable {
             if hdrEnabled {
                 session.setHDR(true)
             }
-            awaitsVirtualDisplay = awaitsInitialVirtualDisplay
-            virtualDisplayRequests.open()
-            requestVirtualDisplay(immediate: true)
+            if usesHighPerformance && route.remoteProtocol == .vnc && preferPhysicalDisplay {
+                awaitsVirtualDisplay = false
+                Diagnostics.shared.recordEvent(
+                    category: "display",
+                    event: "virtual_display_skipped",
+                    fields: [
+                        "sessionID": debugInfo.sessionID,
+                        "hostID": computerID?.uuidString.lowercased() ?? Diagnostics.noDataValue,
+                        "reason": "prefer_physical_display",
+                    ]
+                )
+            } else {
+                awaitsVirtualDisplay = awaitsInitialVirtualDisplay
+                virtualDisplayRequests.open()
+                requestVirtualDisplay(immediate: true)
+            }
             if usesHighPerformance {
                 session.startHighPerformanceWithConnection()
             }
@@ -1202,6 +1222,7 @@ final class SessionController: Identifiable {
         local.clipboardWriteGuard.withLock { $0.sessionGeneration &+= 1 }
         invalidateRemoteClipboardSyncState(resetAutoSyncSkip: true)
         cancelPendingClipboardAndPasteState()
+        beginRecoveryGate(reason: "teardown", armFallbackIfConnected: false)
         releaseAllKeys()
         discardPendingPointerMove()
         awaitsResolutionChange = false
@@ -1251,6 +1272,7 @@ final class SessionController: Identifiable {
         captureThumbnail()
         invalidatePendingAppSearch()
         cancelRemoteSwitcherChordIfActive()
+        beginRecoveryGate(reason: "scene_background", armFallbackIfConnected: false)
         releaseUIHeldModifiers()
         releaseAllKeys()
         stopScrollMomentum()
@@ -1304,6 +1326,7 @@ final class SessionController: Identifiable {
         let restartsHighPerformance = restartsHighPerformanceOnReturn
         restartsHighPerformanceOnReturn = false
         if phase == .connected {
+            beginRecoveryGate(reason: "scene_foreground", armFallbackIfConnected: true)
             if wantsVirtualDisplay, virtualDisplaySizingSource == .automatic {
                 requestVirtualDisplay(holdingPicture: true, immediate: true)
             }
@@ -1346,9 +1369,9 @@ final class SessionController: Identifiable {
     private func beginBackgroundTask() {
         #if os(iOS)
         guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Screen Sharing session") { [self] in
-            endBackgroundTask()
-            closeIfSuspending()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Screen Sharing session") { [weak self] in
+            self?.endBackgroundTask()
+            self?.closeIfSuspending()
         }
         #endif
     }
@@ -1445,6 +1468,7 @@ final class SessionController: Identifiable {
         switch newPhase {
         case .connected:
             pendingFastRouteFallback = nil
+            noteTransportConnectedForInputGate()
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
                 reconnectAttempts = 0
             }
@@ -1473,7 +1497,7 @@ final class SessionController: Identifiable {
             if hdrEnabled {
                 session?.setHDR(true)
             }
-            let offersVirtualDisplay = capabilities.contains(.virtualDisplay)
+            let offersVirtualDisplay = capabilities.contains(.virtualDisplay) && wantsVirtualDisplay
             virtualDisplayRequests.connectionDidOpen(offersVirtualDisplay: offersVirtualDisplay)
             if !offersVirtualDisplay {
                 awaitsVirtualDisplay = false
@@ -1677,6 +1701,7 @@ final class SessionController: Identifiable {
         self.picture = picture
         if picture == .current {
             hasPicture = true
+            noteFreshFramePresented()
             resumeDeferredClipboardSyncIfNeeded()
             resumeDeferredCursorAssetsIfNeeded()
             if !usesHighPerformance || !capabilities.contains(.highPerformance) {
@@ -2477,17 +2502,24 @@ final class SessionController: Identifiable {
     }
 
     func setSendsAudio(_ sendsAudio: Bool) {
-        Task {
-            if sendsAudio, !(await MicrophoneSender.requestPermission()) {
-                alertMicrophoneDenied()
+        Task { [weak self] in
+            let granted: Bool
+            if sendsAudio {
+                granted = await MicrophoneSender.requestPermission()
+            } else {
+                granted = true
+            }
+            guard let self, self.session != nil || self.phase.isActive else { return }
+            if !granted {
+                self.alertMicrophoneDenied()
                 return
             }
             guard sendsAudio != self.sendsAudio else { return }
             self.sendsAudio = sendsAudio
-            rememberState()
-            updateMicrophone()
-            if phase == .connected {
-                reconnectNow()
+            self.rememberState()
+            self.updateMicrophone()
+            if self.phase == .connected {
+                self.reconnectNow()
             }
         }
     }
@@ -2506,13 +2538,13 @@ final class SessionController: Identifiable {
         guard microphone?.format != format else { return }
         microphone?.stop()
         microphone = nil
-        Task { [self] in
+        Task { [weak self] in
             let granted = await MicrophoneSender.requestPermission()
-            guard microphone == nil, microphoneFormat == format, sendsAudio, !sceneInBackground else { return }
+            guard let self, self.microphone == nil, self.microphoneFormat == format, self.sendsAudio, !self.sceneInBackground, self.session != nil else { return }
             guard granted else {
-                sendsAudio = false
-                rememberState()
-                alertMicrophoneDenied()
+                self.sendsAudio = false
+                self.rememberState()
+                self.alertMicrophoneDenied()
                 return
             }
             let session = self.session
@@ -2529,9 +2561,9 @@ final class SessionController: Identifiable {
                         }
                     })
                 sender.start()
-                microphone = sender
+                self.microphone = sender
             } catch {
-                alert = AlertState(String(localized: "Microphone Unavailable"), error: error)
+                self.alert = AlertState(String(localized: "Microphone Unavailable"), error: error)
             }
         }
     }
@@ -2580,13 +2612,14 @@ final class SessionController: Identifiable {
         }
         guard !sendsClipboard else { return }
         readingClipboard = true
-        Task {
+        Task { [weak self] in
             let explanation = await ClipboardAccess.shared.check()
-            readingClipboard = false
+            guard let self else { return }
+            self.readingClipboard = false
             if let explanation {
-                alert = explanation
+                self.alert = explanation
             }
-            session?.setClipboardSharing(clipboardSharing)
+            self.session?.setClipboardSharing(self.clipboardSharing)
         }
     }
 
@@ -2598,7 +2631,7 @@ final class SessionController: Identifiable {
     }
 
     var wantsVirtualDisplay: Bool {
-        !local.isHeadlessFileTransfer && (usesHighPerformance || route.remoteProtocol == .rdp)
+        !local.isHeadlessFileTransfer && (route.remoteProtocol == .rdp || (usesHighPerformance && !preferPhysicalDisplay))
     }
 
     var pictureMatchesWindow: Bool {
@@ -3267,6 +3300,9 @@ final class SessionController: Identifiable {
     }
 
     func handlePress(_ key: UIKey, down: Bool) -> Bool {
+        if down, inputStabilityGuard.checkInputGate(for: "hardware_key_down") {
+            return true
+        }
         if down {
             noteUserInputActivity()
             if local.isRemoteSwitcherChordActive {
@@ -3377,6 +3413,9 @@ final class SessionController: Identifiable {
             send(pressed, down: true)
             return true
         case .keyDown, .keyUp:
+            if event.type == .keyDown, inputStabilityGuard.checkInputGate(for: "hardware_key_down") {
+                return true
+            }
             if event.type == .keyDown, isControlling {
                 if local.isRemoteSwitcherChordActive { cancelRemoteSwitcherChordIfActive() }
                 noteUserInputActivity()
@@ -4371,7 +4410,7 @@ extension SessionController {
             || previous?.chroma != effectiveNetwork.chroma
             || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
         local.sessionNetworkConfiguration = effectiveNetwork
-        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
         updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {

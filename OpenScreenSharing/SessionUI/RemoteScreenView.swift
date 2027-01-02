@@ -56,7 +56,7 @@ struct RemoteScreenView: UIViewRepresentable {
         view.windowTracker.setStableVirtualDisplayArea(stableVirtualDisplayArea)
         view.windowTracker.setScaleReferenceHeight(scaleReferenceHeight)
         view.windowTracker.setAllowsTopOverflowForKeyboard(usesPortraitDock && keyboardDockMode != .hidden)
-        view.accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
+        view.updateAccessibilityMode(mode)
     }
 }
 
@@ -103,8 +103,15 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
 
     private var keyboardVisible = false
     private var keyboardVisibilityGeneration: UInt64 = 0
+    private var lastAccessibilityMode: SessionMode?
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+
+    fileprivate func updateAccessibilityMode(_ mode: SessionMode) {
+        guard mode != lastAccessibilityMode else { return }
+        lastAccessibilityMode = mode
+        accessibilityValue = String(localized: mode == .control ? "Controlling" : "Observing")
+    }
 
     init(controller: SessionController) {
         self.controller = controller
@@ -177,9 +184,16 @@ final class RemoteScreenUIView: UIView, RemoteScreen {
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? traitCollection.displayScale
-        contentScaleFactor = scale
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        if contentScaleFactor != scale {
+            contentScaleFactor = scale
+        }
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+        }
+        let targetDrawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        if metalLayer.drawableSize != targetDrawableSize {
+            metalLayer.drawableSize = targetDrawableSize
+        }
         presenter.setRefreshRate(window?.windowScene?.screen.maximumFramesPerSecond ?? 0)
         windowTracker.geometryDidChange()
         if controller.scaleMode == .actualSize {

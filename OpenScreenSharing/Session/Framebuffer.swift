@@ -112,17 +112,19 @@ nonisolated final class Framebuffer: @unchecked Sendable {
     ) {
         let rect = rect.intersection(bounds).intersection(source.bounds)
         guard !rect.isEmpty else { return }
-        let offset = Int(rect.minX) * 4
+        let startX = Int(rect.minX)
+        let pixelWidth = Int(rect.maxX) - startX
         let firstRow = Int(rect.minY)
         let rows = Int(rect.maxY) - firstRow
-        guard rows > 0 else { return }
+        guard pixelWidth > 0, rows > 0 else { return }
+        let offset = startX * 4
         let destination = destinationBase + firstRow * bytesPerRow + offset
         let input = sourceBase + firstRow * source.bytesPerRow + offset
-        if offset == 0, rect.width == CGFloat(width), width == source.width, bytesPerRow == source.bytesPerRow {
+        if startX == 0, pixelWidth == width, width == source.width, bytesPerRow == source.bytesPerRow {
             memcpy(destination, input, rows * bytesPerRow)
             return
         }
-        let length = Int(rect.width) * 4
+        let length = pixelWidth * 4
         for row in 0..<rows {
             memcpy(destination + row * bytesPerRow, input + row * source.bytesPerRow, length)
         }

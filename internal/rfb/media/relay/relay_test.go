@@ -1630,6 +1630,32 @@ func TestEmptyQueueRandomLossVsQueueBuildupCongestion(t *testing.T) {
 				snap.Logical.CongestionSignal, snap.Logical.CleanOWRD, snap.Action)
 		}
 	})
+	t.Run("active congestion decays to none after 1.5s at 0% loss with owrd in 10-16ms band", func(t *testing.T) {
+		now := time.Now()
+		ctrl := NewDualLayerRCTL(RCTLConfig{NominalK: 8, MaxM: 4})
+		ctrl.OnRTT(10 * time.Millisecond)
+		ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(5*time.Millisecond).UnixNano(), now)
+
+		// Enter CongestionActive with +60ms OWRD (>= 50ms SevereQueueThreshold).
+		for step := 0; step < 30; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(70 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(65*time.Millisecond).UnixNano(), now)
+		}
+		if got := ctrl.CongestionSignal(); got != CongestionActive {
+			t.Fatalf("expected CongestionActive before hysteresis decay, got %v", got)
+		}
+
+		// Settle into 13ms hysteresis band at 0% loss for >1.5s -> must not stay permanently latched Active.
+		for step := 0; step < 100; step++ {
+			now = now.Add(20 * time.Millisecond)
+			ctrl.OnRTT(23 * time.Millisecond)
+			ctrl.OnPhysicalTimingProbe(now.UnixNano(), now.Add(18*time.Millisecond).UnixNano(), now)
+		}
+		if got := ctrl.CongestionSignal(); got != CongestionNone {
+			t.Fatalf("expected CongestionActive to decay to CongestionNone in 10-16ms band at 0%% loss, got %v", got)
+		}
+	})
 }
 
 func TestSymmetricRouteStepDetectionVsAsymmetricCongestion(t *testing.T) {

@@ -88,33 +88,36 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         var interactiveMaxJitterHold: TimeInterval
         var maxLateSkip: TimeInterval
         var maxScheduled: Int
+        var targetBacklogDepth: Int
         var jitterQuantile: Double
         var decaySlewRate: Double
         var jitterWindow: CFTimeInterval
         var idleResetInterval: CFTimeInterval
 
         static let localNetwork = PresentationProfile(
-            maxJitterBuffer: 0.025,
-            maxFrameHold: 0.035,
-            interactiveMaxJitterHold: 0.014,
-            maxLateSkip: 0.035,
-            maxScheduled: 8,
+            maxJitterBuffer: 0.020,
+            maxFrameHold: 0.030,
+            interactiveMaxJitterHold: 0.010,
+            maxLateSkip: 0.024,
+            maxScheduled: 4,
+            targetBacklogDepth: 2,
             jitterQuantile: 0.90,
-            decaySlewRate: 0.25,
-            jitterWindow: 2.0,
-            idleResetInterval: 2.5
+            decaySlewRate: 0.35,
+            jitterWindow: 1.5,
+            idleResetInterval: 2.0
         )
 
         static let lowLatency = PresentationProfile(
-            maxJitterBuffer: 0.032,
-            maxFrameHold: 0.045,
-            interactiveMaxJitterHold: 0.014,
-            maxLateSkip: 0.040,
-            maxScheduled: 8,
-            jitterQuantile: 0.98,
-            decaySlewRate: 0.08,
-            jitterWindow: 2.0,
-            idleResetInterval: 2.5
+            maxJitterBuffer: 0.016,
+            maxFrameHold: 0.026,
+            interactiveMaxJitterHold: 0.008,
+            maxLateSkip: 0.020,
+            maxScheduled: 3,
+            targetBacklogDepth: 1,
+            jitterQuantile: 0.85,
+            decaySlewRate: 0.45,
+            jitterWindow: 1.2,
+            idleResetInterval: 1.5
         )
 
         static let internet = PresentationProfile(
@@ -122,11 +125,12 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
             maxFrameHold: 0.130,
             interactiveMaxJitterHold: 0.035,
             maxLateSkip: 0.085,
-            maxScheduled: 10,
-            jitterQuantile: 0.98,
-            decaySlewRate: 0.05,
-            jitterWindow: 3.5,
-            idleResetInterval: 6.0
+            maxScheduled: 8,
+            targetBacklogDepth: 3,
+            jitterQuantile: 0.95,
+            decaySlewRate: 0.10,
+            jitterWindow: 3.0,
+            idleResetInterval: 5.0
         )
     }
 
@@ -134,9 +138,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private static let baselineQuantile = 0.1
     private static let baselineDownwardSlewRate = 0.12
     private static let maxBaselineDownwardStep: TimeInterval = 0.004
+    private static let baselineFastDropThreshold: TimeInterval = 0.008
     private static let baselineUpwardSlewRate = 0.45
     private static let maxBaselineUpwardStep: TimeInterval = 0.015
     private static let presentationAllowance: TimeInterval = 0.0005
+    private static let latencySlewDeadband: TimeInterval = 0.0015
+    private static let cadenceContinuityLimit: CFTimeInterval = 0.15
+    private static let cadenceHysteresisFraction = 0.85
+    private static let cadenceImmediatePullbackMultiple = 1.5
+    private static let cadencePullbackStreakThreshold = 6
     private static let interactiveInputWindow: CFTimeInterval = 0.75
     private static let interactiveRampDownMaxStep: TimeInterval = 0.006
     private static let interactiveRampUpMaxStep: TimeInterval = 0.004
@@ -184,13 +194,20 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private var shown = Shown()
     private var shownHandler: (@Sendable () -> Void)?
     private var schedulesPresentation = false
+    private var requestedQuality = NetworkQuality.localNetwork
+    private var requestedLowLatency = false
+    private var isVerifiedLANRoute = false
     private var presentationProfile = PresentationProfile.localNetwork
     private var scheduled: [Scheduled] = []
     private var consumedThrough: CFTimeInterval = 0
+    private var lastPresentedTick: CFTimeInterval?
+    private var lastPresentedCapture: CFTimeInterval?
+    private var cadencePullbackStreak = 0
     private var presentationLatency: TimeInterval?
     private var appliedInteractiveHold: TimeInterval?
     private var baselineOffset: TimeInterval?
     private var initialBaselineOffset: TimeInterval?
+    private var warmupFrameCount = 0
     private var lastPresentationUpdate: CFTimeInterval = 0
     private var latencySamples: [TimeInterval] = []
     private var latencyWindowSince: CFTimeInterval = 0
@@ -205,6 +222,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     private let drawableWaitMicroseconds = ManagedAtomic<Int>(0)
     private let lastPixelFormatFourCC = ManagedAtomic<UInt32>(0)
     private let droppedFrames = ManagedAtomic<Int>(0)
+    private let decodedVideoFrames = ManagedAtomic<Int>(0)
+    private let lateDroppedVideoFrames = ManagedAtomic<Int>(0)
     private let lastUserInputBits = ManagedAtomic<UInt64>(0)
     private let lastInteractiveInputBits = ManagedAtomic<UInt64>(0)
     private let lastScrollActivityBits = ManagedAtomic<UInt64>(0)
@@ -266,6 +285,38 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     var droppedFrameCount: Int {
         droppedFrames.load(ordering: .relaxed)
+    }
+
+    var decodedFrameCount: Int {
+        decodedVideoFrames.load(ordering: .relaxed)
+    }
+
+    var lateDroppedFrameCount: Int {
+        lateDroppedVideoFrames.load(ordering: .relaxed)
+    }
+
+    var effectiveMaxJitterBufferMilliseconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return presentationProfile.maxJitterBuffer * 1000.0
+    }
+
+    var effectiveMaxFrameHoldMilliseconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return presentationProfile.maxFrameHold * 1000.0
+    }
+
+    var effectiveMaxScheduledDepth: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return presentationProfile.maxScheduled
+    }
+
+    var isUsingVerifiedLANProfile: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isVerifiedLANRoute
     }
 
     var pixelFormatFourCC: String? {
@@ -449,6 +500,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         resetPresentation()
         lastPixelFormatFourCC.store(0, ordering: .relaxed)
         droppedFrames.store(0, ordering: .relaxed)
+        decodedVideoFrames.store(0, ordering: .relaxed)
+        lateDroppedVideoFrames.store(0, ordering: .relaxed)
         hold(.videoStart)
         presented = nil
         framebufferAcquisitionGeneration = 0
@@ -473,6 +526,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         resetPresentation()
         lastPixelFormatFourCC.store(0, ordering: .relaxed)
         droppedFrames.store(0, ordering: .relaxed)
+        decodedVideoFrames.store(0, ordering: .relaxed)
+        lateDroppedVideoFrames.store(0, ordering: .relaxed)
         hold(.reconnection)
         isVideo = false
         videoFrame = nil
@@ -524,74 +579,176 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         return hasDueFrameLocked(through: time)
     }
 
-    func nextDueTime() -> CFTimeInterval? {
-        lock.lock()
-        defer { lock.unlock() }
-        if dirty {
-            return CACurrentMediaTime()
+    private static func resolvedProfile(
+        quality: NetworkQuality,
+        lowLatency: Bool,
+        isVerifiedLAN: Bool
+    ) -> PresentationProfile {
+        if isVerifiedLAN {
+            return lowLatency ? .lowLatency : .localNetwork
         }
-        return scheduled.first?.due
-    }
-
-    private static func resolvedProfile(quality: NetworkQuality, lowLatency: Bool) -> PresentationProfile {
         if quality == .internet {
             return .internet
         }
         return lowLatency ? .lowLatency : .localNetwork
     }
 
-    func setSchedulesPresentation(_ schedules: Bool, quality: NetworkQuality = .localNetwork, lowLatency: Bool = false) {
+    func setSchedulesPresentation(
+        _ schedules: Bool,
+        quality: NetworkQuality = .localNetwork,
+        lowLatency: Bool = false,
+        isVerifiedLAN: Bool? = nil
+    ) {
         lock.lock()
         schedulesPresentation = schedules
-        presentationProfile = Self.resolvedProfile(quality: quality, lowLatency: lowLatency)
+        requestedQuality = quality
+        requestedLowLatency = lowLatency
+        if let isVerifiedLAN {
+            isVerifiedLANRoute = isVerifiedLAN
+        }
+        presentationProfile = Self.resolvedProfile(
+            quality: requestedQuality,
+            lowLatency: requestedLowLatency,
+            isVerifiedLAN: isVerifiedLANRoute
+        )
         resetPresentation()
         lock.unlock()
     }
 
-    func updatePresentationProfile(quality: NetworkQuality, lowLatency: Bool) {
+    func updatePresentationProfile(
+        quality: NetworkQuality,
+        lowLatency: Bool,
+        isVerifiedLAN: Bool? = nil
+    ) {
         lock.lock()
-        presentationProfile = Self.resolvedProfile(quality: quality, lowLatency: lowLatency)
-        if schedulesPresentation {
-            let cap = presentationProfile.maxJitterBuffer
-            if jitterRingCount > 0 {
-                for index in 0..<jitterRingCount {
-                    let ringIdx = (jitterRingTail + index) % Self.jitterRingCapacity
-                    if jitterRing[ringIdx] > cap {
-                        jitterRing[ringIdx] = cap
-                    }
-                    if jitterSorted[index] > cap {
-                        jitterSorted[index] = cap
-                    }
-                }
-            }
-            if cachedJitterQuantile > cap {
-                cachedJitterQuantile = cap
-            }
-            if jitterRingCount >= Self.minWarmupSamples {
-                recomputeJitterQuantile()
-            }
+        requestedQuality = quality
+        requestedLowLatency = lowLatency
+        if let isVerifiedLAN {
+            isVerifiedLANRoute = isVerifiedLAN
         }
+        let effects = applyPresentationProfileLocked(now: CACurrentMediaTime())
         lock.unlock()
+        if let effects {
+            firePromotionEffects(effects)
+        }
     }
 
-    func setVideoFrame(_ frame: DecodedVideoFrame, generation: UInt64? = nil, ready: @escaping @Sendable (_ picture: Int) -> Void) {
+    func setVerifiedLANRoute(_ isVerifiedLAN: Bool, now: CFTimeInterval = CACurrentMediaTime()) {
+        lock.lock()
+        guard isVerifiedLANRoute != isVerifiedLAN else {
+            lock.unlock()
+            return
+        }
+        isVerifiedLANRoute = isVerifiedLAN
+        let effects = applyPresentationProfileLocked(now: now)
+        lock.unlock()
+        if let effects {
+            firePromotionEffects(effects)
+        }
+    }
+
+    private func applyPresentationProfileLocked(now: CFTimeInterval) -> PromotionEffects? {
+        presentationProfile = Self.resolvedProfile(
+            quality: requestedQuality,
+            lowLatency: requestedLowLatency,
+            isVerifiedLAN: isVerifiedLANRoute
+        )
+        guard schedulesPresentation else { return nil }
+        let cap = presentationProfile.maxJitterBuffer
+        if jitterRingCount > 0 {
+            for index in 0..<jitterRingCount {
+                let ringIdx = (jitterRingTail + index) % Self.jitterRingCapacity
+                if jitterRing[ringIdx] > cap {
+                    jitterRing[ringIdx] = cap
+                }
+                if jitterSorted[index] > cap {
+                    jitterSorted[index] = cap
+                }
+            }
+        }
+        if cachedJitterQuantile > cap {
+            cachedJitterQuantile = cap
+        }
+        if jitterRingCount >= Self.minWarmupSamples {
+            recomputeJitterQuantile()
+        }
+        if let base = baselineOffset, let latency = presentationLatency {
+            let maxLatency = base + cap + Self.presentationAllowance
+            if latency > maxLatency {
+                presentationLatency = maxLatency
+            }
+        }
+        if let interactive = appliedInteractiveHold, interactive > cap {
+            appliedInteractiveHold = cap
+        }
+        if let base = baselineOffset, let latency = presentationLatency {
+            let clampedHold = min(max(latency - base, 0), cap + Self.presentationAllowance)
+            let effectiveHold = appliedInteractiveHold.map { min($0, clampedHold) } ?? clampedHold
+            if effectiveHold.isFinite {
+                let clampedMicros = min(effectiveHold, 60.0) * 1_000_000
+                jitterHoldMicroseconds.store(Int(clampedMicros.rounded()), ordering: .relaxed)
+            }
+        }
+        if now.isFinite, !scheduled.isEmpty {
+            let maxDue = now + presentationProfile.maxFrameHold
+            var lastDue: CFTimeInterval?
+            for index in scheduled.indices {
+                var clamped = min(scheduled[index].due, maxDue)
+                if let prev = lastDue {
+                    clamped = min(max(clamped, prev), maxDue)
+                }
+                scheduled[index].due = clamped
+                lastDue = clamped
+            }
+            if isVideo, !holdsVideo, scheduled.count > presentationProfile.maxScheduled {
+                let shedCount = max(1, scheduled.count - presentationProfile.targetBacklogDepth)
+                return promoteLocked(shedCount, notifyWake: true)
+            }
+        }
+        return nil
+    }
+
+    func setVideoFrame(
+        _ frame: DecodedVideoFrame,
+        generation: UInt64? = nil,
+        now: CFTimeInterval = CACurrentMediaTime(),
+        ready: @escaping @Sendable (_ picture: Int) -> Void
+    ) {
         lock.lock()
         guard isVideo, generation == nil || generation == sessionGeneration, !holdsVideo else {
             lock.unlock()
             return
         }
+        decodedVideoFrames.wrappingIncrement(by: 1, ordering: .relaxed)
         if let buffer = frame.pixelBuffer ?? frame.strips.first {
             lastPixelFormatFourCC.store(CVPixelBufferGetPixelFormatType(buffer), ordering: .relaxed)
         }
-        let now = CACurrentMediaTime()
         let schedules = schedulesPresentation
         let candidateDue = schedules ? presentationDue(capture: frame.timing.capture, at: now) : now
-        let due = max(candidateDue, scheduled.last?.due ?? candidateDue)
+        let due: CFTimeInterval
+        if schedules {
+            let maxDue = now + presentationProfile.maxFrameHold
+            let cappedCandidate = min(candidateDue, maxDue)
+            if let lastDue = scheduled.last?.due {
+                due = min(max(cappedCandidate, lastDue), maxDue)
+            } else {
+                due = cappedCandidate
+            }
+        } else {
+            due = now
+        }
         let wasEmpty = scheduled.isEmpty
         scheduled.append(Scheduled(frame: frame, due: due, ready: ready))
-        let count = schedules
-            ? max(scheduled.count - presentationProfile.maxScheduled, 0)
-            : dueCount(upTo: max(now, consumedThrough), now: now)
+        let count: Int
+        if schedules {
+            if scheduled.count > presentationProfile.maxScheduled {
+                count = max(1, scheduled.count - presentationProfile.targetBacklogDepth)
+            } else {
+                count = 0
+            }
+        } else {
+            count = dueCount(upTo: max(now, consumedThrough), now: now)
+        }
         if count > 0 {
             let effects = promoteLocked(count, notifyWake: true)
             lock.unlock()
@@ -633,7 +790,23 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         guard offset.isFinite else { return now }
         if let latency = presentationLatency, abs(offset - latency) <= Self.maxPresentationSkew {
             var base = baselineOffset ?? offset
-            var downwardTarget: TimeInterval? = offset < base ? offset : nil
+            let inWarmup = warmupFrameCount < Self.minWarmupSamples
+            warmupFrameCount = min(warmupFrameCount + 1, Self.minWarmupSamples)
+            var snappedWarmupBase = false
+            // Only let a single post-warmup frame pull baseline down when latency genuinely drops
+            // by more than baselineFastDropThreshold; otherwise let the 1.5s 10th-percentile window
+            // guide baseline downward so single fast frames don't ratchet base below p10 and inflate jitter.
+            var downwardTarget: TimeInterval? = (!inWarmup && base - offset > Self.baselineFastDropThreshold) ? offset : nil
+            if inWarmup, offset < base {
+                // First keyframe (IDR) often arrives 80-160ms slower than subsequent P-frames.
+                // Snap baseline down during warmup so neither presentationLatency nor baselineDriftMs
+                // stays artificially inflated after connect or format renegotiation.
+                base = offset
+                baselineOffset = base
+                initialBaselineOffset = base
+                downwardTarget = nil
+                snappedWarmupBase = true
+            }
             if now < latencyWindowSince {
                 latencyWindowSince = now
                 latencySamples.removeAll(keepingCapacity: true)
@@ -682,29 +855,41 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
             let excess = min(max(offset - base, 0), presentationProfile.maxJitterBuffer)
             let evictedAny = insertJitterSample(excess, at: now)
-            let windowReset = idleReset || (evictedAny && jitterRingCount == 1)
+            let windowReset = idleReset || snappedWarmupBase || (evictedAny && jitterRingCount == 1)
             jitterSamplesSinceQuantile += 1
             if windowReset || evictedAny || baseShifted || jitterRingCount <= Self.minWarmupSamples || jitterSamplesSinceQuantile >= Self.jitterQuantileStride {
                 recomputeJitterQuantile(allowDropBelowWarmup: windowReset || evictedAny || baseShifted)
             }
 
-            let target = base + cachedJitterQuantile + Self.presentationAllowance
+            let minAllowedLatency = base + Self.presentationAllowance
+            let maxAllowedLatency = base + presentationProfile.maxJitterBuffer + Self.presentationAllowance
+            let target = min(max(base + cachedJitterQuantile + Self.presentationAllowance, minAllowedLatency), maxAllowedLatency)
+            let updatedLatency: TimeInterval
             if windowReset {
-                presentationLatency = target
+                updatedLatency = target
                 appliedInteractiveHold = nil
             } else if elapsed > 0 {
                 let delta = target - latency
-                let maxStep = delta >= 0
-                    ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
-                    : min(elapsed * presentationProfile.decaySlewRate, Self.maxDecayStep)
-                presentationLatency = latency + min(max(delta, -maxStep), maxStep)
+                if abs(delta) <= Self.latencySlewDeadband {
+                    updatedLatency = latency
+                } else {
+                    let maxStep = delta >= 0
+                        ? min(elapsed * Self.attackSlewRate, Self.maxAttackStep)
+                        : min(elapsed * presentationProfile.decaySlewRate, Self.maxDecayStep)
+                    updatedLatency = latency + min(max(delta, -maxStep), maxStep)
+                }
+            } else {
+                updatedLatency = latency
             }
+            // Enforce strict per-profile jitter-hold ceiling even when baselineOffset drops rapidly.
+            presentationLatency = min(max(updatedLatency, minAllowedLatency), maxAllowedLatency)
             lastPresentationUpdate = now
         } else {
             presentationLatency = offset + Self.presentationAllowance
             appliedInteractiveHold = nil
             baselineOffset = offset
             initialBaselineOffset = offset
+            warmupFrameCount = 1
             lastPresentationUpdate = now
             latencySamples.removeAll(keepingCapacity: true)
             latencyWindowSince = now
@@ -715,7 +900,8 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let base = baselineOffset ?? offset
         let learnedLatency = presentationLatency ?? offset
-        let learnedHold = max(learnedLatency - base, 0)
+        let maxProfileHold = presentationProfile.maxJitterBuffer + Self.presentationAllowance
+        let learnedHold = min(max(learnedLatency - base, 0), maxProfileHold)
         let lastInteractiveInput = Double(bitPattern: lastInteractiveInputBits.load(ordering: .relaxed))
         let recentInteractiveInput =
             lastInteractiveInput > 0 && now >= lastInteractiveInput && (now - lastInteractiveInput) < Self.interactiveInputWindow
@@ -903,10 +1089,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         hasUnrenderedVideoFrame = false
         unrenderedPictureGeneration = nil
         consumedThrough = 0
+        lastPresentedTick = nil
+        lastPresentedCapture = nil
+        cadencePullbackStreak = 0
         presentationLatency = nil
         appliedInteractiveHold = nil
         baselineOffset = nil
         initialBaselineOffset = nil
+        warmupFrameCount = 0
         lastPresentationUpdate = 0
         latencySamples.removeAll(keepingCapacity: true)
         latencyWindowSince = 0
@@ -923,12 +1113,14 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
 
     private func dueCount(upTo time: CFTimeInterval, now: CFTimeInterval) -> Int {
         guard !scheduled.isEmpty else { return 0 }
-        let overflow = scheduled.count - presentationProfile.maxScheduled
+        let overflow = scheduled.count > presentationProfile.maxScheduled
+            ? max(1, scheduled.count - presentationProfile.targetBacklogDepth)
+            : 0
         if !schedulesPresentation {
             return max(scheduled.prefix { $0.due <= time }.count, overflow)
         }
         guard scheduled[0].due <= time else {
-            return max(0, overflow)
+            return overflow
         }
         let lateThreshold = min(
             max(presentationProfile.maxLateSkip, cachedJitterQuantile + 0.010),
@@ -945,7 +1137,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         let lateDrop: Int
         if due >= 2 {
-            if scheduled.count >= presentationProfile.maxScheduled {
+            if scheduled.count >= presentationProfile.maxScheduled
+                || due >= 3
+                || scheduled.count > presentationProfile.targetBacklogDepth
+            {
                 lateDrop = due
             } else if stale > 0 {
                 lateDrop = min(stale + 1, due)
@@ -964,6 +1159,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         let skipped = max(count - 1, 0) + overwritten
         if skipped > 0 {
             droppedFrames.wrappingIncrement(by: skipped, ordering: .relaxed)
+            lateDroppedVideoFrames.wrappingIncrement(by: skipped, ordering: .relaxed)
         }
         hasUnrenderedVideoFrame = !presentationGated
         let firstReady = scheduled[0].ready
@@ -1156,7 +1352,67 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         handler?()
     }
 
-    private func consumeLocked(through time: CFTimeInterval, now: CFTimeInterval) -> (snapshot: Snapshot?, effects: PromotionEffects?) {
+    private func evaluateHighRefreshDueLocked(
+        timestamp: CFTimeInterval,
+        vsyncDuration: CFTimeInterval
+    ) -> (isDue: Bool, consumeThrough: CFTimeInterval, negativePhaseDrift: Bool) {
+        let tolerance = vsyncDuration > 0 ? vsyncDuration * 0.25 : 0.002
+        let baseCutoff = timestamp + tolerance
+        if dirty {
+            return (true, baseCutoff, false)
+        }
+        guard let head = scheduled.first else {
+            return (false, baseCutoff, false)
+        }
+        if scheduled.count > presentationProfile.maxScheduled {
+            return (true, max(baseCutoff, head.due), false)
+        }
+        let capture = head.frame.timing.capture
+        guard vsyncDuration > 0,
+            capture.isFinite,
+            let lastTick = lastPresentedTick,
+            let lastCap = lastPresentedCapture
+        else {
+            return (head.due <= baseCutoff, baseCutoff, false)
+        }
+        let captureDelta = capture - lastCap
+        guard captureDelta > 0, captureDelta <= Self.cadenceContinuityLimit else {
+            return (head.due <= baseCutoff, baseCutoff, false)
+        }
+        let ticks = max(1, Int((captureDelta / vsyncDuration).rounded()))
+        var nominal = lastTick + Double(ticks) * vsyncDuration
+        let phaseError = head.due - nominal
+        let hysteresis = vsyncDuration * Self.cadenceHysteresisFraction
+        var negativePhaseDrift = false
+        if phaseError > hysteresis {
+            let extraTicks = floor((phaseError + vsyncDuration * (1.0 - Self.cadenceHysteresisFraction)) / vsyncDuration)
+            nominal += extraTicks * vsyncDuration
+        } else if phaseError < -hysteresis, ticks > 1 {
+            let requiredStreak = appliedInteractiveHold != nil ? 1 : Self.cadencePullbackStreakThreshold
+            if phaseError < -vsyncDuration * Self.cadenceImmediatePullbackMultiple
+                || cadencePullbackStreak + 1 >= requiredStreak
+            {
+                let cutTicks = min(
+                    Double(ticks - 1),
+                    floor((-phaseError + vsyncDuration * (1.0 - Self.cadenceHysteresisFraction)) / vsyncDuration)
+                )
+                nominal -= cutTicks * vsyncDuration
+            } else {
+                negativePhaseDrift = true
+            }
+        }
+        if nominal <= baseCutoff {
+            return (true, max(baseCutoff, head.due), negativePhaseDrift)
+        }
+        return (false, baseCutoff, false)
+    }
+
+    private func consumeLocked(
+        through time: CFTimeInterval,
+        now: CFTimeInterval,
+        cadenceTick: CFTimeInterval? = nil,
+        negativePhaseDrift: Bool = false
+    ) -> (snapshot: Snapshot?, effects: PromotionEffects?) {
         let count: Int
         if hasUnrenderedVideoFrame {
             count = max(scheduled.count - presentationProfile.maxScheduled, 0)
@@ -1165,7 +1421,17 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         }
         var effects: PromotionEffects?
         if count > 0 {
+            let promotedCapture = scheduled[count - 1].frame.timing.capture
             effects = promoteLocked(count, notifyWake: false)
+            if let cadenceTick, promotedCapture.isFinite {
+                lastPresentedTick = cadenceTick
+                lastPresentedCapture = promotedCapture
+                cadencePullbackStreak = negativePhaseDrift ? (cadencePullbackStreak + 1) : 0
+            } else {
+                lastPresentedTick = nil
+                lastPresentedCapture = nil
+                cadencePullbackStreak = 0
+            }
         }
         consumedThrough = max(consumedThrough, time)
         guard dirty else { return (nil, effects) }
@@ -1187,6 +1453,7 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
     func pollForRender(
         timestamp: CFTimeInterval,
         target: CFTimeInterval,
+        vsyncDuration: CFTimeInterval = 0,
         immediateCutoff: CFTimeInterval,
         highRefreshRate: Bool,
         needsRender: Bool,
@@ -1195,8 +1462,15 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
         lock.lock()
         if isVideo && schedulesPresentation {
             if highRefreshRate {
-                if hasDueFrameLocked(through: target) || needsRender {
-                    let (snap, effects) = consumeLocked(through: target, now: now)
+                let effectiveDuration = vsyncDuration > 0 ? vsyncDuration : max(target - timestamp, 0)
+                let evaluation = evaluateHighRefreshDueLocked(timestamp: timestamp, vsyncDuration: effectiveDuration)
+                if evaluation.isDue {
+                    let (snap, effects) = consumeLocked(
+                        through: evaluation.consumeThrough,
+                        now: now,
+                        cadenceTick: timestamp,
+                        negativePhaseDrift: evaluation.negativePhaseDrift
+                    )
                     lock.unlock()
                     if let effects {
                         firePromotionEffects(effects)
@@ -1205,6 +1479,10 @@ nonisolated final class DisplayPipeline: @unchecked Sendable {
                         return .consume(snap)
                     }
                     return needsRender ? .renderCurrent : .idle
+                }
+                if needsRender {
+                    lock.unlock()
+                    return .renderCurrent
                 }
                 let pending = dirty || !scheduled.isEmpty
                 lock.unlock()

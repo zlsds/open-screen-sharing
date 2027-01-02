@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 const (
@@ -294,8 +295,9 @@ func AppendPacket(dst []byte, h Header, payload []byte) ([]byte, error) {
 		if len(payload) > MaxPayloadSize {
 			return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), MaxPayloadSize)
 		}
+		needed := HeaderSize + len(payload)
 		start := len(dst)
-		dst = append(dst, make([]byte, HeaderSize+len(payload))...)
+		dst = slices.Grow(dst, needed)[:start+needed]
 		if err := MarshalHeader(dst[start:], h); err != nil {
 			return nil, err
 		}
@@ -307,8 +309,9 @@ func AppendPacket(dst []byte, h Header, payload []byte) ([]byte, error) {
 		if int(h.OrigLen) > MaxPayloadSize || len(payload) != int(h.OrigLen)+2 {
 			return nil, fmt.Errorf("%w: parity len=%d origLen=%d", ErrMalformedPayload, len(payload), h.OrigLen)
 		}
+		needed := ParityHeaderSize + len(payload)
 		start := len(dst)
-		dst = append(dst, make([]byte, ParityHeaderSize+len(payload))...)
+		dst = slices.Grow(dst, needed)[:start+needed]
 		if err := MarshalHeader(dst[start:], h); err != nil {
 			return nil, err
 		}
@@ -320,8 +323,9 @@ func AppendPacket(dst []byte, h Header, payload []byte) ([]byte, error) {
 		if len(payload) > MaxPayloadSize {
 			return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(payload), MaxPayloadSize)
 		}
+		needed := HeaderSize + len(payload)
 		start := len(dst)
-		dst = append(dst, make([]byte, HeaderSize+len(payload))...)
+		dst = slices.Grow(dst, needed)[:start+needed]
 		if err := MarshalHeader(dst[start:], h); err != nil {
 			return nil, err
 		}
@@ -391,6 +395,10 @@ func AppendNACKPayload(dst []byte, blocks []NACKBlock) []byte {
 
 // ParseNACKPayload decodes NACKBlocks from a TypeNACK packet payload.
 func ParseNACKPayload(src []byte) ([]NACKBlock, error) {
+	return parseNACKPayloadInto(nil, src)
+}
+
+func parseNACKPayloadInto(dst []NACKBlock, src []byte) ([]NACKBlock, error) {
 	if len(src) < 2 {
 		return nil, fmt.Errorf("%w: NACK too short", ErrMalformedPayload)
 	}
@@ -398,7 +406,7 @@ func ParseNACKPayload(src []byte) ([]NACKBlock, error) {
 	if count > MaxNACKBlocks || len(src) < 2+count*nackBlockWireSize {
 		return nil, fmt.Errorf("%w: NACK count=%d len=%d", ErrMalformedPayload, count, len(src))
 	}
-	blocks := make([]NACKBlock, count)
+	blocks := slices.Grow(dst[:0], count)[:count]
 	off := 2
 	for i := 0; i < count; i++ {
 		blocks[i] = NACKBlock{

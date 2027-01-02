@@ -71,13 +71,26 @@ struct DebugInfoView: View {
         return preferred
     }
 
-    private var compactSummaryMinWidth: CGFloat {
+    private static let compactSummaryMinWidthCompact: CGFloat = {
         #if os(iOS)
-        let font = UIFont.monospacedDigitSystemFont(ofSize: compactPillFontSize, weight: .medium)
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         #else
-        let font = NSFont.monospacedDigitSystemFont(ofSize: compactPillFontSize, weight: .medium)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         #endif
         return ceil(("120 · ~999 ms" as NSString).size(withAttributes: [.font: font]).width)
+    }()
+
+    private static let compactSummaryMinWidthRegular: CGFloat = {
+        #if os(iOS)
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        #else
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        #endif
+        return ceil(("120 · ~999 ms" as NSString).size(withAttributes: [.font: font]).width)
+    }()
+
+    private var compactSummaryMinWidth: CGFloat {
+        horizontalSizeClass == .compact ? Self.compactSummaryMinWidthCompact : Self.compactSummaryMinWidthRegular
     }
 
     nonisolated static func estimatedLatency(from figures: DebugInfoMonitor.Figures?) -> Double? {
@@ -153,17 +166,17 @@ struct DebugInfoView: View {
 
     var body: some View {
         WithPerceptionTracking {
-            let monitor = controller.debugInfo
-            let figures = monitor.figures
-            let network = figures?.networkMilliseconds
-            let remote = figures?.remoteMilliseconds
-            let device = figures?.deviceMilliseconds
-            let latency = Self.estimatedLatency(from: figures)
-            let liveDelay = controller.realtimeHUDDelayMilliseconds ?? latency
-            let stutters = monitor.stutters
-            let statusColor = healthColor(figures: figures, latency: liveDelay, stutters: stutters)
             ZStack(alignment: .topTrailing) {
                 if isExpanded {
+                    let monitor = controller.debugInfo
+                    let figures = monitor.figures
+                    let network = figures?.networkMilliseconds
+                    let remote = figures?.remoteMilliseconds
+                    let device = figures?.deviceMilliseconds
+                    let latency = Self.estimatedLatency(from: figures)
+                    let liveDelay = controller.realtimeHUDDelayMilliseconds ?? latency
+                    let stutters = monitor.stutters
+                    let statusColor = healthColor(figures: figures, latency: liveDelay, stutters: stutters)
                     expandedCard(
                         monitor: monitor,
                         figures: figures,
@@ -175,7 +188,8 @@ struct DebugInfoView: View {
                         statusColor: statusColor
                     )
                 } else if showsCompactPill {
-                    compactPill(figures: figures, stutters: stutters)
+                    let monitor = controller.debugInfo
+                    compactPill(figures: monitor.figures, stutters: monitor.stutters)
                 }
             }
             .onGeometryChangeCompat(for: CGSize.self, of: { $0.size }) { size in

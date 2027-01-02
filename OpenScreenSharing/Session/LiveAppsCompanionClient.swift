@@ -380,9 +380,23 @@ nonisolated enum LiveAppsCrypto {
         0x42, 0x00,
     ]
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let defaultVerifyQueue = DispatchQueue(label: "oss.liveapps.client.tls-verify", qos: .userInitiated)
+
+    private static func hexEncode<S: Sequence>(_ bytes: S, count: Int) -> String where S.Element == UInt8 {
+        var utf8 = [UInt8](repeating: 0, count: count * 2)
+        var offset = 0
+        for byte in bytes {
+            utf8[offset] = hexDigits[Int(byte >> 4)]
+            utf8[offset + 1] = hexDigits[Int(byte & 0x0F)]
+            offset += 2
+        }
+        return String(decoding: utf8, as: UTF8.self)
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return hexEncode(digest, count: SHA256.byteCount)
     }
 
     /// Constant-time string comparison hashed through SHA-256 so length timing is flattened.
@@ -482,7 +496,7 @@ nonisolated enum LiveAppsCrypto {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
         precondition(status == errSecSuccess, "CSPRNG failure")
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        return hexEncode(bytes, count: byteCount)
     }
 
     /// Computes lowercase hex SHA-256 over the DER-encoded SubjectPublicKeyInfo of a P-256 `SecCertificate`.
@@ -508,7 +522,7 @@ nonisolated enum LiveAppsCrypto {
     /// Creates TLS 1.3-only client options pinning the leaf certificate's SPKI SHA-256 fingerprint.
     static func makeTLS13PinnedClientOptions(
         expectedSPKISHA256: String,
-        queue: DispatchQueue = DispatchQueue(label: "oss.liveapps.client.tls-verify"),
+        queue: DispatchQueue = defaultVerifyQueue,
         onVerifyResult: (@Sendable (Bool) -> Void)? = nil
     ) throws -> NWProtocolTLS.Options {
         guard let normalizedPin = LiveAppsEndpointValidator.normalizeSPKISHA256(expectedSPKISHA256) else {
@@ -1661,6 +1675,9 @@ nonisolated protocol LiveAppsHTTPTransport: Sendable {
 }
 
 nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
+    private static let verifyQueue = DispatchQueue(label: "oss.liveapps.client.tls-verify", qos: .userInitiated)
+    private static let ioQueue = DispatchQueue(label: "oss.liveapps.client.io", qos: .userInitiated)
+
     init() {}
 
     func send(
@@ -1684,8 +1701,8 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
         }
 
         let state = TransportState()
-        let verifyQueue = DispatchQueue(label: "oss.liveapps.client.tls-verify")
-        let ioQueue = DispatchQueue(label: "oss.liveapps.client.io")
+        let verifyQueue = Self.verifyQueue
+        let ioQueue = Self.ioQueue
 
         let tlsOptions = try LiveAppsCrypto.makeTLS13PinnedClientOptions(
             expectedSPKISHA256: normalizedPin,
@@ -1921,6 +1938,7 @@ nonisolated final class LiveAppsNWConnectionTransport: LiveAppsHTTPTransport {
                 return (c, t)
             }
             item?.cancel()
+            conn?.stateUpdateHandler = nil
             conn?.cancel()
         }
 
@@ -2051,6 +2069,7 @@ actor LiveAppsCompanionClient {
 
     deinit {
         keychainStore.unregisterObserver(token: invalidationToken)
+        inFlightHub.cancelAll()
     }
 
     func pairedSummary(for computerID: UUID) throws -> LiveAppsPairedHostSummary? {

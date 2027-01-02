@@ -160,7 +160,7 @@ struct AppScrubberControl: View {
                 .onGeometryChangeCompat(for: CGFloat.self) { proxy in
                     proxy.frame(in: .global).midX
                 } action: { midX in
-                    if midX.isFinite {
+                    if midX.isFinite, abs(triggerGlobalMidX - midX) > 0.5 {
                         triggerGlobalMidX = midX
                     }
                 }
@@ -181,8 +181,10 @@ struct AppScrubberControl: View {
                     dismissScrubberWithoutCommit()
                     scheduleInitialAppsRefreshIfNeeded()
                 }
-                .onChangeCompat(of: controller.hasPicture) { _ in
-                    scheduleInitialAppsRefreshIfNeeded()
+                .onChangeCompat(of: controller.hasPicture) { hasPicture in
+                    if hasPicture {
+                        scheduleInitialAppsRefreshIfNeeded()
+                    }
                 }
                 .onChangeCompat(of: controller.isControlling) { controlling in
                     if !controlling {

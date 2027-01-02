@@ -13,6 +13,7 @@ struct StoredComputer {
     var endpoints: [ComputerEndpoint]
     var device: DeviceInfo?
     var usesHighPerformance: Bool
+    var preferPhysicalDisplay: Bool
     var keyboardSources: [String]
     var trustedFingerprint: String
 }
@@ -111,6 +112,7 @@ final class ComputerStore {
             endpoints: computer.endpoints,
             device: computer.model.isEmpty ? nil : DeviceInfo(model: computer.model, enclosureColor: computer.enclosureColor),
             usesHighPerformance: computer.usesHighPerformance,
+            preferPhysicalDisplay: computer.preferPhysicalDisplay,
             keyboardSources: computer.keyboardSources,
             trustedFingerprint: computer.trustedFingerprint
         )

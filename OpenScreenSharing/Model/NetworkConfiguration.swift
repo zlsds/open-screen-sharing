@@ -295,11 +295,21 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         CachedLocalSubnets.shared.refreshAsync(invalidate: invalidate)
     }
 
-    func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
-        guard quality == .localNetwork, let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
+    private static func isPrivateIPv4OffSubnet(_ address: ComputerAddress) -> Bool {
+        guard let target = address.privateIPv4Address, let subnets = IPv4Subnet.active() else {
             return false
         }
         return !subnets.contains(where: { $0.contains(target) })
+    }
+
+    private var isDefaultInternetProfile: Bool {
+        quality == .internet
+            && internetBandwidthMbps == Self.defaultBandwidthMbps
+            && internetFullChroma == nil
+    }
+
+    func isOffSubnetFallback(for address: ComputerAddress) -> Bool {
+        quality == .localNetwork && Self.isPrivateIPv4OffSubnet(address)
     }
 
     /// Non-blocking subnet check for UI menus/toolbar state; never calls `getifaddrs()` on the caller's thread.
@@ -318,7 +328,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
     ) -> Self {
         let constrained = isConstrained
         let expensiveOrConstrained = isExpensiveOrConstrained || constrained
-        if isOffSubnetFallback(for: address) {
+        let offSubnetPrivateIPv4 = Self.isPrivateIPv4OffSubnet(address)
+        if quality == .localNetwork && offSubnetPrivateIPv4 {
             let cappedBandwidth: Int
             if constrained {
                 cappedBandwidth = min(bandwidthMbps, Self.constrainedMaximumBitrateMbps)
@@ -338,6 +349,28 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
         }
         var resolved = self
         resolved.adaptiveBitrateCapMbps = nil
+        // Promote untouched default .internet profiles (e.g. from Tailscale setup or an address edited
+        // from a tunnel/public host to a .local / on-subnet private LAN host) back to .localNetwork
+        // when running over a verified direct, unconstrained LAN, while preserving explicit custom
+        // internet bandwidth or chroma overrides.
+        if resolved.isDefaultInternetProfile,
+            address.kind == .privateNetwork,
+            !viaProxyTunnel,
+            !expensiveOrConstrained,
+            !offSubnetPrivateIPv4
+        {
+            resolved.quality = .localNetwork
+        }
+        func linkBitrateCap(for bandwidthMbps: Int) -> Int? {
+            if constrained {
+                return min(Self.constrainedMaximumBitrateMbps, bandwidthMbps)
+            } else if expensiveOrConstrained {
+                return min(Self.expensiveInternetMaximumBitrateMbps, bandwidthMbps)
+            } else if viaProxyTunnel {
+                return min(Self.proxyTunnelMaximumBitrateMbps, bandwidthMbps)
+            }
+            return nil
+        }
         if resolved.quality == .localNetwork {
             let mode = resolved.resolvedStreamBandMode
             // Explicit single-band mode enables low-latency gaming presentation & 4:2:0/35 Mbps.
@@ -347,32 +380,14 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
             switch mode {
             case .singleBand:
                 resolved.lowLatencyGamingMode = true
-                if constrained {
-                    resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
-                } else if expensiveOrConstrained {
-                    resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
-                } else if viaProxyTunnel {
-                    resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
-                }
+                resolved.adaptiveBitrateCapMbps = linkBitrateCap(for: resolved.bandwidthMbps)
             case .multiBand:
                 resolved.lowLatencyGamingMode = false
-                if constrained {
-                    resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
-                } else if expensiveOrConstrained {
-                    resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
-                } else if viaProxyTunnel {
-                    resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
-                }
+                resolved.adaptiveBitrateCapMbps = linkBitrateCap(for: resolved.bandwidthMbps)
             case .automatic:
                 if resolved.lowLatencyGamingMode {
                     resolved.streamBandMode = .singleBand
-                    if constrained {
-                        resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
-                    } else if expensiveOrConstrained {
-                        resolved.adaptiveBitrateCapMbps = min(Self.expensiveInternetMaximumBitrateMbps, resolved.bandwidthMbps)
-                    } else if viaProxyTunnel {
-                        resolved.adaptiveBitrateCapMbps = min(Self.proxyTunnelMaximumBitrateMbps, resolved.bandwidthMbps)
-                    }
+                    resolved.adaptiveBitrateCapMbps = linkBitrateCap(for: resolved.bandwidthMbps)
                 } else if constrained {
                     resolved.streamBandMode = .singleBand
                     resolved.adaptiveBitrateCapMbps = min(Self.constrainedMaximumBitrateMbps, resolved.bandwidthMbps)
@@ -392,12 +407,8 @@ nonisolated struct NetworkConfiguration: Codable, Hashable, Sendable {
                 }
             }
         } else if resolved.quality == .internet && resolved.internetHighDefinition {
-            if constrained {
-                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.constrainedMaximumBitrateMbps)
-            } else if expensiveOrConstrained {
-                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.expensiveInternetMaximumBitrateMbps)
-            } else if viaProxyTunnel {
-                resolved.internetBandwidthMbps = min(resolved.bandwidthMbps, Self.proxyTunnelMaximumBitrateMbps)
+            if let cap = linkBitrateCap(for: resolved.bandwidthMbps) {
+                resolved.internetBandwidthMbps = cap
             }
         }
         return resolved

@@ -209,6 +209,7 @@ extension SessionController {
     }
 
     private func applyDebugSample(_ statistics: SessionStatistics?) {
+        pipeline.setVerifiedLANRoute(isVerifiedLANTransport)
         let network = local.sessionNetworkConfiguration ?? networkConfiguration
         let videoMode: String? = usesHighPerformance
             ? (network.usesCoreDevice ? "coreDevice" : "remoteDesktop")
@@ -230,6 +231,8 @@ extension SessionController {
             scheduledQueueDepth: presentation?.depth,
             drawableWaitMs: pipeline.drawableWaitMilliseconds,
             droppedFrames: isVideo ? pipeline.droppedFrameCount : nil,
+            decodedFrames: isVideo ? pipeline.decodedFrameCount : nil,
+            lateDroppedFrames: isVideo ? pipeline.lateDroppedFrameCount : nil,
             audioTargetMs: audio?.targetMilliseconds,
             audioSlackMs: audio?.slackMilliseconds,
             audioUnderruns: audio?.underrunCount,
@@ -320,6 +323,11 @@ extension SessionController {
         )
     }
 
+    var isVerifiedLANTransport: Bool {
+        let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
+        return !isProxyTunnel && activeAddress.kind == .privateNetwork
+    }
+
     private var diagnosticConnectionMode: String {
         let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
         if activeAddress.kind == .tailscale {
@@ -357,6 +365,10 @@ extension SessionController {
         let isProxyTunnel = local.isProxyTunnel || info.viaProxyTunnel
         let connectionMode = diagnosticConnectionMode
         let networkPath = isProxyTunnel ? "proxyTunnel" : connectionMode
+        pipeline.setVerifiedLANRoute(isVerifiedLANTransport)
+        if source == "server_info_tunnel_update" {
+            debugInfo.beginRecoveryTracking(reason: "path_switch", overwriteExisting: true)
+        }
         Diagnostics.record(
             category: "session",
             event: "connect_route",
@@ -392,19 +404,27 @@ extension SessionController {
         ]
         switch phase {
         case .idle: name = "idle"
-        case .connecting: name = "connecting"
+        case .connecting:
+            name = "connecting"
+            debugInfo.beginRecoveryTracking(reason: "connect", overwriteExisting: false)
         case .authenticating: name = "authenticating"
         case .waitingForPermission: name = "waitingForPermission"
         case .choosingSession: name = "choosingSession"
         case .preparingCursors: name = "preparingCursors"
-        case .connected: name = "connected"
+        case .connected:
+            name = "connected"
+            pipeline.setVerifiedLANRoute(isVerifiedLANTransport)
         case .reconnecting(let attempt):
             name = "reconnecting"
             fields["attempt"] = "\(attempt)"
-        case .disconnected: name = "disconnected"
+            debugInfo.beginRecoveryTracking(reason: "reconnect", overwriteExisting: true)
+        case .disconnected:
+            name = "disconnected"
+            debugInfo.clearRecoveryTracking()
         case .failed(let failure):
             name = "failed"
             fields["failureKind"] = "\(failure.kind)"
+            debugInfo.clearRecoveryTracking()
         }
         fields["phase"] = name
         Diagnostics.record(category: "session", event: "phase", fields: fields)

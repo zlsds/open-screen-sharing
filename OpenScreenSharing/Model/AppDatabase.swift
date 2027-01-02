@@ -126,6 +126,11 @@ enum AppDatabase {
         migrator.registerMigration("1.1.0-default-clipboard-audio") { db in
             try db.execute(sql: "UPDATE computers SET sharesClipboard = 1, receivesAudio = 1")
         }
+        migrator.registerMigration("1.1.1-prefer-physical-display") { db in
+            try db.alter(table: "computers") { t in
+                t.add(column: "preferPhysicalDisplay", .boolean).notNull().defaults(to: false)
+            }
+        }
         return migrator
     }()
 

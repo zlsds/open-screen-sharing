@@ -3,6 +3,7 @@ package relay
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -167,11 +168,6 @@ type owrdTracker struct {
 	currentMS  float64
 	sampleCnt  uint64
 	lastSample time.Time
-}
-
-func (o *owrdTracker) observe(sendTimeNS, recvTimeNS int64, now time.Time) time.Duration {
-	owrd, _ := o.observeWithRawQueue(sendTimeNS, recvTimeNS, now)
-	return owrd
 }
 
 func (o *owrdTracker) observeWithRawQueue(sendTimeNS, recvTimeNS int64, now time.Time) (time.Duration, time.Duration) {
@@ -399,15 +395,17 @@ type DualLayerRCTL struct {
 	// Recovery and logical stream counters.
 	fecRecovered             uint64
 	rtxRecovered             uint64
-	rtxSent                  uint64
-	dataSent                 uint64
+	rtxSent                  atomic.Uint64
+	dataSent                 atomic.Uint64
 	unrecovered              uint64
 	logicalDelivered         uint64
 	recoveredSamplesExcluded uint64
 
-	rtt     time.Duration
-	lastRTT time.Duration
-	minRTT  time.Duration
+	rtt            time.Duration
+	rttAtomic      atomic.Int64
+	lastRTT        time.Duration
+	minRTT         time.Duration
+	physOWRDAtomic atomic.Int64
 
 	// Symmetric RTT/OWD route-step detection state (Wi-Fi <-> Tailscale/DERP roaming).
 	routeStepSince  time.Time
@@ -417,6 +415,7 @@ type DualLayerRCTL struct {
 
 	// Congestion state machine.
 	congState       CongestionState
+	congStateAtomic atomic.Uint32
 	elevatedSince   time.Time
 	activeSince     time.Time
 	clearSince      time.Time
@@ -425,6 +424,8 @@ type DualLayerRCTL struct {
 
 	// Dynamic FEC state.
 	currentM       int
+	currentMAtomic atomic.Int32
+	hasPhysLoss    atomic.Bool
 	peakM          int
 	lastMChange    time.Time
 	lowLossSince   time.Time
@@ -446,16 +447,12 @@ func NewDualLayerRCTL(cfg RCTLConfig) *DualLayerRCTL {
 
 // OnDataSent tracks outgoing original data packets on the sender side.
 func (c *DualLayerRCTL) OnDataSent() {
-	c.mu.Lock()
-	c.dataSent++
-	c.mu.Unlock()
+	c.dataSent.Add(1)
 }
 
 // OnRTXSent tracks outgoing RTX packets on the sender side.
 func (c *DualLayerRCTL) OnRTXSent() {
-	c.mu.Lock()
-	c.rtxSent++
-	c.mu.Unlock()
+	c.rtxSent.Add(1)
 }
 
 // OnOriginalPacket records a clean, non-recovered original TypeData packet arrival
@@ -549,13 +546,22 @@ func (c *DualLayerRCTL) OnRTT(sample time.Duration) {
 	} else {
 		c.rtt = (c.rtt*7 + sample) / 8
 	}
+	c.rttAtomic.Store(int64(c.rtt))
 }
 
 // RTT returns the current smoothed round-trip time.
 func (c *DualLayerRCTL) RTT() time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.rtt
+	return time.Duration(c.rttAtomic.Load())
+}
+
+// PhysicalOWRD returns the latest physical queuing delay lock-free.
+func (c *DualLayerRCTL) PhysicalOWRD() time.Duration {
+	return time.Duration(c.physOWRDAtomic.Load())
+}
+
+// HasPhysicalLoss reports whether raw physical loss >= 0.3% or any recent loss burst is active.
+func (c *DualLayerRCTL) HasPhysicalLoss() bool {
+	return c.hasPhysLoss.Load()
 }
 
 // ApplyRemoteTelemetry ingests a receiver TelemetryReport on the sender side and
@@ -575,6 +581,7 @@ func (c *DualLayerRCTL) ApplyRemoteTelemetry(rep TelemetryReport, now time.Time)
 		sample := time.Duration(rep.RTTUS) * time.Microsecond
 		if c.rtt == 0 {
 			c.rtt = sample
+			c.rttAtomic.Store(int64(c.rtt))
 		}
 		if c.lastRTT == 0 {
 			c.lastRTT = sample
@@ -650,16 +657,12 @@ func (c *DualLayerRCTL) BuildTelemetryReport(now time.Time) TelemetryReport {
 
 // CurrentM returns the currently selected dynamic RS-FEC parity shard count (0..MaxM).
 func (c *DualLayerRCTL) CurrentM() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.currentM
+	return int(c.currentMAtomic.Load())
 }
 
 // CongestionSignal returns the current congestion state exposed to Apple RCTL.
 func (c *DualLayerRCTL) CongestionSignal() CongestionState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.congState
+	return CongestionState(c.congStateAtomic.Load())
 }
 
 // Snapshot returns a consistent point-in-time snapshot of both layers.
@@ -687,8 +690,8 @@ func (c *DualLayerRCTL) Snapshot() RCTLSnapshot {
 		}
 	}
 	var rtxRate float64
-	if c.dataSent > 0 {
-		rtxRate = float64(c.rtxSent) / float64(c.dataSent)
+	if dataSent := c.dataSent.Load(); dataSent > 0 {
+		rtxRate = float64(c.rtxSent.Load()) / float64(dataSent)
 	}
 
 	bitrateScale := 1.0
@@ -861,6 +864,7 @@ func (c *DualLayerRCTL) evaluateRouteStepLocked(rawQueue time.Duration, now time
 		c.cleanOWRD.shiftBaseline(c.routeStepMinQ, now)
 		c.minRTT = c.routeStepMinRTT
 		c.rtt = c.routeStepMinRTT
+		c.rttAtomic.Store(int64(c.rtt))
 		c.routeStepSince = time.Time{}
 		c.routeStepMinQ = 0
 		c.routeStepMinRTT = 0
@@ -934,7 +938,7 @@ func (c *DualLayerRCTL) updateCongestionLocked(owrd time.Duration, now time.Time
 	// Hysteresis band between ClearQueueThreshold (10ms) and ElevatedQueueThreshold (16ms).
 	c.activeSince = time.Time{}
 	c.elevatedSince = time.Time{}
-	if c.congState == CongestionElevated && rawLoss == 0 {
+	if c.congState != CongestionNone && rawLoss == 0 {
 		if c.clearSince.IsZero() {
 			c.clearSince = now
 		}
@@ -947,7 +951,17 @@ func (c *DualLayerRCTL) updateCongestionLocked(owrd time.Duration, now time.Time
 	c.clearSince = time.Time{}
 }
 
+func (c *DualLayerRCTL) syncAtomicsLocked() {
+	c.currentMAtomic.Store(int32(c.currentM))
+	c.congStateAtomic.Store(uint32(c.congState))
+	c.physOWRDAtomic.Store(int64(c.currentPhysOWRDLocked()))
+	rawLoss := c.currentRawLossLocked()
+	burstMax := c.currentMaxBurstLocked()
+	c.hasPhysLoss.Store(rawLoss >= 0.003 || burstMax > 0)
+}
+
 func (c *DualLayerRCTL) recomputeLocked(now time.Time) {
+	defer c.syncAtomicsLocked()
 	if c.cfg.DisableFEC {
 		c.currentM = 0
 		if c.congState == CongestionActive {

@@ -67,6 +67,7 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
     private var testYCbCrPipelineBuilder: (@Sendable (YCbCrPipelineKey) throws -> MTLRenderPipelineState)?
     #endif
     private let hdrPrewarmed = ManagedAtomic<Bool>(false)
+    let pipelineCacheGeneration = ManagedAtomic<UInt64>(0)
 
     static func shared() throws -> ScreenMetalContext {
         try sharedState.withLock { state in
@@ -270,6 +271,7 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
                     isSharpened: false
                 )
             ] = standardPipelines.defaultScreenYCbCr
+            pipelineCacheGeneration.wrappingIncrement(ordering: .releasing)
         }
         pipelineCondition.unlock()
     }
@@ -366,7 +368,17 @@ nonisolated final class ScreenMetalContext: @unchecked Sendable {
         guard !hdrPrewarmed.load(ordering: .relaxed) else { return }
         guard hdrPrewarmed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return }
         Self.prewarmQueue.async { [self] in
-            _ = self.hdrPipelines()
+            guard case .success = self.hdrPipelines() else { return }
+            let keys: [YCbCrPipelineKey] = [
+                YCbCrPipelineKey(isHDR: true, is4Tap: false, is4TapChroma: false, isSubsampledChroma: false, transferMode: 1, isSharpened: false),
+                YCbCrPipelineKey(isHDR: true, is4Tap: true, is4TapChroma: true, isSubsampledChroma: false, transferMode: 0, isSharpened: false),
+                YCbCrPipelineKey(isHDR: true, is4Tap: true, is4TapChroma: true, isSubsampledChroma: false, transferMode: 1, isSharpened: false),
+                YCbCrPipelineKey(isHDR: true, is4Tap: true, is4TapChroma: false, isSubsampledChroma: true, transferMode: 0, isSharpened: false),
+                YCbCrPipelineKey(isHDR: true, is4Tap: true, is4TapChroma: false, isSubsampledChroma: true, transferMode: 1, isSharpened: false),
+            ]
+            for key in keys {
+                _ = self.ycbcrPipeline(for: key)
+            }
         }
     }
 
@@ -984,6 +996,11 @@ final class ScreenRenderer {
     private let commandQueue: MTLCommandQueue
     private let inFlightSemaphore = DispatchSemaphore(value: 3)
     private nonisolated let diagnosticCounters = LockedState(initialState: RenderDiagnosticCounters())
+    private nonisolated let diagnosticCountersDirty = ManagedAtomic<Bool>(true)
+    private var cachedPipelineGeneration: UInt64 = 0
+    private var cachedHDRPipelines: ScreenMetalContext.Pipelines?
+    private var lastYCbCrPipelineKey: ScreenMetalContext.YCbCrPipelineKey?
+    private var lastYCbCrPipelineState: MTLRenderPipelineState?
     private var isHDR = false
     private var didReportHDRPipelineFailure = false
     private(set) var lastRenderAbortedForHDRFailure = false
@@ -1042,26 +1059,40 @@ final class ScreenRenderer {
         diagnosticCounters.withLock { $0 }
     }
 
+    nonisolated func consumeDiagnosticCountersIfDirty() -> RenderDiagnosticCounters? {
+        guard diagnosticCountersDirty.exchange(false, ordering: .acquiringAndReleasing) else { return nil }
+        return diagnosticCounters.withLock { $0 }
+    }
+
     nonisolated func resetDiagnosticCounters() {
         diagnosticCounters.withLock { $0 = RenderDiagnosticCounters() }
+        diagnosticCountersDirty.store(true, ordering: .releasing)
     }
 
     nonisolated func recordRenderRetry() {
         diagnosticCounters.withLock { $0.renderRetries &+= 1 }
+        diagnosticCountersDirty.store(true, ordering: .releasing)
     }
 
     private func recordSemaphoreTimeout() {
         diagnosticCounters.withLock { $0.semaphoreTimeouts &+= 1 }
+        diagnosticCountersDirty.store(true, ordering: .releasing)
     }
 
     private func recordDrawableUnavailable() {
         diagnosticCounters.withLock { $0.drawableUnavailable &+= 1 }
+        diagnosticCountersDirty.store(true, ordering: .releasing)
     }
 
     private func recordDrawableWait(_ milliseconds: Double) {
         guard milliseconds.isFinite, milliseconds >= 0 else { return }
-        diagnosticCounters.withLock { counters in
-            counters.maxDrawableWaitMs = max(counters.maxDrawableWaitMs, milliseconds)
+        let updated = diagnosticCounters.withLock { counters -> Bool in
+            guard milliseconds > counters.maxDrawableWaitMs else { return false }
+            counters.maxDrawableWaitMs = milliseconds
+            return true
+        }
+        if updated {
+            diagnosticCountersDirty.store(true, ordering: .releasing)
         }
     }
 
@@ -1100,6 +1131,9 @@ final class ScreenRenderer {
             lastColorConfigHeight = 0
             cachedColorAttachments = nil
             cachedAttachedColorSpaceName = nil
+            cachedHDRPipelines = nil
+            lastYCbCrPipelineKey = nil
+            lastYCbCrPipelineState = nil
             cursorTextures.removeAll(keepingCapacity: false)
             resetDiagnosticCounters()
         }
@@ -1107,6 +1141,28 @@ final class ScreenRenderer {
             CVMetalTextureCacheFlush(textureCache, 0)
             textureCacheCreates = 0
         }
+    }
+
+    private func syncLocalPipelineCache() {
+        let gen = context.pipelineCacheGeneration.load(ordering: .acquiring)
+        if gen != cachedPipelineGeneration {
+            cachedPipelineGeneration = gen
+            cachedHDRPipelines = nil
+            lastYCbCrPipelineKey = nil
+            lastYCbCrPipelineState = nil
+        }
+    }
+
+    private func resolvedHDRPipelines() -> Result<ScreenMetalContext.Pipelines, any Error> {
+        syncLocalPipelineCache()
+        if let cachedHDRPipelines {
+            return .success(cachedHDRPipelines)
+        }
+        let result = context.hdrPipelines()
+        if case .success(let built) = result {
+            cachedHDRPipelines = built
+        }
+        return result
     }
 
     private func ycbcrPipeline(
@@ -1117,14 +1173,24 @@ final class ScreenRenderer {
         transferMode: UInt32,
         isSharpened: Bool
     ) -> MTLRenderPipelineState? {
-        context.ycbcrPipeline(
+        syncLocalPipelineCache()
+        let key = ScreenMetalContext.YCbCrPipelineKey(
             isHDR: isHDR,
             is4Tap: is4Tap,
-            is4TapChroma: is4TapChroma,
-            isSubsampledChroma: isSubsampledChroma,
+            is4TapChroma: is4Tap ? is4TapChroma : false,
+            isSubsampledChroma: is4Tap ? isSubsampledChroma : false,
             transferMode: transferMode,
             isSharpened: isSharpened
         )
+        if key == lastYCbCrPipelineKey, let cached = lastYCbCrPipelineState {
+            return cached
+        }
+        let resolved = context.ycbcrPipeline(for: key)
+        if let resolved {
+            lastYCbCrPipelineKey = key
+            lastYCbCrPipelineState = resolved
+        }
+        return resolved
     }
 
     private func reportHDRPipelineFailureOnce(
@@ -1224,7 +1290,7 @@ final class ScreenRenderer {
         }
         let pipelines: ScreenMetalContext.Pipelines
         if isHDR {
-            switch context.hdrPipelines() {
+            switch resolvedHDRPipelines() {
             case .success(let hdr):
                 pipelines = hdr
             case .failure(let error):
@@ -2134,6 +2200,7 @@ final class ScreenPresenter {
     private var lastPictureGeneration: Int?
     private var lowCadenceStreak = 0
     private var cursorOverDarkBackdrop: Bool?
+    private var sharpenText = AppSettings.shared.sharpenText
     private nonisolated(unsafe) var sharpenTextObserver: (any NSObjectProtocol)?
     #if os(iOS)
     private let backdropSampleQueue = DispatchQueue(label: "io.nekohasekai.screensharing.backdrop-luma", qos: .utility)
@@ -2198,11 +2265,14 @@ final class ScreenPresenter {
             NotificationCenter.default.removeObserver(sharpenTextObserver)
             self.sharpenTextObserver = nil
         }
+        sharpenText = AppSettings.shared.sharpenText
         sharpenTextObserver = NotificationCenter.default.addObserver(
             forName: AppSettings.sharpenTextDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.setNeedsRender()
+                guard let self else { return }
+                self.sharpenText = AppSettings.shared.sharpenText
+                self.setNeedsRender()
             }
         }
         let link = makeLink(DisplayLinkTarget(self), #selector(DisplayLinkTarget.tick))
@@ -2420,10 +2490,10 @@ final class ScreenPresenter {
             let duration = interval > 0 ? interval : displayLink.duration
             let highRefreshRate = duration > 0 && duration <= 0.010
             let immediateCutoff = timestamp + min(duration * 0.35, 0.004)
-            let renderTarget = highRefreshRate ? target + min(duration * 0.45, 0.0038) : target
             let result = pipeline.pollForRender(
                 timestamp: timestamp,
-                target: renderTarget,
+                target: target,
+                vsyncDuration: duration,
                 immediateCutoff: immediateCutoff,
                 highRefreshRate: highRefreshRate,
                 needsRender: needsRender,
@@ -2520,6 +2590,7 @@ final class ScreenPresenter {
 
     private func contentChanged() {
         let now = CACurrentMediaTime()
+        let wasDisplayLinkPaused = displayLink?.isPaused ?? true
         recordArrival(at: now)
         wake(recordArrival: false)
         wakePending.store(false, ordering: .sequentiallyConsistent)
@@ -2530,6 +2601,9 @@ final class ScreenPresenter {
         }
         guard !renderedThisFrame, !screen.isOccluded else { return }
         if pipeline.isSchedulingPresentation {
+            // While CADisplayLink is already running, let tick() own scheduled video cadence
+            // on the exact VSync grid instead of committing off-VSync during low-tier wakeups.
+            guard displayLink == nil || wasDisplayLinkPaused else { return }
             guard pipeline.hasDueFrame(through: now) else { return }
         }
         let linkDuration: CFTimeInterval
@@ -2625,9 +2699,14 @@ final class ScreenPresenter {
     }
     #endif
 
-    private func syncRenderDiagnosticCounters() {
+    private func syncRenderDiagnosticCounters(force: Bool = false) {
         guard let renderer else { return }
-        controller.debugInfo.updateRenderDiagnosticCounters(renderer.diagnosticCountersSnapshot)
+        if force {
+            _ = renderer.consumeDiagnosticCountersIfDirty()
+            controller.debugInfo.updateRenderDiagnosticCounters(renderer.diagnosticCountersSnapshot)
+        } else if let counters = renderer.consumeDiagnosticCountersIfDirty() {
+            controller.debugInfo.updateRenderDiagnosticCounters(counters)
+        }
     }
 
     private func retryRender() -> RenderResult {
@@ -2830,7 +2909,7 @@ final class ScreenPresenter {
                 pixelsPerCursorPixel: cursorScale * layer.contentsScale,
                 loupe: loupe,
                 presentationEpoch: epoch,
-                sharpenText: AppSettings.shared.sharpenText
+                sharpenText: sharpenText
             ),
             in: layer,
             presented: presentedHandler,

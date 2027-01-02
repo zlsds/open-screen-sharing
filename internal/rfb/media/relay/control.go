@@ -53,7 +53,6 @@ const (
 	controlNonceSize    = 32
 	controlIOTimeout    = 5 * time.Second
 
-	controlRPCAnnounce      = "announce"
 	controlRPCDeviceControl = "device_control"
 
 	// Device control RPC actions (shutdown is intentionally omitted).

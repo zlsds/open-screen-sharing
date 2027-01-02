@@ -52,6 +52,9 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var monotonicMs: Int64? = nil
     var readyFPS: Double?
     var shownFPS: Double?
+    var decodedFPS: Double? = nil
+    var presentedFPS: Double? = nil
+    var frameIntervalP95Ms: Double? = nil
     var expectedFrameIntervalMs: Double? = nil
     var bitsPerSecond: Double?
     var encoding: String?
@@ -75,10 +78,14 @@ nonisolated struct DiagnosticSessionMetrics: Codable, Sendable, Equatable {
     var scheduledQueueDepth: Int? = nil
     var drawableWaitMs: Double? = nil
     var droppedFrames: Int? = nil
+    var lateDroppedFrames: Int? = nil
     var receivedFrames: Int? = nil
     var presentedFrames: Int? = nil
     var judderCount: Int? = nil
     var cadenceHitPercent: Double? = nil
+    var recoveryToFirstFrameMs: Double? = nil
+    var recoveryReason: String? = nil
+    var recoveryStaticDesktop: Bool? = nil
     var audioTargetMs: Double? = nil
     var audioSlackMs: Double? = nil
     var audioUnderruns: Int? = nil
@@ -217,6 +224,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         "failed",
     ]
     private static let allowedPortraitDockModes: Set<String> = ["collapsed", "expanded", "keyboard", "other"]
+    private static let allowedRecoveryReasons: Set<String> = ["connect", "reconnect", "path_switch", "renegotiation"]
 
     private static let bearerValueRegex = try! NSRegularExpression(
         pattern: #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"#
@@ -461,14 +469,21 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         let height: Int?
         let fps: Double?
         let readyFPS: Double?
+        let decodedFPS: Double?
+        let presentedFPS: Double?
+        let frameIntervalP95Ms: Double?
         let expectedIntervalMs: Double?
         let activeMaxExcessStallMs: Double?
         let activeMaxStallMs: Double?
         let longFreezeCount: Int
         let longFreezeEvents: [DiagnosticLongFreezeEvent]?
         let droppedFrames: Int?
+        let lateDroppedFrames: Int?
         let receivedFrames: Int?
         let presentedFrames: Int?
+        let recoveryToFirstFrameMs: Double?
+        let recoveryReason: String?
+        let recoveryStaticDesktop: Bool?
         let stutters: Int
         let bitsPerSecond: Double?
         let rttMs: Double?
@@ -500,6 +515,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     private let state = LockedState(initialState: State())
     private let ioQueue = DispatchQueue(label: "io.nekohasekai.screensharing.diagnostics.io", qos: .utility)
     private var ioEncoder: JSONEncoder?
+    private var ioSortedEncoder: JSONEncoder?
     private var ioFileHandle: FileHandle?
     private var ioFileSize: UInt64 = 0
     private var ioDirectoryCreated = false
@@ -536,25 +552,38 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         self.maxSessionsFileBytes = max(256, maxSessionsFileBytes)
         self.maxRolledSessions = max(1, maxRolledSessions)
 
+        ioQueue.async { [self] in
+            self.reconcileStaleActiveSessionOnIOQueue()
+        }
+
         guard registersLifecycleObservers else { return }
         let center = NotificationCenter.default
         #if os(iOS)
-        let names: [Notification.Name] = [
-            UIApplication.didEnterBackgroundNotification,
-            UIApplication.willTerminateNotification,
-        ]
-        #elseif os(macOS)
-        let names: [Notification.Name] = [
-            NSApplication.willTerminateNotification,
-        ]
-        #else
-        let names: [Notification.Name] = []
-        #endif
-        ioLifecycleObservers = names.map { name in
-            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                self?.flushPersistenceSync()
-            }
+        let backgroundObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.flushPersistenceSync()
         }
+        let terminateObserver = center.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.finalizeAllActiveSessions(sync: true)
+        }
+        ioLifecycleObservers = [backgroundObserver, terminateObserver]
+        #elseif os(macOS)
+        let terminateObserver = center.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.finalizeAllActiveSessions(sync: true)
+        }
+        ioLifecycleObservers = [terminateObserver]
+        #endif
     }
 
     deinit {
@@ -564,6 +593,10 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         ioLifecycleObservers.removeAll()
         ioFlushWorkItem?.cancel()
         ioFlushWorkItem = nil
+        if let handle = ioFileHandle {
+            try? handle.close()
+            ioFileHandle = nil
+        }
     }
 
     var isEnabled: Bool {
@@ -699,6 +732,15 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 if let shown = session.shownFPS {
                     parts.append(String(format: "shown=%.1ffps", shown))
                 }
+                if let decoded = session.decodedFPS {
+                    parts.append(String(format: "dec=%.1ffps", decoded))
+                }
+                if let presented = session.presentedFPS {
+                    parts.append(String(format: "pres=%.1ffps", presented))
+                }
+                if let p95 = session.frameIntervalP95Ms {
+                    parts.append(String(format: "p95Int=%.1fms", p95))
+                }
                 if let bps = session.bitsPerSecond {
                     if bps >= 1_000_000 {
                         parts.append(String(format: "rate=%.2fMbps", bps / 1_000_000))
@@ -739,6 +781,17 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 }
                 if let droppedFrames = session.droppedFrames {
                     parts.append("dropped=\(droppedFrames)")
+                }
+                if let lateDroppedFrames = session.lateDroppedFrames {
+                    parts.append("lateDrop=\(lateDroppedFrames)")
+                }
+                if let recoveryMs = session.recoveryToFirstFrameMs {
+                    if let reason = session.recoveryReason, !reason.isEmpty {
+                        let staticSuffix = (session.recoveryStaticDesktop == true) ? ":static" : ""
+                        parts.append(String(format: "rec=%.1fms(%@%@)", recoveryMs, reason, staticSuffix))
+                    } else {
+                        parts.append(String(format: "rec=%.1fms", recoveryMs))
+                    }
                 }
                 if let judderCount = session.judderCount {
                     parts.append("judder=\(judderCount)")
@@ -1080,6 +1133,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 monotonicMs: metrics.monotonicMs ?? nowMonotonicMs,
                 readyFPS: Self.finite(metrics.readyFPS),
                 shownFPS: Self.finite(metrics.shownFPS),
+                decodedFPS: Self.finite(metrics.decodedFPS),
+                presentedFPS: Self.finite(metrics.presentedFPS),
+                frameIntervalP95Ms: Self.finite(metrics.frameIntervalP95Ms),
                 expectedFrameIntervalMs: Self.finite(metrics.expectedFrameIntervalMs),
                 bitsPerSecond: Self.finite(metrics.bitsPerSecond),
                 encoding: metrics.encoding.map { Self.sanitizeText($0, maxLength: 128) },
@@ -1103,10 +1159,14 @@ nonisolated final class Diagnostics: @unchecked Sendable {
                 scheduledQueueDepth: metrics.scheduledQueueDepth,
                 drawableWaitMs: Self.finite(metrics.drawableWaitMs),
                 droppedFrames: metrics.droppedFrames,
+                lateDroppedFrames: metrics.lateDroppedFrames,
                 receivedFrames: metrics.receivedFrames,
                 presentedFrames: metrics.presentedFrames,
                 judderCount: metrics.judderCount,
                 cadenceHitPercent: Self.finite(metrics.cadenceHitPercent),
+                recoveryToFirstFrameMs: Self.finite(metrics.recoveryToFirstFrameMs) ?? previous?.recoveryToFirstFrameMs,
+                recoveryReason: Self.sanitizeAllowed(metrics.recoveryReason, in: Self.allowedRecoveryReasons) ?? previous?.recoveryReason,
+                recoveryStaticDesktop: metrics.recoveryStaticDesktop ?? previous?.recoveryStaticDesktop,
                 audioTargetMs: Self.finite(metrics.audioTargetMs),
                 audioSlackMs: Self.finite(metrics.audioSlackMs),
                 audioUnderruns: metrics.audioUnderruns,
@@ -1132,7 +1192,9 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             var summary = sample
             summary.activeMaxStallMs = Self.maxFinite(previous?.activeMaxStallMs, sample.activeMaxStallMs)
             summary.activeMaxExcessStallMs = Self.maxFinite(previous?.activeMaxExcessStallMs, sample.activeMaxExcessStallMs)
-            summary.missingMetrics = Self.computeMissingMetrics(for: summary)
+            if sample.activeMaxExcessStallMs == nil && summary.activeMaxExcessStallMs != nil {
+                summary.missingMetrics = Self.computeMissingMetrics(for: summary)
+            }
             state.sessions[key] = summary
             state.lastStallSamples[key] = sample
             return (summary, sample, state.clearGeneration)
@@ -1205,6 +1267,102 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         flushPersistenceAsync()
     }
 
+    func finalizeAllActiveSessions(sync: Bool = false) {
+        let shouldPersist = isEnabled
+        let (entries, clearGeneration) = state.withLock {
+            state -> ([(session: DiagnosticSessionMetrics, sample: DiagnosticSessionMetrics?)], UInt64) in
+            guard !state.sessions.isEmpty else {
+                return ([], state.clearGeneration)
+            }
+            var finalized: [(DiagnosticSessionMetrics, DiagnosticSessionMetrics?)] = []
+            finalized.reserveCapacity(state.sessions.count)
+            for (key, item) in state.sessions {
+                let sample = state.lastStallSamples.removeValue(forKey: key)
+                if state.markSessionFinalized(key) {
+                    finalized.append((item, sample))
+                }
+            }
+            state.sessions.removeAll(keepingCapacity: false)
+            return (finalized, state.clearGeneration)
+        }
+        if shouldPersist, !entries.isEmpty {
+            let endedAt = Date()
+            for (session, sample) in entries {
+                enqueueStallSampleLine(sample ?? session, sessionStatus: "ended", clearGeneration: clearGeneration, force: true)
+                enqueueEndedSessionSummary(session, endedAt: endedAt, clearGeneration: clearGeneration)
+            }
+        }
+        if sync {
+            flushPersistenceSync()
+        } else {
+            flushPersistenceAsync()
+        }
+    }
+
+    private func reconcileStaleActiveSessionOnIOQueue() {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: latestSessionURL.path),
+            let data = try? Data(contentsOf: latestSessionURL)
+        else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let existing = try? decoder.decode(PersistedLatestSessionSummary.self, from: data),
+            existing.isActive
+        else { return }
+
+        let sessionID = existing.session.sessionID
+        let shouldReconcile = state.withLock { state -> Bool in
+            !state.sessions.keys.contains(sessionID) && !state.finalizedSessionIDs.contains(sessionID)
+        }
+        guard shouldReconcile else { return }
+
+        let endedAt = existing.endedAt ?? existing.session.updatedAt
+        let finalizedLatest = PersistedLatestSessionSummary(
+            generatedAt: existing.generatedAt,
+            appVersion: existing.appVersion,
+            appBuild: existing.appBuild,
+            deviceModel: existing.deviceModel,
+            osVersion: existing.osVersion,
+            collectEnabled: existing.collectEnabled,
+            isActive: false,
+            endedAt: endedAt,
+            session: existing.session
+        )
+        let encoder = makeSortedEncoder()
+        if let encoded = try? encoder.encode(finalizedLatest) {
+            try? encoded.write(to: latestSessionURL, options: .atomic)
+        }
+
+        // Append to rolled sessions.jsonl if not already present.
+        var alreadyRolled = false
+        if fileManager.fileExists(atPath: sessionsLogURL.path),
+            let existingSessionsData = try? Data(contentsOf: sessionsLogURL)
+        {
+            let lines = existingSessionsData.split(separator: 0x0A, omittingEmptySubsequences: true)
+            for lineData in lines.suffix(8) {
+                if let parsed = try? decoder.decode(PersistedSessionSummaryLine.self, from: Data(lineData)),
+                    parsed.session.sessionID == sessionID
+                {
+                    alreadyRolled = true
+                    break
+                }
+            }
+        }
+        if !alreadyRolled {
+            let rolled = PersistedSessionSummaryLine(
+                kind: "session",
+                generatedAt: endedAt,
+                appVersion: existing.appVersion,
+                appBuild: existing.appBuild,
+                deviceModel: existing.deviceModel,
+                osVersion: existing.osVersion,
+                endedAt: endedAt,
+                session: existing.session
+            )
+            appendRolledSessionLineOnIOQueue(rolled)
+        }
+    }
+
     private func enqueueStallSampleLine(
         _ session: DiagnosticSessionMetrics,
         sessionStatus: String,
@@ -1229,14 +1387,21 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             height: session.negotiatedHeight,
             fps: session.shownFPS,
             readyFPS: session.readyFPS,
+            decodedFPS: session.decodedFPS,
+            presentedFPS: session.presentedFPS,
+            frameIntervalP95Ms: session.frameIntervalP95Ms,
             expectedIntervalMs: session.expectedFrameIntervalMs,
             activeMaxExcessStallMs: session.activeMaxExcessStallMs,
             activeMaxStallMs: session.activeMaxStallMs,
             longFreezeCount: freezes?.count ?? 0,
             longFreezeEvents: freezes,
             droppedFrames: session.droppedFrames,
+            lateDroppedFrames: session.lateDroppedFrames,
             receivedFrames: session.receivedFrames,
             presentedFrames: session.presentedFrames,
+            recoveryToFirstFrameMs: session.recoveryToFirstFrameMs,
+            recoveryReason: session.recoveryReason,
+            recoveryStaticDesktop: session.recoveryStaticDesktop,
             stutters: session.stutters,
             bitsPerSecond: session.bitsPerSecond,
             rttMs: session.rttProxyMs,
@@ -1361,6 +1526,17 @@ nonisolated final class Diagnostics: @unchecked Sendable {
         return created
     }
 
+    private func makeSortedEncoder() -> JSONEncoder {
+        if let existing = ioSortedEncoder {
+            return existing
+        }
+        let created = JSONEncoder()
+        created.dateEncodingStrategy = .iso8601
+        created.outputFormatting = [.sortedKeys]
+        ioSortedEncoder = created
+        return created
+    }
+
     private func flushPendingLatestSessionOnIOQueue(force: Bool) {
         guard let summary = ioPendingLatestSummary else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1368,9 +1544,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
             return
         }
         guard ensureIODirectoryOnIOQueue() else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
+        let encoder = makeSortedEncoder()
         guard let data = try? encoder.encode(summary) else { return }
         do {
             try data.write(to: latestSessionURL, options: .atomic)
@@ -1383,9 +1557,7 @@ nonisolated final class Diagnostics: @unchecked Sendable {
 
     private func appendRolledSessionLineOnIOQueue(_ line: PersistedSessionSummaryLine) {
         guard ensureIODirectoryOnIOQueue() else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
+        let encoder = makeSortedEncoder()
         guard var encoded = try? encoder.encode(line) else { return }
         encoded.append(0x0A)
 
@@ -1725,27 +1897,56 @@ nonisolated final class Diagnostics: @unchecked Sendable {
     }
 
     private static func redactSensitiveValue(_ text: String) -> String {
+        var hasColon = false
+        var hasSemicolon = false
+        var hasEquals = false
+        var hasAt = false
+        var hasWhitespace = false
+        for byte in text.utf8 {
+            switch byte {
+            case 0x3A: hasColon = true       // ':'
+            case 0x3B: hasSemicolon = true   // ';'
+            case 0x3D: hasEquals = true      // '='
+            case 0x40: hasAt = true          // '@'
+            case 0x20, 0x09, 0x0A, 0x0D: hasWhitespace = true
+            default: break
+            }
+        }
+        guard hasColon || hasEquals || hasAt || hasWhitespace else {
+            return text
+        }
         var output = text
-        output = dataImageValueRegex.stringByReplacingMatches(
-            in: output,
-            range: NSRange(output.startIndex..., in: output),
-            withTemplate: "<redacted-image>"
-        )
-        output = bearerValueRegex.stringByReplacingMatches(
-            in: output,
-            range: NSRange(output.startIndex..., in: output),
-            withTemplate: "$1 <redacted>"
-        )
-        output = credentialPairValueRegex.stringByReplacingMatches(
-            in: output,
-            range: NSRange(output.startIndex..., in: output),
-            withTemplate: "$1$2<redacted>"
-        )
-        output = userInfoURLValueRegex.stringByReplacingMatches(
-            in: output,
-            range: NSRange(output.startIndex..., in: output),
-            withTemplate: "$1<redacted>@"
-        )
+        if hasColon && hasSemicolon {
+            output = dataImageValueRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "<redacted-image>"
+            )
+        }
+        if hasWhitespace,
+            output.range(of: "bearer", options: .caseInsensitive) != nil
+                || output.range(of: "basic", options: .caseInsensitive) != nil
+        {
+            output = bearerValueRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1 <redacted>"
+            )
+        }
+        if hasColon || hasEquals {
+            output = credentialPairValueRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1$2<redacted>"
+            )
+        }
+        if hasAt && hasColon {
+            output = userInfoURLValueRegex.stringByReplacingMatches(
+                in: output,
+                range: NSRange(output.startIndex..., in: output),
+                withTemplate: "$1<redacted>@"
+            )
+        }
         return output
     }
 

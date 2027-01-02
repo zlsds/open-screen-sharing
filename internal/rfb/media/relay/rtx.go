@@ -3,6 +3,7 @@ package relay
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -172,6 +173,12 @@ func (b *RTXBuffer) DropOlderThan(now time.Time, maxAge time.Duration) uint64 {
 // LookupForRTX retrieves a stored packet for retransmission if it is still within
 // MaxAge, under MaxRetries, and satisfies RTT pacing. Returns a copy safe to send.
 func (b *RTXBuffer) LookupForRTX(seq uint32, now time.Time, rtt time.Duration) (Header, []byte, bool) {
+	return b.LookupForRTXInto(nil, seq, now, rtt)
+}
+
+// LookupForRTXInto retrieves a stored packet into dst (appending onto dst[:0])
+// to avoid per-retransmission heap allocations on hot paths.
+func (b *RTXBuffer) LookupForRTXInto(dst []byte, seq uint32, now time.Time, rtt time.Duration) (Header, []byte, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -212,8 +219,7 @@ func (b *RTXBuffer) LookupForRTX(seq uint32, now time.Time, rtt time.Duration) (
 
 	hdr := slot.header
 	hdr.Type = TypeRTX
-	out := make([]byte, len(slot.payload))
-	copy(out, slot.payload)
+	out := append(dst[:0], slot.payload...)
 	return hdr, out, true
 }
 
@@ -254,7 +260,9 @@ type GapDetector struct {
 	mu           sync.Mutex
 	started      bool
 	highestSeq   uint32
-	missing      map[uint32]*missingEntry
+	missing      map[uint32]missingEntry
+	pendingCount atomic.Int32
+	readyBuf     []uint32
 	reorderGrace time.Duration
 	fecWaitGrace time.Duration
 	maxGapAge    time.Duration
@@ -285,7 +293,7 @@ func NewGapDetector(cfg GapDetectorConfig) *GapDetector {
 		maxRetries = DefaultMaxNACKRetries
 	}
 	return &GapDetector{
-		missing:      make(map[uint32]*missingEntry),
+		missing:      make(map[uint32]missingEntry),
 		reorderGrace: reorderGrace,
 		fecWaitGrace: fecWaitGrace,
 		maxGapAge:    maxGapAge,
@@ -305,10 +313,13 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 		return
 	}
 
-	if _, ok := g.missing[seq]; ok {
-		delete(g.missing, seq)
-		g.totalResolved++
-		return
+	if len(g.missing) > 0 {
+		if _, ok := g.missing[seq]; ok {
+			delete(g.missing, seq)
+			g.pendingCount.Store(int32(len(g.missing)))
+			g.totalResolved++
+			return
+		}
 	}
 
 	diff := int32(seq - g.highestSeq)
@@ -317,6 +328,10 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 	}
 
 	gap := uint32(diff - 1)
+	if gap == 0 {
+		g.highestSeq = seq
+		return
+	}
 	start := g.highestSeq + 1
 	if gap > maxGapInsert {
 		start = seq - maxGapInsert
@@ -328,7 +343,7 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 			continue
 		}
 		if _, exists := g.missing[s]; !exists {
-			g.missing[s] = &missingEntry{
+			g.missing[s] = missingEntry{
 				seq:        s,
 				detectedAt: now,
 				fecActive:  fecActive,
@@ -336,12 +351,16 @@ func (g *GapDetector) OnOriginalSeq(seq uint32, now time.Time, fecActive bool, a
 			g.totalDetected++
 		}
 	}
+	g.pendingCount.Store(int32(len(g.missing)))
 	g.highestSeq = seq
 }
 
 // MarkReceived cancels any pending NACK for seq (called when original, FEC, or RTX delivers seq).
 // Returns the timestamp when the gap was first detected if seq was tracked as missing.
 func (g *GapDetector) MarkReceived(seq uint32) (detectedAt time.Time, wasMissing bool) {
+	if g.pendingCount.Load() == 0 {
+		return time.Time{}, false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -350,15 +369,14 @@ func (g *GapDetector) MarkReceived(seq uint32) (detectedAt time.Time, wasMissing
 		return time.Time{}, false
 	}
 	delete(g.missing, seq)
+	g.pendingCount.Store(int32(len(g.missing)))
 	g.totalResolved++
 	return entry.detectedAt, true
 }
 
 // PendingCount returns the current number of unresolved missing sequences.
 func (g *GapDetector) PendingCount() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.missing)
+	return int(g.pendingCount.Load())
 }
 
 // nackCooldown computes the RTT-paced NACK retry interval: clamp(0.65 * rtt, 10ms, 60ms).
@@ -379,10 +397,19 @@ func nackCooldown(rtt time.Duration) time.Duration {
 // PollNACKs inspects pending gaps, expires stale/exhausted gaps, and packs all
 // NACK-ready sequences into compact NACKBlocks.
 func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACKBlock, newlyExpired int) {
+	return g.PollNACKsInto(nil, now, rtt)
+}
+
+// PollNACKsInto inspects pending gaps and appends NACK-ready blocks into dst[:0].
+func (g *GapDetector) PollNACKsInto(dst []NACKBlock, now time.Time, rtt time.Duration) (blocks []NACKBlock, newlyExpired int) {
+	if g.pendingCount.Load() == 0 {
+		return nil, 0
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if len(g.missing) == 0 {
+		g.pendingCount.Store(0)
 		return nil, 0
 	}
 
@@ -395,7 +422,7 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 	// First pass: expire stale/exhausted gaps and collect NACK-ready candidates
 	// WITHOUT mutating nackCount or lastNackAt yet, so any candidate truncated by
 	// the 64-block wire cap retains its retry budget for the next poll.
-	ready := make([]uint32, 0, len(g.missing))
+	ready := g.readyBuf[:0]
 	for seq, entry := range g.missing {
 		if now.Sub(entry.detectedAt) > g.maxGapAge ||
 			(entry.nackCount >= g.maxRetries && now.Sub(entry.lastNackAt) >= expireWait) {
@@ -420,6 +447,10 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 			}
 		}
 	}
+	if newlyExpired > 0 {
+		g.pendingCount.Store(int32(len(g.missing)))
+	}
+	g.readyBuf = ready
 
 	if len(ready) == 0 {
 		return nil, newlyExpired
@@ -440,7 +471,7 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 	})
 
 	// Enforce the MaxNACKBlocks (64) wire cap FIRST.
-	blocks = PackNACKBlocks(ready)
+	blocks = packNACKBlocksInto(dst[:0], ready)
 
 	// ONLY increment nackCount and update lastNackAt for sequences ACTUALLY
 	// included in the emitted wire NACK blocks.
@@ -449,6 +480,7 @@ func (g *GapDetector) PollNACKs(now time.Time, rtt time.Duration) (blocks []NACK
 		if entry, ok := g.missing[seq]; ok {
 			entry.nackCount++
 			entry.lastNackAt = now
+			g.missing[seq] = entry
 			emitted++
 		}
 	}
@@ -473,6 +505,7 @@ func (g *GapDetector) DrainRemaining() int {
 	n := len(g.missing)
 	if n > 0 {
 		clear(g.missing)
+		g.pendingCount.Store(0)
 		g.totalExpired += uint64(n)
 	}
 	return n
@@ -481,10 +514,17 @@ func (g *GapDetector) DrainRemaining() int {
 // PackNACKBlocks compresses a wrap-sorted list of missing sequence numbers into
 // compact 12-byte NACKBlocks (each covering up to 65 sequences).
 func PackNACKBlocks(sortedSeqs []uint32) []NACKBlock {
+	return packNACKBlocksInto(nil, sortedSeqs)
+}
+
+func packNACKBlocksInto(dst []NACKBlock, sortedSeqs []uint32) []NACKBlock {
 	if len(sortedSeqs) == 0 {
 		return nil
 	}
-	blocks := make([]NACKBlock, 0, 4)
+	blocks := dst
+	if blocks == nil {
+		blocks = make([]NACKBlock, 0, 4)
+	}
 	cur := NACKBlock{BaseSeq: sortedSeqs[0]}
 	for _, seq := range sortedSeqs[1:] {
 		delta := seq - cur.BaseSeq

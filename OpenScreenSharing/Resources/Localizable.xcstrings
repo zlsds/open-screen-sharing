@@ -112969,6 +112969,72 @@
           }
         }
       }
+    },
+    "Display": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示器"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示器"
+          }
+        }
+      }
+    },
+    "Use Physical Display": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用物理显示器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用實體顯示器"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用實體顯示器"
+          }
+        }
+      }
+    },
+    "Connect directly to this Mac’s physical display instead of creating a virtual display. Helpful on macOS 27 to avoid Space clipping after disconnect or preserve BetterDisplay and multi-monitor layouts.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接连接此 Mac 的物理显示器，不创建虚拟显示器。有助于在 macOS 27 上避免断开后桌面空间裁剪，或保留 BetterDisplay 与多屏布局。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接連接此 Mac 的實體顯示器，不建立虛擬顯示器。有助於在 macOS 27 上避免中斷連線後桌面空間裁切，或保留 BetterDisplay 與多螢幕佈局。"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接連接此 Mac 的實體顯示器，不建立虛擬顯示器。有助於在 macOS 27 上避免中斷連線後桌面空間裁切，或保留 BetterDisplay 與多螢幕佈局。"
+          }
+        }
+      }
     }
   },
   "version": "1.3"

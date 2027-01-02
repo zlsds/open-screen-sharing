@@ -771,6 +771,12 @@ func (s *Stream) Close() error {
 // 93D8C8C0-8B9C-3A5E-A47D-01B5FAF73E1B, _VTP_Close 0x1c10daf24,
 // _VTPRecvProc 0x1c10d5bc8).
 func (s *Stream) Drain(closed time.Time) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		s.access.Lock()
 		video := s.video
@@ -788,10 +794,21 @@ func (s *Stream) Drain(closed time.Time) {
 		if wait <= 0 {
 			return
 		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		}
 		select {
 		case <-s.done:
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 	}
 }
@@ -910,6 +927,12 @@ func (s *Stream) receiveVideo(video *leg) {
 	var nextWakeup time.Time
 	var hasWakeup bool
 	var transientSince time.Time
+	var transientTimer *time.Timer
+	defer func() {
+		if transientTimer != nil {
+			transientTimer.Stop()
+		}
+	}()
 	var batch [readBatchSize]receivedRTP
 	var relayBatch [readBatchSize]relayPacket
 	var pendingFormat *VideoFormat
@@ -1006,10 +1029,21 @@ func (s *Stream) receiveVideo(video *leg) {
 					s.stop(E.Cause(err, "media: video leg stalled on transient UDP errors"))
 					return
 				}
+				if transientTimer == nil {
+					transientTimer = time.NewTimer(receiveTick)
+				} else {
+					if !transientTimer.Stop() {
+						select {
+						case <-transientTimer.C:
+						default:
+						}
+					}
+					transientTimer.Reset(receiveTick)
+				}
 				select {
 				case <-s.done:
 					return
-				case <-time.After(receiveTick):
+				case <-transientTimer.C:
 				}
 				now = time.Now()
 			} else {
@@ -1040,6 +1074,9 @@ func (s *Stream) receiveVideo(video *leg) {
 		var gotRTPPackets bool
 		if video.relayInbox != nil {
 			gotRTPPackets, err = s.receiveVideoRelayBatch(video, &assembler, appliedAnswer, relayDatagrams, batch[:0], now, onDeliver)
+			for i := range relayDatagrams {
+				recycleRelayPayload(relayDatagrams[i].data)
+			}
 			clear(relayDatagrams)
 		} else {
 			gotRTPPackets, err = s.receiveVideoBatch(video, &assembler, appliedAnswer, datagrams, batch[:0], now, onDeliver)
@@ -1162,7 +1199,7 @@ func (s *Stream) recordRTPBatch(target *leg, packets []receivedRTP, authFailures
 		return
 	}
 	s.access.Lock()
-	s.recordRTPBatchLocked(target, packets, authFailures, now, true)
+	s.recordVideoRTPBatchLocked(target, packets, authFailures, now)
 	s.access.Unlock()
 }
 
@@ -1194,7 +1231,7 @@ func (s *Stream) recordAudioRTPBatch(audio *leg, packets []receivedRTP, authFail
 	}
 }
 
-func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFailures uint64, now time.Time, video bool) {
+func (s *Stream) recordVideoRTPBatchLocked(target *leg, packets []receivedRTP, authFailures uint64, now time.Time) {
 	if len(packets) == 0 && authFailures == 0 {
 		return
 	}
@@ -1205,40 +1242,32 @@ func (s *Stream) recordRTPBatchLocked(target *leg, packets []receivedRTP, authFa
 	target.heard.Store(true)
 	s.refusedAt = time.Time{}
 	s.refusedPending.Store(false)
-	if video {
-		target.lastHeardAt = now
-		s.lastVideoPacket = now
-		s.restartedAt = time.Time{}
-		s.restarts = 0
-		s.videoPackets.Add(uint64(len(packets)))
-		var batchBytes, batchExpected uint64
-		for _, received := range packets {
-			packet := received.packet
-			batchBytes += uint64(received.bytes)
-			batchExpected += uint64(target.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, videoClockRate, now, received.recovered))
-			s.rate.recordWithRecovery(packet.ssrc, packet.sequence, packet.timestamp, now, received.recovered)
-		}
-		s.videoBytes.Add(batchBytes)
-		s.videoPacketsExpected.Add(batchExpected)
-		s.syncRelayCongestionFloorLocked()
-		owrd := max(time.Duration(s.rate.effectiveOWRDSeconds()*float64(time.Second)), 0)
-		s.stats.OneWayDelay = owrd
-		s.owrd.Store(int64(owrd))
-		s.owrdUpdatedAt.Store(s.monoNano(now))
-		s.observeOWRDTrendLocked(owrd, now)
-		if s.rateIdle && s.rate.videoArrived && !s.displaysAsleep &&
-			s.rate.haveSample && now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow {
-			s.rateIdle = false
-			select {
-			case s.rateWake <- struct{}{}:
-			default:
-			}
-		}
-	} else {
-		for _, received := range packets {
-			packet := received.packet
-			s.stats.AudioBytes += uint64(received.bytes)
-			target.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, audioSampleRate, now, received.recovered)
+	target.lastHeardAt = now
+	s.lastVideoPacket = now
+	s.restartedAt = time.Time{}
+	s.restarts = 0
+	s.videoPackets.Add(uint64(len(packets)))
+	var batchBytes, batchExpected uint64
+	for _, received := range packets {
+		packet := received.packet
+		batchBytes += uint64(received.bytes)
+		batchExpected += uint64(target.source(packet.ssrc).recordWithRecovery(packet.sequence, packet.timestamp, videoClockRate, now, received.recovered))
+		s.rate.recordWithRecovery(packet.ssrc, packet.sequence, packet.timestamp, now, received.recovered)
+	}
+	s.videoBytes.Add(batchBytes)
+	s.videoPacketsExpected.Add(batchExpected)
+	s.syncRelayCongestionFloorLocked()
+	owrd := max(time.Duration(s.rate.effectiveOWRDSeconds()*float64(time.Second)), 0)
+	s.stats.OneWayDelay = owrd
+	s.owrd.Store(int64(owrd))
+	s.owrdUpdatedAt.Store(s.monoNano(now))
+	s.observeOWRDTrendLocked(owrd, now)
+	if s.rateIdle && s.rate.videoArrived && !s.displaysAsleep &&
+		s.rate.haveSample && now.Sub(s.rate.sampleArrival) <= rateFeedbackStaleWindow {
+		s.rateIdle = false
+		select {
+		case s.rateWake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -1631,6 +1660,12 @@ func (s *Stream) receiveAudio(audio *leg) {
 	transientLimit := s.transientUDPTimeout()
 	var deadline time.Time
 	var transientSince time.Time
+	var transientTimer *time.Timer
+	defer func() {
+		if transientTimer != nil {
+			transientTimer.Stop()
+		}
+	}()
 	var batch [audioBatchSize]receivedRTP
 	var relayBatch [audioBatchSize]relayPacket
 	var lastLosses uint64
@@ -1664,10 +1699,21 @@ func (s *Stream) receiveAudio(audio *leg) {
 					s.stop(E.Cause(err, "media: audio leg stalled on transient UDP errors"))
 					return
 				}
+				if transientTimer == nil {
+					transientTimer = time.NewTimer(receiveTick)
+				} else {
+					if !transientTimer.Stop() {
+						select {
+						case <-transientTimer.C:
+						default:
+						}
+					}
+					transientTimer.Reset(receiveTick)
+				}
 				select {
 				case <-s.done:
 					return
-				case <-time.After(receiveTick):
+				case <-transientTimer.C:
 				}
 			} else if !s.refused(audio, err) {
 				s.stop(E.Cause(err, "media: read audio leg"))
@@ -1690,6 +1736,9 @@ func (s *Stream) receiveAudio(audio *leg) {
 				}
 				clear(packets)
 				remaining = remaining[count:]
+			}
+			for i := range relayDatagrams {
+				recycleRelayPayload(relayDatagrams[i].data)
 			}
 			clear(relayDatagrams)
 		} else {

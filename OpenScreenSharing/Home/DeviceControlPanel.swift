@@ -29,16 +29,35 @@ final class DeviceControlController {
     var activeEndpointID: UUID?
     var activeHost: String?
 
+    private static let closeQueue = DispatchQueue(label: "io.nekohasekai.screensharing.device-control.close", qos: .utility)
+
     private(set) var computer: Computer?
     private var selectedEndpoint: ComputerEndpoint?
     private var trackedHosts = Set<String>()
-    private var statusTask: Task<Void, Never>?
-    private var actionTask: Task<Void, Never>?
-    private var brightnessDebounceTask: Task<Void, Never>?
-    private var volumeDebounceTask: Task<Void, Never>?
-    private var brightnessCommitTask: Task<Void, Never>?
-    private var volumeCommitTask: Task<Void, Never>?
+    private nonisolated(unsafe) var statusTask: Task<Void, Never>?
+    private nonisolated(unsafe) var muteTask: Task<Void, Never>?
+    private nonisolated(unsafe) var displayPowerTask: Task<Void, Never>?
+    private nonisolated(unsafe) var caffeinateTask: Task<Void, Never>?
+    private nonisolated(unsafe) var restartTask: Task<Void, Never>?
+    private nonisolated(unsafe) var brightnessDebounceTask: Task<Void, Never>?
+    private nonisolated(unsafe) var volumeDebounceTask: Task<Void, Never>?
+    private nonisolated(unsafe) var brightnessCommitTask: Task<Void, Never>?
+    private nonisolated(unsafe) var volumeCommitTask: Task<Void, Never>?
     private var sessionEpoch: UInt64 = 0
+    private var statusGeneration: UInt64 = 0
+    private var statusInFlightEpoch: UInt64?
+
+    deinit {
+        statusTask?.cancel()
+        muteTask?.cancel()
+        displayPowerTask?.cancel()
+        caffeinateTask?.cancel()
+        restartTask?.cancel()
+        brightnessDebounceTask?.cancel()
+        volumeDebounceTask?.cancel()
+        brightnessCommitTask?.cancel()
+        volumeCommitTask?.cancel()
+    }
 
     var isCaffeinated: Bool {
         caffeinateState == "oss" || caffeinateState == "external"
@@ -70,11 +89,16 @@ final class DeviceControlController {
     func updateTarget(computer: Computer, selectedEndpoint: ComputerEndpoint? = nil) {
         let previousComputerID = self.computer?.id
         let previousEndpointID = self.selectedEndpoint?.id
-        recordHosts(for: computer)
 
         if previousComputerID != computer.id {
             if previousComputerID != nil {
-                cleanupSessions()
+                let nextHosts = Set(computer.endpoints.map(\.address.host).filter { !$0.isEmpty })
+                let departedHosts = trackedHosts.subtracting(nextHosts)
+                cancelAllTasks()
+                closeHostsAsync(departedHosts)
+                trackedHosts = nextHosts
+            } else {
+                recordHosts(for: computer)
             }
             resetState()
             self.computer = computer
@@ -82,11 +106,20 @@ final class DeviceControlController {
             return
         }
 
+        recordHosts(for: computer)
         self.computer = computer
         self.selectedEndpoint = selectedEndpoint
         if previousEndpointID != selectedEndpoint?.id {
+            cancelAllTasks()
+            sessionEpoch &+= 1
+            statusGeneration &+= 1
+            statusInFlightEpoch = nil
+            isLoading = false
             activeEndpointID = nil
             activeHost = nil
+            transport = nil
+            rttMillis = 0
+            error = nil
         }
     }
 
@@ -99,6 +132,8 @@ final class DeviceControlController {
 
     private func resetState() {
         sessionEpoch &+= 1
+        statusGeneration &+= 1
+        statusInFlightEpoch = nil
         isLoading = false
         hasLoadedStatus = false
         transport = nil
@@ -288,29 +323,42 @@ final class DeviceControlController {
 
     func refreshStatus(silent: Bool) {
         guard computer != nil else { return }
+        if statusTask != nil, statusInFlightEpoch == sessionEpoch {
+            if !silent {
+                isLoading = true
+                error = nil
+            }
+            return
+        }
         statusTask?.cancel()
         let epoch = sessionEpoch
+        statusGeneration &+= 1
+        let generation = statusGeneration
+        statusInFlightEpoch = epoch
         if !silent {
             isLoading = true
             error = nil
         }
-        statusTask = Task { @MainActor in
+        statusTask = Task { @MainActor [weak self] in
             defer {
-                if !silent && epoch == sessionEpoch {
-                    isLoading = false
+                if let self, self.statusGeneration == generation && self.sessionEpoch == epoch {
+                    self.isLoading = false
+                    self.statusTask = nil
+                    self.statusInFlightEpoch = nil
                 }
             }
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlGetStatus(target)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
+                guard !Task.isCancelled && self.sessionEpoch == epoch && self.statusGeneration == generation else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                if !silent {
+                guard !Task.isCancelled && self.sessionEpoch == epoch && self.statusGeneration == generation else { return }
+                if !silent || self.isLoading {
                     self.error = error.localizedDescription
                 }
             }
@@ -328,27 +376,28 @@ final class DeviceControlController {
     func scheduleBrightnessCommit(_ value: Int32) {
         let epoch = sessionEpoch
         brightnessDebounceTask?.cancel()
-        brightnessDebounceTask = Task { @MainActor in
+        brightnessDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled && epoch == sessionEpoch else { return }
-            commitBrightness(value)
+            guard let self, !Task.isCancelled && epoch == self.sessionEpoch else { return }
+            self.commitBrightness(value)
         }
     }
 
     private func commitBrightness(_ value: Int32) {
         let epoch = sessionEpoch
         brightnessCommitTask?.cancel()
-        brightnessCommitTask = Task { @MainActor in
+        brightnessCommitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlSetBrightness(target, value)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -365,27 +414,28 @@ final class DeviceControlController {
     func scheduleVolumeCommit(_ value: Int32) {
         let epoch = sessionEpoch
         volumeDebounceTask?.cancel()
-        volumeDebounceTask = Task { @MainActor in
+        volumeDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled && epoch == sessionEpoch else { return }
-            commitVolume(value)
+            guard let self, !Task.isCancelled && epoch == self.sessionEpoch else { return }
+            self.commitVolume(value)
         }
     }
 
     private func commitVolume(_ value: Int32) {
         let epoch = sessionEpoch
         volumeCommitTask?.cancel()
-        volumeCommitTask = Task { @MainActor in
+        volumeCommitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlSetVolume(target, value)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -396,20 +446,21 @@ final class DeviceControlController {
         let epoch = sessionEpoch
         volumeMuted = nextMuted
         feedbackTrigger &+= 1
-        actionTask?.cancel()
-        actionTask = Task { @MainActor in
+        muteTask?.cancel()
+        muteTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlSetMuted(target, nextMuted)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
-                volumeMuted = result.muted
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
+                self.volumeMuted = result.muted
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                volumeMuted = !nextMuted
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.volumeMuted = !nextMuted
                 self.error = error.localizedDescription
             }
         }
@@ -421,20 +472,21 @@ final class DeviceControlController {
         let epoch = sessionEpoch
         displayAsleep = !nextOn
         feedbackTrigger &+= 1
-        actionTask?.cancel()
-        actionTask = Task { @MainActor in
+        displayPowerTask?.cancel()
+        displayPowerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlSetDisplayOn(target, nextOn)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
-                displayAsleep = result.displayAsleep
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
+                self.displayAsleep = result.displayAsleep
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                displayAsleep = previousAsleep
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.displayAsleep = previousAsleep
                 self.error = error.localizedDescription
             }
         }
@@ -444,18 +496,19 @@ final class DeviceControlController {
         let enable = !isCaffeinated
         let epoch = sessionEpoch
         feedbackTrigger &+= 1
-        actionTask?.cancel()
-        actionTask = Task { @MainActor in
+        caffeinateTask?.cancel()
+        caffeinateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlSetCaffeinate(target, enable)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -467,30 +520,37 @@ final class DeviceControlController {
         feedbackTrigger &+= 1
         error = nil
         restartNotice = String(localized: "Restarting “\(computer.displayName)”…", table: "DeviceGallery")
-        actionTask?.cancel()
-        actionTask = Task { @MainActor in
+        restartTask?.cancel()
+        restartTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (result, endpoint) = try await executeOperation { target in
+                let (result, endpoint) = try await self.executeOperation { target in
                     try await Libsharing.deviceControlRestart(target)
                 }
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                applyResult(result, endpoint: endpoint, epoch: epoch)
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.applyResult(result, endpoint: endpoint, epoch: epoch)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled && epoch == sessionEpoch else { return }
-                restartNotice = nil
+                guard !Task.isCancelled && epoch == self.sessionEpoch else { return }
+                self.restartNotice = nil
                 self.error = error.localizedDescription
             }
         }
     }
 
-    func cleanupSessions() {
-        sessionEpoch &+= 1
+    private func cancelAllTasks() {
         statusTask?.cancel()
         statusTask = nil
-        actionTask?.cancel()
-        actionTask = nil
+        statusInFlightEpoch = nil
+        muteTask?.cancel()
+        muteTask = nil
+        displayPowerTask?.cancel()
+        displayPowerTask = nil
+        caffeinateTask?.cancel()
+        caffeinateTask = nil
+        restartTask?.cancel()
+        restartTask = nil
         brightnessDebounceTask?.cancel()
         brightnessDebounceTask = nil
         volumeDebounceTask?.cancel()
@@ -499,11 +559,26 @@ final class DeviceControlController {
         brightnessCommitTask = nil
         volumeCommitTask?.cancel()
         volumeCommitTask = nil
-        isLoading = false
-        for host in trackedHosts where !host.isEmpty {
-            Libsharing.closeDeviceControlSessions(host)
+    }
+
+    private func closeHostsAsync(_ hosts: Set<String>) {
+        let nonEmpty = hosts.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+        Self.closeQueue.async {
+            for host in nonEmpty {
+                Libsharing.closeDeviceControlSessions(host)
+            }
         }
+    }
+
+    func cleanupSessions() {
+        sessionEpoch &+= 1
+        statusGeneration &+= 1
+        cancelAllTasks()
+        isLoading = false
+        let hostsToClose = trackedHosts
         trackedHosts.removeAll()
+        closeHostsAsync(hostsToClose)
         if let computer {
             recordHosts(for: computer)
         }

@@ -525,6 +525,177 @@ func TestStreamRelayUnreachableFallbackToDirectUDP(t *testing.T) {
 	}
 }
 
+// Test 4: End-to-end Plan A relay RS-FEC recovery while media.Stream decrypts
+// delivered SRTP datagrams in-place. Verifies that ReceiverRelay isolates FEC
+// group shard buffers from delivered payloads (zero data race, zero HMAC auth
+// failures when RS-FEC reconstructs dropped encrypted SRTP packets).
+func TestStreamRelayFECRecoveryWithInPlaceSRTPDecryption(t *testing.T) {
+	const pskHex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	pskDecoded, err := hex.DecodeString(pskHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxyConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyConn.Close()
+
+	var (
+		mu          sync.Mutex
+		videoSender *relay.SenderRelay
+		droppedData atomic.Uint64
+	)
+
+	ctrlSrv, err := relay.NewControlServer("127.0.0.1:0", []byte(pskHex), func(req relay.AnnounceRequest, _ net.Addr) (relay.AnnounceResponse, error) {
+		cAddr, err := net.ResolveUDPAddr("udp", req.ClientUDPAddr)
+		if err != nil {
+			return relay.AnnounceResponse{}, err
+		}
+		vSrv, err := relay.NewSenderRelay(relay.SenderConfig{
+			SessionID:         req.SessionID,
+			Mode:              relay.ModePhase2FECRTX,
+			ListenAddr:        "127.0.0.1:0",
+			RemoteAddr:        proxyConn.LocalAddr().(*net.UDPAddr),
+			NominalK:          8,
+			MaxM:              4,
+			PartialFlushDelay: 50 * time.Millisecond,
+		})
+		if err != nil {
+			return relay.AnnounceResponse{}, err
+		}
+		// Force FEC 8+2 active on sender immediately.
+		vSrv.RCTL().ApplyRemoteTelemetry(relay.TelemetryReport{
+			RawLossPermille: 45,
+			CongestionState: uint8(relay.CongestionNone),
+		}, time.Now())
+
+		mu.Lock()
+		videoSender = vSrv
+		mu.Unlock()
+
+		go func(senderAddr *net.UDPAddr, dst *net.UDPAddr) {
+			buf := make([]byte, 2048)
+			for {
+				n, from, rerr := proxyConn.ReadFromUDP(buf)
+				if rerr != nil {
+					return
+				}
+				if from.Port == dst.Port {
+					// Drop NACKs so recovery must come from RS-FEC, not RTX.
+					if hdr, _, perr := relay.ParsePacket(buf[:n]); perr == nil && hdr.Type == relay.TypeNACK {
+						continue
+					}
+					_, _ = proxyConn.WriteToUDP(buf[:n], senderAddr)
+					continue
+				}
+				if hdr, _, perr := relay.ParsePacket(buf[:n]); perr == nil &&
+					hdr.Type == relay.TypeData && hdr.FECM > 0 && hdr.FECIdx == 3 {
+					droppedData.Add(1)
+					continue
+				}
+				_, _ = proxyConn.WriteToUDP(buf[:n], dst)
+			}
+		}(vSrv.LocalAddr(), cAddr)
+
+		return relay.AnnounceResponse{
+			Accepted:      true,
+			SessionID:     req.SessionID,
+			RelayUDPPort:  uint16(proxyConn.LocalAddr().(*net.UDPAddr).Port),
+			Mode:          relay.ModePhase2FECRTX,
+			BindingCloser: funcCloser(vSrv.Close),
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlSrv.Close()
+	go func() { _ = ctrlSrv.Serve() }()
+
+	offer, err := NewOffer(OfferOptions{
+		Codecs:           []Codec{CodecHEVC},
+		TilesPerFrame:    1,
+		Audio:            false,
+		ImmediatePlayout: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stream := NewStream(StreamConfig{
+		Offer:  offer,
+		Remote: netip.MustParseAddr("127.0.0.1"),
+		Local:  netip.MustParseAddr("127.0.0.1"),
+		Sink:   noopSink{stopped: make(chan error, 1)},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Relay: RelayConfig{
+			Enabled:        true,
+			ControlPort:    ctrlSrv.Addr().(*net.TCPAddr).Port,
+			PSK:            pskDecoded,
+			Mode:           relay.ModePhase2FECRTX,
+			ConnectTimeout: 500 * time.Millisecond,
+		},
+	})
+	defer stream.Close()
+
+	if err := stream.HandleRectangle(buildPortsReply(0, false, 16402, false, 0, false)); err != nil {
+		t.Fatalf("HandleRectangle(Ports): %v", err)
+	}
+
+	mu.Lock()
+	vSrv := videoSender
+	mu.Unlock()
+	if vSrv == nil {
+		t.Fatal("expected videoSender initialized")
+	}
+
+	videoProt := newTestSRTPProtector(t, offer.videoReceive[:])
+	const ssrc uint32 = 0x33445566
+	const totalGroups = 4
+	const totalPkts = totalGroups * 8
+
+	payload := make([]byte, 900)
+	for i := range payload {
+		payload[i] = byte(i*17 + 3)
+	}
+
+	for seq := uint64(1); seq <= totalPkts; seq++ {
+		payload[0] = 0x40
+		payload[1] = 0x01
+		payload[2] = byte(seq)
+		pkt := videoProt.protect(ssrc, seq, uint32(seq)*1440, payloadTypeHEVC, seq%8 == 0, payload)
+		if err := vSrv.SendPacket(relay.LegVideo1, pkt, false, seq%8 == 0); err != nil {
+			t.Fatalf("SendPacket(%d): %v", seq, err)
+		}
+		// Give media.Stream time to decrypt early packets in-place before parity arrives.
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := stream.Stats()
+		if st.VideoPackets >= totalPkts && st.RelayFECRecovered >= totalGroups {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	st := stream.Stats()
+	if droppedData.Load() != totalGroups {
+		t.Fatalf("expected %d dropped data packets, got %d", totalGroups, droppedData.Load())
+	}
+	if st.AuthFailures != 0 {
+		t.Fatalf("RS-FEC recovery corrupted SRTP packets (in-place decryption race): AuthFailures=%d", st.AuthFailures)
+	}
+	if st.RelayFECRecovered < totalGroups {
+		t.Fatalf("expected >= %d FEC recoveries, got %d (VideoPackets=%d)", totalGroups, st.RelayFECRecovered, st.VideoPackets)
+	}
+	if st.VideoPackets != totalPkts {
+		t.Fatalf("expected all %d SRTP video packets authenticated & received, got %d", totalPkts, st.VideoPackets)
+	}
+}
+
 type funcCloser func() error
 
 func (f funcCloser) Close() error { return f() }

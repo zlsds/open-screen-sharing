@@ -31,6 +31,7 @@ struct ComputerEditor: View {
     @State private var keepsAlive: Bool
     @State private var disablesUDP: Bool
     @State private var reversesScrolling: Bool
+    @State private var preferPhysicalDisplay: Bool
     @State private var groupName: String
     @State private var wakeMAC: String
     @State private var relayEnabled: Bool
@@ -82,6 +83,7 @@ struct ComputerEditor: View {
         _keepsAlive = State(initialValue: computer.keepsAlive)
         _disablesUDP = State(initialValue: computer.disablesUDP)
         _reversesScrolling = State(initialValue: computer.reversesScrolling)
+        _preferPhysicalDisplay = State(initialValue: computer.preferPhysicalDisplay)
         _groupName = State(initialValue: AppSettings.shared.group(for: computer.id) ?? "")
         _wakeMAC = State(initialValue: AppSettings.shared.wakeMAC(for: computer.id) ?? "")
         let relay = RelayPreferences.configuration(for: computer.id)
@@ -351,6 +353,15 @@ struct ComputerEditor: View {
                     if showsStreamMode {
                         Text("Auto uses 4-Band 4:4:4 on direct LAN and Single-Band low latency over proxy tunnels. You can also switch during a session.", tableName: "LocalOptimizations")
                     }
+                }
+            }
+            if choice == .appleVNC {
+                Section {
+                    Toggle("Use Physical Display", isOn: $preferPhysicalDisplay)
+                } header: {
+                    Text("Display")
+                } footer: {
+                    Text("Connect directly to this Mac’s physical display instead of creating a virtual display. Helpful on macOS 27 to avoid Space clipping after disconnect or preserve BetterDisplay and multi-monitor layouts.")
                 }
             }
             if setup == nil && choice != .rdp {
@@ -662,6 +673,7 @@ struct ComputerEditor: View {
                 computer.keepsAlive = keepsAlive
                 computer.disablesUDP = disablesUDP
                 computer.reversesScrolling = choice != .appleVNC && reversesScrolling
+                computer.preferPhysicalDisplay = choice == .appleVNC && preferPhysicalDisplay
             }
         } catch {
             alert = AlertState(String(localized: "Save Failed"), error: error)

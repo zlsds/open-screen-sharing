@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,4 +262,137 @@ func parseIoregDisplayPowerState(output string, appleSilicon bool) (asleep bool,
 		return false, false
 	}
 	return !anyAwake, true
+}
+
+// DisplayTopologyEntry captures strictly read-only, privacy-safe geometry and
+// power/mirror flags for one active CoreGraphics display (zero window titles,
+// zero desktop content, zero PII).
+type DisplayTopologyEntry struct {
+	ID        uint32
+	Main      bool
+	Builtin   bool
+	Online    bool
+	Asleep    bool
+	MirrorOf  uint32 // 0 (kCGNullDirectDisplay) when not mirroring
+	BoundsX   int
+	BoundsY   int
+	BoundsW   int
+	BoundsH   int
+	PixelW    int
+	PixelH    int
+	RefreshHz float64
+}
+
+// DisplayTopologySnapshot is a read-only point-in-time list of active displays.
+type DisplayTopologySnapshot struct {
+	Supported bool
+	Displays  []DisplayTopologyEntry
+}
+
+func compareDisplayTopology(current, baseline DisplayTopologySnapshot) (matchesBind bool, builtinBoundsMatch bool) {
+	curMap := make(map[uint32]DisplayTopologyEntry, len(current.Displays))
+	for _, d := range current.Displays {
+		curMap[d.ID] = d
+	}
+	baseMap := make(map[uint32]DisplayTopologyEntry, len(baseline.Displays))
+	for _, d := range baseline.Displays {
+		baseMap[d.ID] = d
+	}
+
+	builtinBoundsMatch = true
+	for id, bd := range baseMap {
+		if !bd.Builtin {
+			continue
+		}
+		cd, ok := curMap[id]
+		if !ok ||
+			cd.BoundsX != bd.BoundsX || cd.BoundsY != bd.BoundsY ||
+			cd.BoundsW != bd.BoundsW || cd.BoundsH != bd.BoundsH ||
+			cd.PixelW != bd.PixelW || cd.PixelH != bd.PixelH {
+			builtinBoundsMatch = false
+			break
+		}
+	}
+
+	if len(curMap) != len(baseMap) {
+		return false, builtinBoundsMatch
+	}
+	for id, bd := range baseMap {
+		cd, ok := curMap[id]
+		if !ok ||
+			cd.Main != bd.Main ||
+			cd.Builtin != bd.Builtin ||
+			cd.Online != bd.Online ||
+			cd.Asleep != bd.Asleep ||
+			cd.MirrorOf != bd.MirrorOf ||
+			cd.BoundsX != bd.BoundsX || cd.BoundsY != bd.BoundsY ||
+			cd.BoundsW != bd.BoundsW || cd.BoundsH != bd.BoundsH ||
+			cd.PixelW != bd.PixelW || cd.PixelH != bd.PixelH {
+			return false, builtinBoundsMatch
+		}
+	}
+	return true, builtinBoundsMatch
+}
+
+// formatDisplayTopologyLog formats a single compact, privacy-safe structured line
+// for BIND, UNBIND, and post-teardown display topology observations.
+func formatDisplayTopologyLog(phase string, sessionID uint32, gen uint64, snap DisplayTopologySnapshot, baseline *DisplayTopologySnapshot) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "display_topology phase=%s id=0x%08x gen=%d", phase, sessionID, gen)
+	if !snap.Supported {
+		b.WriteString(" supported=false")
+		return b.String()
+	}
+	fmt.Fprintf(&b, " count=%d", len(snap.Displays))
+	if baseline != nil && baseline.Supported {
+		matchesBind, builtinBoundsMatch := compareDisplayTopology(snap, *baseline)
+		fmt.Fprintf(&b, " bind_count=%d matches_bind=%t builtin_bounds_match=%t",
+			len(baseline.Displays), matchesBind, builtinBoundsMatch)
+	}
+
+	entries := make([]DisplayTopologyEntry, len(snap.Displays))
+	copy(entries, snap.Displays)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Main != entries[j].Main {
+			return entries[i].Main
+		}
+		return entries[i].ID < entries[j].ID
+	})
+
+	b.WriteString(" displays=[")
+	for i, d := range entries {
+		if i > 0 {
+			b.WriteByte(';')
+		}
+		fmt.Fprintf(&b, "id=%d(", d.ID)
+		if d.Main {
+			b.WriteString("main,")
+		}
+		if d.Builtin {
+			b.WriteString("builtin,")
+		} else {
+			b.WriteString("ext,")
+		}
+		if d.Online {
+			b.WriteString("online,")
+		} else {
+			b.WriteString("offline,")
+		}
+		if d.Asleep {
+			b.WriteString("asleep")
+		} else {
+			b.WriteString("awake")
+		}
+		if d.MirrorOf != 0 {
+			fmt.Fprintf(&b, ",mirror=%d", d.MirrorOf)
+		}
+		fmt.Fprintf(&b, ",bounds=%d,%d,%dx%d,px=%dx%d",
+			d.BoundsX, d.BoundsY, d.BoundsW, d.BoundsH, d.PixelW, d.PixelH)
+		if d.RefreshHz > 0 {
+			fmt.Fprintf(&b, "@%.1fHz", d.RefreshHz)
+		}
+		b.WriteByte(')')
+	}
+	b.WriteByte(']')
+	return b.String()
 }

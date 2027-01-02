@@ -82,18 +82,41 @@ func newRelayLegInbox(done <-chan struct{}) *relayLegInbox {
 	}
 }
 
+var relayPayloadPool = sync.Pool{
+	New: func() any {
+		return new([relay.MaxPayloadSize]byte)
+	},
+}
+
+func allocRelayPayload(n int) []byte {
+	if n <= relay.MaxPayloadSize {
+		bp := relayPayloadPool.Get().(*[relay.MaxPayloadSize]byte)
+		return bp[:n]
+	}
+	return make([]byte, n)
+}
+
+func recycleRelayPayload(b []byte) {
+	if cap(b) == relay.MaxPayloadSize {
+		relayPayloadPool.Put((*[relay.MaxPayloadSize]byte)(b[:relay.MaxPayloadSize]))
+	}
+}
+
 func (b *relayLegInbox) push(payload []byte, recovered bool, isRTCP bool) {
 	select {
 	case <-b.done:
+		recycleRelayPayload(payload)
 		return
 	default:
 	}
 	select {
 	case b.ch <- relayPacket{data: payload, recovered: recovered, isRTCP: isRTCP}:
 	case <-b.done:
+		recycleRelayPayload(payload)
 	default:
 		// Non-blocking drop under extreme downstream stall so ReceiverRelay's
 		// delivery goroutine never stalls or deadlocks teardown.
+		recycleRelayPayload(payload)
 	}
 }
 
@@ -207,16 +230,16 @@ func (t *relayTransport) stats() (fecRecovered, rtxRecovered, dupBlocked uint64)
 		return 0, 0, 0
 	}
 	if t.video != nil {
-		vm := t.video.Metrics()
-		fecRecovered += vm.FECRecovered
-		rtxRecovered += vm.RTXRecovered
-		dupBlocked += vm.DuplicatesBlocked
+		fec, rtx, dup := t.video.RecoveryCounters()
+		fecRecovered += fec
+		rtxRecovered += rtx
+		dupBlocked += dup
 	}
 	if t.audio != nil {
-		am := t.audio.Metrics()
-		fecRecovered += am.FECRecovered
-		rtxRecovered += am.RTXRecovered
-		dupBlocked += am.DuplicatesBlocked
+		fec, rtx, dup := t.audio.RecoveryCounters()
+		fecRecovered += fec
+		rtxRecovered += rtx
+		dupBlocked += dup
 	}
 	return fecRecovered, rtxRecovered, dupBlocked
 }
@@ -225,11 +248,11 @@ func (t *relayTransport) physicalCongestionFloor() time.Duration {
 	if t == nil || t.video == nil {
 		return 0
 	}
-	snap := t.video.RCTL().Snapshot()
-	if snap.Logical.CongestionSignal < relay.CongestionActive {
+	rctl := t.video.RCTL()
+	if rctl.CongestionSignal() < relay.CongestionActive {
 		return 0
 	}
-	floor := snap.Physical.PhysicalOWRD
+	floor := rctl.PhysicalOWRD()
 	if floor < relayCongestionMinFloor {
 		floor = relayCongestionMinFloor
 	}
@@ -360,6 +383,7 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 		SenderAddr:     &net.UDPAddr{IP: remoteIP, Port: videoPort, Zone: remote.Zone()},
 		AllowedPeerIP:  remoteIP,
 		MaxPayloadSize: resp.MaxPayloadSize,
+		AllocPayload:   allocRelayPayload,
 		OnDeliver: func(_ relay.LegID, payload []byte, recovered bool, isRTCP bool) {
 			videoInbox.push(payload, recovered, isRTCP)
 		},
@@ -383,6 +407,7 @@ func (s *Stream) openRelayTransport(cfg RelayConfig, ports *Ports) (*relayTransp
 			SenderAddr:     &net.UDPAddr{IP: remoteIP, Port: audioPort, Zone: remote.Zone()},
 			AllowedPeerIP:  remoteIP,
 			MaxPayloadSize: resp.MaxPayloadSize,
+			AllocPayload:   allocRelayPayload,
 			OnDeliver: func(_ relay.LegID, payload []byte, recovered bool, isRTCP bool) {
 				audioInbox.push(payload, recovered, isRTCP)
 			},

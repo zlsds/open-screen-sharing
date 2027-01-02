@@ -558,6 +558,8 @@ private struct AddressEditorView: View {
     let onDelete: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    private let initialAddressKind: AddressKind
+    private let initialNetworkConfiguration: NetworkConfiguration
     @State private var addressText: String
     @State private var customizedNetwork = false
     @State private var invalidAddress = false
@@ -577,6 +579,8 @@ private struct AddressEditorView: View {
         self.isNew = isNew
         self.onAdd = onAdd
         self.onDelete = onDelete
+        self.initialAddressKind = endpoint.wrappedValue.address.kind
+        self.initialNetworkConfiguration = endpoint.wrappedValue.networkConfiguration
         _addressText = State(
             initialValue: isNew ? "" : endpoint.wrappedValue.address.description(defaultPort: remoteProtocol.defaultPort)
         )
@@ -619,14 +623,7 @@ private struct AddressEditorView: View {
                             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard let parsed = ConnectionTarget.endpoint(parsing: Substring(trimmed)) else { return }
                             let updated = ComputerAddress(host: parsed.host, port: parsed.port ?? remoteProtocol.defaultPort)
-                            if isNew {
-                                endpoint.address = updated
-                                if !customizedNetwork {
-                                    endpoint.networkConfiguration = .defaultConfiguration(for: updated.kind)
-                                }
-                            } else {
-                                endpoint.address = updated
-                            }
+                            applyAddressChange(updated)
                         }
                 }
                 if usesHighPerformance {
@@ -773,6 +770,16 @@ private struct AddressEditorView: View {
         }
     }
 
+    private func applyAddressChange(_ updated: ComputerAddress) {
+        endpoint.address = updated
+        guard !customizedNetwork else { return }
+        if isNew || updated.kind != initialAddressKind {
+            endpoint.networkConfiguration = .defaultConfiguration(for: updated.kind)
+        } else {
+            endpoint.networkConfiguration = initialNetworkConfiguration
+        }
+    }
+
     private func commit() {
         guard let parsed = ConnectionTarget.endpoint(parsing: Substring(trimmedAddress)) else {
             invalidAddress = true
@@ -780,11 +787,8 @@ private struct AddressEditorView: View {
             return
         }
         let updatedAddress = ComputerAddress(host: parsed.host, port: parsed.port ?? remoteProtocol.defaultPort)
-        endpoint.address = updatedAddress
+        applyAddressChange(updatedAddress)
         if isNew {
-            if !customizedNetwork {
-                endpoint.networkConfiguration = .defaultConfiguration(for: updatedAddress.kind)
-            }
             onAdd?(endpoint)
             dismiss()
         } else {

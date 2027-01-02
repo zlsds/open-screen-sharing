@@ -5,6 +5,7 @@ package main
 /*
 #cgo LDFLAGS: -framework CoreGraphics -framework IOKit -framework CoreFoundation -framework CoreAudio -framework AudioToolbox
 #include <dlfcn.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -87,6 +88,70 @@ static int oss_display_is_asleep(void) {
 		return -1;
 	}
 	return CGDisplayIsAsleep(mainID) ? 1 : 0;
+}
+
+typedef struct {
+	uint32_t display_id;
+	int is_main;
+	int is_builtin;
+	int is_online;
+	int is_asleep;
+	uint32_t mirror_of;
+	int bounds_x;
+	int bounds_y;
+	int bounds_w;
+	int bounds_h;
+	int pixel_w;
+	int pixel_h;
+	double refresh_hz;
+} oss_display_entry_t;
+
+static int oss_snapshot_displays(oss_display_entry_t *out, int max_count) {
+	if (!out || max_count <= 0) {
+		return -1;
+	}
+	if (max_count > 32) {
+		max_count = 32;
+	}
+	CGDirectDisplayID ids[32];
+	uint32_t count = 0;
+	if (CGGetActiveDisplayList((uint32_t)max_count, ids, &count) != kCGErrorSuccess) {
+		return -1;
+	}
+	if (count == 0) {
+		// When all displays are asleep, CGGetActiveDisplayList returns 0; fall back
+		// to CGGetOnlineDisplayList so sleeping physical displays remain observable.
+		if (CGGetOnlineDisplayList((uint32_t)max_count, ids, &count) != kCGErrorSuccess) {
+			return -1;
+		}
+	}
+	CGDirectDisplayID mainID = CGMainDisplayID();
+	for (uint32_t i = 0; i < count; i++) {
+		CGDirectDisplayID did = ids[i];
+		CGRect bounds = CGDisplayBounds(did);
+		oss_display_entry_t *e = &out[i];
+		e->display_id = (uint32_t)did;
+		e->is_main = (did == mainID) ? 1 : 0;
+		e->is_builtin = CGDisplayIsBuiltin(did) ? 1 : 0;
+		e->is_online = CGDisplayIsOnline(did) ? 1 : 0;
+		e->is_asleep = CGDisplayIsAsleep(did) ? 1 : 0;
+		e->mirror_of = (uint32_t)CGDisplayMirrorsDisplay(did);
+		e->bounds_x = (int)lround(bounds.origin.x);
+		e->bounds_y = (int)lround(bounds.origin.y);
+		e->bounds_w = (int)lround(bounds.size.width);
+		e->bounds_h = (int)lround(bounds.size.height);
+		e->pixel_w = 0;
+		e->pixel_h = 0;
+		e->refresh_hz = 0.0;
+		CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+		if (mode != NULL) {
+			e->pixel_w = (int)CGDisplayModeGetPixelWidth(mode);
+			e->pixel_h = (int)CGDisplayModeGetPixelHeight(mode);
+			e->refresh_hz = CGDisplayModeGetRefreshRate(mode);
+			CGDisplayModeRelease(mode);
+		}
+	}
+	return (int)count;
 }
 
 static int oss_wake_display(void) {
@@ -386,4 +451,36 @@ func (dc *DeviceController) scheduleRestartLocked() error {
 		performMacRestart(logger)
 	})
 	return nil
+}
+
+func snapshotDisplayTopology() DisplayTopologySnapshot {
+	const maxDisplays = 32
+	var entries [maxDisplays]C.oss_display_entry_t
+	n := int(C.oss_snapshot_displays(&entries[0], C.int(maxDisplays)))
+	if n < 0 {
+		return DisplayTopologySnapshot{Supported: false}
+	}
+	out := make([]DisplayTopologyEntry, 0, n)
+	for i := 0; i < n; i++ {
+		e := entries[i]
+		out = append(out, DisplayTopologyEntry{
+			ID:        uint32(e.display_id),
+			Main:      e.is_main != 0,
+			Builtin:   e.is_builtin != 0,
+			Online:    e.is_online != 0,
+			Asleep:    e.is_asleep != 0,
+			MirrorOf:  uint32(e.mirror_of),
+			BoundsX:   int(e.bounds_x),
+			BoundsY:   int(e.bounds_y),
+			BoundsW:   int(e.bounds_w),
+			BoundsH:   int(e.bounds_h),
+			PixelW:    int(e.pixel_w),
+			PixelH:    int(e.pixel_h),
+			RefreshHz: float64(e.refresh_hz),
+		})
+	}
+	return DisplayTopologySnapshot{
+		Supported: true,
+		Displays:  out,
+	}
 }

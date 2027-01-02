@@ -88,6 +88,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
     var keepsAlive = false
     var disablesUDP = false
     var reversesScrolling = false
+    var preferPhysicalDisplay = false
 
     var quality = SessionQuality.adaptive
     var observes = false
@@ -129,6 +130,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
         case keepsAlive
         case disablesUDP
         case reversesScrolling
+        case preferPhysicalDisplay
         case quality
         case observes
         case sharesClipboard
@@ -168,6 +170,7 @@ nonisolated struct Computer: Codable, Identifiable, Hashable, FetchableRecord, P
         keepsAlive = try container.decode(Bool.self, forKey: .keepsAlive)
         disablesUDP = try container.decode(Bool.self, forKey: .disablesUDP)
         reversesScrolling = try container.decode(Bool.self, forKey: .reversesScrolling)
+        preferPhysicalDisplay = try container.decodeIfPresent(Bool.self, forKey: .preferPhysicalDisplay) ?? false
         quality = try container.decode(SessionQuality.self, forKey: .quality)
         observes = try container.decode(Bool.self, forKey: .observes)
         sharesClipboard = try container.decode(Bool.self, forKey: .sharesClipboard)

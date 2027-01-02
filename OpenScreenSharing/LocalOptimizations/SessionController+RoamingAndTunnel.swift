@@ -74,6 +74,14 @@ extension SessionController {
     }
 
     func configureSessionNetwork(endpoint: ComputerEndpoint, viaProxyTunnel: Bool) -> NetworkConfiguration {
+        if isInputGated || local.isRecoveringReconnect || hasConnected {
+            beginRecoveryGate(
+                reason: local.isRecoveringReconnect ? "reconnect_open_session" : "session_reopen",
+                armFallbackIfConnected: false
+            )
+        } else {
+            inputStabilityGuard.advanceGeneration(reason: "session_open", cancelActiveInputs: false)
+        }
         let nextAddressKey = Self.normalizedAddressKey(endpoint.address)
         if local.steppedDownToCoreDevice, let silentKey = local.lastSilentEndpointKey, nextAddressKey != silentKey {
             local.steppedDownToCoreDevice = false
@@ -166,6 +174,11 @@ extension SessionController {
         local.activeVideoBands = nil
         local.serverNegotiatedSingleBand = false
         local.mediaConfigGeneration &+= 1
+        beginRecoveryGate(
+            reason: "media_renegotiation",
+            requiredMediaConfigGeneration: local.mediaConfigGeneration,
+            armFallbackIfConnected: phase == .connected
+        )
         sink?.expectMediaConfigRestart(generation: local.mediaConfigGeneration)
         (targetSession ?? session)?.updateNetworkConfiguration(offerNetwork, restart: true)
     }
@@ -192,7 +205,7 @@ extension SessionController {
         let needsRestart = previous?.chroma != effectiveNetwork.chroma
         local.sessionNetworkConfiguration = effectiveNetwork
         local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
-        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
         updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
@@ -237,7 +250,7 @@ extension SessionController {
             || previous?.chroma != effectiveNetwork.chroma
             || previous?.maximumBitrate != effectiveNetwork.maximumBitrate
         local.sessionNetworkConfiguration = effectiveNetwork
-        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
         updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
@@ -296,7 +309,7 @@ extension SessionController {
                 || previous?.chroma != effectiveNetwork.chroma
                 || previous?.maximumBitrate != effectiveNetwork.maximumBitrate)
         local.sessionNetworkConfiguration = effectiveNetwork
-        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+        pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
         updateAudioJitterProfile()
         let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
         if newHDR != hdrEnabled {
@@ -321,6 +334,7 @@ extension SessionController {
         if let mediaConfigGeneration, mediaConfigGeneration != local.mediaConfigGeneration {
             return
         }
+        inputStabilityGuard.noteMediaConfigFormatApplied(generation: mediaConfigGeneration ?? local.mediaConfigGeneration)
         local.activeVideoBands = videoFormat.bands
         if videoFormat.bands <= 1 {
             if (local.offeredVideoBands ?? 0) > 1 {
@@ -345,7 +359,7 @@ extension SessionController {
             effective.lowLatencyGamingMode = keepGaming
             effective.adaptiveBitrateCapMbps = keepAdaptiveCap
             local.sessionNetworkConfiguration = effective
-            pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming)
+            pipeline.updatePresentationProfile(quality: effective.quality, lowLatency: effective.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
             session?.updateNetworkConfiguration(effective, restart: false)
         }
         updateAudioJitterProfile()
@@ -378,7 +392,7 @@ extension SessionController {
             }
             local.sessionNetworkConfiguration = effectiveNetwork
             local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
-            pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+            pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: isVerifiedLANTransport)
             updateAudioJitterProfile()
             let newHDR = hdrPreference && DecoderCapabilities.current.supportsHDR && networkSupportsHDR
             if newHDR != hdrEnabled {
@@ -390,7 +404,10 @@ extension SessionController {
             recordConnectRouteDiagnostics(source: "server_info")
         }
         if !hadServerInfo, info.hasServerInfo, phase == .connected {
+            noteTransportConnectedForInputGate()
             maybeScheduleAutoBiometricUnlock()
+        } else if info.hasServerInfo, phase == .connected, isInputGated {
+            noteTransportConnectedForInputGate()
         }
     }
 
@@ -400,6 +417,7 @@ extension SessionController {
         local.mode5RecoveryTask?.cancel()
         local.mode5RecoveryTask = nil
         if usesHighPerformance, failure.kind == .silent || failure.kind == .network, sceneInBackground {
+            beginRecoveryGate(reason: "video_failure_background", armFallbackIfConnected: false)
             restartsHighPerformanceOnReturn = true
             return
         }
@@ -409,6 +427,7 @@ extension SessionController {
             failure.kind == .busy || failure.kind == .unsupported
                 || failure.kind == .undecodable || failure.kind == .refused || failure.kind == .other
         {
+            beginRecoveryGate(reason: "video_fallback_standard", armFallbackIfConnected: true)
             fallbackToStandardMode(reason: failure)
             return
         }
@@ -418,6 +437,7 @@ extension SessionController {
             local.inPlaceMediaRestartAttempts < Self.maxInPlaceMediaRestarts
         {
             local.inPlaceMediaRestartAttempts += 1
+            beginRecoveryGate(reason: "media_inplace_restart", armFallbackIfConnected: true)
             Diagnostics.record(category: "session", event: "media_inplace_restart", fields: [
                 "attempt": "\(local.inPlaceMediaRestartAttempts)",
                 "steppedDownToCoreDevice": local.steppedDownToCoreDevice ? "true" : "false",
@@ -450,10 +470,12 @@ extension SessionController {
                 "steppedDownToCoreDevice": steppedDown ? "true" : "false",
                 "networkQuality": local.sessionNetworkConfiguration?.quality.rawValue ?? "unknown",
             ])
+            beginRecoveryGate(reason: "media_roam_reconnect", armFallbackIfConnected: false)
             scheduleReconnect(with: credentials)
             return
         }
         if tcpAlive {
+            beginRecoveryGate(reason: "video_fallback_standard", armFallbackIfConnected: true)
             fallbackToStandardMode(reason: failure)
             return
         }
@@ -461,6 +483,9 @@ extension SessionController {
     }
 
     func scheduleVideoStabilityResetIfNeeded() {
+        if phase == .connected, picture == .current, !sceneInBackground {
+            noteFreshFramePresented()
+        }
         scheduleMode5RecoveryIfNeeded()
         guard phase == .connected, isVideo, picture == .current, !sceneInBackground,
             reconnectAttempts > 0 || !local.silentEndpoints.isEmpty || local.inPlaceMediaRestartAttempts > 0,
@@ -544,7 +569,7 @@ extension SessionController {
             self.local.steppedDownToCoreDevice = false
             self.local.sessionNetworkConfiguration = effectiveNetwork
             self.local.internetFullChroma = effectiveNetwork.resolvedInternetFullChroma
-            self.pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming)
+            self.pipeline.updatePresentationProfile(quality: effectiveNetwork.quality, lowLatency: effectiveNetwork.isLocalGaming, isVerifiedLAN: self.isVerifiedLANTransport)
             self.updateAudioJitterProfile()
             let newHDR = self.hdrPreference && DecoderCapabilities.current.supportsHDR && self.networkSupportsHDR
             if newHDR != self.hdrEnabled {
@@ -569,6 +594,7 @@ extension SessionController {
         updateRemoteWakefulness()
         guard !isClosing else { return }
         if phase == .connected {
+            beginRecoveryGate(reason: "system_wake", armFallbackIfConnected: true)
             Diagnostics.record(category: "session", event: "system_did_wake", fields: [
                 "isVideo": isVideo ? "true" : "false",
             ])
@@ -596,6 +622,9 @@ extension SessionController {
             local.pathRoamTask = nil
             local.mode5RecoveryTask?.cancel()
             local.mode5RecoveryTask = nil
+            if phase.isActive {
+                beginRecoveryGate(reason: "network_path_unsatisfied", armFallbackIfConnected: false)
+            }
             if case .reconnecting = phase, local.reconnectBackoffActive || local.waitingForNetworkPath {
                 reconnectTask?.cancel()
                 reconnectTask = nil
@@ -645,6 +674,13 @@ extension SessionController {
         }
         if phase == .connected, interfaceChanged, !sceneInBackground, !local.isHeadlessFileTransfer {
             scheduleActivePathRoamCheck(snapshot: snapshot)
+        } else if phase == .connected, satisfiedChanged, !sceneInBackground, isInputGated {
+            if isVideo {
+                session?.requestKeyframe()
+            } else {
+                session?.requestRefresh()
+            }
+            noteTransportConnectedForInputGate()
         }
         guard local.waitingForNetworkPath || (local.reconnectBackoffActive && previous != nil) else { return }
         guard !sceneInBackground, hasConnected, credentials != nil else { return }
@@ -724,6 +760,7 @@ extension SessionController {
                                 "fromKind": "\(self.activeAddress.kind)",
                                 "fromProxyTunnel": self.local.isProxyTunnel ? "true" : "false",
                             ])
+                        self.beginRecoveryGate(reason: "path_roam_upgrade_lan", armFallbackIfConnected: false)
                         self.releaseAllKeys()
                         self.teardown()
                         self.setPhaseState(.reconnecting(attempt: 1))
@@ -743,6 +780,7 @@ extension SessionController {
                     "expensive": NetworkPathMonitor.shared.isExpensive ? "true" : "false",
                     "constrained": NetworkPathMonitor.shared.isConstrained ? "true" : "false",
                 ])
+            self.beginRecoveryGate(reason: "path_roam_liveness", armFallbackIfConnected: true)
             if self.isVideo {
                 current.requestKeyframe()
             } else {
@@ -760,6 +798,7 @@ extension SessionController {
         reconnectTask?.cancel()
         reconnectTask = nil
         let attempt = max(reconnectAttempts, 1)
+        beginRecoveryGate(reason: "network_path_reconnect", armFallbackIfConnected: false)
         releaseAllKeys()
         teardown()
         setPhaseState(.reconnecting(attempt: attempt))
@@ -771,6 +810,7 @@ extension SessionController {
         reconnectsOnReturn = false
         local.waitingForNetworkPath = false
         local.reconnectBackoffActive = false
+        beginRecoveryGate(reason: "reconnect_now", armFallbackIfConnected: false)
         releaseAllKeys()
         teardown()
         reconnectAttempts = 0
@@ -799,6 +839,7 @@ extension SessionController {
             return
         }
         if !NetworkPathMonitor.shared.isSatisfied {
+            beginRecoveryGate(reason: "reconnect_waiting_network", armFallbackIfConnected: false)
             releaseAllKeys()
             teardown()
             local.reconnectBackoffActive = false
@@ -809,6 +850,7 @@ extension SessionController {
         local.waitingForNetworkPath = false
         reconnectAttempts += 1
         let attempt = reconnectAttempts
+        beginRecoveryGate(reason: "reconnect_scheduled", armFallbackIfConnected: false)
         releaseAllKeys()
         teardown()
         setPhaseState(.reconnecting(attempt: attempt))

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -223,5 +225,234 @@ func TestDaemonDeviceControlCaffeinateToggle(t *testing.T) {
 	}
 	if resp.Status.CaffeinateState != wantAfterDisable {
 		t.Fatalf("expected CaffeinateState=%q after disable, got %q (detail=%q)", wantAfterDisable, resp.Status.CaffeinateState, resp.Status.CaffeinateDetail)
+	}
+}
+
+func TestFormatDisplayTopologyLog(t *testing.T) {
+	bind := DisplayTopologySnapshot{
+		Supported: true,
+		Displays: []DisplayTopologyEntry{
+			{
+				ID:        1,
+				Main:      true,
+				Builtin:   true,
+				Online:    true,
+				Asleep:    false,
+				BoundsX:   0,
+				BoundsY:   0,
+				BoundsW:   1728,
+				BoundsH:   1117,
+				PixelW:    3456,
+				PixelH:    2234,
+				RefreshHz: 120.0,
+			},
+		},
+	}
+
+	bindLine := formatDisplayTopologyLog("bind", 0x12345678, 1, bind, nil)
+	if strings.Contains(bindLine, "\n") {
+		t.Fatalf("expected single-line log, got %q", bindLine)
+	}
+	wantBindSubstrings := []string{
+		"display_topology phase=bind id=0x12345678 gen=1 count=1",
+		"id=1(main,builtin,online,awake,bounds=0,0,1728x1117,px=3456x2234@120.0Hz)",
+	}
+	for _, want := range wantBindSubstrings {
+		if !strings.Contains(bindLine, want) {
+			t.Fatalf("bind line %q missing %q", bindLine, want)
+		}
+	}
+
+	// Simulate virtual display lingering on immediate unbind while builtin bounds stay intact.
+	lingeringVirtual := DisplayTopologySnapshot{
+		Supported: true,
+		Displays: []DisplayTopologyEntry{
+			bind.Displays[0],
+			{
+				ID:        4,
+				Main:      false,
+				Builtin:   false,
+				Online:    true,
+				Asleep:    false,
+				BoundsX:   1728,
+				BoundsY:   0,
+				BoundsW:   1210,
+				BoundsH:   834,
+				PixelW:    2420,
+				PixelH:    1668,
+				RefreshHz: 60.0,
+			},
+		},
+	}
+	unbindLine := formatDisplayTopologyLog("unbind", 0x12345678, 1, lingeringVirtual, &bind)
+	if !strings.Contains(unbindLine, "count=2 bind_count=1 matches_bind=false builtin_bounds_match=true") {
+		t.Fatalf("unexpected unbind comparison line: %q", unbindLine)
+	}
+
+	// Simulate macOS 27 Space/bounds clipping on builtin display.
+	clippedBuiltin := DisplayTopologySnapshot{
+		Supported: true,
+		Displays: []DisplayTopologyEntry{
+			{
+				ID:        1,
+				Main:      true,
+				Builtin:   true,
+				Online:    true,
+				Asleep:    false,
+				BoundsX:   0,
+				BoundsY:   0,
+				BoundsW:   1210,
+				BoundsH:   834,
+				PixelW:    2420,
+				PixelH:    1668,
+				RefreshHz: 120.0,
+			},
+		},
+	}
+	clippedLine := formatDisplayTopologyLog("unbind_post_1500ms", 0x12345678, 1, clippedBuiltin, &bind)
+	if !strings.Contains(clippedLine, "matches_bind=false builtin_bounds_match=false") {
+		t.Fatalf("expected builtin_bounds_match=false for clipped display, got %q", clippedLine)
+	}
+
+	// Clean restore matches bind completely.
+	restoredLine := formatDisplayTopologyLog("unbind_post_1500ms", 0x12345678, 1, bind, &bind)
+	if !strings.Contains(restoredLine, "matches_bind=true builtin_bounds_match=true") {
+		t.Fatalf("expected full match on restored topology, got %q", restoredLine)
+	}
+
+	// Unsupported stub format.
+	stubLine := formatDisplayTopologyLog("bind", 0x00000001, 2, DisplayTopologySnapshot{Supported: false}, nil)
+	if stubLine != "display_topology phase=bind id=0x00000001 gen=2 supported=false" {
+		t.Fatalf("unexpected unsupported line: %q", stubLine)
+	}
+}
+
+func TestSnapshotDisplayTopologyLive(t *testing.T) {
+	snap := snapshotDisplayTopology()
+	line := formatDisplayTopologyLog("bind", 0x00000042, 1, snap, nil)
+	if strings.Contains(line, "\n") {
+		t.Fatalf("expected single-line snapshot log, got %q", line)
+	}
+	if snap.Supported {
+		for _, d := range snap.Displays {
+			if d.BoundsW < 0 || d.BoundsH < 0 || d.PixelW < 0 || d.PixelH < 0 {
+				t.Fatalf("invalid negative dimensions in display snapshot: %+v", d)
+			}
+		}
+	}
+	t.Logf("live display topology snapshot: %s", line)
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestDaemonDisplayTopologyBindUnbindAndDelayedCheck(t *testing.T) {
+	if _, _, err := DiscoverLocalSourceIP(""); err != nil {
+		t.Skipf("no active non-loopback IPv4 interface: %v", err)
+	}
+	psk, err := GeneratePSKHex()
+	if err != nil {
+		t.Fatalf("GeneratePSKHex: %v", err)
+	}
+
+	var logBuf syncBuffer
+	d, err := NewDaemon(Config{
+		RFBListen:     "127.0.0.1:0",
+		RFBUpstream:   "127.0.0.1:5900",
+		ControlListen: "127.0.0.1:0",
+		VideoListen:   "127.0.0.1:0",
+		AudioListen:   "127.0.0.1:0",
+		PSK:           []byte(psk),
+		Logger:        log.New(&logBuf, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	baseSnap := DisplayTopologySnapshot{
+		Supported: true,
+		Displays: []DisplayTopologyEntry{
+			{ID: 1, Main: true, Builtin: true, Online: true, BoundsW: 1728, BoundsH: 1117, PixelW: 3456, PixelH: 2234, RefreshHz: 120},
+		},
+	}
+	duringUnbindSnap := DisplayTopologySnapshot{
+		Supported: true,
+		Displays: []DisplayTopologyEntry{
+			baseSnap.Displays[0],
+			{ID: 9, Online: true, BoundsX: 1728, BoundsW: 1210, BoundsH: 834, PixelW: 2420, PixelH: 1668, RefreshHz: 60},
+		},
+	}
+	var snapMu sync.Mutex
+	snapCalls := 0
+	d.displaySnapshotFn = func() DisplayTopologySnapshot {
+		snapMu.Lock()
+		defer snapMu.Unlock()
+		snapCalls++
+		switch snapCalls {
+		case 1:
+			return baseSnap
+		case 2:
+			return duringUnbindSnap
+		default:
+			return baseSnap
+		}
+	}
+	d.postUnbindTopologyDelay = 40 * time.Millisecond
+	d.Start()
+	defer d.Close()
+
+	_, videoPort := allocUnprivilegedLoopbackUDP(t)
+	cli, err := relay.NewControlClient([]byte(psk))
+	if err != nil {
+		t.Fatalf("NewControlClient: %v", err)
+	}
+	sess, _, err := cli.OpenSession(context.Background(), d.ControlAddr().String(), relay.AnnounceRequest{
+		SessionToken: "topo-test",
+		SessionID:    0xCAFE0001,
+		Generation:   1,
+		Mode:         relay.ModePhase2FECRTX,
+		Ports: relay.RelayPorts{
+			Video: relay.RelayPortSpec{Port: videoPort, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	_ = sess.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		out := logBuf.String()
+		if strings.Contains(out, "phase=bind") &&
+			strings.Contains(out, "phase=unbind ") &&
+			strings.Contains(out, "phase=unbind_post_1500ms") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	out := logBuf.String()
+	if !strings.Contains(out, "display_topology phase=bind id=0xcafe0001 gen=1 count=1") {
+		t.Fatalf("missing bind topology log:\n%s", out)
+	}
+	if !strings.Contains(out, "display_topology phase=unbind id=0xcafe0001 gen=1 count=2 bind_count=1 matches_bind=false builtin_bounds_match=true") {
+		t.Fatalf("missing unbind topology log:\n%s", out)
+	}
+	if !strings.Contains(out, "display_topology phase=unbind_post_1500ms id=0xcafe0001 gen=1 count=1 bind_count=1 matches_bind=true builtin_bounds_match=true") {
+		t.Fatalf("missing delayed post-unbind topology log:\n%s", out)
 	}
 }

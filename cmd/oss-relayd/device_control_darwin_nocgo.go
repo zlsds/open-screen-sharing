@@ -13,8 +13,9 @@ import (
 )
 
 type platformDeviceControl struct {
-	caffeinateCmd *exec.Cmd
-	caffeinatePID int
+	caffeinateCmd  *exec.Cmd
+	caffeinatePID  int
+	caffeinateDone chan struct{}
 }
 
 func (dc *DeviceController) closeLocked() error {
@@ -25,28 +26,25 @@ func (dc *DeviceController) closeLocked() error {
 func (dc *DeviceController) stopManagedCaffeinateLocked() {
 	if dc.plat.caffeinateCmd != nil && dc.plat.caffeinateCmd.Process != nil {
 		_ = dc.plat.caffeinateCmd.Process.Signal(syscall.SIGTERM)
-		go func(cmd *exec.Cmd) { _ = cmd.Wait() }(dc.plat.caffeinateCmd)
 	}
 	dc.plat.caffeinateCmd = nil
 	dc.plat.caffeinatePID = 0
+	dc.plat.caffeinateDone = nil
 }
 
 func (dc *DeviceController) isManagedCaffeinateAliveLocked() bool {
-	if dc.plat.caffeinatePID <= 0 {
+	if dc.plat.caffeinatePID <= 0 || dc.plat.caffeinateDone == nil {
 		return false
 	}
-	proc, err := os.FindProcess(dc.plat.caffeinatePID)
-	if err != nil {
+	select {
+	case <-dc.plat.caffeinateDone:
 		dc.plat.caffeinateCmd = nil
 		dc.plat.caffeinatePID = 0
+		dc.plat.caffeinateDone = nil
 		return false
+	default:
+		return true
 	}
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
-		dc.plat.caffeinateCmd = nil
-		dc.plat.caffeinatePID = 0
-		return false
-	}
-	return true
 }
 
 func (dc *DeviceController) readStatusLocked(ctx context.Context) (relay.DeviceControlStatus, error) {
@@ -103,8 +101,14 @@ func (dc *DeviceController) setCaffeinateLocked(ctx context.Context, enabled boo
 		if err := cmd.Start(); err != nil {
 			return err
 		}
+		done := make(chan struct{})
+		go func(c *exec.Cmd, ch chan struct{}) {
+			_ = c.Wait()
+			close(ch)
+		}(cmd, done)
 		dc.plat.caffeinateCmd = cmd
 		dc.plat.caffeinatePID = cmd.Process.Pid
+		dc.plat.caffeinateDone = done
 		return nil
 	}
 
@@ -123,4 +127,8 @@ func (dc *DeviceController) scheduleRestartLocked() error {
 		performMacRestart(logger)
 	})
 	return nil
+}
+
+func snapshotDisplayTopology() DisplayTopologySnapshot {
+	return DisplayTopologySnapshot{Supported: false}
 }

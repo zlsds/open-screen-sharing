@@ -43,27 +43,10 @@ struct FloatingToolbar: View {
         var visible: Bool
         var dragging: Bool
         var hovered: Bool
-        var stashed: Bool
         var showingResolution: Bool
         var interaction: Int
         var anchor: FloatingToolbarAnchor
         var autoHideMode: FloatingToolbarAutoHideMode
-    }
-
-    private struct EdgeTouches: Equatable {
-        var left: Bool
-        var right: Bool
-        var top: Bool
-        var bottom: Bool
-
-        func contains(_ edge: FloatingToolbarEdge) -> Bool {
-            switch edge {
-            case .left: left
-            case .right: right
-            case .top: top
-            case .bottom: bottom
-            }
-        }
     }
     #endif
 
@@ -83,7 +66,6 @@ struct FloatingToolbar: View {
     @GestureState private var isDragging = false
     @State private var dragStart: CGPoint?
     @State private var dragPoint: CGPoint?
-    @State private var windowFrame = CGRect.zero
     @State private var barInteractionRevision = 0
     @State private var isConfirmingDisconnect = false
     private let settings = AppSettings.shared
@@ -142,65 +124,34 @@ struct FloatingToolbar: View {
     #if os(iOS)
     private var floating: some View {
         GeometryReader { proxy in
-            let frame = proxy.frame(in: .global)
-            let touchesEdges = EdgeTouches(
-                left: windowFrame.width > 0 && frame.minX - windowFrame.minX < 1,
-                right: windowFrame.width > 0 && windowFrame.maxX - frame.maxX < 1,
-                top: windowFrame.height > 0 && frame.minY - windowFrame.minY < 1,
-                bottom: windowFrame.height > 0 && windowFrame.maxY - frame.maxY < 1
-            )
             WithPerceptionTracking {
-                floatingContent(in: proxy.size, touchesEdges: touchesEdges)
+                floatingContent(in: proxy.size)
             }
         }
         .coordinateSpace(name: Self.coordinateSpaceName)
-        .background {
-            Color.clear
-                .onGeometryChangeCompat(for: CGRect.self) { $0.frame(in: .global) } action: { windowFrame = $0 }
-                .ignoresSafeArea()
-        }
         .environment(\.layoutDirection, .leftToRight)
         .task(
             id: IdleKey(
                 visible: controller.isToolbarVisible,
                 dragging: dragPoint != nil,
                 hovered: controller.isPointerNearToolbarHandle,
-                stashed: controller.isToolbarStashed,
                 showingResolution: controller.isShowingResolution,
                 interaction: barInteractionRevision,
                 anchor: settings.floatingToolbarAnchor,
                 autoHideMode: settings.floatingToolbarAutoHideMode
             )
         ) {
-            if dragPoint != nil || controller.isPointerNearToolbarHandle {
-                if controller.isToolbarStashed {
-                    withAnimation(.smoothCompat(duration: 0.25)) {
-                        controller.isToolbarStashed = false
-                    }
-                }
-                return
-            }
-            if controller.isToolbarVisible {
-                if controller.isToolbarStashed {
-                    withAnimation(.smoothCompat(duration: 0.25)) {
-                        controller.isToolbarStashed = false
-                    }
-                }
-                guard !controller.isShowingResolution,
-                      let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
-                else { return }
-                do {
-                    try await Task.sleep(seconds: collapseDelay)
-                } catch { return }
-                withAnimation(.smoothCompat(duration: 0.25)) {
-                    controller.isToolbarVisible = false
-                }
-                return
-            }
-            if controller.isToolbarStashed {
-                withAnimation(.smoothCompat(duration: 0.25)) {
-                    controller.isToolbarStashed = false
-                }
+            guard dragPoint == nil,
+                  !controller.isPointerNearToolbarHandle,
+                  controller.isToolbarVisible,
+                  !controller.isShowingResolution,
+                  let collapseDelay = settings.floatingToolbarAutoHideMode.collapseDelaySeconds
+            else { return }
+            do {
+                try await Task.sleep(seconds: collapseDelay)
+            } catch { return }
+            withAnimation(.smoothCompat(duration: 0.25)) {
+                controller.isToolbarVisible = false
             }
         }
         .confirmationDialog(
@@ -213,11 +164,10 @@ struct FloatingToolbar: View {
         }
         .onDisappear {
             controller.toolbarHandleFrame = nil
-            controller.isToolbarStashed = false
         }
     }
 
-    private func floatingContent(in size: CGSize, touchesEdges: EdgeTouches) -> some View {
+    private func floatingContent(in size: CGSize) -> some View {
         let anchor = settings.floatingToolbarAnchor
         let obstructions = controller.isFullScreen ? controller.screenObstructions : ScreenObstructions()
         let allCommands = plan.inBar + plan.overflow
@@ -240,65 +190,8 @@ struct FloatingToolbar: View {
         let margin = ToolbarLayout.floatingMargin
         let barLeading = FloatingToolbarAnchor.clamp(center.x, margin + half, size.width - margin - half) - half
         let barTop = FloatingToolbarAnchor.clamp(center.y, margin + half, size.height - margin - half) - half
-
-        let scale = max(1, itemSize / ToolbarLayout.itemSize)
-        let stashVisibleThickness: CGFloat = 20 * scale
-        let stashCornerRadius: CGFloat = 10 * scale
-        let stashOverhang = stashCornerRadius
-        let stashLength = max(48 * scale, itemSize)
-        let stashHitThickness = max(44, ToolbarLayout.stashHitThickness * scale)
-        let stashedAlong =
-            touchesEdges.contains(anchor.edge)
-            ? anchor.stashedAlong(
-                from: placement.ballCenter,
-                in: size,
-                length: stashLength,
-                thickness: stashHitThickness,
-                obstructions: obstructions
-            )
-            : nil
-        let stashed = controller.isToolbarStashed && !controller.isToolbarVisible && dragPoint == nil
-        let stashedAsTab = stashed && stashedAlong != nil
-        let dimmedAsBall = stashed && stashedAlong == nil
-        let handleOpacity = dimmedAsBall ? (reduceTransparency ? 0.80 : 0.50) : 1.0
-
-        let hitRect: CGRect
-        let glassSize: CGSize
-        let glassOffset: CGSize
-        let chevronOffset: CGSize
-        if let along = stashedAlong, stashedAsTab {
-            let totalThickness = stashVisibleThickness + stashOverhang
-            let glassShift = (stashVisibleThickness - stashOverhang - stashHitThickness) / 2
-            let chevronShift = stashOverhang / 2
-            switch anchor.edge {
-            case .left:
-                hitRect = CGRect(x: 0, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
-                glassSize = CGSize(width: totalThickness, height: stashLength)
-                glassOffset = CGSize(width: glassShift, height: 0)
-                chevronOffset = CGSize(width: chevronShift, height: 0)
-            case .right:
-                hitRect = CGRect(x: size.width - stashHitThickness, y: along - stashLength / 2, width: stashHitThickness, height: stashLength)
-                glassSize = CGSize(width: totalThickness, height: stashLength)
-                glassOffset = CGSize(width: -glassShift, height: 0)
-                chevronOffset = CGSize(width: -chevronShift, height: 0)
-            case .top:
-                hitRect = CGRect(x: along - stashLength / 2, y: 0, width: stashLength, height: stashHitThickness)
-                glassSize = CGSize(width: stashLength, height: totalThickness)
-                glassOffset = CGSize(width: 0, height: glassShift)
-                chevronOffset = CGSize(width: 0, height: chevronShift)
-            case .bottom:
-                hitRect = CGRect(x: along - stashLength / 2, y: size.height - stashHitThickness, width: stashLength, height: stashHitThickness)
-                glassSize = CGSize(width: stashLength, height: totalThickness)
-                glassOffset = CGSize(width: 0, height: -glassShift)
-                chevronOffset = CGSize(width: 0, height: -chevronShift)
-            }
-        } else {
-            hitRect = CGRect(x: center.x - half, y: center.y - half, width: itemSize, height: itemSize)
-            glassSize = CGSize(width: itemSize, height: itemSize)
-            glassOffset = .zero
-            chevronOffset = .zero
-        }
-        let shape = RoundedRectangle(cornerRadius: stashedAsTab ? stashCornerRadius : half, style: .continuous)
+        let hitRect = CGRect(x: center.x - half, y: center.y - half, width: itemSize, height: itemSize)
+        let shape = RoundedRectangle(cornerRadius: half, style: .continuous)
 
         return GlassEffectContainerCompat(spacing: ToolbarLayout.capsuleGroupSpacing) {
             ZStack(alignment: .topLeading) {
@@ -318,31 +211,18 @@ struct FloatingToolbar: View {
                 Button {
                     controller.tapToolbarHandle()
                 } label: {
-                    ZStack {
-                        ZStack {
-                            AssistiveBallLabel(size: itemSize, isExpanded: controller.isToolbarVisible, edge: anchor.edge)
-                                .opacity(stashedAsTab ? 0 : 1)
-                                .scaleEffect(stashedAsTab ? 0.65 : 1)
-                            Image(systemName: anchor.edge.stashChevronSymbol)
-                                .font(.system(size: 14 * scale, weight: .semibold))
-                                .foregroundStyle(.primary.opacity(0.86))
-                                .offset(chevronOffset)
-                                .opacity(stashedAsTab ? 1 : 0)
-                        }
+                    AssistiveBallLabel(size: itemSize, isExpanded: controller.isToolbarVisible, edge: anchor.edge)
                         .overlay(alignment: .topTrailing) {
                             if !controller.isToolbarVisible && hasActiveTouchMode {
                                 Circle()
                                     .fill(Color.accentColor)
                                     .frame(width: 6, height: 6)
                                     .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                    .offset(
-                                        x: stashedAsTab ? chevronOffset.width - 4 : -6,
-                                        y: stashedAsTab ? chevronOffset.height + 6 : 6
-                                    )
+                                    .offset(x: -6, y: 6)
                                     .allowsHitTesting(false)
                             }
                         }
-                        .frame(width: glassSize.width, height: glassSize.height)
+                        .frame(width: itemSize, height: itemSize)
                         .toolbarGlassSurface(
                             in: shape,
                             tint: colorScheme.barGlassTint,
@@ -352,13 +232,9 @@ struct FloatingToolbar: View {
                         .glassEffectIDCompat("floatingToolbarHandle", in: floatingGlassNamespace)
                         .contentShape(.hoverEffect, shape)
                         .hoverEffect(.highlight)
-                        .offset(glassOffset)
-                    }
-                    .frame(width: hitRect.width, height: hitRect.height)
-                    .contentShape(Rectangle())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(handleOpacity)
                 .accessibilityLabel(Text(controller.isToolbarVisible ? "Hide Toolbar" : "Show Toolbar"))
                 .contextMenu {
                     if controller.isZoomModeOn {
@@ -399,11 +275,6 @@ struct FloatingToolbar: View {
                             let start = dragStart ?? CGPoint(x: hitRect.midX, y: hitRect.midY)
                             if dragStart == nil {
                                 dragStart = start
-                                if controller.isToolbarStashed {
-                                    withAnimation(.smoothCompat(duration: 0.2)) {
-                                        controller.isToolbarStashed = false
-                                    }
-                                }
                             }
                             dragPoint = FloatingToolbarAnchor.clampBall(
                                 CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),

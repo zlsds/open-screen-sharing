@@ -212,11 +212,13 @@ func stopStandaloneExternalCaffeinate(ctx context.Context, ownPID int) {
 	// Wait up to 300ms (polling every 25ms) so the subsequent status read
 	// immediately reflects "off" instead of stale "external".
 	deadline := time.Now().Add(300 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
 	for len(alive) > 0 && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(25 * time.Millisecond):
+		case <-ticker.C:
 		}
 		remaining := alive[:0]
 		for _, pid := range alive {

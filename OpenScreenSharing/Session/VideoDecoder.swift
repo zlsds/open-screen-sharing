@@ -38,8 +38,10 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     private var reportedUnsupported = false
     private var reportedUnsupportedOnTransient = false
     private var stallDetector = DecodeStallDetector()
-    private var stallWatchdog: DispatchWorkItem?
-    private var stallWatchdogToken: UInt64 = 0
+    private var stallWatchdogTimer: DispatchSourceTimer?
+    private var stallWatchdogArmed = false
+    private var stallWatchdogGeneration: UInt64 = 0
+    private var stallWatchdogBaselineDelivered: UInt64 = 0
     private var lastDeliveryTime: CFTimeInterval = 0
     private let completions = LockedState(initialState: CompletionQueueState())
     private var completionBatch: [Completion] = []
@@ -245,7 +247,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     deinit {
-        cancelStallWatchdog()
+        stallWatchdogTimer?.cancel()
+        stallWatchdogTimer = nil
         clearQueuedUnits()
         destroySession()
     }
@@ -303,22 +306,49 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
             reportedUnsupported = false
             reportedUnsupportedOnTransient = false
         }
-        invalidateSession(strictlyBefore: targetFormatGeneration)
+        let previousCodec = codec
+        let previousHDR = isHDR
+        let previousBands = bands
+        let previousCanvasHeight = canvasHeight
+        let nextFormatDescription: CMVideoFormatDescription
+        do {
+            guard format.bands == 1 || format.bands == 4, format.bands == 1 || format.canvasHeight > 0 else {
+                throw MessageError("the video stream has an invalid band layout")
+            }
+            nextFormatDescription = try Self.makeFormatDescription(format)
+        } catch {
+            invalidateSession(strictlyBefore: targetFormatGeneration)
+            lastSyncRequest = 0
+            formatDescription = nil
+            parameterSets = format.parameterSets
+            codec = format.codec
+            canvasHeight = format.canvasHeight
+            bands = format.bands
+            isHDR = format.isHDR
+            reportUnsupported(error)
+            return
+        }
+        let canReuseSession =
+            session != nil
+            && format.codec == previousCodec
+            && format.isHDR == previousHDR
+            && format.bands == previousBands
+            && format.canvasHeight == previousCanvasHeight
+            && VTDecompressionSessionCanAcceptFormatDescription(session!, formatDescription: nextFormatDescription)
+        if canReuseSession {
+            invalidationEpoch &+= 1
+            resetForDiscontinuity()
+            clearQueuedUnits(strictlyBefore: targetFormatGeneration)
+        } else {
+            invalidateSession(strictlyBefore: targetFormatGeneration)
+        }
         lastSyncRequest = 0
-        formatDescription = nil
+        formatDescription = nextFormatDescription
         parameterSets = format.parameterSets
         codec = format.codec
         canvasHeight = format.canvasHeight
         bands = format.bands
         isHDR = format.isHDR
-        do {
-            guard bands == 1 || bands == 4, bands == 1 || canvasHeight > 0 else {
-                throw MessageError("the video stream has an invalid band layout")
-            }
-            formatDescription = try Self.makeFormatDescription(format)
-        } catch {
-            reportUnsupported(error)
-        }
     }
 
     func setSuspended(_ suspended: Bool) {
@@ -604,33 +634,43 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
     }
 
     private func armStallWatchdogIfNeeded() {
-        guard stallWatchdog == nil, !inFlight.isEmpty, !isSuspendedNow, !waitingForSync else { return }
+        guard !stallWatchdogArmed, !inFlight.isEmpty, !isSuspendedNow, !waitingForSync else { return }
         scheduleStallWatchdog(delay: Self.stallWatchdogInterval)
     }
 
     private func scheduleStallWatchdog(delay: CFTimeInterval) {
-        cancelStallWatchdog()
-        let token = stallWatchdogToken
-        let baselineDelivered = stallDetector.deliveredCount
-        let expectedGeneration = generation
-        let clampedDelay = max(0.05, delay)
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            guard self.stallWatchdogToken == token else { return }
-            self.stallWatchdog = nil
-            self.handleStallWatchdog(
-                expectedGeneration: expectedGeneration,
-                baselineDelivered: baselineDelivered
-            )
+        let timer: DispatchSourceTimer
+        if let existing = stallWatchdogTimer {
+            timer = existing
+        } else {
+            let created = DispatchSource.makeTimerSource(queue: queue)
+            created.setEventHandler { [weak self] in
+                self?.fireStallWatchdog()
+            }
+            created.resume()
+            stallWatchdogTimer = created
+            timer = created
         }
-        stallWatchdog = workItem
-        queue.asyncAfter(deadline: .now() + clampedDelay, execute: workItem)
+        stallWatchdogArmed = true
+        stallWatchdogGeneration = generation
+        stallWatchdogBaselineDelivered = stallDetector.deliveredCount
+        let clampedDelay = max(0.05, delay)
+        timer.schedule(deadline: .now() + clampedDelay, leeway: .milliseconds(50))
     }
 
     private func cancelStallWatchdog() {
-        stallWatchdogToken &+= 1
-        stallWatchdog?.cancel()
-        stallWatchdog = nil
+        guard stallWatchdogArmed else { return }
+        stallWatchdogArmed = false
+        stallWatchdogTimer?.schedule(deadline: .distantFuture)
+    }
+
+    private func fireStallWatchdog() {
+        guard stallWatchdogArmed else { return }
+        stallWatchdogArmed = false
+        handleStallWatchdog(
+            expectedGeneration: stallWatchdogGeneration,
+            baselineDelivered: stallWatchdogBaselineDelivered
+        )
     }
 
     private func handleStallWatchdog(expectedGeneration: UInt64, baselineDelivered: UInt64) {
@@ -704,12 +744,13 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 return true
             }
             guard hasBatch else {
-                if inFlight.isEmpty {
-                    cancelStallWatchdog()
-                }
                 return
             }
+            let batchGeneration = generation
             for completion in completionBatch {
+                if generation != batchGeneration {
+                    break
+                }
                 if isSuspendedNow {
                     completionBatch.removeAll(keepingCapacity: true)
                     completions.withLock { state in
@@ -740,11 +781,11 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 guard let submission = inFlight.removeValue(forKey: completion.ticket) else { continue }
                 guard completion.status == noErr else {
                     rejected(completion.status)
-                    continue
+                    break
                 }
                 guard let pixelBuffer = completion.pixelBuffer, let index = pending.firstIndex(where: { $0.id == submission.frameID }) else {
                     recover()
-                    continue
+                    break
                 }
                 lastDeliveryTime = CACurrentMediaTime()
                 stallDetector.recordDelivery()
@@ -781,7 +822,6 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
-                stallDetector.recordDelivery()
                 output(DecodedVideoFrame(
                     pixelBuffer: pixelBuffer, strips: [], canvasHeight: canvasHeight, timing: timing,
                     formatGeneration: appliedFormatGeneration))
@@ -800,7 +840,6 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 }
                 rejections = 0
                 transientResets = 0
-                stallDetector.recordDelivery()
                 output(DecodedVideoFrame(
                     pixelBuffer: nil, strips: strips, canvasHeight: canvasHeight, timing: timing,
                     formatGeneration: appliedFormatGeneration))

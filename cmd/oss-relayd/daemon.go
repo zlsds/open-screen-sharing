@@ -23,14 +23,22 @@ import (
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media/relay"
 )
 
-var fakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+var (
+	fakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+	rfbCopyBufPool = sync.Pool{
+		New: func() any {
+			return new([32 * 1024]byte)
+		},
+	}
+)
 
 const (
-	DefaultRFBListen     = ":5901"
-	DefaultRFBUpstream   = "127.0.0.1:5900"
-	DefaultControlListen = ":5902"
-	DefaultVideoListen   = ":5903"
-	DefaultAudioListen   = ":5904"
+	DefaultRFBListen               = ":5901"
+	DefaultRFBUpstream             = "127.0.0.1:5900"
+	DefaultControlListen           = ":5902"
+	DefaultVideoListen             = ":5903"
+	DefaultAudioListen             = ":5904"
+	DefaultPostUnbindTopologyDelay = 1500 * time.Millisecond
 )
 
 // Config configures the Mac-side Plan A relay daemon (oss-relayd).
@@ -166,13 +174,14 @@ func LoadPSK(flagPSK, pskFile, envPSK string) ([]byte, string, error) {
 }
 
 type relaySessionBinding struct {
-	daemon     *Daemon
-	sessionID  uint32
-	generation uint64
-	videoRelay *relay.SenderRelay
-	audioRelay *relay.SenderRelay
-	ports      relay.RelayPorts
-	closeOnce  sync.Once
+	daemon       *Daemon
+	sessionID    uint32
+	generation   uint64
+	videoRelay   *relay.SenderRelay
+	audioRelay   *relay.SenderRelay
+	ports        relay.RelayPorts
+	bindTopology DisplayTopologySnapshot
+	closeOnce    sync.Once
 }
 
 func (b *relaySessionBinding) Close() error {
@@ -185,6 +194,10 @@ func (b *relaySessionBinding) Close() error {
 		}
 		b.daemon.clearActiveBinding(b)
 		b.daemon.logf("session closed: id=0x%08x gen=%d", b.sessionID, b.generation)
+		unbindSnap := b.daemon.takeDisplayTopologySnapshot()
+		baseline := b.bindTopology
+		b.daemon.logf("%s", formatDisplayTopologyLog("unbind", b.sessionID, b.generation, unbindSnap, &baseline))
+		b.daemon.schedulePostUnbindTopologyCheck(b.sessionID, b.generation, baseline)
 	})
 	return nil
 }
@@ -207,13 +220,19 @@ type Daemon struct {
 	videoOuterConn *net.UDPConn
 	audioOuterConn *net.UDPConn
 
-	rfbMu    sync.Mutex
-	closed   bool
-	rfbConns map[net.Conn]struct{}
-	wg       sync.WaitGroup
+	rfbMu       sync.Mutex
+	closed      bool
+	closeCh     chan struct{}
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	rfbConns    map[net.Conn]struct{}
+	wg          sync.WaitGroup
 
 	activeMu      sync.Mutex
 	activeBinding *relaySessionBinding
+
+	displaySnapshotFn       func() DisplayTopologySnapshot
+	postUnbindTopologyDelay time.Duration
 
 	rfbConnectionsTotal atomic.Uint64
 	rfbConnectionsLive  atomic.Int64
@@ -293,21 +312,28 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("listen outer audio UDP %s: %w", cfg.AudioListen, err)
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	d := &Daemon{
-		cfg:            cfg,
-		logger:         logger,
-		localSrcIP:     localSrc,
-		localSrcIface:  srcIface,
-		localDstIP:     localDst,
-		rfbListener:    rfbLn,
-		deviceControl:  NewDeviceController(logger),
-		videoOuterConn: videoConn,
-		audioOuterConn: audioConn,
-		rfbConns:       make(map[net.Conn]struct{}),
+		cfg:                     cfg,
+		logger:                  logger,
+		localSrcIP:              localSrc,
+		localSrcIface:           srcIface,
+		localDstIP:              localDst,
+		rfbListener:             rfbLn,
+		deviceControl:           NewDeviceController(logger),
+		videoOuterConn:          videoConn,
+		audioOuterConn:          audioConn,
+		closeCh:                 make(chan struct{}),
+		closeCtx:                closeCtx,
+		closeCancel:             closeCancel,
+		rfbConns:                make(map[net.Conn]struct{}),
+		displaySnapshotFn:       snapshotDisplayTopology,
+		postUnbindTopologyDelay: DefaultPostUnbindTopologyDelay,
 	}
 
 	ctrlSrv, err := relay.NewControlServer(cfg.ControlListen, cfg.PSK, d.handleAnnounce)
 	if err != nil {
+		closeCancel()
 		_ = audioConn.Close()
 		_ = videoConn.Close()
 		_ = rfbLn.Close()
@@ -342,6 +368,8 @@ func (d *Daemon) Close() error {
 		return nil
 	}
 	d.closed = true
+	close(d.closeCh)
+	d.closeCancel()
 	conns := make([]net.Conn, 0, len(d.rfbConns))
 	for c := range d.rfbConns {
 		conns = append(conns, c)
@@ -405,6 +433,40 @@ func (d *Daemon) logf(format string, args ...any) {
 	}
 }
 
+func (d *Daemon) takeDisplayTopologySnapshot() DisplayTopologySnapshot {
+	if d.displaySnapshotFn != nil {
+		return d.displaySnapshotFn()
+	}
+	return snapshotDisplayTopology()
+}
+
+func (d *Daemon) schedulePostUnbindTopologyCheck(sessionID uint32, gen uint64, baseline DisplayTopologySnapshot) {
+	delay := d.postUnbindTopologyDelay
+	if delay <= 0 {
+		delay = DefaultPostUnbindTopologyDelay
+	}
+	d.rfbMu.Lock()
+	if d.closed {
+		d.rfbMu.Unlock()
+		return
+	}
+	d.wg.Add(1)
+	d.rfbMu.Unlock()
+
+	go func() {
+		defer d.wg.Done()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-d.closeCh:
+			return
+		case <-timer.C:
+		}
+		postSnap := d.takeDisplayTopologySnapshot()
+		d.logf("%s", formatDisplayTopologyLog("unbind_post_1500ms", sessionID, gen, postSnap, &baseline))
+	}()
+}
+
 // serveRFB transparently relays encrypted RFB TCP bytes without inspecting
 // credentials or SRTP keys, dialing 127.0.0.1:5900 from <localSrcIP>:0 so
 // screensharingd / ScreensharingAgent binds 127.0.0.1:P -> <localSrcIP>:P.
@@ -460,7 +522,7 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 		Timeout:   5 * time.Second,
 		LocalAddr: &net.TCPAddr{IP: net.IP(d.localSrcIP.AsSlice()), Port: 0},
 	}
-	upstreamConn, err := dialer.Dial("tcp4", d.cfg.RFBUpstream)
+	upstreamConn, err := dialer.DialContext(d.closeCtx, "tcp4", d.cfg.RFBUpstream)
 	if err != nil {
 		d.logf("rfb dial upstream %s from %s failed: %v", d.cfg.RFBUpstream, d.localSrcIP, err)
 		return
@@ -494,7 +556,9 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 	copyWg.Add(2)
 	go func() {
 		defer copyWg.Done()
-		_, _ = io.Copy(upstreamConn, clientConn)
+		bp := rfbCopyBufPool.Get().(*[32 * 1024]byte)
+		_, _ = io.CopyBuffer(upstreamConn, clientConn, bp[:])
+		rfbCopyBufPool.Put(bp)
 		if tc, ok := upstreamConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -502,7 +566,9 @@ func (d *Daemon) proxyRFBConn(clientConn net.Conn) {
 	}()
 	go func() {
 		defer copyWg.Done()
-		_, _ = io.Copy(clientConn, upstreamConn)
+		bp := rfbCopyBufPool.Get().(*[32 * 1024]byte)
+		_, _ = io.CopyBuffer(clientConn, upstreamConn, bp[:])
+		rfbCopyBufPool.Put(bp)
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -524,11 +590,15 @@ func (d *Daemon) handleAnnounce(req relay.AnnounceRequest, remoteAddr net.Addr) 
 	videoRemote := resolvePeerUDPAddr(req.ClientUDPAddr, controlPeerIP)
 	audioRemote := resolvePeerUDPAddr(req.ClientAudioUDPAddr, controlPeerIP)
 
+	bindTopology := d.takeDisplayTopologySnapshot()
+	d.logf("%s", formatDisplayTopologyLog("bind", req.SessionID, req.Generation, bindTopology, nil))
+
 	binding := &relaySessionBinding{
-		daemon:     d,
-		sessionID:  req.SessionID,
-		generation: req.Generation,
-		ports:      req.Ports,
+		daemon:       d,
+		sessionID:    req.SessionID,
+		generation:   req.Generation,
+		ports:        req.Ports,
+		bindTopology: bindTopology,
 	}
 
 	cleanupOnErr := func() {

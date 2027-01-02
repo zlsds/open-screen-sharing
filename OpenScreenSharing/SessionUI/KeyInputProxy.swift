@@ -25,8 +25,30 @@ final class KeyInputProxy: UIView, UITextInput {
         case dictation, dictationEnding, globe
     }
 
-    weak var controller: SessionController?
+    private struct RecentCompositionCommit {
+        let text: String
+        let sessionGeneration: UInt64
+        let focusGeneration: UInt64
+        let timestamp: ContinuousClock.Instant
+    }
+
+    private static let duplicateCommitWindow: Duration = .milliseconds(60)
+
+    weak var controller: SessionController? {
+        didSet {
+            if oldValue !== controller {
+                rebindInputStabilityObserver()
+            }
+        }
+    }
     weak var screen: RemoteScreenUIView?
+    private weak var observedStabilityGuard: SessionInputStabilityGuard?
+    private var stabilityObserverID: UUID?
+    private var boundSessionGeneration: UInt64 = 0
+    private var focusGeneration: UInt64 = 0
+    private var compositionGeneration: (session: UInt64, focus: UInt64)?
+    private var lastCompositionCommit: RecentCompositionCommit?
+    private var isInvalidatingComposition = false
     private let isSystemInput: Bool
     private var systemInput: SystemInput?
     private var systemInputEnd: DispatchWorkItem?
@@ -75,6 +97,107 @@ final class KeyInputProxy: UIView, UITextInput {
         NotificationCenter.default.addObserver(self, selector: #selector(hardwareKeyboardDidDisconnect), name: .GCKeyboardDidDisconnect, object: nil)
     }
 
+    deinit {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if let stabilityObserverID {
+                    observedStabilityGuard?.removeTransitionObserver(stabilityObserverID)
+                }
+                pendingTypedText?.cancel()
+                pendingTrimWorkItem?.cancel()
+            }
+        }
+    }
+
+    private func rebindInputStabilityObserver() {
+        if let stabilityObserverID {
+            observedStabilityGuard?.removeTransitionObserver(stabilityObserverID)
+            self.stabilityObserverID = nil
+        }
+        observedStabilityGuard = nil
+        guard let controller else { return }
+        let guardObj = controller.inputStabilityGuard
+        observedStabilityGuard = guardObj
+        boundSessionGeneration = guardObj.sessionGeneration
+        stabilityObserverID = guardObj.addTransitionObserver { [weak self] event in
+            guard let self else { return }
+            if event.sessionGeneration != self.boundSessionGeneration || event.isGated {
+                self.invalidateCompositionForTransition(
+                    newSessionGeneration: event.sessionGeneration,
+                    reason: event.reason
+                )
+            }
+        }
+    }
+
+    private func invalidateCompositionForTransition(newSessionGeneration: UInt64, reason: String) {
+        guard !isInvalidatingComposition else { return }
+        isInvalidatingComposition = true
+        defer { isInvalidatingComposition = false }
+
+        pendingTypedText?.cancel()
+        pendingTypedText = nil
+        cancelPendingTrim()
+        lastCompositionCommit = nil
+        compositionGeneration = nil
+        boundSessionGeneration = newSessionGeneration
+
+        let hadInFlightState =
+            markedRange != nil
+            || !document.isEmpty
+            || !typedText.isEmpty
+            || selection != NSRange(location: 0, length: 0)
+        guard hadInFlightState else { return }
+
+        let hadMarkedText = markedRange != nil
+        if isFirstResponder {
+            inputDelegate?.selectionWillChange(self)
+            inputDelegate?.textWillChange(self)
+        }
+        markedRange = nil
+        document = ""
+        typedText = ""
+        selection = NSRange(location: 0, length: 0)
+        if isFirstResponder {
+            inputDelegate?.textDidChange(self)
+            inputDelegate?.selectionDidChange(self)
+        }
+
+        if hadMarkedText {
+            var fields: [String: String] = [
+                "reason": reason,
+                "sessionGeneration": "\(newSessionGeneration)",
+                "focusGeneration": "\(focusGeneration)",
+                "systemInput": isSystemInput ? "true" : "false",
+            ]
+            if let controller {
+                fields["sessionID"] = controller.debugInfo.sessionID
+            }
+            Diagnostics.shared.recordEvent(category: "input", event: "ime_composition_invalidated", fields: fields)
+        }
+    }
+
+    private func syncGenerationAndCheckGate(for kind: String) -> Bool {
+        guard !isInvalidatingComposition else { return false }
+        if let controller {
+            let currentGen = controller.inputStabilityGuard.sessionGeneration
+            if currentGen != boundSessionGeneration {
+                invalidateCompositionForTransition(
+                    newSessionGeneration: currentGen,
+                    reason: "session_generation_drift"
+                )
+            }
+            if controller.inputStabilityGuard.checkInputGate(for: kind) {
+                invalidateCompositionForTransition(
+                    newSessionGeneration: currentGen,
+                    reason: "input_gated"
+                )
+                return false
+            }
+        }
+        return true
+    }
+
     func beginSystemInput() -> Bool {
         acceptsFocus = true
         if !becomeFirstResponder() { acceptsFocus = false }
@@ -94,6 +217,12 @@ final class KeyInputProxy: UIView, UITextInput {
 
     @objc private func inputModeDidChange() {
         guard isFirstResponder else { return }
+        if let controller {
+            let currentGen = controller.inputStabilityGuard.sessionGeneration
+            if currentGen != boundSessionGeneration || controller.isInputGated {
+                invalidateCompositionForTransition(newSessionGeneration: currentGen, reason: "input_mode_change")
+            }
+        }
         if case .globe = systemInput, textInputMode?.primaryLanguage != "emoji" {
             screen?.endSystemInput()
         } else if !isSystemInput, controller?.softwareKeyboard != nil {
@@ -202,6 +331,7 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     @objc private func hardwareKeyboardDidDisconnect() {
+        controller?.inputStabilityGuard.releaseTrackedModifiers(reason: "hardware_keyboard_disconnect")
         controller?.setUsesHardwareKeyboard(false)
         updateKeyboardType()
     }
@@ -244,6 +374,8 @@ final class KeyInputProxy: UIView, UITextInput {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
+            invalidateCompositionForTransition(newSessionGeneration: boundSessionGeneration, reason: "detached_from_window")
+            controller?.inputStabilityGuard.releaseTrackedModifiers(reason: "key_input_detached")
             cancelPendingTrim()
             accessoryHost = nil
         }
@@ -297,10 +429,53 @@ final class KeyInputProxy: UIView, UITextInput {
     var hasText: Bool { true }
 
     func insertText(_ text: String) {
+        guard syncGenerationAndCheckGate(for: "ime_insert_text") else { return }
+        if markedRange != nil,
+           let compGen = compositionGeneration,
+           compGen != (boundSessionGeneration, focusGeneration)
+        {
+            invalidateCompositionForTransition(
+                newSessionGeneration: boundSessionGeneration,
+                reason: "stale_composition_insert"
+            )
+            return
+        }
+        let hadMarkedText = markedRange != nil
+        if !hadMarkedText,
+           !text.isEmpty,
+           let recent = lastCompositionCommit,
+           recent.text == text,
+           recent.sessionGeneration == boundSessionGeneration,
+           recent.focusGeneration == focusGeneration,
+           ContinuousClock.now - recent.timestamp <= Self.duplicateCommitWindow
+        {
+            lastCompositionCommit = nil
+            var fields: [String: String] = [
+                "length": "\(text.count)",
+                "sessionGeneration": "\(boundSessionGeneration)",
+                "focusGeneration": "\(focusGeneration)",
+            ]
+            if let controller {
+                fields["sessionID"] = controller.debugInfo.sessionID
+            }
+            Diagnostics.shared.recordEvent(category: "input", event: "ime_duplicate_commit_suppressed", fields: fields)
+            return
+        }
         let range = markedRange ?? selection
         document = (document as NSString).replacingCharacters(in: range, with: text)
         markedRange = nil
+        compositionGeneration = nil
         selection = NSRange(location: range.location + (text as NSString).length, length: 0)
+        if hadMarkedText && !text.isEmpty {
+            lastCompositionCommit = RecentCompositionCommit(
+                text: text,
+                sessionGeneration: boundSessionGeneration,
+                focusGeneration: focusGeneration,
+                timestamp: .now
+            )
+        } else {
+            lastCompositionCommit = nil
+        }
         documentDidChange()
         if !isSystemInput, text.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
             forgetTypedText()
@@ -308,6 +483,18 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     func deleteBackward() {
+        guard syncGenerationAndCheckGate(for: "ime_delete_backward") else { return }
+        lastCompositionCommit = nil
+        if markedRange != nil,
+           let compGen = compositionGeneration,
+           compGen != (boundSessionGeneration, focusGeneration)
+        {
+            invalidateCompositionForTransition(
+                newSessionGeneration: boundSessionGeneration,
+                reason: "stale_composition_delete"
+            )
+            return
+        }
         var deleted = selection
         if deleted.length == 0 {
             guard deleted.location > 0 else {
@@ -320,6 +507,9 @@ final class KeyInputProxy: UIView, UITextInput {
             deleted = NSIntersectionRange(deleted, marked)
             guard deleted.length > 0 else { return }
             markedRange = marked.length > deleted.length ? NSRange(location: marked.location, length: marked.length - deleted.length) : nil
+            if markedRange == nil {
+                compositionGeneration = nil
+            }
         }
         document = (document as NSString).replacingCharacters(in: deleted, with: "")
         selection = NSRange(location: deleted.location, length: 0)
@@ -327,29 +517,54 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     private func deleteBeforeDocument() {
+        guard syncGenerationAndCheckGate(for: "ime_delete_before_document") else { return }
         if controller?.replaceText(deleting: typedText.count + 1, with: typedText) != true {
             dropTypedText()
         }
     }
 
     func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        guard syncGenerationAndCheckGate(for: "ime_marked_text") else { return }
+        lastCompositionCommit = nil
         let text = markedText ?? ""
         let range = markedRange ?? selection
         let length = (text as NSString).length
         document = (document as NSString).replacingCharacters(in: range, with: text)
         markedRange = length > 0 ? NSRange(location: range.location, length: length) : nil
+        compositionGeneration = length > 0 ? (session: boundSessionGeneration, focus: focusGeneration) : nil
         let location = min(max(selectedRange.location, 0), length)
         selection = NSRange(location: range.location + location, length: min(max(selectedRange.length, 0), length - location))
         documentDidChange()
     }
 
     func unmarkText() {
-        guard markedRange != nil else { return }
+        guard syncGenerationAndCheckGate(for: "ime_unmark_text") else { return }
+        guard let marked = markedRange else { return }
+        if let compGen = compositionGeneration,
+           compGen != (boundSessionGeneration, focusGeneration)
+        {
+            invalidateCompositionForTransition(
+                newSessionGeneration: boundSessionGeneration,
+                reason: "stale_composition_unmark"
+            )
+            return
+        }
+        let committed = (document as NSString).substring(with: clamped(marked))
         markedRange = nil
+        compositionGeneration = nil
+        if !committed.isEmpty {
+            lastCompositionCommit = RecentCompositionCommit(
+                text: committed,
+                sessionGeneration: boundSessionGeneration,
+                focusGeneration: focusGeneration,
+                timestamp: .now
+            )
+        }
         documentDidChange()
     }
 
     func replace(_ range: UITextRange, withText text: String) {
+        guard syncGenerationAndCheckGate(for: "ime_replace_text") else { return }
         guard let range = nsRange(range) else { return }
         if markedRange == nil, selection == NSRange(location: NSMaxRange(range), length: 0),
            (document as NSString).substring(with: range) == " ", text == "." || text == "。" {
@@ -359,12 +574,25 @@ final class KeyInputProxy: UIView, UITextInput {
         let length = (text as NSString).length
         let delta = length - range.length
         document = (document as NSString).replacingCharacters(in: range, with: text)
+        var clearedMarked = false
         if let marked = markedRange {
             if NSMaxRange(range) <= marked.location {
                 markedRange = NSRange(location: marked.location + delta, length: marked.length)
             } else if range.location < NSMaxRange(marked) {
                 markedRange = nil
+                compositionGeneration = nil
+                clearedMarked = true
             }
+        }
+        if clearedMarked && !text.isEmpty {
+            lastCompositionCommit = RecentCompositionCommit(
+                text: text,
+                sessionGeneration: boundSessionGeneration,
+                focusGeneration: focusGeneration,
+                timestamp: .now
+            )
+        } else {
+            lastCompositionCommit = nil
         }
         if NSMaxRange(range) <= selection.location {
             selection.location += delta
@@ -383,13 +611,39 @@ final class KeyInputProxy: UIView, UITextInput {
             return
         }
         pendingTypedText?.cancel()
-        let send = DispatchWorkItem { [weak self] in self?.sendTypedText(notifyDelegateOnTrim: true) }
+        let expectedSessionGen = boundSessionGeneration
+        let expectedFocusGen = focusGeneration
+        let send = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.boundSessionGeneration == expectedSessionGen,
+                  self.focusGeneration == expectedFocusGen,
+                  self.controller?.inputStabilityGuard.sessionGeneration == expectedSessionGen,
+                  self.controller?.inputStabilityGuard.checkInputGate(for: "ime_deferred_commit") != true
+            else {
+                self.invalidateCompositionForTransition(
+                    newSessionGeneration: self.controller?.inputStabilityGuard.sessionGeneration ?? self.boundSessionGeneration,
+                    reason: "deferred_commit_stale_generation"
+                )
+                return
+            }
+            self.sendTypedText(notifyDelegateOnTrim: true)
+        }
         pendingTypedText = send
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: send)
     }
 
     private func sendTypedText(notifyDelegateOnTrim: Bool = false) {
         pendingTypedText = nil
+        if let controller {
+            let currentGen = controller.inputStabilityGuard.sessionGeneration
+            if currentGen != boundSessionGeneration || controller.inputStabilityGuard.checkInputGate(for: "ime_commit") {
+                invalidateCompositionForTransition(
+                    newSessionGeneration: currentGen,
+                    reason: "send_typed_text_gated"
+                )
+                return
+            }
+        }
         let text = markedRange.map { (document as NSString).replacingCharacters(in: $0, with: "") } ?? document
         if text != typedText {
             let kept = zip(typedText, text).prefix { $0 == $1 }.count
@@ -460,22 +714,29 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     func forgetTypedText() {
-        guard !typedText.isEmpty else { return }
-        dropTypedText()
+        focusGeneration &+= 1
+        lastCompositionCommit = nil
+        guard !typedText.isEmpty || markedRange != nil || !document.isEmpty else { return }
+        dropTypedText(notifyDelegate: true, clearMarkedText: true)
     }
 
-    private func dropTypedText(notifyDelegate: Bool = true) {
+    private func dropTypedText(notifyDelegate: Bool = true, clearMarkedText: Bool = false) {
         cancelPendingTrim()
         let shouldNotify = notifyDelegate
             && isFirstResponder
-            && markedRange == nil
-            && (!document.isEmpty || !typedText.isEmpty || selection != NSRange(location: 0, length: 0))
+            && (clearMarkedText || markedRange == nil)
+            && (markedRange != nil || !document.isEmpty || !typedText.isEmpty || selection != NSRange(location: 0, length: 0))
         if shouldNotify {
             inputDelegate?.selectionWillChange(self)
             inputDelegate?.textWillChange(self)
         }
         typedText = ""
-        if let marked = markedRange {
+        if clearMarkedText {
+            markedRange = nil
+            compositionGeneration = nil
+            document = ""
+            selection = NSRange(location: 0, length: 0)
+        } else if let marked = markedRange {
             document = (document as NSString).substring(with: marked)
             markedRange = NSRange(location: 0, length: marked.length)
             selection = clamped(NSRange(location: selection.location - marked.location, length: selection.length))
@@ -601,6 +862,15 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if controller?.inputStabilityGuard.checkInputGate(for: "hardware_key_down") == true {
+            updateKeyboardType()
+            return
+        }
+        for press in presses {
+            if let key = press.key {
+                controller?.inputStabilityGuard.noteHardwareKeyPress(key, down: true)
+            }
+        }
         let unhandled = screen?.handlePresses(presses, phase: .began) ?? presses
         updateKeyboardType()
         if !unhandled.isEmpty {
@@ -609,6 +879,14 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses {
+            if let key = press.key {
+                controller?.inputStabilityGuard.noteHardwareKeyPress(key, down: false)
+            }
+        }
+        if controller?.isInputGated == true {
+            return
+        }
         let unhandled = screen?.handlePresses(presses, phase: .ended) ?? presses
         if !unhandled.isEmpty {
             super.pressesEnded(unhandled, with: event)
@@ -616,6 +894,14 @@ final class KeyInputProxy: UIView, UITextInput {
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses {
+            if let key = press.key {
+                controller?.inputStabilityGuard.noteHardwareKeyPress(key, down: false)
+            }
+        }
+        if controller?.isInputGated == true {
+            return
+        }
         let unhandled = screen?.handlePresses(presses, phase: .cancelled) ?? presses
         if !unhandled.isEmpty {
             super.pressesCancelled(unhandled, with: event)
@@ -624,6 +910,13 @@ final class KeyInputProxy: UIView, UITextInput {
 
 
     override func becomeFirstResponder() -> Bool {
+        focusGeneration &+= 1
+        lastCompositionCommit = nil
+        compositionGeneration = nil
+        if let controller {
+            boundSessionGeneration = controller.inputStabilityGuard.sessionGeneration
+        }
+        dropTypedText(notifyDelegate: false, clearMarkedText: true)
         updateKeyboardType()
         isActivatingFirstResponder = true
         let became = super.becomeFirstResponder()
@@ -638,13 +931,20 @@ final class KeyInputProxy: UIView, UITextInput {
         cancelPendingTrim()
         if let pendingTypedText {
             pendingTypedText.cancel()
-            sendTypedText()
+            self.pendingTypedText = nil
+            let currentGen = controller?.inputStabilityGuard.sessionGeneration ?? boundSessionGeneration
+            if controller?.isInputGated != true, currentGen == boundSessionGeneration {
+                sendTypedText()
+            }
         }
+        focusGeneration &+= 1
+        lastCompositionCommit = nil
+        compositionGeneration = nil
         cancelPendingTrim()
         let resigned = super.resignFirstResponder()
         if resigned {
             acceptsFocus = false
-            dropTypedText(notifyDelegate: false)
+            dropTypedText(notifyDelegate: false, clearMarkedText: true)
             if isSystemInput {
                 systemInput = nil
                 systemInputEnd?.cancel()
@@ -656,6 +956,7 @@ final class KeyInputProxy: UIView, UITextInput {
                     controller?.endKeyboardSession()
                 }
             } else if screen?.isTransitioningToSystemInput != true, !suppressesSessionEndOnResign {
+                controller?.inputStabilityGuard.releaseTrackedModifiers(reason: "key_input_resign")
                 controller?.endKeyboardSession()
             }
         }

@@ -297,8 +297,6 @@ nonisolated final class LibsharingRemoteSession: RemoteSession, @unchecked Senda
         options.pixelFormats = network.chroma.pixelFormats(available: capabilities.pixelFormats)
         if network.chroma == .yuv444 && capabilities.supportsFullChroma {
             options.supportedCodecs = DecoderCodecHEVC
-        } else if (network.isSingleBandLocal || network.isLocalGaming) && capabilities.supportsHEVC {
-            options.supportedCodecs = allSupportedCodecs
         }
         options.audio = audio
         options.videoMode = network.usesCoreDevice ? VideoModeCoreDevice : VideoModeRemoteDesktop
@@ -486,6 +484,8 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     private var screenPointsPerPixel = 0.5
     var onConnected: (@Sendable (Bool) -> Void)?
     var onMediaStopped: (@Sendable (Int32) -> Void)?
+    private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let grayColorSpace = CGColorSpaceCreateDeviceGray()
     private let cursorLock = NSLock()
     private var cursorAssets: MacCursorAssets?
     private var lastCursor: (shape: CursorShape, fingerprint: UInt64?)?
@@ -517,10 +517,11 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     private func updateInfo(_ body: (inout SessionInfo) -> Void) {
-        lock.lock()
-        defer { lock.unlock() }
-        body(&info)
-        delegate?.sessionInfoChanged(info)
+        let updated: SessionInfo = locked {
+            body(&info)
+            return info
+        }
+        delegate?.sessionInfoChanged(updated)
     }
 
     func onStateChanged(_ state: Int32, _ errorCode: Int32, _ message: String) {
@@ -743,17 +744,22 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
     }
 
     func setCursorAssets(_ assets: MacCursorAssets?) {
-        cursorLock.lock()
-        defer { cursorLock.unlock() }
-        cursorAssets = assets
-        updateCursor()
+        let resolved: CursorShape? = {
+            cursorLock.lock()
+            defer { cursorLock.unlock() }
+            cursorAssets = assets
+            return resolvedCursorLocked()
+        }()
+        if let resolved {
+            delegate?.sessionCursorChanged(resolved)
+        }
     }
 
     func onCursorImage(_ cursor: CursorImage?) {
-        cursorLock.lock()
-        defer { cursorLock.unlock() }
         guard let cursor else {
+            cursorLock.lock()
             lastCursor = nil
+            cursorLock.unlock()
             delegate?.sessionCursorChanged(nil)
             return
         }
@@ -764,12 +770,14 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
             let provider = CGDataProvider(data: pixels as CFData),
             let image = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bytesPerRow: width * 4, space: Self.sRGBColorSpace,
                 bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
             )
         else {
+            cursorLock.lock()
             lastCursor = nil
+            cursorLock.unlock()
             delegate?.sessionCursorChanged(nil)
             return
         }
@@ -782,25 +790,32 @@ nonisolated private final class LibsharingHandler: SessionHandler, @unchecked Se
         if mask.count == width * height, let provider = CGDataProvider(data: mask as CFData) {
             inversion = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
-                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                space: Self.grayColorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
             )
         }
         let shape = CursorShape(
             image: image, hotspot: CGPoint(x: hotspotX, y: hotspotY),
             kind: identified.kind, inversion: inversion)
-        lastCursor = (shape, fingerprint)
-        updateCursor()
+        let resolved: CursorShape? = {
+            cursorLock.lock()
+            defer { cursorLock.unlock() }
+            lastCursor = (shape, fingerprint)
+            return resolvedCursorLocked()
+        }()
+        if let resolved {
+            delegate?.sessionCursorChanged(resolved)
+        }
     }
 
-    private func updateCursor() {
-        guard let lastCursor else { return }
+    private func resolvedCursorLocked() -> CursorShape? {
+        guard let lastCursor else { return nil }
         var shape = lastCursor.shape
         if let fingerprint = lastCursor.fingerprint, let sharp = cursorAssets?.image(for: fingerprint) {
             shape.image = sharp
             shape.scale = MacCursorAssets.scale
         }
-        delegate?.sessionCursorChanged(shape)
+        return shape
     }
 
     func onCursorPosition(_ x: Int32, _ y: Int32) {

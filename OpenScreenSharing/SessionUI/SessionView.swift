@@ -11,7 +11,9 @@ struct SessionView: View {
     private let isSelectedTab: Bool?
     private let onClose: () -> Void
     @ScaledMetric(relativeTo: .body) private var toolbarItemWidth = ToolbarLayout.itemSize
+    #if os(macOS)
     @Namespace private var biometricGlassNamespace
+    #endif
 
     private var dock: ToolbarDock? {
         controller.pictureMatchesWindow || isSelectedTab != nil
@@ -35,18 +37,6 @@ struct SessionView: View {
     @State private var portraitDeckMode: PortraitDeckMode = .controls
     @State private var isEditingPortraitDeck = false
     @State private var editingDeckSlot: Int? = nil
-    @State private var isHUDExpanded = false
-    @AppStorage("diagnosticPanelLandscapeX") private var diagnosticLandscapeX: Double = -1
-    @AppStorage("diagnosticPanelLandscapeY") private var diagnosticLandscapeY: Double = -1
-    @AppStorage("diagnosticPanelPortraitX") private var diagnosticPortraitX: Double = -1
-    @AppStorage("diagnosticPanelPortraitY") private var diagnosticPortraitY: Double = -1
-    @AppStorage("compactDiagnosticHUDLandscapeX") private var compactHUDLandscapeX: Double = -1
-    @AppStorage("compactDiagnosticHUDLandscapeY") private var compactHUDLandscapeY: Double = -1
-    @AppStorage("compactDiagnosticHUDPortraitX") private var compactHUDPortraitX: Double = -1
-    @AppStorage("compactDiagnosticHUDPortraitY") private var compactHUDPortraitY: Double = -1
-    @GestureState private var compactHUDTranslation: CGSize = .zero
-    @State private var diagnosticDragStart: CGPoint? = nil
-    @State private var diagnosticDragOffset: CGSize = .zero
     private let quickInputs = QuickInputs.shared
 
     private var usesPortraitDock: Bool {
@@ -72,86 +62,20 @@ struct SessionView: View {
 
     private var isToolbarDocked: Bool { usesPortraitDock || showsInputToolbar || dock != nil || isSelectedTab != nil }
 
-    private var usesFloatingDiagnosticOverlay: Bool {
-        let size = controller.sessionGeometry.size
-        return !usesPortraitDock && size.width > 0 && size.height > 0
-            && (size.width > size.height || UIDevice.current.userInterfaceIdiom == .pad)
-    }
-
-    private func diagnosticPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
-        let x = isPortrait ? diagnosticPortraitX : diagnosticLandscapeX
-        let y = isPortrait ? diagnosticPortraitY : diagnosticLandscapeY
-        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
-        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
-    }
-
-    private func compactHUDPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
-        let x = isPortrait ? compactHUDPortraitX : compactHUDLandscapeX
-        let y = isPortrait ? compactHUDPortraitY : compactHUDLandscapeY
-        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
-        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
-    }
-
-    private func saveCompactHUD(translation: CGSize, input: DiagnosticPanelPlacementInput, size: CGSize, isPortrait: Bool) {
-        let existing = compactHUDPreference(isPortrait: isPortrait)
-        let frame = DiagnosticPanelLayout.compactHUDFrame(
-            input: input, panelSize: size, preference: existing, translation: translation
-        )
-        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: size)
-        let point = DiagnosticPanelLayout.savedCompactHUDPreference(origin: frame.origin, travel: travel, existing: existing)
-        if isPortrait {
-            compactHUDPortraitX = Double(point.x)
-            compactHUDPortraitY = Double(point.y)
-        } else {
-            compactHUDLandscapeX = Double(point.x)
-            compactHUDLandscapeY = Double(point.y)
-        }
-    }
-
-    private func floatingDiagnosticFrame(input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) -> CGRect {
-        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: placement.frame.size)
-        guard let start = diagnosticDragStart ?? diagnosticPreference(isPortrait: isPortrait).map({ DiagnosticPanelLayout.dragOrigin($0, travel: travel) }) else {
-            if let compactHUDFrame {
-                return DiagnosticPanelLayout.expandedHUDFrame(input: input, compactFrame: compactHUDFrame, defaultFrame: placement.frame)
-            }
-            return placement.frame
-        }
-        return DiagnosticPanelLayout.dragFrame(
-            origin: CGPoint(x: start.x + diagnosticDragOffset.width, y: start.y + diagnosticDragOffset.height),
-            input: input, defaultFrame: placement.frame
-        )
-    }
-
-    private func moveDiagnosticPanel(translation: CGSize, ended: Bool, input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) {
-        let start = diagnosticDragStart ?? floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait, compactHUDFrame: compactHUDFrame).origin
-        diagnosticDragStart = start
-        diagnosticDragOffset = translation
-        if ended {
-            let frame = floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait)
-            let preference = DiagnosticPanelLayout.dragPreference(frame.origin, travel: DiagnosticPanelLayout.dragTravel(input: input, panelSize: frame.size))
-            if isPortrait {
-                diagnosticPortraitX = Double(preference.x)
-                diagnosticPortraitY = Double(preference.y)
-            } else {
-                diagnosticLandscapeX = Double(preference.x)
-                diagnosticLandscapeY = Double(preference.y)
-            }
-            diagnosticDragStart = nil
-            diagnosticDragOffset = .zero
-        }
-    }
-
-    private func unifiedToolbarPlan(slots: Int, excluding: Set<SessionCommand>) -> ToolbarPlan {
+    private func offeredToolbarCommands(excluding: Set<SessionCommand>) -> [SessionCommand] {
         let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
         let excludedIDs = Set(excluding.map(\.rawValue))
-        let offered = config.visibleCommandIDs(excluding: excludedIDs)
+        return config.visibleCommandIDs(excluding: excludedIDs)
             .compactMap(SessionCommand.init(rawValue:))
             .filter { $0.isOffered(by: controller) }
+    }
+
+    private func unifiedToolbarPlan(offered: [SessionCommand], slots: Int) -> ToolbarPlan {
         let count = min(max(slots, 0), offered.count)
         return ToolbarPlan(inBar: Array(offered.prefix(count)), overflow: Array(offered.dropFirst(count)))
     }
 
-    private var toolbarSlots: Int {
+    private func toolbarSlots(offeredCount: Int) -> Int {
         if isSelectedTab != nil {
             return ToolbarLayout.tabBarSlots(width: tabBarWidth, itemWidth: toolbarItemWidth)
         }
@@ -168,12 +92,6 @@ struct SessionView: View {
         case .top: .top
         case .bottom: .bottom
         }
-        let config = settings.floatingToolbarConfiguration(for: controller.info.platform)
-        let excludedIDs = Set(controller.inputBarCommands.map(\.rawValue))
-        let offeredCount = config.visibleCommandIDs(excluding: excludedIDs)
-            .compactMap(SessionCommand.init(rawValue:))
-            .filter { $0.isOffered(by: controller) }
-            .count
         return FloatingPillTransitionLayout.resolveRail(
             FloatingRailLayoutInput(
                 containerSize: toolbarArea,
@@ -194,6 +112,10 @@ struct SessionView: View {
                 clearance: ToolbarLayout.dockClearance
             )
         ).slots
+    }
+
+    private var toolbarSlots: Int {
+        toolbarSlots(offeredCount: offeredToolbarCommands(excluding: controller.inputBarCommands).count)
     }
 
     private var locksPointer: Bool {
@@ -290,52 +212,12 @@ struct SessionView: View {
         let portraitLayout = portraitDockLayout
         let split = portraitLayout == nil ? inputLayout : nil
         let inputToolbar = portraitLayout == nil && showsInputToolbar
-        let plan = unifiedToolbarPlan(slots: toolbarSlots, excluding: controller.inputBarCommands)
+        let offered = offeredToolbarCommands(excluding: controller.inputBarCommands)
+        let plan = unifiedToolbarPlan(offered: offered, slots: toolbarSlots(offeredCount: offered.count))
         let isWaitingForFirstFrame = controller.picture == .none
         let screenHeight: CGFloat? = portraitLayout?.screenHeight ?? split?.screenHeight
         let scaleReferenceHeight: CGFloat? = portraitLayout?.unobscuredScreenHeight ?? split?.virtualDisplayHeight
         let stableVirtualArea: CGSize? = portraitLayout != nil ? SmartVirtualDisplayPolicy.portraitBaseLogicalSize : nil
-        let floatingDiagnostics = usesFloatingDiagnosticOverlay
-        let fullSize = controller.sessionGeometry.size
-        let containerSize = CGSize(width: fullSize.width, height: min(fullSize.height, screenHeight ?? fullSize.height))
-        let diagnosticPortrait = fullSize.width <= fullSize.height
-        let diagnosticInput = DiagnosticPanelPlacementInput(
-            containerSize: containerSize,
-            safeAreaInsets: safeAreaInsets,
-            panelSize: CGSize(
-                width: containerSize.width < 700
-                    ? DiagnosticPanelLayout.defaultPanelWidthCompact
-                    : DiagnosticPanelLayout.defaultPanelWidthLandscape,
-                height: min(390, max(DiagnosticPanelLayout.minimumPanelHeight, containerSize.height - 64))
-            ),
-            isPortrait: false,
-            isRemoteMac: controller.info.platform == .mac,
-            topRightCornerRadius: controller.screenObstructions.topRight,
-            bottomRightCornerRadius: controller.screenObstructions.bottomRight,
-            occlusions: controller.screenObstructions.occlusions,
-            toolbarHandleFrame: controller.toolbarHandleFrame,
-            toolbarBarFrame: controller.isToolbarVisible ? controller.toolbarBarFrame : nil,
-            bottomInset: 0
-        )
-        let diagnosticPlacement = floatingDiagnostics ? DiagnosticPanelLayout.resolve(diagnosticInput) : nil
-        let canShowFloatingDiagnostic = diagnosticPlacement.map {
-            $0.frame.width >= DiagnosticPanelLayout.minimumPanelWidth && $0.frame.height >= 200
-        } ?? false
-        let compactHUDIconOnly = BottomHUDFormatter.usesCompactIconOnly(availableWidth: fullSize.width)
-            || dynamicTypeSize.isAccessibilitySize
-        let compactHUDSize = CGSize(width: compactHUDIconOnly ? 44 : BottomHUDView.labeledMinimumWidth, height: 44)
-        let compactHUDTravel = DiagnosticPanelLayout.dragTravel(input: diagnosticInput, panelSize: compactHUDSize)
-        let usesMovableCompactHUD = UIDevice.current.userInterfaceIdiom == .pad && portraitLayout == nil
-            && compactHUDTravel.maxX + compactHUDSize.width + safeAreaInsets.trailing <= containerSize.width + 0.5
-            && compactHUDTravel.maxY + compactHUDSize.height + safeAreaInsets.bottom <= containerSize.height + 0.5
-        let compactHUDFrame = DiagnosticPanelLayout.compactHUDFrame(
-            input: diagnosticInput, panelSize: compactHUDSize,
-            preference: compactHUDPreference(isPortrait: diagnosticPortrait)
-        )
-        let draggedCompactHUDFrame = DiagnosticPanelLayout.compactHUDFrame(
-            input: diagnosticInput, panelSize: compactHUDSize,
-            preference: compactHUDPreference(isPortrait: diagnosticPortrait), translation: compactHUDTranslation
-        )
         return Color.black
             .ignoresSafeArea()
             .overlay(alignment: .top) {
@@ -347,110 +229,23 @@ struct SessionView: View {
                 )
                     .ignoresSafeArea(portraitLayout == nil && split == nil ? .all : [])
                     .overlay(alignment: .top) {
-                        VStack(spacing: 8) {
-                            biometricOverlayContent
-                            if ScreenshotToastCenter.shared.screenshot(for: controller) != nil {
-                                ScreenshotToastView(controller: controller)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                        .padding(.top, biometricBannerTopInset)
-                        .padding(.horizontal, 16)
+                        SessionBiometricAndToastOverlay(
+                            controller: controller,
+                            topInset: biometricBannerTopInset
+                        )
                     }
-                    .overlay(alignment: .bottom) {
-                        if portraitLayout != nil, showsDebugHUD {
-                            HStack {
-                                Spacer(minLength: 0)
-                                BottomHUDView(
-                                    controller: controller,
-                                    isExpanded: $isHUDExpanded,
-                                    isCompactIconOnly: false,
-                                    availableWidth: controller.sessionGeometry.size.width,
-                                    style: .minimalStrip
-                                )
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 6)
-                        }
+                    .overlay {
+                        SessionDiagnosticOverlaysView(
+                            controller: controller,
+                            usesPortraitDock: usesPortraitDock,
+                            hasPortraitLayout: portraitLayout != nil,
+                            hasSplitLayout: split != nil,
+                            screenHeight: screenHeight,
+                            safeAreaInsets: safeAreaInsets,
+                            toolbarItemWidth: toolbarItemWidth,
+                            showsDebugHUD: showsDebugHUD
+                        )
                     }
-                    .overlay(alignment: .bottomTrailing) {
-                        if portraitLayout == nil, showsDebugHUD, !usesMovableCompactHUD {
-                            let width = controller.sessionGeometry.size.width
-                            let rightOffset: CGFloat = (canShowFloatingDiagnostic && settings.floatingToolbarAnchor.edge == .right)
-                                ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
-                                : 0
-                            BottomHUDView(
-                                controller: controller,
-                                isExpanded: $isHUDExpanded,
-                                isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: width),
-                                availableWidth: width,
-                                presentsPopover: !canShowFloatingDiagnostic
-                            )
-                            .padding(.trailing, 12 + rightOffset)
-                            .padding(.bottom, split == nil ? max(10, bottomSafeArea + 6) : 8)
-                        }
-                    }
-                    .overlay(alignment: .topLeading) {
-                        if usesMovableCompactHUD, showsDebugHUD, !(isHUDExpanded && canShowFloatingDiagnostic) {
-                            BottomHUDView(
-                                controller: controller,
-                                isExpanded: $isHUDExpanded,
-                                isCompactIconOnly: compactHUDIconOnly,
-                                availableWidth: fullSize.width,
-                                presentsPopover: !canShowFloatingDiagnostic
-                            )
-                            .frame(width: compactHUDSize.width, height: compactHUDSize.height, alignment: .topLeading)
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 8, coordinateSpace: .global)
-                                    .updating($compactHUDTranslation) { value, state, _ in state = value.translation }
-                                    .onEnded { value in
-                                        saveCompactHUD(translation: value.translation, input: diagnosticInput, size: compactHUDSize, isPortrait: diagnosticPortrait)
-                                    }
-                            )
-                            .accessibilityHint(Text("Drag to reposition the diagnostics readout"))
-                            .offset(x: draggedCompactHUDFrame.minX, y: draggedCompactHUDFrame.minY)
-                        }
-                    }
-                    .overlay(alignment: .topLeading) {
-                        if canShowFloatingDiagnostic, let placement = diagnosticPlacement, showsDebugHUD, isHUDExpanded {
-                            let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: usesMovableCompactHUD ? compactHUDFrame : nil)
-                            let transition: AnyTransition = reduceMotion
-                                ? .opacity
-                                : .scale(scale: 0.92, anchor: UnitPoint(x: placement.anchorUnitPoint.x, y: placement.anchorUnitPoint.y))
-                                    .combined(with: .opacity)
-                            DebugInfoView(
-                                controller: controller,
-                                externalExpanded: $isHUDExpanded,
-                                managesVisibility: false,
-                                showsCompactPill: false,
-                                maxWidth: max(1, placement.frame.width - 20),
-                                maxHeight: placement.frame.height - 12,
-                                onHeaderDrag: { translation, ended in
-                                    moveDiagnosticPanel(translation: translation, ended: ended, input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: usesMovableCompactHUD ? compactHUDFrame : nil)
-                                }
-                            )
-                            .offset(x: frame.minX, y: frame.minY)
-                            .transition(transition)
-                            .onDisappear {
-                                diagnosticDragStart = nil
-                                diagnosticDragOffset = .zero
-                            }
-                            .onChangeCompat(of: containerSize) { _ in
-                                diagnosticDragStart = nil
-                                diagnosticDragOffset = .zero
-                            }
-                        }
-                    }
-                    .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22), value: isHUDExpanded)
-                    .animation(
-                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
-                        value: controller.showsBiometricUnlockBanner
-                    )
-                    .animation(
-                        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
-                        value: controller.biometricUnlockStatusMessage
-                    )
-                    .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ScreenshotToastCenter.shared.screenshot(for: controller)?.id)
                     .overlay {
                         if !isWaitingForFirstFrame, portraitLayout == nil, isSelectedTab == nil, !inputToolbar {
                             Group {
@@ -510,51 +305,6 @@ struct SessionView: View {
                     } action: { controller.sessionGeometry = $0 }
                     .ignoresSafeArea()
             }
-    }
-
-    @ViewBuilder
-    private var biometricOverlayContent: some View {
-        let status = controller.biometricUnlockStatusMessage
-        let isSuccessConfirmation = BiometricUnlockBottomStatusPill.successKind(for: status) != nil
-        GlassEffectContainerCompat(spacing: 8) {
-            if isSuccessConfirmation, let status {
-                BiometricUnlockBottomStatusPill(
-                    message: status,
-                    isWorking: false
-                )
-                .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .scale(scale: 0.90, anchor: .top).combined(with: .opacity)
-                )
-            } else if controller.showsBiometricUnlockBanner {
-                BiometricUnlockBottomBanner(
-                    controller: controller,
-                    glassNamespace: biometricGlassNamespace
-                )
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .top).combined(with: .opacity)
-                )
-            } else if let status {
-                let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
-                let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted && !controller.isKeyboardVisible
-                BiometricUnlockBottomStatusPill(
-                    message: status,
-                    isWorking: working,
-                    onCancel: working ? { controller.cancelBiometricAuth() } : nil,
-                    onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
-                )
-                .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .top).combined(with: .opacity)
-                )
-            }
-        }
     }
 
     @ViewBuilder
@@ -1081,7 +831,6 @@ struct SessionView: View {
                 .onChangeCompat(of: showsDebugHUD, initial: true) { visible in
                     controller.setDebugOverlayVisible(visible)
                     if !visible {
-                        isHUDExpanded = false
                         controller.debugOverlaySize = .zero
                     }
                 }
@@ -1548,6 +1297,322 @@ private struct UnlockPasswordSheet: View {
 }
 
 #if os(iOS)
+private struct SessionBiometricAndToastOverlay: View {
+    let controller: SessionController
+    let topInset: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var biometricGlassNamespace
+
+    var body: some View {
+        WithPerceptionTracking {
+            let status = controller.biometricUnlockStatusMessage
+            let isSuccessConfirmation = BiometricUnlockBottomStatusPill.successKind(for: status) != nil
+            let toastID = ScreenshotToastCenter.shared.screenshot(for: controller)?.id
+            VStack(spacing: 8) {
+                GlassEffectContainerCompat(spacing: 8) {
+                    if isSuccessConfirmation, let status {
+                        BiometricUnlockBottomStatusPill(
+                            message: status,
+                            isWorking: false
+                        )
+                        .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.90, anchor: .top).combined(with: .opacity)
+                        )
+                    } else if controller.showsBiometricUnlockBanner {
+                        BiometricUnlockBottomBanner(
+                            controller: controller,
+                            glassNamespace: biometricGlassNamespace
+                        )
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .top).combined(with: .opacity)
+                        )
+                    } else if let status {
+                        let working = controller.isUnlockingWithBiometrics || controller.isWakeDisplayWaiting
+                        let canOpenKeyboard = controller.isControlling && controller.phase == .connected && !working && !controller.isBiometricPasswordSubmitted && !controller.isKeyboardVisible
+                        BiometricUnlockBottomStatusPill(
+                            message: status,
+                            isWorking: working,
+                            onCancel: working ? { controller.cancelBiometricAuth() } : nil,
+                            onUseNormalKeyboard: canOpenKeyboard ? { controller.openNormalRemoteKeyboardForManualUnlock() } : nil
+                        )
+                        .glassEffectIDCompat("biometricPrimaryPill", in: biometricGlassNamespace)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .top).combined(with: .opacity)
+                        )
+                    }
+                }
+                if toastID != nil {
+                    ScreenshotToastView(controller: controller)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .padding(.top, topInset)
+            .padding(.horizontal, 16)
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
+                value: controller.showsBiometricUnlockBanner
+            )
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86),
+                value: status
+            )
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: toastID)
+        }
+    }
+}
+
+private struct SessionDiagnosticOverlaysView: View {
+    let controller: SessionController
+    let usesPortraitDock: Bool
+    let hasPortraitLayout: Bool
+    let hasSplitLayout: Bool
+    let screenHeight: CGFloat?
+    let safeAreaInsets: DiagnosticEdgeInsets
+    let toolbarItemWidth: CGFloat
+    let showsDebugHUD: Bool
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHUDExpanded = false
+    @AppStorage("diagnosticPanelLandscapeX") private var diagnosticLandscapeX: Double = -1
+    @AppStorage("diagnosticPanelLandscapeY") private var diagnosticLandscapeY: Double = -1
+    @AppStorage("diagnosticPanelPortraitX") private var diagnosticPortraitX: Double = -1
+    @AppStorage("diagnosticPanelPortraitY") private var diagnosticPortraitY: Double = -1
+    @AppStorage("compactDiagnosticHUDLandscapeX") private var compactHUDLandscapeX: Double = -1
+    @AppStorage("compactDiagnosticHUDLandscapeY") private var compactHUDLandscapeY: Double = -1
+    @AppStorage("compactDiagnosticHUDPortraitX") private var compactHUDPortraitX: Double = -1
+    @AppStorage("compactDiagnosticHUDPortraitY") private var compactHUDPortraitY: Double = -1
+    @GestureState private var compactHUDTranslation: CGSize = .zero
+    @State private var diagnosticDragStart: CGPoint? = nil
+    @State private var diagnosticDragOffset: CGSize = .zero
+    private let settings = AppSettings.shared
+
+    private var bottomSafeArea: CGFloat { safeAreaInsets.bottom }
+
+    private func diagnosticPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
+        let x = isPortrait ? diagnosticPortraitX : diagnosticLandscapeX
+        let y = isPortrait ? diagnosticPortraitY : diagnosticLandscapeY
+        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
+        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private func compactHUDPreference(isPortrait: Bool) -> DiagnosticUnitPoint? {
+        let x = isPortrait ? compactHUDPortraitX : compactHUDLandscapeX
+        let y = isPortrait ? compactHUDPortraitY : compactHUDLandscapeY
+        guard x >= 0, y >= 0, x.isFinite, y.isFinite else { return nil }
+        return DiagnosticUnitPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private func saveCompactHUD(translation: CGSize, input: DiagnosticPanelPlacementInput, size: CGSize, isPortrait: Bool) {
+        let existing = compactHUDPreference(isPortrait: isPortrait)
+        let frame = DiagnosticPanelLayout.compactHUDFrame(
+            input: input, panelSize: size, preference: existing, translation: translation
+        )
+        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: size)
+        let point = DiagnosticPanelLayout.savedCompactHUDPreference(origin: frame.origin, travel: travel, existing: existing)
+        if isPortrait {
+            compactHUDPortraitX = Double(point.x)
+            compactHUDPortraitY = Double(point.y)
+        } else {
+            compactHUDLandscapeX = Double(point.x)
+            compactHUDLandscapeY = Double(point.y)
+        }
+    }
+
+    private func floatingDiagnosticFrame(input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) -> CGRect {
+        let travel = DiagnosticPanelLayout.dragTravel(input: input, panelSize: placement.frame.size)
+        guard let start = diagnosticDragStart ?? diagnosticPreference(isPortrait: isPortrait).map({ DiagnosticPanelLayout.dragOrigin($0, travel: travel) }) else {
+            if let compactHUDFrame {
+                return DiagnosticPanelLayout.expandedHUDFrame(input: input, compactFrame: compactHUDFrame, defaultFrame: placement.frame)
+            }
+            return placement.frame
+        }
+        return DiagnosticPanelLayout.dragFrame(
+            origin: CGPoint(x: start.x + diagnosticDragOffset.width, y: start.y + diagnosticDragOffset.height),
+            input: input, defaultFrame: placement.frame
+        )
+    }
+
+    private func moveDiagnosticPanel(translation: CGSize, ended: Bool, input: DiagnosticPanelPlacementInput, placement: DiagnosticPanelPlacementResult, isPortrait: Bool, compactHUDFrame: CGRect? = nil) {
+        let start = diagnosticDragStart ?? floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait, compactHUDFrame: compactHUDFrame).origin
+        diagnosticDragStart = start
+        diagnosticDragOffset = translation
+        if ended {
+            let frame = floatingDiagnosticFrame(input: input, placement: placement, isPortrait: isPortrait)
+            let preference = DiagnosticPanelLayout.dragPreference(frame.origin, travel: DiagnosticPanelLayout.dragTravel(input: input, panelSize: frame.size))
+            if isPortrait {
+                diagnosticPortraitX = Double(preference.x)
+                diagnosticPortraitY = Double(preference.y)
+            } else {
+                diagnosticLandscapeX = Double(preference.x)
+                diagnosticLandscapeY = Double(preference.y)
+            }
+            diagnosticDragStart = nil
+            diagnosticDragOffset = .zero
+        }
+    }
+
+    var body: some View {
+        WithPerceptionTracking {
+            if showsDebugHUD {
+                activeOverlays
+            } else {
+                Color.clear
+                    .allowsHitTesting(false)
+            }
+        }
+        .onChangeCompat(of: showsDebugHUD) { visible in
+            if !visible {
+                isHUDExpanded = false
+                diagnosticDragStart = nil
+                diagnosticDragOffset = .zero
+            }
+        }
+    }
+
+    private var activeOverlays: some View {
+        let fullSize = controller.sessionGeometry.size
+        let floatingDiagnostics = !usesPortraitDock && fullSize.width > 0 && fullSize.height > 0
+            && (fullSize.width > fullSize.height || UIDevice.current.userInterfaceIdiom == .pad)
+        let containerSize = CGSize(width: fullSize.width, height: min(fullSize.height, screenHeight ?? fullSize.height))
+        let diagnosticPortrait = fullSize.width <= fullSize.height
+        let diagnosticInput = DiagnosticPanelPlacementInput(
+            containerSize: containerSize,
+            safeAreaInsets: safeAreaInsets,
+            panelSize: CGSize(
+                width: containerSize.width < 700
+                    ? DiagnosticPanelLayout.defaultPanelWidthCompact
+                    : DiagnosticPanelLayout.defaultPanelWidthLandscape,
+                height: min(390, max(DiagnosticPanelLayout.minimumPanelHeight, containerSize.height - 64))
+            ),
+            isPortrait: false,
+            isRemoteMac: controller.info.platform == .mac,
+            topRightCornerRadius: controller.screenObstructions.topRight,
+            bottomRightCornerRadius: controller.screenObstructions.bottomRight,
+            occlusions: controller.screenObstructions.occlusions,
+            toolbarHandleFrame: controller.toolbarHandleFrame,
+            toolbarBarFrame: controller.isToolbarVisible ? controller.toolbarBarFrame : nil,
+            bottomInset: 0
+        )
+        let diagnosticPlacement = floatingDiagnostics ? DiagnosticPanelLayout.resolve(diagnosticInput) : nil
+        let canShowFloatingDiagnostic = diagnosticPlacement.map {
+            $0.frame.width >= DiagnosticPanelLayout.minimumPanelWidth && $0.frame.height >= 200
+        } ?? false
+        let compactHUDIconOnly = BottomHUDFormatter.usesCompactIconOnly(availableWidth: fullSize.width)
+            || dynamicTypeSize.isAccessibilitySize
+        let compactHUDSize = CGSize(width: compactHUDIconOnly ? 44 : BottomHUDView.labeledMinimumWidth, height: 44)
+        let compactHUDTravel = DiagnosticPanelLayout.dragTravel(input: diagnosticInput, panelSize: compactHUDSize)
+        let usesMovableCompactHUD = UIDevice.current.userInterfaceIdiom == .pad && !hasPortraitLayout
+            && compactHUDTravel.maxX + compactHUDSize.width + safeAreaInsets.trailing <= containerSize.width + 0.5
+            && compactHUDTravel.maxY + compactHUDSize.height + safeAreaInsets.bottom <= containerSize.height + 0.5
+        let compactHUDFrame = usesMovableCompactHUD
+            ? DiagnosticPanelLayout.compactHUDFrame(
+                input: diagnosticInput, panelSize: compactHUDSize,
+                preference: compactHUDPreference(isPortrait: diagnosticPortrait)
+            ) : nil
+        let draggedCompactHUDFrame = usesMovableCompactHUD
+            ? DiagnosticPanelLayout.compactHUDFrame(
+                input: diagnosticInput, panelSize: compactHUDSize,
+                preference: compactHUDPreference(isPortrait: diagnosticPortrait), translation: compactHUDTranslation
+            ) : nil
+
+        return Color.clear
+            .allowsHitTesting(false)
+            .overlay(alignment: .bottom) {
+                if hasPortraitLayout {
+                    HStack {
+                        Spacer(minLength: 0)
+                        BottomHUDView(
+                            controller: controller,
+                            isExpanded: $isHUDExpanded,
+                            isCompactIconOnly: false,
+                            availableWidth: fullSize.width,
+                            style: .minimalStrip
+                        )
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !hasPortraitLayout, !usesMovableCompactHUD {
+                    let rightOffset: CGFloat = (canShowFloatingDiagnostic && settings.floatingToolbarAnchor.edge == .right)
+                        ? (toolbarItemWidth + ToolbarLayout.floatingMargin + 10)
+                        : 0
+                    BottomHUDView(
+                        controller: controller,
+                        isExpanded: $isHUDExpanded,
+                        isCompactIconOnly: BottomHUDFormatter.usesCompactIconOnly(availableWidth: fullSize.width),
+                        availableWidth: fullSize.width,
+                        presentsPopover: !canShowFloatingDiagnostic
+                    )
+                    .padding(.trailing, 12 + rightOffset)
+                    .padding(.bottom, !hasSplitLayout ? max(10, bottomSafeArea + 6) : 8)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let draggedCompactHUDFrame, usesMovableCompactHUD, !(isHUDExpanded && canShowFloatingDiagnostic) {
+                    BottomHUDView(
+                        controller: controller,
+                        isExpanded: $isHUDExpanded,
+                        isCompactIconOnly: compactHUDIconOnly,
+                        availableWidth: fullSize.width,
+                        presentsPopover: !canShowFloatingDiagnostic
+                    )
+                    .frame(width: compactHUDSize.width, height: compactHUDSize.height, alignment: .topLeading)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                            .updating($compactHUDTranslation) { value, state, _ in state = value.translation }
+                            .onEnded { value in
+                                saveCompactHUD(translation: value.translation, input: diagnosticInput, size: compactHUDSize, isPortrait: diagnosticPortrait)
+                            }
+                    )
+                    .accessibilityHint(Text("Drag to reposition the diagnostics readout"))
+                    .offset(x: draggedCompactHUDFrame.minX, y: draggedCompactHUDFrame.minY)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if canShowFloatingDiagnostic, let placement = diagnosticPlacement, isHUDExpanded {
+                    let frame = floatingDiagnosticFrame(input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: compactHUDFrame)
+                    let transition: AnyTransition = reduceMotion
+                        ? .opacity
+                        : .scale(scale: 0.92, anchor: UnitPoint(x: placement.anchorUnitPoint.x, y: placement.anchorUnitPoint.y))
+                            .combined(with: .opacity)
+                    DebugInfoView(
+                        controller: controller,
+                        externalExpanded: $isHUDExpanded,
+                        managesVisibility: false,
+                        showsCompactPill: false,
+                        maxWidth: max(1, placement.frame.width - 20),
+                        maxHeight: placement.frame.height - 12,
+                        onHeaderDrag: { translation, ended in
+                            moveDiagnosticPanel(translation: translation, ended: ended, input: diagnosticInput, placement: placement, isPortrait: diagnosticPortrait, compactHUDFrame: compactHUDFrame)
+                        }
+                    )
+                    .offset(x: frame.minX, y: frame.minY)
+                    .transition(transition)
+                    .onDisappear {
+                        diagnosticDragStart = nil
+                        diagnosticDragOffset = .zero
+                    }
+                    .onChangeCompat(of: containerSize) { _ in
+                        diagnosticDragStart = nil
+                        diagnosticDragOffset = .zero
+                    }
+                }
+            }
+            .animation(reduceMotion ? .easeInOut(duration: 0.14) : .smoothCompat(duration: 0.22), value: isHUDExpanded)
+    }
+}
+
 private struct TrackpadClickButtonStyle: ButtonStyle {
     let cornerRadius: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

@@ -70,23 +70,19 @@ func init() {
 	}
 }
 
-func gfMul(a, b byte) byte {
-	return gfMulTable[a][b]
-}
-
 // galoisMulAdd computes dst[i] ^= coeff * src[i] in GF(2^8).
 func galoisMulAdd(dst, src []byte, coeff byte) {
-	if coeff == 0 {
+	n := len(src)
+	if n == 0 || coeff == 0 {
 		return
 	}
-	n := len(src)
+	_ = dst[n-1]
+	_ = src[n-1]
 	if coeff == 1 {
 		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] ^= src[i]
-			dst[i+1] ^= src[i+1]
-			dst[i+2] ^= src[i+2]
-			dst[i+3] ^= src[i+3]
+		for ; i+7 < n; i += 8 {
+			v := binary.LittleEndian.Uint64(dst[i:i+8]) ^ binary.LittleEndian.Uint64(src[i:i+8])
+			binary.LittleEndian.PutUint64(dst[i:i+8], v)
 		}
 		for ; i < n; i++ {
 			dst[i] ^= src[i]
@@ -95,11 +91,15 @@ func galoisMulAdd(dst, src []byte, coeff byte) {
 	}
 	tbl := &gfMulTable[coeff]
 	i := 0
-	for ; i+3 < n; i += 4 {
+	for ; i+7 < n; i += 8 {
 		dst[i] ^= tbl[src[i]]
 		dst[i+1] ^= tbl[src[i+1]]
 		dst[i+2] ^= tbl[src[i+2]]
 		dst[i+3] ^= tbl[src[i+3]]
+		dst[i+4] ^= tbl[src[i+4]]
+		dst[i+5] ^= tbl[src[i+5]]
+		dst[i+6] ^= tbl[src[i+6]]
+		dst[i+7] ^= tbl[src[i+7]]
 	}
 	for ; i < n; i++ {
 		dst[i] ^= tbl[src[i]]
@@ -126,6 +126,12 @@ func NewRSCodec() *RSCodec {
 // The original data packets are NOT modified or padded on the wire; only parity shards
 // have length 2 + maxOrigLen.
 func (c *RSCodec) EncodeGroup(packets [][]byte, m int) (parity [][]byte, maxOrigLen int, err error) {
+	return c.EncodeGroupInto(nil, nil, packets, m)
+}
+
+// EncodeGroupInto generates m parity shards into caller-provided backing storage
+// to avoid per-group heap allocations on hot paths.
+func (c *RSCodec) EncodeGroupInto(dstBacking []byte, dstParity [][]byte, packets [][]byte, m int) (parity [][]byte, maxOrigLen int, err error) {
 	k := len(packets)
 	if k < 1 || k > MaxDataShards || m < 0 || m > MaxParityShards {
 		return nil, 0, fmt.Errorf("%w: k=%d m=%d", ErrInvalidFECParams, k, m)
@@ -144,9 +150,19 @@ func (c *RSCodec) EncodeGroup(packets [][]byte, m int) (parity [][]byte, maxOrig
 	}
 
 	codedLen := 2 + maxOrigLen
-	// Single contiguous backing allocation for all m parity shards reduces GC overhead.
-	backing := make([]byte, m*codedLen)
-	parity = make([][]byte, m)
+	totalBytes := m * codedLen
+	var backing []byte
+	if cap(dstBacking) >= totalBytes {
+		backing = dstBacking[:totalBytes]
+		clear(backing)
+	} else {
+		backing = make([]byte, totalBytes)
+	}
+	if cap(dstParity) >= m {
+		parity = dstParity[:m]
+	} else {
+		parity = make([][]byte, m)
+	}
 	for i := 0; i < m; i++ {
 		parity[i] = backing[i*codedLen : (i+1)*codedLen]
 	}
@@ -176,6 +192,18 @@ func (c *RSCodec) EncodeGroup(packets [][]byte, m int) (parity [][]byte, maxOrig
 // Each non-nil data[j] holds its exact original unpadded bytes.
 // Each non-nil parity[i] must have length 2 + maxOrigLen.
 func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigLen int) (complete [][]byte, recoveredIdx []int, err error) {
+	return c.decodeGroupInto(nil, nil, nil, k, m, data, parity, maxOrigLen)
+}
+
+func (c *RSCodec) decodeGroupInto(
+	allocOut func(int) []byte,
+	completeDst [][]byte,
+	recoveredIdxDst []int,
+	k, m int,
+	data [][]byte,
+	parity [][]byte,
+	maxOrigLen int,
+) (complete [][]byte, recoveredIdx []int, err error) {
 	if k < 1 || k > MaxDataShards || m < 0 || m > MaxParityShards {
 		return nil, nil, fmt.Errorf("%w: k=%d m=%d", ErrInvalidFECParams, k, m)
 	}
@@ -197,7 +225,11 @@ func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigL
 		}
 	}
 
-	complete = make([][]byte, k)
+	if cap(completeDst) >= k {
+		complete = completeDst[:k]
+	} else {
+		complete = make([][]byte, k)
+	}
 	copy(complete, data[:k])
 	if missingCount == 0 {
 		return complete, nil, nil
@@ -223,9 +255,9 @@ func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigL
 	}
 
 	s := missingCount
-	// Compute residuals: res[a] = parity[Q[a]] XOR sum_{j present} P[Q[a]][j] * coded(data[j]).
-	resBacking := make([]byte, s*codedLen)
-	res := make([][]byte, s)
+	// Stack-allocated residual scratch avoids per-decode heap allocations.
+	var resBacking [MaxParityShards * (2 + MaxPayloadSize)]byte
+	var res [MaxParityShards][]byte
 	for a := 0; a < s; a++ {
 		res[a] = resBacking[a*codedLen : (a+1)*codedLen]
 		copy(res[a], parity[availParity[a]])
@@ -251,19 +283,32 @@ func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigL
 		}
 	}
 
-	// Fast path for single erasure (s == 1): avoids matrix allocation.
+	alloc := func(n int) []byte {
+		if allocOut != nil {
+			return allocOut(n)
+		}
+		return make([]byte, n)
+	}
+
+	// Fast path for single erasure (s == 1): avoids matrix inversion.
 	if s == 1 {
 		inv := gfInv[cauchyMatrix[availParity[0]][missing[0]]]
-		rec := make([]byte, codedLen)
+		var recArr [2 + MaxPayloadSize]byte
+		rec := recArr[:codedLen]
 		galoisMulAdd(rec, res[0], inv)
 		origLen := int(binary.BigEndian.Uint16(rec[0:2]))
 		if origLen > maxOrigLen {
 			return nil, nil, fmt.Errorf("%w: decoded origLen=%d > maxOrigLen=%d", ErrCorruptShard, origLen, maxOrigLen)
 		}
-		out := make([]byte, origLen)
+		out := alloc(origLen)
 		copy(out, rec[2:2+origLen])
 		complete[missing[0]] = out
-		return complete, []int{missing[0]}, nil
+		if cap(recoveredIdxDst) >= 1 {
+			recoveredIdx = append(recoveredIdxDst[:0], missing[0])
+		} else {
+			recoveredIdx = []int{missing[0]}
+		}
+		return complete, recoveredIdx, nil
 	}
 
 	// Build and invert the s x s Cauchy submatrix B[a][b] = P[availParity[a]][missing[b]].
@@ -278,8 +323,13 @@ func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigL
 		return nil, nil, err
 	}
 
-	recoveredIdx = make([]int, 0, s)
-	recBuf := make([]byte, codedLen)
+	if cap(recoveredIdxDst) >= s {
+		recoveredIdx = recoveredIdxDst[:0]
+	} else {
+		recoveredIdx = make([]int, 0, s)
+	}
+	var recArr [2 + MaxPayloadSize]byte
+	recBuf := recArr[:codedLen]
 	for a := 0; a < s; a++ {
 		clear(recBuf)
 		for b := 0; b < s; b++ {
@@ -289,7 +339,7 @@ func (c *RSCodec) DecodeGroup(k, m int, data [][]byte, parity [][]byte, maxOrigL
 		if origLen > maxOrigLen {
 			return nil, nil, fmt.Errorf("%w: decoded shard %d origLen=%d > maxOrigLen=%d", ErrCorruptShard, missing[a], origLen, maxOrigLen)
 		}
-		out := make([]byte, origLen)
+		out := alloc(origLen)
 		copy(out, recBuf[2:2+origLen])
 		complete[missing[a]] = out
 		recoveredIdx = append(recoveredIdx, missing[a])
